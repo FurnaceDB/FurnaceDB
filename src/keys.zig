@@ -55,10 +55,6 @@ pub fn encodeTrailer(buf: *[8]u8, seq: SequenceNum, kind: Kind) void {
     std.mem.writeInt(u64, buf, packTrailer(seq, kind), .little);
 }
 
-pub fn decodeTrailer(buf: *const [8]u8) struct { seq: SequenceNum, kind: Kind } {
-    return unpackTrailer(std.mem.readInt(u64, buf, .little));
-}
-
 /// Owned internal key.
 pub const InternalKey = struct {
     user_key: []u8,

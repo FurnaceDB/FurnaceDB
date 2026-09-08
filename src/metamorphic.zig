@@ -70,7 +70,7 @@ const Model = struct {
             const s = base + @as(u64, @intCast(idx));
             try self.putPoint(s, op.kind, op.key, op.value);
         }
-        var rseq = base + @as(u64, @intCast(b.ops.items.len));
+        var rseq = base + @as(u64, @intCast(b.pointLen()));
         for (b.range_dels.items) |*rd| {
             // Eager materialization over keys present in the model.
             var kit = self.table.iterator();

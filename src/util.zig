@@ -48,26 +48,6 @@ pub fn decodeUvarint(buf: []const u8) !DecodeResult {
     return error.Truncated;
 }
 
-/// Little-endian fixed32 store.
-pub fn encodeFixed32(out: *[4]u8, v: u32) void {
-    std.mem.writeInt(u32, out, v, .little);
-}
-
-/// Little-endian fixed32 load.
-pub fn decodeFixed32(b: *const [4]u8) u32 {
-    return std.mem.readInt(u32, b, .little);
-}
-
-/// Little-endian fixed64 store.
-pub fn encodeFixed64(out: *[8]u8, v: u64) void {
-    std.mem.writeInt(u64, out, v, .little);
-}
-
-/// Little-endian fixed64 load.
-pub fn decodeFixed64(b: *const [8]u8) u64 {
-    return std.mem.readInt(u64, b, .little);
-}
-
 // ---------------------------------------------------------------------------
 // CRC32C (Castagnoli, polynomial 0x1EDC6F41 reflected 0x82F63B78)
 // ---------------------------------------------------------------------------

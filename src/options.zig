@@ -111,14 +111,6 @@ pub const Snapshot = struct {
     closed: bool = false,
 };
 
-pub const DBError = error{
-    Exists,
-    NotFound,
-    Closed,
-    Corruption,
-    NoSpace,
-};
-
 /// Owned per-table summary returned by `DB.sstables` (free with `deinit`).
 pub const SstableInfo = struct {
     file_num: u64,

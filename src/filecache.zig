@@ -1,27 +1,9 @@
-//! FileCache: open SSTable handle cache + table stats.
+//! FileCache: open SSTable handle cache.
 //! Mirrors Pebble's file_cache.go at the API level. Caches parsed
-//! TableReaders by file number with an LRU-ish eviction policy and
-//! aggregates per-table stats for `DB.TableStats`.
+//! TableReaders by file number with an LRU-ish eviction policy.
 
 const std = @import("std");
 const sstable = @import("sstable.zig");
-
-/// Per-table rollup served from cached readers.
-pub const TableStats = struct {
-    file_num: u64,
-    size_bytes: u64,
-    num_entries: usize,
-    num_data_blocks: usize = 0,
-    smallest_user: []u8 = &.{},
-    largest_user: []u8 = &.{},
-    has_filter: bool = true,
-
-    /// Free owned bound copies.
-    pub fn deinit(self: *TableStats, gpa: std.mem.Allocator) void {
-        if (self.smallest_user.len > 0) gpa.free(self.smallest_user);
-        if (self.largest_user.len > 0) gpa.free(self.largest_user);
-    }
-};
 
 /// Very small reader cache: maps file_num -> owned TableReader.
 /// Evicts oldest (FIFO) beyond capacity. Single-threaded.

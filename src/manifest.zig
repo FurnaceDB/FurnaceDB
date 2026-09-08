@@ -6,6 +6,7 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 const util = @import("util.zig");
+const filenames = @import("filenames.zig");
 
 /// LSM depth: L0 (overlapping) plus L1..L6 sorted runs.
 pub const num_levels: usize = 7;
@@ -73,14 +74,8 @@ pub const FileMeta = struct {
         self.* = undefined;
     }
 
-    /// Deep copy.
-    pub fn clone(self: *const FileMeta, allocator: std.mem.Allocator) !FileMeta {
-        return init(allocator, self.file_num, self.size, self.smallest_enc, self.largest_enc, self.smallest_seq, self.largest_seq);
-    }
-
-    /// Do encoded key ranges overlap [a_smallest, a_largest] x [b_smallest, b_largest]?
-    /// Uses user-key ordering on decoded user keys (internal seq ignored for overlap).
-    /// True iff two user-key spans intersect (bounds decoded from internal keys).
+    /// True iff two encoded key spans intersect by user-key ordering
+    /// (internal seq ignored for overlap purposes).
     pub fn overlapsUser(a_small: []const u8, a_large: []const u8, b_small: []const u8, b_large: []const u8) bool {
         const as = keys.InternalKey.decodeBorrowed(a_small) catch return true;
         const al = keys.InternalKey.decodeBorrowed(a_large) catch return true;
@@ -115,19 +110,6 @@ pub const Version = struct {
             self.levels[i].deinit(self.allocator);
         }
         self.* = undefined;
-    }
-
-    /// Deep copy of every level.
-    pub fn clone(self: *const Version, allocator: std.mem.Allocator) !Version {
-        var v = Version.init(allocator);
-        errdefer v.deinit();
-        for (0..num_levels) |i| {
-            for (self.levels[i].items) |*f| {
-                const c = try f.clone(allocator);
-                try v.levels[i].append(allocator, c);
-            }
-        }
-        return v;
     }
 
     /// Total table count across all levels.
@@ -334,15 +316,15 @@ pub const Version = struct {
 
 /// Owned `<dir>/<num>.sst` path (caller frees).
 pub fn sstPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
-    var fb: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&fb, "{d}.sst", .{file_num});
+    const name = try filenames.formatSst(gpa, file_num);
+    defer gpa.free(name);
     return util.joinPath(gpa, dirname, name);
 }
 
 /// Owned `<dir>/<num>.log` path (caller frees).
 pub fn walPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
-    var fb: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&fb, "{d}.log", .{file_num});
+    const name = try filenames.formatLog(gpa, file_num);
+    defer gpa.free(name);
     return util.joinPath(gpa, dirname, name);
 }
 

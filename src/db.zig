@@ -35,7 +35,6 @@ pub const CompactionStyle = options_mod.CompactionStyle;
 pub const Options = options_mod.Options;
 pub const Metrics = options_mod.Metrics;
 pub const Snapshot = options_mod.Snapshot;
-pub const DBError = options_mod.DBError;
 pub const SstableInfo = options_mod.SstableInfo;
 
 pub const DB = struct {
@@ -169,7 +168,7 @@ pub const DB = struct {
                     replay_mem.put(s, op.kind, op.key, op.value) catch continue;
                     if (s > replayed_max) replayed_max = s;
                 }
-                var rseq = base + @as(u64, @intCast(b.ops.items.len));
+                var rseq = base + @as(u64, @intCast(b.pointLen()));
                 for (b.range_dels.items) |*rd| {
                     self.range_dels.add(rd.start, rd.end, rseq) catch {};
                     if (rseq > replayed_max) replayed_max = rseq;
@@ -279,6 +278,30 @@ pub const DB = struct {
         defer self.allocator.free(cpath);
         try dir.writeFile(self.io, .{ .sub_path = cpath, .data = "MANIFEST\n" });
         if (self.opts.listener.on_manifest_created) |f| f(self.next_file);
+        if (self.opts.paranoid_checks) try self.verifyManifest();
+    }
+
+    /// Re-load the just-written manifest and compare watermarks (paranoid).
+    fn verifyManifest(self: *DB) !void {
+        const dir = std.Io.Dir.cwd();
+        var check = (try manifest.Version.load(self.allocator, self.io, dir, self.dirname)) orelse return error.Corruption;
+        defer check.version.deinit();
+        if (check.next_file != self.next_file) return error.Corruption;
+        if (check.last_seq != self.last_seq) return error.Corruption;
+        if (check.version.numFiles() != self.version.numFiles()) return error.Corruption;
+    }
+
+    /// Re-open a just-written table to verify magic/CRC/parse integrity.
+    /// Only runs with `paranoid_checks` (default on); bypasses the caches
+    /// for an independent read path.
+    fn paranoidVerifyTable(self: *DB, file_num: u64) !void {
+        if (!self.opts.paranoid_checks) return;
+        const sp = try manifest.sstPath(self.allocator, self.dirname, file_num);
+        defer self.allocator.free(sp);
+        const data = try std.Io.Dir.cwd().readFileAlloc(self.io, sp, self.allocator, .unlimited);
+        errdefer self.allocator.free(data);
+        var r = try sstable.TableReader.open(self.allocator, data);
+        r.deinit();
     }
 
     fn persistKeyspans(self: *DB) !void {
@@ -440,7 +463,7 @@ pub const DB = struct {
         for (b.log_data.items) |d| self.metrics.log_data_bytes += d.len;
         _ = try b.applyToMemtable(self.mem, base);
         // Range ops consume seqs after point ops, in stored order.
-        var rseq = base + @as(u64, @intCast(b.ops.items.len));
+        var rseq = base + @as(u64, @intCast(b.pointLen()));
         for (b.range_dels.items) |*rd| {
             try self.range_dels.add(rd.start, rd.end, rseq);
             // Eager materialization with SAME seq (snapshot-exact shadowing;
@@ -458,7 +481,7 @@ pub const DB = struct {
             self.metrics.range_keys += 1;
         }
         self.last_seq += @as(u64, @intCast(b.len()));
-        self.metrics.keys_written += @as(u64, @intCast(b.ops.items.len));
+        self.metrics.keys_written += @as(u64, @intCast(b.pointLen()));
         try self.maybeRotateAndFlush();
     }
 
@@ -625,6 +648,9 @@ pub const DB = struct {
         self.log.reset();
         self.wal_num = new_log;
         self.dirty = true;
+        // A new WAL identity is allocated here; the file materializes on
+        // first sync (incremental WAL writes).
+        if (self.opts.listener.on_wal_created) |f| f(&.{ .file_num = new_log, .bytes = 0 });
         try self.syncWal();
         try self.persistManifest();
     }
@@ -1072,6 +1098,7 @@ pub const DB = struct {
             const sp = try manifest.sstPath(self.allocator, self.dirname, file_num);
             defer self.allocator.free(sp);
             try dir.writeFile(self.io, .{ .sub_path = sp, .data = file_bytes });
+            try self.paranoidVerifyTable(file_num);
             const fm = try manifest.FileMeta.init(
                 self.allocator,
                 file_num,
@@ -1417,6 +1444,7 @@ pub const DB = struct {
                 const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
                 defer self.allocator.free(sp);
                 try dir.writeFile(self.io, .{ .sub_path = sp, .data = fb });
+                try self.paranoidVerifyTable(fn_);
                 const fm = try manifest.FileMeta.init(self.allocator, fn_, fb.len, file_small.?, file_large.?, file_sseq, file_lseq);
                 try self.version.addFile(target, fm);
                 n_out += 1;
@@ -1446,6 +1474,7 @@ pub const DB = struct {
             const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
             defer self.allocator.free(sp);
             try dir.writeFile(self.io, .{ .sub_path = sp, .data = fb });
+            try self.paranoidVerifyTable(fn_);
             const fm = try manifest.FileMeta.init(self.allocator, fn_, fb.len, file_small.?, file_large.?, file_sseq, file_lseq);
             try self.version.addFile(target, fm);
             n_out += 1;

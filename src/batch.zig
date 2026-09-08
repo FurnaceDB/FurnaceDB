@@ -59,11 +59,10 @@ pub const Batch = struct {
     range_dels: std.ArrayList(RangeDelOp),
     range_keys: std.ArrayList(RangeKeyOp),
     seq: keys.SequenceNum, // assigned at commit; 0 = unassigned
-    count_cached: usize,
     indexed: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Batch {
-        return .{ .allocator = allocator, .ops = .empty, .log_data = .empty, .range_dels = .empty, .range_keys = .empty, .seq = 0, .count_cached = 0 };
+        return .{ .allocator = allocator, .ops = .empty, .log_data = .empty, .range_dels = .empty, .range_keys = .empty, .seq = 0 };
     }
 
     pub fn initIndexed(allocator: std.mem.Allocator) Batch {
@@ -268,7 +267,7 @@ pub const Batch = struct {
             try list.append(gpa, @intFromEnum(o.kind));
             try util.encodeUvarint(list, gpa, o.key.len);
             try list.appendSlice(gpa, o.key);
-            if (o.kind == .set or o.kind == .merge) {
+            if (!o.isTombstone()) {
                 try util.encodeUvarint(list, gpa, o.value.len);
                 try list.appendSlice(gpa, o.value);
             } else if (o.kind == .deletesized) {
@@ -312,7 +311,7 @@ pub const Batch = struct {
         var n: usize = 4 + 8;
         for (self.ops.items) |*o| {
             n += 1 + util.varintLen(o.key.len) + o.key.len;
-            if (o.kind == .set or o.kind == .merge) n += util.varintLen(o.value.len) + o.value.len;
+            if (!o.isTombstone()) n += util.varintLen(o.value.len) + o.value.len;
             if (o.kind == .deletesized) n += util.varintLen(o.extra);
         }
         n += util.varintLen(self.log_data.items.len);
@@ -346,7 +345,8 @@ pub const Batch = struct {
             pos += @as(usize, @intCast(kl.value));
             var vd: []u8 = try allocator.alloc(u8, 0);
             var extra: u64 = 0;
-            if (kind == .set or kind == .merge) {
+            const tombstone = kind == .del or kind == .singledel or kind == .deletesized;
+            if (!tombstone) {
                 const vl = try util.decodeUvarint(data[pos..]);
                 pos += vl.len;
                 if (pos + vl.value > data.len) {

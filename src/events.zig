@@ -1,26 +1,8 @@
-//! Events: Logger + EventListener.
-//! Mirrors Pebble's logger.go / event.go. Listeners receive flush,
-//! compaction, WAL and manifest notifications. Default is a no-op.
+//! Events: listener callbacks for flush, compaction, WAL and manifest.
+//! Mirrors Pebble's event.go. Logging goes through `std.log`; the default
+//! listener (`.noop`) ignores everything.
 
 const std = @import("std");
-
-pub const LogLevel = enum { debug, info, warn, err, fatal };
-
-/// Sink for human-readable log lines; `.noop` drops everything.
-pub const Logger = struct {
-    ctx: ?*anyopaque = null,
-    logFn: ?*const fn (ctx: ?*anyopaque, level: LogLevel, fmt: []const u8) void = null,
-
-    pub const noop: Logger = .{};
-
-    /// Format and drop (noop logger); kept for call-site parity.
-    pub fn infof(self: *const Logger, comptime fmt_str: []const u8, args: anytype) void {
-        _ = self;
-        _ = fmt_str;
-        _ = args;
-        // Default noop logger drops messages (avoids std.log global churn).
-    }
-};
 
 /// Arguments for flush begin/end listener callbacks.
 pub const FlushInfo = struct {

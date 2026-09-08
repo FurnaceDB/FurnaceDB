@@ -8,6 +8,7 @@ const keys = @import("keys.zig");
 const util = @import("util.zig");
 const blockprop_mod = @import("blockprop.zig");
 const manifest = @import("manifest.zig");
+const events_mod = @import("events.zig");
 
 const DB = db_mod.DB;
 const Options = db_mod.Options;
@@ -1134,4 +1135,52 @@ test "db blob large values roundtrip" {
         defer gpa.free(v2);
         try std.testing.expectEqualSlices(u8, &big, v2);
     }
+}
+
+test "db paranoid checks can be disabled" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-noparanoid-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.paranoid_checks = false;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    try db.set("a", "1");
+    try db.set("b", "2");
+    try db.flush();
+    try db.compact(null, null);
+    const va = (try db.get("a")).?;
+    defer gpa.free(va);
+    try std.testing.expectEqualStrings("1", va);
+    // Enabled path runs verify-after-write on the same workload.
+    try std.testing.expect((try db.checkLevels()).files_checked >= 1);
+}
+
+test "db wal-created listener fires on rotate" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-walcb-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    const Counter = struct {
+        var n: usize = 0;
+        fn onWal(info: *const events_mod.WalInfo) void {
+            _ = info;
+            n += 1;
+        }
+    };
+    Counter.n = 0;
+    var opts = Options.forTests();
+    opts.listener = .{ .on_wal_created = Counter.onWal };
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    try db.set("k", "v");
+    try db.flush(); // rotate allocates a fresh WAL -> fires
+    try std.testing.expect(Counter.n >= 1);
 }
