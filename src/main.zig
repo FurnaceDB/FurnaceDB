@@ -1,17 +1,39 @@
 //! pebble-zig CLI: subset of `pebble tool db`.
+//! The command implementations live in `run()`, which writes exclusively
+//! through the injected `out` writer: under `zig build test` the test
+//! runner owns stdout as its IPC channel, so tests must never touch it
+//! directly (they pass a discarding writer). `main` wires stdout.
+//! zig-modern Juicy Main (std.process.Init).
+//!
 //! Usage:
 //!   pebble-zig put <dir> <key> <value>
 //!   pebble-zig get <dir> <key>
 //!   pebble-zig delete <dir> <key>
 //!   pebble-zig scan <dir> [prefix]
+//!   pebble-zig compact <dir> [start] [end]
+//!   pebble-zig checkpoint <dir> <dst>
+//!   pebble-zig ingest <dir> <file> [file...]
+//!   pebble-zig verify <dir>
+//!   pebble-zig dump <dir>
 //!   pebble-zig bench <dir> [n]
 //!   pebble-zig check <dir>
-//! zig-modern Juicy Main (std.process.Init).
 
 const std = @import("std");
 const pebble = @import("pebble");
 
-const Command = enum { put, get, delete, scan, bench, check };
+const Command = enum {
+    put,
+    get,
+    delete,
+    scan,
+    compact,
+    checkpoint,
+    ingest,
+    verify,
+    dump,
+    bench,
+    check,
+};
 
 fn parseCommand(s: []const u8) ?Command {
     return std.meta.stringToEnum(Command, s);
@@ -24,6 +46,11 @@ fn usageAndExit(io: std.Io) noreturn {
         \\  pebble-zig get <dir> <key>
         \\  pebble-zig delete <dir> <key>
         \\  pebble-zig scan <dir> [prefix]
+        \\  pebble-zig compact <dir> [start] [end]
+        \\  pebble-zig checkpoint <dir> <dst>
+        \\  pebble-zig ingest <dir> <file> [file...]
+        \\  pebble-zig verify <dir>
+        \\  pebble-zig dump <dir>
         \\  pebble-zig bench <dir> [n]
         \\  pebble-zig check <dir>
         \\
@@ -32,44 +59,57 @@ fn usageAndExit(io: std.Io) noreturn {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
-    const io = init.io;
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 3) usageAndExit(io);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var wbuf: [8192]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &wbuf);
+    run(init.gpa, init.io, args, &stdout.interface) catch |err| switch (err) {
+        error.Usage => usageAndExit(init.io),
+        error.KeyNotFound => {
+            stdout.interface.writeAll("not found\n") catch {};
+            stdout.interface.flush() catch {};
+            std.process.exit(1);
+        },
+        else => |e| return e,
+    };
+    stdout.interface.flush() catch {};
+}
 
-    const cmd = parseCommand(args[1]) orelse usageAndExit(io);
+/// Execute one CLI invocation. `args` includes argv[0] like a real argv.
+/// All human-readable output goes through `out` (never stdout directly).
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
+    if (args.len < 3) return error.Usage;
+    const cmd = parseCommand(args[1]) orelse return error.Usage;
     const dir = args[2];
 
     switch (cmd) {
         .put => {
-            if (args.len != 5) usageAndExit(io);
+            if (args.len != 5) return error.Usage;
             var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
             defer db.close();
             try db.set(args[3], args[4]);
-            try std.Io.File.stdout().writeStreamingAll(io, "ok\n");
+            try out.writeAll("ok\n");
         },
         .get => {
-            if (args.len != 4) usageAndExit(io);
+            if (args.len != 4) return error.Usage;
             var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
             defer db.close();
             if (try db.get(args[3])) |v| {
                 defer gpa.free(v);
-                try std.Io.File.stdout().writeStreamingAll(io, v);
-                try std.Io.File.stdout().writeStreamingAll(io, "\n");
+                try out.writeAll(v);
+                try out.writeAll("\n");
             } else {
-                try std.Io.File.stdout().writeStreamingAll(io, "not found\n");
-                std.process.exit(1);
+                return error.KeyNotFound;
             }
         },
         .delete => {
-            if (args.len != 4) usageAndExit(io);
+            if (args.len != 4) return error.Usage;
             var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
             defer db.close();
             try db.delete(args[3]);
-            try std.Io.File.stdout().writeStreamingAll(io, "ok\n");
+            try out.writeAll("ok\n");
         },
         .scan => {
+            if (args.len > 4) return error.Usage;
             const prefix: ?[]const u8 = if (args.len >= 4) args[3] else null;
             var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
             defer db.close();
@@ -77,14 +117,56 @@ pub fn main(init: std.process.Init) !void {
             defer it.deinit();
             it.seekToFirst();
             var n: usize = 0;
-            var wbuf: [4096]u8 = undefined;
-            var w = std.Io.File.stdout().writer(io, &wbuf);
             while (it.valid()) : (it.next()) {
-                try w.interface.print("{s}\t{s}\n", .{ it.key(), it.value() });
+                try out.print("{s}\t{s}\n", .{ it.key(), it.value() });
                 n += 1;
             }
-            try w.interface.flush();
             std.log.info("scanned {d} keys", .{n});
+        },
+        .compact => {
+            if (args.len != 3 and args.len != 5) return error.Usage;
+            const start: ?[]const u8 = if (args.len == 5) args[3] else null;
+            const end: ?[]const u8 = if (args.len == 5) args[4] else null;
+            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            defer db.close();
+            try db.compact(start, end);
+            try out.writeAll("ok\n");
+        },
+        .checkpoint => {
+            if (args.len != 4) return error.Usage;
+            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            defer db.close();
+            try db.checkpoint(args[3]);
+            try out.writeAll("ok\n");
+        },
+        .ingest => {
+            if (args.len < 4) return error.Usage;
+            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            defer db.close();
+            try db.ingest(args[3..]);
+            try out.writeAll("ok\n");
+        },
+        .verify => {
+            if (args.len != 3) return error.Usage;
+            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            defer db.close();
+            const st = try db.checkLevels();
+            try out.print("ok: {d} levels, {d} files, {d} entries\n", .{ st.levels_checked, st.files_checked, st.entries_checked });
+        },
+        .dump => {
+            if (args.len != 3) return error.Usage;
+            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            defer db.close();
+            var infos = try db.sstables(gpa);
+            defer {
+                for (infos.items) |*s| s.deinit(gpa);
+                infos.deinit(gpa);
+            }
+            for (infos.items) |*s| {
+                try out.print("L{d} #{d} entries={d} bytes={d} [{s}..{s}]\n", .{
+                    s.level, s.file_num, s.num_entries, s.size_bytes, s.smallest_user, s.largest_user,
+                });
+            }
         },
         .bench => {
             const n: usize = if (args.len >= 4) try std.fmt.parseInt(usize, args[3], 10) else 10000;
@@ -105,16 +187,14 @@ pub fn main(init: std.process.Init) !void {
             }
             const t2 = std.Io.Clock.awake.now(io).nanoseconds;
             const read_ns: i96 = t2 - t1;
-            var wbuf2: [4096]u8 = undefined;
-            var w = std.Io.File.stdout().writer(io, &wbuf2);
             const nn: i96 = @intCast(@max(n, 1));
-            try w.interface.print("writes: {d} ops in {d}ns ({d}ns/op)\nreads: {d} ops in {d}ns ({d}ns/op)\n", .{
+            try out.print("writes: {d} ops in {d}ns ({d}ns/op)\nreads: {d} ops in {d}ns ({d}ns/op)\n", .{
                 n, write_ns, @divTrunc(write_ns, nn),
                 n, read_ns,  @divTrunc(read_ns, nn),
             });
-            try w.interface.flush();
         },
         .check => {
+            if (args.len != 3) return error.Usage;
             var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
             defer db.close();
             const m = db.getMetrics();
@@ -123,12 +203,90 @@ pub fn main(init: std.process.Init) !void {
             it.seekToFirst();
             var n: usize = 0;
             while (it.valid()) : (it.next()) n += 1;
-            var wbuf3: [4096]u8 = undefined;
-            var w = std.Io.File.stdout().writer(io, &wbuf3);
-            try w.interface.print("keys: {d}\nsst_files: {d}\nflushes: {d}\ncompactions: {d}\nformat: {s}\n", .{
+            try out.print("keys: {d}\nsst_files: {d}\nflushes: {d}\ncompactions: {d}\nformat: {s}\n", .{
                 n, m.live_sst_files, m.flushes, m.compactions, db.formatMajorVersion().name(),
             });
-            try w.interface.flush();
         },
     }
+}
+
+/// Test helper: run a command with output discarded (never touches stdout,
+// whose ownership belongs to the test runner under `zig build test`).
+fn runQuiet(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    var dbuf: [4096]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&dbuf);
+    return run(gpa, io, args, &discarding.writer);
+}
+
+test "cli put/get/delete roundtrip" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-cli-001";
+    dir.deleteTree(io, dirname) catch {};
+    defer dir.deleteTree(io, dirname) catch {};
+    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "hello", "world" });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "foo", "bar" });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "delete", dirname, "foo" });
+    try std.testing.expectError(error.KeyNotFound, runQuiet(gpa, io, &.{ "pebble-zig", "get", dirname, "foo" }));
+    // State asserted directly (stdout chatter is not captured).
+    var db = try pebble.DB.open(gpa, io, dirname, pebble.Options.default());
+    defer db.close();
+    const v = (try db.get("hello")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("world", v);
+    try runQuiet(gpa, io, &.{ "pebble-zig", "scan", dirname });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "check", dirname });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "verify", dirname });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "dump", dirname });
+}
+
+test "cli usage errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{"pebble-zig"}));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "bogus", "d" }));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "put", "d" }));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "ingest", "test-cli-002" }));
+}
+
+test "cli compact/checkpoint/ingest flow" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-cli-003";
+    const dst = "test-cli-003-ckpt";
+    dir.deleteTree(io, dirname) catch {};
+    dir.deleteTree(io, dst) catch {};
+    defer dir.deleteTree(io, dirname) catch {};
+    defer dir.deleteTree(io, dst) catch {};
+    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "a", "1" });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "b", "2" });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "compact", dirname });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "compact", dirname, "a", "z" });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "checkpoint", dirname, dst });
+    // Checkpoint carries the data.
+    try runQuiet(gpa, io, &.{ "pebble-zig", "get", dst, "a" });
+    // Build an external SST and ingest it through the CLI.
+    {
+        var db = try pebble.DB.open(gpa, io, dirname, pebble.Options.default());
+        defer db.close();
+        try db.flush();
+    }
+    var b = try pebble.sstable.TableBuilder.init(gpa, 256);
+    defer b.deinit();
+    var ek: std.ArrayList(u8) = .empty;
+    defer ek.deinit(gpa);
+    try ek.appendSlice(gpa, "ext");
+    var tr: [8]u8 = undefined;
+    pebble.keys.encodeTrailer(&tr, 1, .set);
+    try ek.appendSlice(gpa, &tr);
+    try b.add(ek.items, "ernal");
+    const bytes = try b.finish();
+    defer gpa.free(bytes);
+    const ext_path = try std.fmt.allocPrint(gpa, "{s}/external.sst", .{dirname});
+    defer gpa.free(ext_path);
+    try dir.writeFile(io, .{ .sub_path = ext_path, .data = bytes });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "ingest", dirname, ext_path });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "get", dirname, "ext" });
 }
