@@ -591,6 +591,38 @@ test "db planted blob handle is corruption" {
     try std.testing.expectError(error.Corruption, db.get("planted"));
 }
 
+test "db iterator survives file cache eviction" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-cachev-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.file_cache_capacity = 2; // far fewer than the tables below
+    opts.l0_compaction_threshold = 100; // keep all tables live in L0
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>2}", .{i});
+        try db.set(k, k);
+        try db.flush();
+    }
+    try std.testing.expectEqual(@as(usize, 10), db.levels()[0]);
+    var it = try db.newIter(.{});
+    defer it.deinit();
+    it.seekToFirst();
+    var n: usize = 0;
+    while (it.valid()) : (it.next()) {
+        try std.testing.expectEqualStrings(it.key(), it.value());
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 10), n);
+}
+
 test "db merge operator" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

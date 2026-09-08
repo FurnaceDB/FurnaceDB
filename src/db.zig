@@ -520,7 +520,9 @@ pub const DB = struct {
     /// currently covered by [start,end). Snapshot-exact: DEL visible iff
     /// the tombstone is visible. WAL-bypassed durability helpers.
     fn materializeRangeDel(self: *DB, start: []const u8, end: []const u8, seq: keys.SequenceNum) !void {
-        var it = try self.newIter(.{});
+        // Bounded scan: files outside [start, end) are pruned before any
+        // I/O or copying, so small ranges over big DBs stay cheap.
+        var it = try self.newIter(.{ .lower = start, .upper = end });
         defer it.deinit();
         it.seekToFirst();
         var to_del: std.ArrayList([]const u8) = .empty;
@@ -965,25 +967,34 @@ pub const DB = struct {
         }
         // SSTs via the shared reader cache; files outside the
         // bounds/prefix span are skipped without any I/O or copying.
+        // Every entry is duped into `tmps` immediately: a later cache lookup
+        // in this same loop may evict an earlier file, so borrowing reader
+        // memory across iterations would dangle (use-after-free).
         // Blob handles resolve eagerly (temps freed after init dupes).
-        var resolved_tmps: std.ArrayList([]u8) = .empty;
+        var tmps: std.ArrayList([]u8) = .empty;
         defer {
-            for (resolved_tmps.items) |b| self.allocator.free(b);
-            resolved_tmps.deinit(self.allocator);
+            for (tmps.items) |b| self.allocator.free(b);
+            tmps.deinit(self.allocator);
         }
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
                 if (!fileRelevantForIter(fm, o.lower, o.upper, o.prefix)) continue;
                 const r = self.getCachedReader(fm.file_num) catch continue;
                 for (r.entries.items) |*e| {
-                    if (blob_mod.BlobHandle.decode(e.value) != null) {
+                    const kd = try self.allocator.dupe(u8, e.enc_key);
+                    tmps.append(self.allocator, kd) catch |err| {
+                        self.allocator.free(kd);
+                        return err;
+                    };
+                    const vd: []u8 = if (blob_mod.BlobHandle.decode(e.value) != null) blk: {
                         const ed = try keys.InternalKey.decodeBorrowed(e.enc_key);
-                        const inl = try self.resolveValue(ed.user_key, e.value);
-                        try resolved_tmps.append(self.allocator, inl);
-                        try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = inl });
-                    } else {
-                        try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = e.value });
-                    }
+                        break :blk try self.resolveValue(ed.user_key, e.value);
+                    } else try self.allocator.dupe(u8, e.value);
+                    tmps.append(self.allocator, vd) catch |err| {
+                        self.allocator.free(vd);
+                        return err;
+                    };
+                    try borrowed.append(self.allocator, .{ .enc_key = kd, .value = vd });
                 }
             }
         }
@@ -1008,10 +1019,12 @@ pub const DB = struct {
                 try borrowed.append(self.allocator, .{ .enc_key = it.key(), .value = it.value() });
             }
         }
-        var resolved_tmps2: std.ArrayList([]u8) = .empty;
+        // See newIter: entries are duped per file because later cache
+        // lookups in this loop may evict earlier borrowed readers.
+        var tmps2: std.ArrayList([]u8) = .empty;
         defer {
-            for (resolved_tmps2.items) |b| self.allocator.free(b);
-            resolved_tmps2.deinit(self.allocator);
+            for (tmps2.items) |b| self.allocator.free(b);
+            tmps2.deinit(self.allocator);
         }
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
@@ -1026,14 +1039,20 @@ pub const DB = struct {
                 };
                 if (!filter.intersects(&props)) continue; // skip whole table
                 for (r.entries.items) |*e| {
-                    if (blob_mod.BlobHandle.decode(e.value) != null) {
+                    const kd = try self.allocator.dupe(u8, e.enc_key);
+                    tmps2.append(self.allocator, kd) catch |err| {
+                        self.allocator.free(kd);
+                        return err;
+                    };
+                    const vd: []u8 = if (blob_mod.BlobHandle.decode(e.value) != null) blk: {
                         const ed = try keys.InternalKey.decodeBorrowed(e.enc_key);
-                        const inl = try self.resolveValue(ed.user_key, e.value);
-                        try resolved_tmps2.append(self.allocator, inl);
-                        try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = inl });
-                    } else {
-                        try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = e.value });
-                    }
+                        break :blk try self.resolveValue(ed.user_key, e.value);
+                    } else try self.allocator.dupe(u8, e.value);
+                    tmps2.append(self.allocator, vd) catch |err| {
+                        self.allocator.free(vd);
+                        return err;
+                    };
+                    try borrowed.append(self.allocator, .{ .enc_key = kd, .value = vd });
                 }
             }
         }
