@@ -10,11 +10,14 @@ const compression_mod = @import("compression.zig");
 pub const magic: []const u8 = "\x00__pebble_blob_v1";
 pub const handle_len: usize = 16 + 8 + 8 + 8 + 4;
 
+/// Reference to an externalized value: magic + file/offset/len + CRC.
+/// Stored inline in SSTs in place of large values.
 pub const BlobHandle = struct {
     file_num: u64,
     offset: u64,
     len: u64,
 
+    /// Serialize into a fixed-size inline handle.
     pub fn encode(self: *const BlobHandle, out: *[handle_len]u8) void {
         @memcpy(out[0..16], magic[0..16]);
         std.mem.writeInt(u64, out[16..24], self.file_num, .little);
@@ -24,6 +27,7 @@ pub const BlobHandle = struct {
         std.mem.writeInt(u32, out[40..44], c, .little);
     }
 
+    /// Parse and CRC-verify an inline handle (null when not a handle).
     pub fn decode(value: []const u8) ?BlobHandle {
         if (value.len != handle_len) return null;
         if (!std.mem.eql(u8, value[0..16], magic[0..16])) return null;
@@ -37,6 +41,7 @@ pub const BlobHandle = struct {
     }
 };
 
+/// Owned `BLOB-<num>.blob` path inside `dirname` (caller frees).
 pub fn blobPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
     var fb: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&fb, "BLOB-{d}.blob", .{file_num});
@@ -101,6 +106,7 @@ fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8
 }
 
 /// Read + validate record at offset. Returns owned key/value (caller frees value; key freed too).
+/// Read, CRC-verify and decompress one record (owned key/value).
 pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8, file_num: u64, offset: u64) !struct { key: []u8, seq: u64, value: []u8 } {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);

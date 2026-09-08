@@ -7,11 +7,13 @@ const std = @import("std");
 
 pub const VfsKind = enum { disk, mem };
 
+/// In-memory filesystem for hermetic tests.
 pub const MemFS = struct {
     allocator: std.mem.Allocator,
     files: std.StringHashMapUnmanaged([]u8),
     dirs: std.StringHashMapUnmanaged(void),
 
+    /// Empty in-memory filesystem.
     pub fn init(allocator: std.mem.Allocator) MemFS {
         return .{ .allocator = allocator, .files = .empty, .dirs = .empty };
     }
@@ -28,12 +30,14 @@ pub const MemFS = struct {
         self.dirs.deinit(self.allocator);
     }
 
+    /// Record a directory (parents implied).
     pub fn mkdirAll(self: *MemFS, path: []const u8) !void {
         if (self.dirs.contains(path)) return;
         const kd = try self.allocator.dupe(u8, path);
         try self.dirs.put(self.allocator, kd, {});
     }
 
+    /// Create or replace a file's contents.
     pub fn writeFile(self: *MemFS, path: []const u8, data: []const u8) !void {
         if (self.files.getPtr(path)) |slot| {
             const nd = try self.allocator.dupe(u8, data);
@@ -48,17 +52,20 @@ pub const MemFS = struct {
         try self.files.put(self.allocator, kd, vd);
     }
 
+    /// Owned copy of a file's contents.
     pub fn readFile(self: *MemFS, path: []const u8) ![]u8 {
         const v = self.files.get(path) orelse return error.FileNotFound;
         return self.allocator.dupe(u8, v);
     }
 
+    /// Remove one file.
     pub fn deleteFile(self: *MemFS, path: []const u8) !void {
         const kv = self.files.fetchRemove(path) orelse return error.FileNotFound;
         self.allocator.free(kv.key);
         self.allocator.free(kv.value);
     }
 
+    /// True iff a file exists at `path`.
     pub fn exists(self: *MemFS, path: []const u8) bool {
         return self.files.contains(path);
     }
@@ -70,14 +77,17 @@ pub const VFS = struct {
     io: std.Io = undefined,
     mem_fs: *MemFS = undefined,
 
+    /// VFS backed by the real filesystem via `io`.
     pub fn disk(io: std.Io) VFS {
         return .{ .kind = .disk, .io = io };
     }
 
+    /// VFS backed by an in-memory filesystem.
     pub fn initMem(fs: *MemFS) VFS {
         return .{ .kind = .mem, .mem_fs = fs };
     }
 
+    /// Create a directory hierarchy (existing paths are fine).
     pub fn mkdirAll(self: *VFS, path: []const u8) !void {
         switch (self.kind) {
             .disk => std.Io.Dir.cwd().createDirPath(self.io, path) catch |err| switch (err) {
@@ -88,6 +98,7 @@ pub const VFS = struct {
         }
     }
 
+    /// Create or replace a file's contents.
     pub fn writeFile(self: *VFS, path: []const u8, data: []const u8) !void {
         switch (self.kind) {
             .disk => return std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = data }),
@@ -95,6 +106,7 @@ pub const VFS = struct {
         }
     }
 
+    /// Owned copy of a file's contents.
     pub fn readFile(self: *VFS, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         switch (self.kind) {
             .disk => return std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .unlimited),
@@ -102,6 +114,7 @@ pub const VFS = struct {
         }
     }
 
+    /// Remove one file.
     pub fn deleteFile(self: *VFS, path: []const u8) !void {
         switch (self.kind) {
             .disk => return std.Io.Dir.cwd().deleteFile(self.io, path),
@@ -109,6 +122,7 @@ pub const VFS = struct {
         }
     }
 
+    /// Recursively remove everything under `path`.
     pub fn deleteTree(self: *VFS, path: []const u8) !void {
         switch (self.kind) {
             .disk => return std.Io.Dir.cwd().deleteTree(self.io, path),

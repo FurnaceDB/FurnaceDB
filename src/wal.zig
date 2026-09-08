@@ -6,9 +6,12 @@
 const std = @import("std");
 const util = @import("util.zig");
 
+/// Physical block size for record framing.
 pub const block_size: usize = 32 * 1024;
+/// Record header length (masked CRC + length + type).
 pub const header_size: usize = 7;
 
+/// Fragment types for multi-block logical records.
 pub const RecordType = enum(u8) {
     zero = 0,
     full = 1,
@@ -17,20 +20,24 @@ pub const RecordType = enum(u8) {
     last = 4,
 };
 
+/// Buffers framed WAL records in memory until `sync` persists them.
 pub const WalWriter = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayList(u8),
     block_offset: usize,
 
+    /// Empty in-memory log buffer.
     pub fn init(allocator: std.mem.Allocator) WalWriter {
         return .{ .allocator = allocator, .buf = .empty, .block_offset = 0 };
     }
 
+    /// Free the buffer.
     pub fn deinit(self: *WalWriter) void {
         self.buf.deinit(self.allocator);
         self.* = undefined;
     }
 
+    /// Framed bytes held in memory, if any.
     pub fn bytesBuffered(self: *const WalWriter) usize {
         return self.buf.items.len;
     }
@@ -54,6 +61,7 @@ pub const WalWriter = struct {
         self.block_offset += header_size + payload.len;
     }
 
+    /// Frame one logical record, fragmenting across blocks as needed.
     pub fn addRecord(self: *WalWriter, payload: []const u8) !void {
         var remaining = payload;
         var first = true;
@@ -83,10 +91,12 @@ pub const WalWriter = struct {
     }
 
     /// Persist buffered log to `dir/file` (overwrite). Caller provides Io.
+    /// Persist buffered bytes to `file` (overwrite).
     pub fn sync(self: *WalWriter, io: std.Io, dir: std.Io.Dir, file: []const u8) !void {
         try dir.writeFile(io, .{ .sub_path = file, .data = self.buf.items });
     }
 
+    /// Drop buffered bytes, keeping capacity.
     pub fn reset(self: *WalWriter) void {
         self.buf.clearRetainingCapacity();
         self.block_offset = 0;
@@ -168,6 +178,7 @@ pub fn readRecords(allocator: std.mem.Allocator, data: []const u8) !std.ArrayLis
     return out;
 }
 
+/// Read + reassemble all logical records from a WAL file (missing file reads as empty).
 pub fn readFileRecords(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) !std.ArrayList([]u8) {
     const data = dir.readFileAlloc(io, file, allocator, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return std.ArrayList([]u8).empty,
@@ -177,6 +188,7 @@ pub fn readFileRecords(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
     return readRecords(allocator, data);
 }
 
+/// Free a list produced by `readRecords`/`readFileRecords` (payloads + list).
 pub fn freeRecords(allocator: std.mem.Allocator, recs: *std.ArrayList([]u8)) void {
     for (recs.items) |b| allocator.free(b);
     recs.deinit(allocator);

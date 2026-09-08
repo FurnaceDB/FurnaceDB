@@ -9,6 +9,8 @@ const std = @import("std");
 const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
 
+/// Block codec selector. Only `none`/`snappy`/`lz4` are implemented;
+/// `zstd` fails loudly with `error.UnsupportedCompression`.
 pub const Compression = enum(u8) {
     none = 0,
     snappy = 1,
@@ -16,6 +18,7 @@ pub const Compression = enum(u8) {
     lz4 = 3,
     _,
 
+    /// Human-readable codec name.
     pub fn name(self: Compression) []const u8 {
         return switch (self) {
             .none => "NoCompression",
@@ -26,14 +29,18 @@ pub const Compression = enum(u8) {
         };
     }
 
+    /// True for codecs with a working in-repo implementation.
     pub fn isSupported(self: Compression) bool {
         return self == .none or self == .snappy or self == .lz4;
     }
 
+    /// Block-trailer tag byte.
     pub fn toU8(self: Compression) u8 {
         return @intFromEnum(self);
     }
 
+    /// Parse a trailer tag. Unknown tags map to `.none`, so callers must
+    /// guard the raw byte first when that would be unsound.
     pub fn fromU8(v: u8) Compression {
         return std.enums.fromInt(Compression, v) orelse .none;
     }
@@ -46,7 +53,7 @@ pub fn compress(allocator: std.mem.Allocator, c: Compression, input: []const u8)
         .none => return allocator.dupe(u8, input),
         .snappy => return snappy.encode(allocator, input),
         .lz4 => return lz4.encode(allocator, input),
-        else => return error.UnsupportedCompression,
+        .zstd, _ => return error.UnsupportedCompression,
     }
 }
 
@@ -56,7 +63,7 @@ pub fn decompress(allocator: std.mem.Allocator, c: Compression, input: []const u
         .none => return allocator.dupe(u8, input),
         .snappy => return snappy.decode(allocator, input),
         .lz4 => return lz4.decode(allocator, input),
-        else => return error.UnsupportedCompression,
+        .zstd, _ => return error.UnsupportedCompression,
     }
 }
 

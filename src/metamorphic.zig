@@ -122,7 +122,7 @@ const Model = struct {
                 },
                 .merge => try parts.append(gpa, v.value),
                 .del, .singledel, .deletesized => return null,
-                else => continue,
+                .rangedel, _ => continue,
             }
         }
         if (parts.items.len == 0) return null;

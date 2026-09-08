@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+/// Database file kinds recognized by `parse`.
 pub const FileType = enum {
     manifest,
     current,
@@ -13,12 +14,14 @@ pub const FileType = enum {
     unknown,
 };
 
+/// Result of parsing a database file basename.
 pub const ParsedFile = struct {
     ftype: FileType,
     file_num: u64,
 };
 
 /// Parse a basename like "MANIFEST", "CURRENT", "000123.log", "000123.sst", "OPTIONS".
+/// Classify a database file basename (never fails; unknown -> `.unknown`).
 pub fn parse(basename: []const u8) ParsedFile {
     if (std.mem.eql(u8, basename, "MANIFEST")) return .{ .ftype = .manifest, .file_num = 0 };
     if (std.mem.eql(u8, basename, "CURRENT")) return .{ .ftype = .current, .file_num = 0 };
@@ -34,10 +37,12 @@ pub fn parse(basename: []const u8) ParsedFile {
     return .{ .ftype = .unknown, .file_num = 0 };
 }
 
+/// Owned `<num>.sst` basename (caller frees).
 pub fn formatSst(gpa: std.mem.Allocator, file_num: u64) ![]u8 {
     return std.fmt.allocPrint(gpa, "{d}.sst", .{file_num});
 }
 
+/// Owned `<num>.log` basename (caller frees).
 pub fn formatLog(gpa: std.mem.Allocator, file_num: u64) ![]u8 {
     return std.fmt.allocPrint(gpa, "{d}.log", .{file_num});
 }

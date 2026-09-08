@@ -6,6 +6,7 @@
 const std = @import("std");
 const sstable = @import("sstable.zig");
 
+/// Per-table rollup served from cached readers.
 pub const TableStats = struct {
     file_num: u64,
     size_bytes: u64,
@@ -15,6 +16,7 @@ pub const TableStats = struct {
     largest_user: []u8 = &.{},
     has_filter: bool = true,
 
+    /// Free owned bound copies.
     pub fn deinit(self: *TableStats, gpa: std.mem.Allocator) void {
         if (self.smallest_user.len > 0) gpa.free(self.smallest_user);
         if (self.largest_user.len > 0) gpa.free(self.largest_user);
@@ -31,6 +33,7 @@ pub const FileCache = struct {
     hits: u64 = 0,
     misses: u64 = 0,
 
+    /// Cache holding at most `capacity` open readers (0 selects a default).
     pub fn init(allocator: std.mem.Allocator, capacity: usize) FileCache {
         return .{ .allocator = allocator, .capacity = if (capacity == 0) 32 else capacity, .order = .empty, .map = .empty };
     }
@@ -45,6 +48,7 @@ pub const FileCache = struct {
         self.order.deinit(self.allocator);
     }
 
+    /// Borrowed cached reader, if present.
     pub fn lookup(self: *FileCache, file_num: u64) ?*sstable.TableReader {
         if (self.map.get(file_num)) |r| {
             self.hits += 1;
@@ -54,6 +58,7 @@ pub const FileCache = struct {
         return null;
     }
 
+    /// Take ownership of `reader`, evicting oldest entries past capacity.
     pub fn insert(self: *FileCache, file_num: u64, reader: *sstable.TableReader) !void {
         if (self.map.contains(file_num)) {
             // replace
@@ -75,6 +80,7 @@ pub const FileCache = struct {
         try self.order.append(self.allocator, file_num);
     }
 
+    /// Drop one entry (no-op when absent), e.g. after file deletion.
     pub fn evict(self: *FileCache, file_num: u64) void {
         if (self.map.fetchRemove(file_num)) |kv| {
             kv.value.deinit();

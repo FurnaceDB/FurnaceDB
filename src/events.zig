@@ -6,12 +6,14 @@ const std = @import("std");
 
 pub const LogLevel = enum { debug, info, warn, err, fatal };
 
+/// Sink for human-readable log lines; `.noop` drops everything.
 pub const Logger = struct {
     ctx: ?*anyopaque = null,
     logFn: ?*const fn (ctx: ?*anyopaque, level: LogLevel, fmt: []const u8) void = null,
 
     pub const noop: Logger = .{};
 
+    /// Format and drop (noop logger); kept for call-site parity.
     pub fn infof(self: *const Logger, comptime fmt_str: []const u8, args: anytype) void {
         _ = self;
         _ = fmt_str;
@@ -20,12 +22,14 @@ pub const Logger = struct {
     }
 };
 
+/// Arguments for flush begin/end listener callbacks.
 pub const FlushInfo = struct {
     file_num: u64,
     num_entries: usize,
     size_bytes: usize,
 };
 
+/// Arguments for compaction begin/end listener callbacks.
 pub const CompactionInfo = struct {
     level_from: usize,
     level_to: usize,
@@ -35,11 +39,13 @@ pub const CompactionInfo = struct {
     output_bytes: u64,
 };
 
+/// Arguments for the WAL-created listener callback.
 pub const WalInfo = struct {
     file_num: u64,
     bytes: usize,
 };
 
+/// Callback bundle for flush/compaction/WAL/manifest events; `.noop` ignores all.
 pub const EventListener = struct {
     on_flush_begin: ?*const fn (info: *const FlushInfo) void = null,
     on_flush_end: ?*const fn (info: *const FlushInfo) void = null,
@@ -50,15 +56,19 @@ pub const EventListener = struct {
 
     pub const noop: EventListener = .{};
 
+    /// Fire the flush-begin hook, if set.
     pub fn flushBegin(self: *const EventListener, info: *const FlushInfo) void {
         if (self.on_flush_begin) |f| f(info);
     }
+    /// Fire the flush-end hook, if set.
     pub fn flushEnd(self: *const EventListener, info: *const FlushInfo) void {
         if (self.on_flush_end) |f| f(info);
     }
+    /// Fire the compaction-begin hook, if set.
     pub fn compactionBegin(self: *const EventListener, info: *const CompactionInfo) void {
         if (self.on_compaction_begin) |f| f(info);
     }
+    /// Fire the compaction-end hook, if set.
     pub fn compactionEnd(self: *const EventListener, info: *const CompactionInfo) void {
         if (self.on_compaction_end) |f| f(info);
     }

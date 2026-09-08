@@ -6,12 +6,14 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 
+/// Maximum tower height for skiplist nodes.
 pub const max_height: usize = 12;
 
 fn orderEncoded(a: []const u8, b: []const u8) std.math.Order {
     return keys.InternalKey.compareEncoded(a, b);
 }
 
+/// One skiplist tower holding an owned encoded key and value.
 pub const Node = struct {
     key: []u8, // encoded internal key, owned
     value: []u8, // owned (may be empty for tombstones)
@@ -19,6 +21,7 @@ pub const Node = struct {
     next: [max_height]?*Node,
 };
 
+/// Deterministic skiplist keyed by encoded internal keys.
 pub const SkipList = struct {
     allocator: std.mem.Allocator,
     head: *Node,
@@ -27,6 +30,7 @@ pub const SkipList = struct {
     prng: u64,
     approx_size: usize,
 
+    /// Empty list with deterministic xorshift heights.
     pub fn init(allocator: std.mem.Allocator) !SkipList {
         const head = try allocator.create(Node);
         head.* = .{
@@ -92,6 +96,7 @@ pub const SkipList = struct {
     }
 
     /// Insert or replace. Takes ownership of copies (dupes inputs).
+    /// Insert or replace one encoded entry (inputs are duped).
     pub fn put(self: *SkipList, enc_key: []const u8, value: []const u8) !void {
         var prev: [max_height]*Node = undefined;
         const cand = self.findGreaterOrEqual(enc_key, &prev);
@@ -195,7 +200,7 @@ pub const SkipList = struct {
                     continue;
                 },
                 .del, .singledel, .deletesized => return true,
-                else => {
+                .rangedel, _ => {
                     cur = n.next[0];
                     continue;
                 },
@@ -204,35 +209,43 @@ pub const SkipList = struct {
         return false;
     }
 
+    /// Forward cursor over internal-key order.
     pub const Iterator = struct {
         list: *SkipList,
         cur: ?*Node,
 
+        /// Position at the first entry.
         pub fn seekToFirst(self: *Iterator) void {
             self.cur = self.list.head.next[0];
         }
 
+        /// Position at the first entry >= `enc_key`.
         pub fn seek(self: *Iterator, enc_key: []const u8) void {
             self.cur = self.list.findGreaterOrEqual(enc_key, null);
         }
 
+        /// False once the cursor steps past the last entry.
         pub fn valid(self: *const Iterator) bool {
             return self.cur != null;
         }
 
+        /// Advance one entry.
         pub fn next(self: *Iterator) void {
             if (self.cur) |n| self.cur = n.next[0];
         }
 
+        /// Borrowed encoded key at the cursor.
         pub fn key(self: *const Iterator) []const u8 {
             return self.cur.?.key;
         }
 
+        /// Borrowed value at the cursor.
         pub fn value(self: *const Iterator) []const u8 {
             return self.cur.?.value;
         }
     };
 
+    /// Cursor positioned at the first entry.
     pub fn iterator(self: *SkipList) Iterator {
         return .{ .list = self, .cur = self.head.next[0] };
     }

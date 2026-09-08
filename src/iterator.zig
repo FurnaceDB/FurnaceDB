@@ -5,8 +5,10 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 
+/// Per-key predicate for table-filtered iteration.
 pub const TableFilterFn = *const fn (user_key: []const u8) bool;
 
+/// Iteration bounds, prefix, filters and read timestamp.
 pub const IterOptions = struct {
     lower: ?[]const u8 = null, // inclusive
     upper: ?[]const u8 = null, // exclusive
@@ -15,6 +17,7 @@ pub const IterOptions = struct {
     snapshot: keys.SequenceNum = keys.kMaxSequenceNum,
 };
 
+/// One internal key/value pair borrowed from a level for iterator construction.
 pub const BorrowedEntry = struct {
     enc_key: []const u8,
     value: []const u8,
@@ -71,6 +74,7 @@ fn qs(a: []OwnedEntry, lo: usize, hi: usize) void {
     if (i < hi) qs(a, i, hi);
 }
 
+/// Detached snapshot iterator over resolved visible key/values.
 pub const DBIterator = struct {
     allocator: std.mem.Allocator,
     items: std.ArrayList(Visible), // sorted by user_key asc, visible only
@@ -78,6 +82,8 @@ pub const DBIterator = struct {
     valid_flag: bool,
     opts: IterOptions,
 
+    /// Resolve `borrowed` entries (all levels, internal order irrelevant)
+    /// into the sorted visible keyspace. Takes no ownership of inputs.
     pub fn init(
         allocator: std.mem.Allocator,
         borrowed: []const BorrowedEntry,
@@ -194,7 +200,7 @@ pub const DBIterator = struct {
                             resolved_is_del = true;
                             break;
                         },
-                        else => {
+                        .rangedel, _ => {
                             k += 1;
                             continue;
                         },
@@ -258,6 +264,7 @@ pub const DBIterator = struct {
         return .{ .allocator = allocator, .items = vis, .pos = 0, .valid_flag = vis.items.len > 0, .opts = opts };
     }
 
+    /// Free all resolved keys/values.
     pub fn deinit(self: *DBIterator) void {
         for (self.items.items) |*v| {
             self.allocator.free(v.user_key);
@@ -267,11 +274,13 @@ pub const DBIterator = struct {
         self.* = undefined;
     }
 
+    /// Position at the first visible key.
     pub fn seekToFirst(self: *DBIterator) void {
         self.pos = 0;
         self.valid_flag = self.items.items.len > 0;
     }
 
+    /// Position at the last visible key.
     pub fn seekToLast(self: *DBIterator) void {
         if (self.items.items.len == 0) {
             self.valid_flag = false;
@@ -281,6 +290,7 @@ pub const DBIterator = struct {
         self.valid_flag = true;
     }
 
+    /// Position at the first key >= `target`.
     pub fn seekGE(self: *DBIterator, target: []const u8) void {
         var lo: usize = 0;
         var hi: usize = self.items.items.len;
@@ -378,16 +388,19 @@ pub const DBIterator = struct {
         self.valid_flag = false;
     }
 
+    /// False before the first seek or past either end.
     pub fn valid(self: *const DBIterator) bool {
         return self.valid_flag;
     }
 
+    /// Step toward larger keys.
     pub fn next(self: *DBIterator) void {
         if (!self.valid_flag) return;
         self.pos += 1;
         if (self.pos >= self.items.items.len) self.valid_flag = false;
     }
 
+    /// Step toward smaller keys.
     pub fn prev(self: *DBIterator) void {
         if (!self.valid_flag) return;
         if (self.pos == 0) {
@@ -397,10 +410,12 @@ pub const DBIterator = struct {
         self.pos -= 1;
     }
 
+    /// User key at the cursor (valid only while `valid()`).
     pub fn key(self: *const DBIterator) []const u8 {
         return self.items.items[self.pos].user_key;
     }
 
+    /// Resolved value at the cursor (valid only while `valid()`).
     pub fn value(self: *const DBIterator) []const u8 {
         return self.items.items[self.pos].value;
     }

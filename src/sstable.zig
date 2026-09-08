@@ -11,13 +11,19 @@ const keys = @import("keys.zig");
 const util = @import("util.zig");
 const compression_mod = @import("compression.zig");
 
+/// Default data-block target size.
 pub const default_block_size: usize = 4096;
+/// Entries between restart points in a block.
 pub const restart_interval: usize = 16;
+/// Encoded footer length in bytes.
 pub const footer_len: usize = 8 + 8 + 8 + 8 + 8;
+/// File magic (custom format, not Pebble/RocksDB compatible).
 pub const magic: u64 = 0x5a47454c42424550; // "PPEBLEGZ"-ish
+/// Block trailer codec tags.
 pub const compression_none: u8 = 0;
 pub const compression_snappy: u8 = 1;
 pub const compression_lz4: u8 = 3;
+/// Bloom filter size in bytes and probe count.
 pub const filter_bytes: usize = 1024;
 pub const filter_probes: u8 = 7;
 
@@ -28,15 +34,18 @@ fn sharedPrefix(a: []const u8, b: []const u8) usize {
     return i;
 }
 
+/// (offset, size) pointer to a block within the file.
 pub const BlockHandle = struct {
     offset: u64,
     size: u64, // block data len WITHOUT trailer
 
+    /// Append the uvarint pair (offset, size).
     pub fn encode(self: *const BlockHandle, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         try util.encodeUvarint(list, gpa, self.offset);
         try util.encodeUvarint(list, gpa, self.size);
     }
 
+    /// Split one handle off the front, reporting consumed bytes.
     pub fn decode(buf: []const u8) !struct { h: BlockHandle, len: usize } {
         const a = try util.decodeUvarint(buf);
         const b = try util.decodeUvarint(buf[a.len..]);
@@ -79,10 +88,12 @@ fn verifyBlock(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
 }
 
 // Decode a data/index block (with restarts) into lists. Caller owns copies.
+/// Owned key/value lists decoded from one block.
 pub const DecodedBlock = struct {
     keys: std.ArrayList([]u8),
     values: std.ArrayList([]u8),
 
+    /// Free decoded key/value copies.
     pub fn deinit(self: *DecodedBlock, gpa: std.mem.Allocator) void {
         for (self.keys.items) |k| gpa.free(k);
         for (self.values.items) |v| gpa.free(v);
@@ -91,6 +102,7 @@ pub const DecodedBlock = struct {
     }
 };
 
+/// Decode one prefix-compressed block with restart points (caller owns).
 pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock {
     var out_keys: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -142,6 +154,7 @@ pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock
 // Builder
 // ---------------------------------------------------------------------------
 
+/// Builds a complete table file from entries added in internal-key order.
 pub const TableBuilder = struct {
     allocator: std.mem.Allocator,
     block_size: usize,
@@ -162,10 +175,12 @@ pub const TableBuilder = struct {
     last_added: ?[]u8,
     finished: bool,
 
+    /// Builder with uncompressed blocks.
     pub fn init(allocator: std.mem.Allocator, block_size: usize) !TableBuilder {
         return initWithCompression(allocator, block_size, .none);
     }
 
+    /// Builder compressing every block with `comp`.
     pub fn initWithCompression(allocator: std.mem.Allocator, block_size: usize, comp: compression_mod.Compression) !TableBuilder {
         const fb = try allocator.alloc(u8, filter_bytes);
         @memset(fb, 0);
@@ -191,6 +206,7 @@ pub const TableBuilder = struct {
         };
     }
 
+    /// Release unfinished build state (do not call after `finish`).
     pub fn deinit(self: *TableBuilder) void {
         const gpa = self.allocator;
         self.file.deinit(gpa);
@@ -243,6 +259,7 @@ pub const TableBuilder = struct {
         self.block_entries += 1;
     }
 
+    /// Append one entry; keys must arrive in internal-key order.
     pub fn add(self: *TableBuilder, enc_key: []const u8, value: []const u8) !void {
         std.debug.assert(!self.finished);
         if (self.last_added) |prev| {
@@ -307,6 +324,7 @@ pub const TableBuilder = struct {
         self.block_last_key = null;
     }
 
+    /// Seal filter/index/footer and return the owned file image.
     pub fn finish(self: *TableBuilder) ![]u8 {
         std.debug.assert(!self.finished);
         try self.flushBlock();
@@ -374,11 +392,13 @@ pub const TableBuilder = struct {
 // Reader (eager decode)
 // ---------------------------------------------------------------------------
 
+/// One decoded table entry with owned buffers.
 pub const Entry = struct {
     enc_key: []u8,
     value: []u8,
 };
 
+/// Eager table reader: parses the whole file at `open` time.
 pub const TableReader = struct {
     allocator: std.mem.Allocator,
     data: []u8, // owned file bytes
@@ -387,6 +407,7 @@ pub const TableReader = struct {
     filter_probes_n: u8,
     num_entries: usize,
 
+    /// Take ownership of `file_data` and eagerly decode the whole table.
     pub fn open(allocator: std.mem.Allocator, file_data: []u8) !TableReader {
         // file_data owned; reader takes ownership (frees on deinit).
         var self = TableReader{
@@ -402,6 +423,7 @@ pub const TableReader = struct {
         return self;
     }
 
+    /// Free decoded entries, filter and the owned file image.
     pub fn deinit(self: *TableReader) void {
         for (self.entries.items) |*e| {
             self.allocator.free(e.enc_key);
@@ -461,6 +483,7 @@ pub const TableReader = struct {
         self.num_entries = self.entries.items.len;
     }
 
+    /// Bloom pre-check (no false negatives; empty filter allows all).
     pub fn mayContain(self: *const TableReader, user_key: []const u8) bool {
         if (self.filter_bits.len == 0) return true;
         const nbits: u32 = @intCast(self.filter_bits.len * 8);
@@ -520,7 +543,7 @@ pub const TableReader = struct {
                     chain.terminated = true;
                     break :outer;
                 },
-                else => {
+                .rangedel, _ => {
                     if (d.seq == 0) break :outer;
                     cur_seq = d.seq - 1;
                 },
@@ -564,12 +587,13 @@ pub const TableReader = struct {
                 .set => return false,
                 .merge => continue,
                 .del, .singledel, .deletesized => return true,
-                else => continue,
+                .rangedel, _ => continue,
             }
         }
         return false;
     }
 
+    /// Raw internal-order cursor over decoded entries.
     pub const Iterator = struct {
         reader: *const TableReader,
         pos: usize,
@@ -630,10 +654,12 @@ pub const TableReader = struct {
         }
     };
 
+    /// Raw internal-order cursor over all entries.
     pub fn iterator(self: *const TableReader) Iterator {
         return .{ .reader = self, .pos = 0, .valid_flag = self.entries.items.len > 0 };
     }
 
+    /// Borrowed rollup over decoded entries (see `stats`).
     pub const Stats = struct {
         num_entries: usize,
         data_bytes: usize,

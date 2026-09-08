@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+/// Pluggable key ordering + prefix extraction (Pebble Comparer analogue).
 pub const Comparer = struct {
     name: []const u8,
     compare: *const fn (a: []const u8, b: []const u8) std.math.Order,
@@ -12,10 +13,12 @@ pub const Comparer = struct {
     separator: ?*const fn (a: []const u8, b: []const u8, dst: *std.ArrayList(u8), gpa: std.mem.Allocator) std.mem.Allocator.Error!void = null,
     successor: ?*const fn (key: []const u8, dst: *std.ArrayList(u8), gpa: std.mem.Allocator) std.mem.Allocator.Error!void = null,
 
+    /// Equality under this comparer's order.
     pub fn equal(self: *const Comparer, a: []const u8, b: []const u8) bool {
         return self.compare(a, b) == .eq;
     }
 
+    /// Strict less-than under this comparer's order.
     pub fn less(self: *const Comparer, a: []const u8, b: []const u8) bool {
         return self.compare(a, b) == .lt;
     }
@@ -33,6 +36,7 @@ fn fullPrefix(key: []const u8) []const u8 {
     return key;
 }
 
+/// Bytewise comparer selected by default (`comparer_name` unset/unknown).
 pub const default_comparer: Comparer = .{
     .name = "leveldb.BytewiseComparator",
     .compare = bytewiseCompare,
@@ -40,7 +44,7 @@ pub const default_comparer: Comparer = .{
     .prefix = fullPrefix,
 };
 
-// Fixed-prefix comparer: first N bytes are the prefix (for prefix bloom/iteration).
+/// Split function for a fixed-N-byte prefix comparer.
 pub fn fixedPrefixSplit(comptime n: usize) *const fn ([]const u8) usize {
     const S = struct {
         fn f(key: []const u8) usize {
@@ -50,6 +54,7 @@ pub fn fixedPrefixSplit(comptime n: usize) *const fn ([]const u8) usize {
     return S.f;
 }
 
+/// Prefix extractor for a fixed-N-byte prefix comparer.
 pub fn fixedPrefixFn(comptime n: usize) *const fn ([]const u8) []const u8 {
     const S = struct {
         fn f(key: []const u8) []const u8 {

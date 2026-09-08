@@ -7,11 +7,13 @@ const std = @import("std");
 
 pub const SequenceNum = u64;
 
+/// Largest assignable sequence number (upper 56 bits of the trailer).
 pub const kMaxSequenceNum: SequenceNum = (std.math.maxInt(u64) >> 8);
 pub const kZeroSequenceNum: SequenceNum = 0;
 /// Snapshot / read-your-own sentinel: larger than any assigned seq.
 pub const kMaxVisibleSeq: SequenceNum = kMaxSequenceNum;
 
+/// Internal record kinds (Pebble InternalKeyKind subset).
 pub const Kind = enum(u8) {
     set = 1,
     merge = 2,
@@ -26,14 +28,17 @@ pub const Kind = enum(u8) {
     }
 };
 
+/// Encoded trailer length in bytes appended to every internal key.
 pub const trailer_len: usize = 8;
 
 /// Compare two user keys bytewise.
+/// Bytewise user-key ordering.
 pub fn compareUser(a: []const u8, b: []const u8) std.math.Order {
     return std.mem.order(u8, a, b);
 }
 
 /// Pack seq + kind into trailer.
+/// Pack `(seq, kind)` into the 8-byte trailer word.
 pub fn packTrailer(seq: SequenceNum, kind: Kind) u64 {
     std.debug.assert(seq <= kMaxSequenceNum);
     return (seq << 8) | @as(u64, @intFromEnum(kind));

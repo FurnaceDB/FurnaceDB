@@ -19,10 +19,12 @@ const filecache_mod = @import("filecache.zig");
 const blockprop_mod = @import("blockprop.zig");
 const blob_mod = @import("blob.zig");
 
+/// Per-write durability options (Pebble WriteOptions analogue).
 pub const WriteOptions = struct {
     sync: bool = true,
 };
 
+/// Half-open key span [start, end) for excise operations.
 pub const ExciseSpan = struct {
     start: []const u8,
     end: []const u8,
@@ -37,12 +39,15 @@ const CompactEntry = struct {
     val: []u8,
 };
 
+/// Compaction strategy selector.
 pub const CompactionStyle = enum {
     leveled,
     universal,
     fifo,
 };
 
+/// Database configuration. `default()` suits production-ish use,
+/// `forTests()` shrinks thresholds for fast deterministic tests.
 pub const Options = struct {
     memtable_size_bytes: usize = 4 * 1024 * 1024,
     block_size: usize = 4096,
@@ -74,10 +79,12 @@ pub const Options = struct {
     blob_threshold_bytes: usize = 0, // 0 = disabled; else values >= threshold go to blob files
     blob_compression: compression_mod.Compression = .none,
 
+    /// Production-ish defaults.
     pub fn default() Options {
         return .{};
     }
 
+    /// Small thresholds for fast deterministic tests.
     pub fn forTests() Options {
         return .{
             .memtable_size_bytes = 32 * 1024,
@@ -87,12 +94,14 @@ pub const Options = struct {
         };
     }
 
+    /// Active comparer selected by `comparer_name`.
     pub fn comparer(self: *const Options) *const comparer_mod.Comparer {
         if (std.mem.eql(u8, self.comparer_name, "test.Fixed4Prefix")) return &comparer_mod.fixed4_comparer;
         return &comparer_mod.default_comparer;
     }
 };
 
+/// Cumulative counters; `getMetrics` fills in the live gauges.
 pub const Metrics = struct {
     memtable_hits: u64 = 0,
     memtable_misses: u64 = 0,
@@ -115,6 +124,7 @@ pub const Metrics = struct {
     log_data_bytes: u64 = 0,
 };
 
+/// Pinned read timestamp; release with `DB.releaseSnapshot`.
 pub const Snapshot = struct {
     seq: keys.SequenceNum,
     closed: bool = false,
@@ -128,6 +138,7 @@ pub const DBError = error{
     NoSpace,
 };
 
+/// Owned per-table summary returned by `DB.sstables` (free with `deinit`).
 pub const SstableInfo = struct {
     file_num: u64,
     level: usize,
@@ -136,6 +147,7 @@ pub const SstableInfo = struct {
     smallest_user: []u8,
     largest_user: []u8,
 
+    /// Free owned bound copies.
     pub fn deinit(self: *SstableInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.smallest_user);
         gpa.free(self.largest_user);
@@ -167,6 +179,8 @@ pub const DB = struct {
     // Open / Close
     // ---------------------------------------------------------------
 
+    /// Open or create a database, replaying WALs into the active memtable.
+    /// The caller owns the returned pointer until `close`.
     pub fn open(allocator: std.mem.Allocator, io: std.Io, dirname: []const u8, opts: Options) !*DB {
         const dir = std.Io.Dir.cwd();
         // Read-only opens must not create anything as a side effect.
@@ -319,6 +333,7 @@ pub const DB = struct {
         return self;
     }
 
+    /// Flush WAL state, persist metadata and free everything including `self`.
     pub fn close(self: *DB) void {
         if (self.closed) return;
         self.closed = true;
@@ -513,10 +528,12 @@ pub const DB = struct {
     // Writes
     // ---------------------------------------------------------------
 
+    /// Atomically commit a batch with default write options.
     pub fn apply(self: *DB, b: *Batch) !void {
         return self.applyWithOptions(b, .{});
     }
 
+    /// Atomically commit a batch, honoring sync/durability options.
     pub fn applyWithOptions(self: *DB, b: *Batch, wopts: WriteOptions) !void {
         try self.checkWritable();
         if (b.isEmpty()) return;
@@ -576,10 +593,12 @@ pub const DB = struct {
         }
     }
 
+    /// Write one key/value pair.
     pub fn set(self: *DB, key: []const u8, value: []const u8) !void {
         return self.setWithOptions(key, value, .{});
     }
 
+    /// Write one key/value pair with explicit durability options.
     pub fn setWithOptions(self: *DB, key: []const u8, value: []const u8, wopts: WriteOptions) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -587,6 +606,7 @@ pub const DB = struct {
         try self.applyWithOptions(&b, wopts);
     }
 
+    /// Write a tombstone hiding all older versions of `key`.
     pub fn delete(self: *DB, key: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -594,6 +614,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Write a single-delete tombstone (simplified semantics: acts as DEL).
     pub fn singleDelete(self: *DB, key: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -601,6 +622,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Write a sized tombstone; `value_size` is advisory WAL metadata.
     pub fn deleteSized(self: *DB, key: []const u8, value_size: u64) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -608,6 +630,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Append a merge operand (comma-appended over the base value).
     pub fn merge(self: *DB, key: []const u8, value: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -615,10 +638,12 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Append WAL-only payload (never applied to the keyspace).
     pub fn logData(self: *DB, data: []const u8) !void {
         return self.logDataWithOptions(data, .{});
     }
 
+    /// Append WAL-only payload with explicit durability options.
     pub fn logDataWithOptions(self: *DB, data: []const u8, wopts: WriteOptions) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -626,6 +651,7 @@ pub const DB = struct {
         try self.applyWithOptions(&b, wopts);
     }
 
+    /// Tombstone the half-open span [start, end) (keyspan + eager point DELs).
     pub fn deleteRange(self: *DB, start: []const u8, end: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -633,6 +659,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Set a range key over [start, end) with the given suffix.
     pub fn rangeKeySet(self: *DB, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -640,6 +667,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Clear one suffix of the range keys over [start, end).
     pub fn rangeKeyUnset(self: *DB, start: []const u8, end: []const u8, suffix: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -647,6 +675,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Delete all range keys over [start, end).
     pub fn rangeKeyDelete(self: *DB, start: []const u8, end: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -654,24 +683,29 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
+    /// Newest visible range-key SET covering `key` (null snapshot = latest).
     pub fn rangeKeyLookup(self: *DB, key: []const u8, snapshot: ?keys.SequenceNum) ?*const keyspan_mod.RangeKey {
         const snap = snapshot orelse self.last_seq;
         return self.range_keys.lookup(key, snap);
     }
 
+    /// Empty non-indexed batch.
     pub fn newBatch(self: *DB) Batch {
         return Batch.init(self.allocator);
     }
 
+    /// Empty non-indexed batch (size hint currently unused).
     pub fn newBatchWithSize(self: *DB, size_hint: usize) Batch {
         _ = size_hint;
         return Batch.init(self.allocator);
     }
 
+    /// Empty batch readable/iterable before commit.
     pub fn newIndexedBatch(self: *DB) Batch {
         return Batch.initIndexed(self.allocator);
     }
 
+    /// Empty indexed batch (size hint currently unused).
     pub fn newIndexedBatchWithSize(self: *DB, size_hint: usize) Batch {
         _ = size_hint;
         return Batch.initIndexed(self.allocator);
@@ -721,6 +755,7 @@ pub const DB = struct {
         return m;
     }
 
+    /// Latest owned value for `key`, or null when absent/deleted.
     pub fn get(self: *DB, key: []const u8) !?[]u8 {
         return self.getAt(key, self.last_seq);
     }
@@ -748,6 +783,7 @@ pub const DB = struct {
         return .miss;
     }
 
+    /// Owned value for `key` as of `snapshot` (merge chains resolve cross-level).
     pub fn getAt(self: *DB, key: []const u8, snapshot: keys.SequenceNum) !?[]u8 {
         try self.checkOpen();
         self.metrics.keys_read += 1;
@@ -809,6 +845,7 @@ pub const DB = struct {
         return dir.readFileAlloc(self.io, p, self.allocator, .unlimited);
     }
 
+    /// Borrowed open reader for a table, loading through both caches.
     pub fn getCachedReader(self: *DB, file_num: u64) !*sstable.TableReader {
         if (self.file_cache.lookup(file_num)) |r| {
             self.metrics.file_cache_hits += 1;
@@ -897,6 +934,7 @@ pub const DB = struct {
     // Iterators & snapshots
     // ---------------------------------------------------------------
 
+    /// Detached snapshot iterator over the whole keyspace.
     pub fn newIter(self: *DB, opts: IterOptions) !DBIterator {
         try self.checkOpen();
         var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
@@ -1029,12 +1067,14 @@ pub const DB = struct {
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
 
+    /// Pin the current sequence number for consistent reads.
     pub fn newSnapshot(self: *DB) !Snapshot {
         try self.checkOpen();
         try self.snapshots.append(self.allocator, self.last_seq);
         return .{ .seq = self.last_seq };
     }
 
+    /// Release a snapshot (idempotent).
     pub fn releaseSnapshot(self: *DB, snap: *Snapshot) void {
         if (snap.closed) return;
         snap.closed = true;
@@ -1050,6 +1090,7 @@ pub const DB = struct {
     // Flush
     // ---------------------------------------------------------------
 
+    /// Freeze the active memtable and persist all immutables as L0 tables.
     pub fn flush(self: *DB) !void {
         try self.checkWritable();
         if (!self.mem.isEmpty()) try self.rotateMemtable();
@@ -1224,6 +1265,7 @@ pub const DB = struct {
         try self.compactUniversal();
     }
 
+    /// Merge every level down into a single sorted run (universal style).
     pub fn compactUniversal(self: *DB) !void {
         try self.checkWritable();
         // Collect every file across all levels as inputs, merge to L6.
@@ -1272,7 +1314,7 @@ pub const DB = struct {
                     continue;
                 },
                 .set, .del, .singledel, .deletesized => break,
-                else => {
+                .rangedel, _ => {
                     t += 1;
                     continue;
                 },
@@ -1685,6 +1727,7 @@ pub const DB = struct {
     // Checkpoint / metrics / misc
     // ---------------------------------------------------------------
 
+    /// Copy a consistent snapshot (tables, blobs, keyspans, manifest) to a new dir.
     pub fn checkpoint(self: *DB, dst_dirname: []const u8) !void {
         try self.checkOpen();
         try self.flush();
@@ -1752,6 +1795,7 @@ pub const DB = struct {
         try dir.writeFile(self.io, .{ .sub_path = cpath, .data = "MANIFEST\n" });
     }
 
+    /// Snapshot of counters with live gauges filled in.
     pub fn getMetrics(self: *const DB) Metrics {
         var m = self.metrics;
         m.live_sst_files = @intCast(self.version.numFiles());
@@ -1765,6 +1809,7 @@ pub const DB = struct {
         return self.estimateDiskUsage(start, end);
     }
 
+    /// Summed table bytes overlapping [start, end).
     pub fn estimateDiskUsage(self: *DB, start: []const u8, end: []const u8) !u64 {
         var total: u64 = 0;
         for (0..manifest.num_levels) |lvl| {
@@ -1779,6 +1824,7 @@ pub const DB = struct {
         return total;
     }
 
+    /// Total bytes in tables plus the active memtable estimate.
     pub fn diskSpaceUsage(self: *DB) !u64 {
         var total: u64 = 0;
         for (0..manifest.num_levels) |lvl| {
@@ -1789,6 +1835,7 @@ pub const DB = struct {
     }
 
     /// List all SSTables with stats (caller frees info slices + user keys).
+    /// Owned per-table listing across all levels (caller frees each entry).
     pub fn sstables(self: *DB, gpa: std.mem.Allocator) !std.ArrayList(SstableInfo) {
         var out: std.ArrayList(SstableInfo) = .empty;
         errdefer {
@@ -1835,6 +1882,7 @@ pub const DB = struct {
         return .{ .num_files = f, .num_entries = e, .total_bytes = b };
     }
 
+    /// Active on-disk format version.
     pub fn formatMajorVersion(self: *const DB) manifest.FormatMajorVersion {
         return self.format_version;
     }
@@ -2016,6 +2064,7 @@ pub const DB = struct {
         return removed;
     }
 
+    /// Excise `span` (when given) and then ingest `paths` atomically-ish.
     pub fn ingestAndExcise(self: *DB, paths: []const []const u8, span: ?ExciseSpan) !void {
         if (span) |sp| _ = try self.excise(sp);
         try self.ingest(paths);

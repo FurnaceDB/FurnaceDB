@@ -7,17 +7,20 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 
+/// Range tombstone [start, end) effective at `seq`.
 pub const RangeDel = struct {
     start: []u8,
     end: []u8,
     seq: keys.SequenceNum,
 
+    /// Free owned bounds.
     pub fn deinit(self: *RangeDel, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
     }
 
     /// Does this tombstone shadow `user_key` at `snapshot`?
+    /// True iff the tombstone shadows `user_key` at `snapshot`.
     pub fn covers(self: *const RangeDel, user_key: []const u8, snapshot: keys.SequenceNum) bool {
         if (self.seq > snapshot) return false;
         if (keys.compareUser(user_key, self.start) == .lt) return false;
@@ -26,8 +29,10 @@ pub const RangeDel = struct {
     }
 };
 
+/// Range-key operation kinds (mirrors Pebble's rangekey kinds).
 pub const RangeKeyKind = enum(u8) { set = 1, unset = 2, del = 3 };
 
+/// Range-key record covering [start, end) at `seq`.
 pub const RangeKey = struct {
     start: []u8,
     end: []u8,
@@ -36,6 +41,7 @@ pub const RangeKey = struct {
     seq: keys.SequenceNum,
     kind: RangeKeyKind,
 
+    /// Free owned spans and payload.
     pub fn deinit(self: *RangeKey, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
@@ -43,6 +49,7 @@ pub const RangeKey = struct {
         gpa.free(self.value);
     }
 
+    /// True iff this record covers `key` at `snapshot`.
     pub fn covers(self: *const RangeKey, key: []const u8, snapshot: keys.SequenceNum) bool {
         if (self.seq > snapshot) return false;
         if (keys.compareUser(key, self.start) == .lt) return false;
@@ -56,15 +63,18 @@ pub const RangeDelStore = struct {
     allocator: std.mem.Allocator,
     spans: std.ArrayList(RangeDel),
 
+    /// Empty tombstone store.
     pub fn init(allocator: std.mem.Allocator) RangeDelStore {
         return .{ .allocator = allocator, .spans = .empty };
     }
 
+    /// Free all tombstones.
     pub fn deinit(self: *RangeDelStore) void {
         for (self.spans.items) |*s| s.deinit(self.allocator);
         self.spans.deinit(self.allocator);
     }
 
+    /// Append a tombstone (empty ranges are ignored).
     pub fn add(self: *RangeDelStore, start: []const u8, end: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return; // empty range
         try self.spans.append(self.allocator, .{
@@ -74,6 +84,7 @@ pub const RangeDelStore = struct {
         });
     }
 
+    /// True iff any tombstone shadows `key` at `snapshot`.
     pub fn covers(self: *const RangeDelStore, key: []const u8, snapshot: keys.SequenceNum) bool {
         for (self.spans.items) |*s| {
             if (s.covers(key, snapshot)) return true;
@@ -81,6 +92,7 @@ pub const RangeDelStore = struct {
         return false;
     }
 
+    /// Stored tombstone count.
     pub fn count(self: *const RangeDelStore) usize {
         return self.spans.items.len;
     }
@@ -91,15 +103,18 @@ pub const RangeKeyStore = struct {
     allocator: std.mem.Allocator,
     spans: std.ArrayList(RangeKey),
 
+    /// Empty range-key store.
     pub fn init(allocator: std.mem.Allocator) RangeKeyStore {
         return .{ .allocator = allocator, .spans = .empty };
     }
 
+    /// Free all range-key records.
     pub fn deinit(self: *RangeKeyStore) void {
         for (self.spans.items) |*s| s.deinit(self.allocator);
         self.spans.deinit(self.allocator);
     }
 
+    /// Record a range-key SET.
     pub fn rangeKeySet(self: *RangeKeyStore, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return error.EmptyRange;
         try self.spans.append(self.allocator, .{
@@ -112,6 +127,7 @@ pub const RangeKeyStore = struct {
         });
     }
 
+    /// Record a range-key UNSET for one suffix.
     pub fn rangeKeyUnset(self: *RangeKeyStore, start: []const u8, end: []const u8, suffix: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return error.EmptyRange;
         try self.spans.append(self.allocator, .{
@@ -124,6 +140,7 @@ pub const RangeKeyStore = struct {
         });
     }
 
+    /// Record a range-key DELETE over the whole span.
     pub fn rangeKeyDelete(self: *RangeKeyStore, start: []const u8, end: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return error.EmptyRange;
         try self.spans.append(self.allocator, .{
@@ -137,6 +154,7 @@ pub const RangeKeyStore = struct {
     }
 
     /// Newest visible RangeKeySet covering key (or null).
+    /// Newest visible SET covering `key`, if any.
     pub fn lookup(self: *const RangeKeyStore, key: []const u8, snapshot: keys.SequenceNum) ?*const RangeKey {
         var best: ?*const RangeKey = null;
         for (self.spans.items) |*s| {

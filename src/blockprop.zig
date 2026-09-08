@@ -6,6 +6,7 @@
 
 const std = @import("std");
 
+/// Aggregate properties of one table used by `Filter` decisions.
 pub const TableProperties = struct {
     num_entries: usize = 0,
     data_bytes: u64 = 0,
@@ -15,6 +16,7 @@ pub const TableProperties = struct {
 
 pub const CollectorError = std.mem.Allocator.Error;
 
+/// Observes KVs at build time and emits a property blob.
 pub const Collector = struct {
     ctx: ?*anyopaque = null,
     name_fn: *const fn () []const u8,
@@ -33,6 +35,7 @@ pub const Filter = struct {
     name_fn: *const fn () []const u8,
     intersects_fn: *const fn (ctx: ?*anyopaque, props: *const TableProperties) bool,
 
+    /// True when the table may hold relevant keys (fail-open).
     pub fn intersects(self: *const Filter, props: *const TableProperties) bool {
         return self.intersects_fn(self.ctx, props);
     }
@@ -43,6 +46,7 @@ pub const Filter = struct {
 pub const PrefixFilter = struct {
     prefix: []const u8,
 
+    /// Filter matching tables whose key span can contain the prefix.
     pub fn filter(self: *PrefixFilter) Filter {
         return .{
             .ctx = self,

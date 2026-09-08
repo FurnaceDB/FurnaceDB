@@ -8,6 +8,7 @@ const util = @import("util.zig");
 const memtable = @import("memtable.zig");
 const iterator_mod = @import("iterator.zig");
 
+/// One point mutation inside a `Batch`.
 pub const Op = struct {
     kind: keys.Kind,
     key: []u8,
@@ -24,6 +25,7 @@ pub const Op = struct {
     }
 };
 
+/// Range tombstone [start, end) inside a `Batch`.
 pub const RangeDelOp = struct {
     start: []u8,
     end: []u8,
@@ -33,6 +35,7 @@ pub const RangeDelOp = struct {
     }
 };
 
+/// Range-key update inside a `Batch`.
 pub const RangeKeyOp = struct {
     kind: u8, // 1=set,2=unset,3=del
     start: []u8,
@@ -47,6 +50,8 @@ pub const RangeKeyOp = struct {
     }
 };
 
+/// Atomic group of mutations; commit with `DB.apply`. Use `initIndexed`
+/// when the batch itself must be readable/iterable before commit.
 pub const Batch = struct {
     allocator: std.mem.Allocator,
     ops: std.ArrayList(Op),
@@ -79,6 +84,7 @@ pub const Batch = struct {
         self.* = undefined;
     }
 
+    /// Drop all ops, keeping capacity for reuse.
     pub fn reset(self: *Batch) void {
         for (self.ops.items) |*o| o.deinit(self.allocator);
         self.ops.clearRetainingCapacity();
@@ -91,10 +97,12 @@ pub const Batch = struct {
         self.seq = 0;
     }
 
+    /// Total mutation count (points + range dels + range keys).
     pub fn len(self: *const Batch) usize {
         return self.ops.items.len + self.range_dels.items.len + self.range_keys.items.len;
     }
 
+    /// True when there is nothing to commit (including log data).
     pub fn isEmpty(self: *const Batch) bool {
         return self.ops.items.len == 0 and self.range_dels.items.len == 0 and self.range_keys.items.len == 0 and self.log_data.items.len == 0;
     }
@@ -103,6 +111,7 @@ pub const Batch = struct {
         return self.ops.items.len;
     }
 
+    /// Stage a SET.
     pub fn set(self: *Batch, key: []const u8, value: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .set,
@@ -111,6 +120,7 @@ pub const Batch = struct {
         });
     }
 
+    /// Stage a DEL tombstone.
     pub fn delete(self: *Batch, key: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .del,
@@ -138,6 +148,7 @@ pub const Batch = struct {
         });
     }
 
+    /// Stage a MERGE operand.
     pub fn merge(self: *Batch, key: []const u8, value: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .merge,
@@ -159,6 +170,7 @@ pub const Batch = struct {
         });
     }
 
+    /// Stage a range-key SET.
     pub fn rangeKeySet(self: *Batch, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8) !void {
         try self.range_keys.append(self.allocator, .{
             .kind = 1,
@@ -169,6 +181,7 @@ pub const Batch = struct {
         });
     }
 
+    /// Stage a range-key UNSET.
     pub fn rangeKeyUnset(self: *Batch, start: []const u8, end: []const u8, suffix: []const u8) !void {
         try self.range_keys.append(self.allocator, .{
             .kind = 2,
@@ -179,6 +192,7 @@ pub const Batch = struct {
         });
     }
 
+    /// Stage a range-key DELETE.
     pub fn rangeKeyDelete(self: *Batch, start: []const u8, end: []const u8) !void {
         try self.range_keys.append(self.allocator, .{
             .kind = 3,
@@ -242,6 +256,7 @@ pub const Batch = struct {
         return s;
     }
 
+    /// Append the WAL encoding (points plus extended sections).
     pub fn encode(self: *const Batch, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         var b4: [4]u8 = undefined;
         std.mem.writeInt(u32, &b4, @intCast(self.ops.items.len), .little);
@@ -292,6 +307,7 @@ pub const Batch = struct {
         }
     }
 
+    /// Exact byte length of `encode` output.
     pub fn encodedLen(self: *const Batch) usize {
         var n: usize = 4 + 8;
         for (self.ops.items) |*o| {
@@ -311,6 +327,7 @@ pub const Batch = struct {
         return n;
     }
 
+    /// Decode a batch produced by `encode` (tolerates older prefixes).
     pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Batch {
         var b = Batch.init(allocator);
         errdefer b.deinit();

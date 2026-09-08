@@ -7,6 +7,7 @@ const std = @import("std");
 const keys = @import("keys.zig");
 const util = @import("util.zig");
 
+/// LSM depth: L0 (overlapping) plus L1..L6 sorted runs.
 pub const num_levels: usize = 7;
 
 /// Format major version (subset of Pebble's versions; monotonic).
@@ -21,6 +22,7 @@ pub const FormatMajorVersion = enum(u64) {
     columnar_blocks = 19,
     _,
 
+    /// Human-readable name (Pebble `String()` analogue).
     pub fn name(self: FormatMajorVersion) []const u8 {
         return switch (self) {
             .most_compatible => "FormatMostCompatible",
@@ -36,6 +38,7 @@ pub const FormatMajorVersion = enum(u64) {
     }
 };
 
+/// Owned metadata for one table file in a version.
 pub const FileMeta = struct {
     file_num: u64,
     size: u64,
@@ -44,6 +47,7 @@ pub const FileMeta = struct {
     smallest_seq: keys.SequenceNum,
     largest_seq: keys.SequenceNum,
 
+    /// Copy bounds into owned metadata for one table file.
     pub fn init(
         allocator: std.mem.Allocator,
         file_num: u64,
@@ -69,12 +73,14 @@ pub const FileMeta = struct {
         self.* = undefined;
     }
 
+    /// Deep copy.
     pub fn clone(self: *const FileMeta, allocator: std.mem.Allocator) !FileMeta {
         return init(allocator, self.file_num, self.size, self.smallest_enc, self.largest_enc, self.smallest_seq, self.largest_seq);
     }
 
     /// Do encoded key ranges overlap [a_smallest, a_largest] x [b_smallest, b_largest]?
     /// Uses user-key ordering on decoded user keys (internal seq ignored for overlap).
+    /// True iff two user-key spans intersect (bounds decoded from internal keys).
     pub fn overlapsUser(a_small: []const u8, a_large: []const u8, b_small: []const u8, b_large: []const u8) bool {
         const as = keys.InternalKey.decodeBorrowed(a_small) catch return true;
         const al = keys.InternalKey.decodeBorrowed(a_large) catch return true;
@@ -85,15 +91,18 @@ pub const FileMeta = struct {
         return true;
     }
 
+    /// True iff this file's key span intersects the given encoded span.
     pub fn overlaps(self: *const FileMeta, smallest_enc: []const u8, largest_enc: []const u8) bool {
         return overlapsUser(self.smallest_enc, self.largest_enc, smallest_enc, largest_enc);
     }
 };
 
+/// One LSM version: the per-level table sets visible to readers.
 pub const Version = struct {
     allocator: std.mem.Allocator,
     levels: [num_levels]std.ArrayList(FileMeta),
 
+    /// Empty version (no files on any level).
     pub fn init(allocator: std.mem.Allocator) Version {
         var v = Version{ .allocator = allocator, .levels = undefined };
         for (0..num_levels) |i| v.levels[i] = .empty;
@@ -108,6 +117,7 @@ pub const Version = struct {
         self.* = undefined;
     }
 
+    /// Deep copy of every level.
     pub fn clone(self: *const Version, allocator: std.mem.Allocator) !Version {
         var v = Version.init(allocator);
         errdefer v.deinit();
@@ -120,12 +130,14 @@ pub const Version = struct {
         return v;
     }
 
+    /// Total table count across all levels.
     pub fn numFiles(self: *const Version) usize {
         var n: usize = 0;
         for (0..num_levels) |i| n += self.levels[i].items.len;
         return n;
     }
 
+    /// Summed table bytes on one level.
     pub fn levelSize(self: *const Version, level: usize) u64 {
         var s: u64 = 0;
         for (self.levels[level].items) |*f| s += f.size;
@@ -133,6 +145,7 @@ pub const Version = struct {
     }
 
     /// Add file to level, keeping L1+ sorted by smallest user key.
+    /// Insert a file (L0 appends; L1+ stays sorted by smallest key).
     pub fn addFile(self: *Version, level: usize, meta: FileMeta) !void {
         std.debug.assert(level < num_levels);
         if (level == 0) {
@@ -154,6 +167,7 @@ pub const Version = struct {
         }
     }
 
+    /// Remove a table by number; false when absent.
     pub fn removeFile(self: *Version, level: usize, file_num: u64) bool {
         for (self.levels[level].items, 0..) |*f, i| {
             if (f.file_num == file_num) {
@@ -166,6 +180,7 @@ pub const Version = struct {
     }
 
     /// Check overlap of a key range with a level (for placement).
+    /// True iff any file on `level` intersects the given encoded span.
     pub fn overlapsLevel(self: *const Version, level: usize, smallest_enc: []const u8, largest_enc: []const u8) bool {
         for (self.levels[level].items) |*f| {
             if (f.overlaps(smallest_enc, largest_enc)) return true;
@@ -178,10 +193,12 @@ pub const Version = struct {
     // file_num u64, size u64, sseq u64, lseq u64,
     // small_len uvarint + bytes, large_len uvarint + bytes.
 
+    /// Append the full version snapshot with the default format version.
     pub fn encode(self: *const Version, next_file: u64, last_seq: keys.SequenceNum, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         return encodeWithFormat(self, next_file, last_seq, .flushable_ingest, list, gpa);
     }
 
+    /// Append the full version snapshot stamped with `fmt_ver`.
     pub fn encodeWithFormat(self: *const Version, next_file: u64, last_seq: keys.SequenceNum, fmt_ver: FormatMajorVersion, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         var b8: [8]u8 = undefined;
         std.mem.writeInt(u64, &b8, next_file, .little);
@@ -219,6 +236,7 @@ pub const Version = struct {
         try list.appendSlice(gpa, &cb);
     }
 
+    /// Result of `decode`: version plus file/sequence watermarks.
     pub const Decoded = struct {
         version: Version,
         next_file: u64,
@@ -226,6 +244,7 @@ pub const Version = struct {
         format: FormatMajorVersion = .flushable_ingest,
     };
 
+    /// Decode + CRC-verify a snapshot (accepts pre-format-field encodings).
     pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Decoded {
         if (data.len < 8 + 8 + 8 + 4) return error.Corruption;
         // verify crc (last 4 bytes)
@@ -285,6 +304,7 @@ pub const Version = struct {
     }
 
     /// Persist version snapshot to dir/MANIFEST + dir/CURRENT.
+    /// Write MANIFEST + CURRENT snapshots (default format version).
     pub fn persist(self: *const Version, io: std.Io, dir: std.Io.Dir, dirname: []const u8, next_file: u64, last_seq: keys.SequenceNum, gpa: std.mem.Allocator) !void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -298,6 +318,7 @@ pub const Version = struct {
         try dir.writeFile(io, .{ .sub_path = cpath, .data = "MANIFEST\n" });
     }
 
+    /// Load the persisted snapshot, or null when no database exists yet.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8) !?Decoded {
         const mpath = try util.joinPath(gpa, dirname, "MANIFEST");
         defer gpa.free(mpath);
@@ -311,12 +332,14 @@ pub const Version = struct {
     }
 };
 
+/// Owned `<dir>/<num>.sst` path (caller frees).
 pub fn sstPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
     var fb: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&fb, "{d}.sst", .{file_num});
     return util.joinPath(gpa, dirname, name);
 }
 
+/// Owned `<dir>/<num>.log` path (caller frees).
 pub fn walPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
     var fb: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&fb, "{d}.log", .{file_num});

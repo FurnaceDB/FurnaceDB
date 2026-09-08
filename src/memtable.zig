@@ -14,6 +14,7 @@ pub const MemTable = struct {
     max_seq: keys.SequenceNum,
     entry_count: usize,
 
+    /// Empty table backed by `log_num` (its WAL identity).
     pub fn init(allocator: std.mem.Allocator, log_num: u64) !MemTable {
         return .{
             .allocator = allocator,
@@ -25,19 +26,23 @@ pub const MemTable = struct {
         };
     }
 
+    /// Free all versions and the skiplist.
     pub fn deinit(self: *MemTable) void {
         self.list.deinit();
         self.* = undefined;
     }
 
+    /// True when no versions are stored.
     pub fn isEmpty(self: *const MemTable) bool {
         return self.list.len == 0;
     }
 
+    /// Stored version count (all keys, all seqnums).
     pub fn count(self: *const MemTable) usize {
         return self.list.len;
     }
 
+    /// Approximate memory footprint driving flush decisions.
     pub fn approxSize(self: *const MemTable) usize {
         return self.list.approx_size;
     }
@@ -47,6 +52,7 @@ pub const MemTable = struct {
         if (seq > self.max_seq) self.max_seq = seq;
     }
 
+    /// Insert one versioned record (tombstone kinds store empty values).
     pub fn put(self: *MemTable, seq: keys.SequenceNum, kind: keys.Kind, key: []const u8, value: []const u8) !void {
         var enc_buf: [4096]u8 = undefined;
         var enc: []const u8 = &.{};
@@ -63,24 +69,27 @@ pub const MemTable = struct {
             owned = b;
             enc = b;
         }
-        // tombstones carry empty value
+        // tombstones carry empty value; unknown kinds fail open with value
         const v: []const u8 = switch (kind) {
             .del, .singledel, .rangedel, .deletesized => &.{},
-            else => value,
+            .set, .merge, _ => value,
         };
         try self.list.put(enc, v);
         self.trackSeq(seq);
         self.entry_count += 1;
     }
 
+    /// Insert a SET record.
     pub fn set(self: *MemTable, seq: keys.SequenceNum, key: []const u8, value: []const u8) !void {
         return self.put(seq, .set, key, value);
     }
 
+    /// Insert a DEL tombstone.
     pub fn delete(self: *MemTable, seq: keys.SequenceNum, key: []const u8) !void {
         return self.put(seq, .del, key, &.{});
     }
 
+    /// Insert a MERGE operand.
     pub fn merge(self: *MemTable, seq: keys.SequenceNum, key: []const u8, value: []const u8) !void {
         return self.put(seq, .merge, key, value);
     }
@@ -111,7 +120,7 @@ pub const MemTable = struct {
                     chain.terminated = true;
                     break :outer;
                 },
-                else => {
+                .rangedel, _ => {
                     if (e.seq == 0) break :outer;
                     cur_seq = e.seq - 1;
                 },
@@ -139,6 +148,7 @@ pub const MemTable = struct {
         return self.list.isShadowed(key, snapshot);
     }
 
+    /// Raw internal-order iterator over all versions (including tombstones).
     pub fn iterator(self: *MemTable) skiplist.SkipList.Iterator {
         return self.list.iterator();
     }

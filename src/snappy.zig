@@ -178,6 +178,7 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Snappy decoding failures.
 pub const DecodeError = error{ Corruption, TooLarge };
 
 /// Decode Snappy block format. Returns owned uncompressed buffer.

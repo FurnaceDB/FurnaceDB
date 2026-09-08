@@ -8,6 +8,7 @@ const std = @import("std");
 // Varint (LEB128 unsigned, compatible with LevelDB/Pebble)
 // ---------------------------------------------------------------------------
 
+/// Append `v` as LEB128 unsigned varint.
 pub fn encodeUvarint(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u64) !void {
     var x = v;
     while (x >= 0x80) {
@@ -17,6 +18,7 @@ pub fn encodeUvarint(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u64) !
     try list.append(gpa, @as(u8, @truncate(x)));
 }
 
+/// Encoded length of `v` as LEB128 unsigned varint.
 pub fn varintLen(v: u64) usize {
     var x = v;
     var n: usize = 1;
@@ -27,8 +29,10 @@ pub fn varintLen(v: u64) usize {
     return n;
 }
 
+/// Decoded varint value plus consumed byte count.
 pub const DecodeResult = struct { value: u64, len: usize };
 
+/// Decode one LEB128 unsigned varint (`error.Truncated`/`error.Overflow`).
 pub fn decodeUvarint(buf: []const u8) !DecodeResult {
     var x: u64 = 0;
     var s: u6 = 0;
@@ -44,18 +48,22 @@ pub fn decodeUvarint(buf: []const u8) !DecodeResult {
     return error.Truncated;
 }
 
+/// Little-endian fixed32 store.
 pub fn encodeFixed32(out: *[4]u8, v: u32) void {
     std.mem.writeInt(u32, out, v, .little);
 }
 
+/// Little-endian fixed32 load.
 pub fn decodeFixed32(b: *const [4]u8) u32 {
     return std.mem.readInt(u32, b, .little);
 }
 
+/// Little-endian fixed64 store.
 pub fn encodeFixed64(out: *[8]u8, v: u64) void {
     std.mem.writeInt(u64, out, v, .little);
 }
 
+/// Little-endian fixed64 load.
 pub fn decodeFixed64(b: *const [8]u8) u64 {
     return std.mem.readInt(u64, b, .little);
 }
@@ -82,6 +90,7 @@ const crc_table: [256]u32 = blk: {
     break :blk t;
 };
 
+/// CRC32C (Castagnoli) folded over `prev` for chained checksums.
 pub fn crc32c(data: []const u8, prev: u32) u32 {
     var crc: u32 = ~prev;
     for (data) |b| {
@@ -95,6 +104,7 @@ pub fn maskCrc(c: u32) u32 {
     return ((c >> 15) | (c << 17)) +% 0xa282ead8;
 }
 
+/// Inverse of `maskCrc`.
 pub fn unmaskCrc(m: u32) u32 {
     const rot = m -% 0xa282ead8;
     return ((rot >> 17) | (rot << 15));
@@ -104,6 +114,7 @@ pub fn unmaskCrc(m: u32) u32 {
 // Bloom filter (Pebble/Table filter compatible approach)
 // ---------------------------------------------------------------------------
 
+/// Double-hashing Bloom filter over user keys.
 pub const BloomFilter = struct {
     bits: []u8,
     num_probes: u8,
@@ -117,6 +128,7 @@ pub const BloomFilter = struct {
         return @intCast(k);
     }
 
+    /// Filter sized for `num_keys` at `bits_per_key` bits each.
     pub fn initForKeys(allocator: std.mem.Allocator, num_keys: usize, bits_per_key: u32) !BloomFilter {
         const bpk: usize = if (bits_per_key < 1) 10 else bits_per_key;
         var nbits = num_keys * bpk;
@@ -132,6 +144,7 @@ pub const BloomFilter = struct {
         };
     }
 
+    /// Filter with explicit backing size and probe count.
     pub fn initWithBytes(allocator: std.mem.Allocator, nbytes: usize, num_probes: u8) !BloomFilter {
         const bits = try allocator.alloc(u8, nbytes);
         @memset(bits, 0);
@@ -149,6 +162,7 @@ pub const BloomFilter = struct {
         return @truncate(h ^ (h >> 32));
     }
 
+    /// Insert a key's probes.
     pub fn add(self: *BloomFilter, key: []const u8) void {
         const nbits: u32 = @intCast(self.bits.len * 8);
         if (nbits == 0) return;
@@ -161,6 +175,7 @@ pub const BloomFilter = struct {
         }
     }
 
+    /// True when the key may be present (no false negatives).
     pub fn mayContain(self: *const BloomFilter, key: []const u8) bool {
         const nbits: u32 = @intCast(self.bits.len * 8);
         if (nbits == 0) return true; // empty filter => allow
@@ -179,6 +194,7 @@ pub const BloomFilter = struct {
 // Simple LRU-ish block cache (FIFO-clock). Keys owned by caller.
 // ---------------------------------------------------------------------------
 
+/// Tiny FIFO byte cache keyed by caller-chosen strings.
 pub const BlockCache = struct {
     const Entry = struct {
         key: []u8,
@@ -194,6 +210,7 @@ pub const BlockCache = struct {
     hits: u64,
     misses: u64,
 
+    /// Cache bounded by `capacity_bytes` of keys+values.
     pub fn init(allocator: std.mem.Allocator, capacity_bytes: usize) BlockCache {
         return .{
             .allocator = allocator,
@@ -217,6 +234,7 @@ pub const BlockCache = struct {
         self.* = undefined;
     }
 
+    /// Borrowed value, if cached.
     pub fn lookup(self: *BlockCache, key: []const u8) ?[]const u8 {
         if (self.map.get(key)) |idx| {
             self.hits += 1;
@@ -226,6 +244,7 @@ pub const BlockCache = struct {
         return null;
     }
 
+    /// Insert (or replace), evicting oldest entries past capacity.
     pub fn insert(self: *BlockCache, key: []const u8, value: []const u8) !void {
         if (value.len > self.capacity_bytes and self.capacity_bytes > 0) return; // too big
         if (self.map.get(key)) |idx| {
@@ -289,6 +308,7 @@ pub const BlockCache = struct {
 // depending on std.sort API churn across 0.16/0.17).
 // ---------------------------------------------------------------------------
 
+/// In-place deterministic quicksort for `u64` slices.
 pub fn sortU64(a: []u64) void {
     if (a.len < 2) return;
     quickU64(a, 0, a.len - 1);
@@ -323,6 +343,7 @@ fn quickU64(a: []u64, lo: usize, hi: usize) void {
 // Path helpers (avoid std.fs.path churn; simple join)
 // ---------------------------------------------------------------------------
 
+/// Owned `dir/file` join with exactly one separator (caller frees).
 pub fn joinPath(gpa: std.mem.Allocator, dir: []const u8, file: []const u8) ![]u8 {
     if (dir.len == 0) return gpa.dupe(u8, file);
     var out: std.ArrayList(u8) = .empty;
