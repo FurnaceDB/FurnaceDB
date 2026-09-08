@@ -306,7 +306,7 @@ pub const DB = struct {
             // Simplest: keep old logs AND new log; on flush we delete per-mem logs.
             // For now, leave new WAL empty; durability of replayed data relies on
             // old log files still present. That's fine.
-            try self.persistManifest();
+            if (!self.opts.read_only) try self.persistManifest();
         } else {
             const m = try allocator.create(memtable.MemTable);
             errdefer allocator.destroy(m);
@@ -314,7 +314,7 @@ pub const DB = struct {
             self.mem = m;
             self.wal_num = self.next_file;
             self.next_file += 1;
-            try self.persistManifest();
+            if (!self.opts.read_only) try self.persistManifest();
         }
         return self;
     }
@@ -322,10 +322,13 @@ pub const DB = struct {
     pub fn close(self: *DB) void {
         if (self.closed) return;
         self.closed = true;
-        // Sync current WAL (contains unflushed writes)
-        self.syncWal() catch {};
-        self.persistManifest() catch {};
-        self.persistKeyspans() catch {};
+        // Sync current WAL (contains unflushed writes). Read-only opens never
+        // mutate state, so skip all persistence side effects there.
+        if (!self.opts.read_only) {
+            self.syncWal() catch {};
+            self.persistManifest() catch {};
+            self.persistKeyspans() catch {};
+        }
         self.mem.deinit();
         self.allocator.destroy(self.mem);
         for (self.immutables.items) |m| {
@@ -666,6 +669,11 @@ pub const DB = struct {
     }
 
     pub fn newIndexedBatch(self: *DB) Batch {
+        return Batch.initIndexed(self.allocator);
+    }
+
+    pub fn newIndexedBatchWithSize(self: *DB, size_hint: usize) Batch {
+        _ = size_hint;
         return Batch.initIndexed(self.allocator);
     }
 
@@ -1751,6 +1759,12 @@ pub const DB = struct {
         return m;
     }
 
+    /// Single-backing analogue of Pebble's EstimateDiskUsageByBackingType:
+    /// all tables are local, so this equals estimateDiskUsage.
+    pub fn estimateDiskUsageByBackingType(self: *DB, start: []const u8, end: []const u8) !u64 {
+        return self.estimateDiskUsage(start, end);
+    }
+
     pub fn estimateDiskUsage(self: *DB, start: []const u8, end: []const u8) !u64 {
         var total: u64 = 0;
         for (0..manifest.num_levels) |lvl| {
@@ -1825,6 +1839,55 @@ pub const DB = struct {
         return self.format_version;
     }
 
+    pub const CheckLevelsStats = struct {
+        levels_checked: usize = 0,
+        files_checked: usize = 0,
+        entries_checked: usize = 0,
+    };
+
+    /// Validate LSM invariants (Pebble DebugCheckLevels analogue): every
+    /// table's entries are in internal-key order and match its recorded
+    /// bounds, and L1+ files are sorted and pairwise non-overlapping.
+    /// A missing table file counts as corruption. Read-only safe.
+    pub fn checkLevels(self: *DB) !CheckLevelsStats {
+        try self.checkOpen();
+        var st = CheckLevelsStats{};
+        for (0..manifest.num_levels) |lvl| {
+            const files = self.version.levels[lvl].items;
+            if (files.len == 0) continue;
+            st.levels_checked += 1;
+            var prev_largest: ?[]const u8 = null;
+            for (files) |*fm| {
+                const r = self.getCachedReader(fm.file_num) catch |err| switch (err) {
+                    error.FileNotFound => return error.Corruption,
+                    else => |e| return e,
+                };
+                var prev_enc: ?[]const u8 = null;
+                for (r.entries.items) |*e| {
+                    if (prev_enc) |p| {
+                        if (keys.InternalKey.compareEncoded(p, e.enc_key) == .gt) return error.Corruption;
+                    }
+                    prev_enc = e.enc_key;
+                    st.entries_checked += 1;
+                }
+                if (r.entries.items.len > 0) {
+                    if (!std.mem.eql(u8, r.entries.items[0].enc_key, fm.smallest_enc)) return error.Corruption;
+                    if (!std.mem.eql(u8, r.entries.items[r.entries.items.len - 1].enc_key, fm.largest_enc)) return error.Corruption;
+                }
+                st.files_checked += 1;
+                if (lvl > 0) {
+                    const sm = try keys.InternalKey.decodeBorrowed(fm.smallest_enc);
+                    const lg = try keys.InternalKey.decodeBorrowed(fm.largest_enc);
+                    if (prev_largest) |pl| {
+                        if (keys.compareUser(sm.user_key, pl) != .gt) return error.Corruption;
+                    }
+                    prev_largest = lg.user_key;
+                }
+            }
+        }
+        return st;
+    }
+
     /// Ratchet forward only (never downgrades). Persists manifest.
     pub fn ratchetFormatMajorVersion(self: *DB, v: manifest.FormatMajorVersion) !void {
         try self.checkWritable();
@@ -1889,6 +1952,29 @@ pub const DB = struct {
             self.metrics.ingests += 1;
         }
         try self.persistManifest();
+    }
+
+    pub const IngestStats = struct {
+        files: usize = 0,
+        bytes: u64 = 0,
+    };
+
+    /// Ingest plus per-call stats (files added, bytes added).
+    pub fn ingestWithStats(self: *DB, paths: []const []const u8) !IngestStats {
+        var before_files: usize = 0;
+        var before_bytes: u64 = 0;
+        for (0..manifest.num_levels) |lvl| {
+            before_files += self.version.levels[lvl].items.len;
+            before_bytes += self.version.levelSize(lvl);
+        }
+        try self.ingest(paths);
+        var after_files: usize = 0;
+        var after_bytes: u64 = 0;
+        for (0..manifest.num_levels) |lvl| {
+            after_files += self.version.levels[lvl].items.len;
+            after_bytes += self.version.levelSize(lvl);
+        }
+        return .{ .files = after_files - before_files, .bytes = after_bytes - before_bytes };
     }
 
     /// Excise (delete) all data in [start,end): removes fully-covered SSTs,
@@ -2346,6 +2432,41 @@ test "db read-only rejects writes" {
     try std.testing.expectError(error.FileNotFound, DB.open(gpa, io, "test-db-readonly-missing-xyz", opts2));
 }
 
+test "db read-only leaves directory untouched" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-ro-clean-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try db.set("k", "v");
+    }
+    const mpath = try util.joinPath(gpa, dirname, "MANIFEST");
+    defer gpa.free(mpath);
+    const before = try dir.readFileAlloc(io, mpath, gpa, .unlimited);
+    defer gpa.free(before);
+    {
+        var opts = Options.forTests();
+        opts.read_only = true;
+        var db = try DB.open(gpa, io, dirname, opts);
+        defer db.close();
+        const v = (try db.get("k")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v", v);
+    }
+    const after = try dir.readFileAlloc(io, mpath, gpa, .unlimited);
+    defer gpa.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+    // The fresh WAL a writable reopen would have created must not exist.
+    const fresh_wal = try util.joinPath(gpa, dirname, "2.log");
+    defer gpa.free(fresh_wal);
+    try std.testing.expectError(error.FileNotFound, dir.readFileAlloc(io, fresh_wal, gpa, .limited(1)));
+}
+
 test "db disable-wal writes and flushes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2406,6 +2527,66 @@ test "db wal-dir separates log files" {
         const v = (try db.get("k")).?;
         defer gpa.free(v);
         try std.testing.expectEqualStrings("v", v);
+    }
+}
+
+test "db checkLevels passes on healthy db" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-checklevels-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try DB.open(gpa, io, dirname, Options.forTests());
+    defer db.close();
+    try db.set("a", "1");
+    try db.set("b", "2");
+    try db.flush();
+    try db.set("c", "3");
+    try db.flush();
+    try db.compact(null, null);
+    const st = try db.checkLevels();
+    try std.testing.expect(st.levels_checked >= 1);
+    try std.testing.expect(st.files_checked >= 1);
+    try std.testing.expectEqual(@as(usize, 3), st.entries_checked);
+}
+
+test "db checkLevels reports corruption" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-checklevels-002";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var file_num: u64 = 0;
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try db.set("a", "1");
+        try db.set("b", "2");
+        try db.flush();
+        var infos = try db.sstables(gpa);
+        defer {
+            for (infos.items) |*s| s.deinit(gpa);
+            infos.deinit(gpa);
+        }
+        file_num = infos.items[0].file_num;
+    }
+    // Flip one byte in the middle of the table file.
+    var fb: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&fb, "{d}.sst", .{file_num});
+    const sp = try util.joinPath(gpa, dirname, name);
+    defer gpa.free(sp);
+    const data = try dir.readFileAlloc(io, sp, gpa, .unlimited);
+    defer gpa.free(data);
+    data[data.len / 2] ^= 0xff;
+    try dir.writeFile(io, .{ .sub_path = sp, .data = data });
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try std.testing.expectError(error.Corruption, db.checkLevels());
     }
 }
 
@@ -2590,6 +2771,13 @@ test "db ingest external sst" {
     defer gpa.free(v);
     try std.testing.expectEqualStrings("ernal", v);
     try std.testing.expect(db.metrics.ingests >= 1);
+    const st2 = try db.ingestWithStats(&[_][]const u8{});
+    try std.testing.expectEqual(@as(usize, 0), st2.files);
+    try std.testing.expect((try db.estimateDiskUsageByBackingType("a", "z")) >= (try db.estimateDiskUsage("a", "z")));
+    var ib = db.newIndexedBatchWithSize(64);
+    defer ib.deinit();
+    try ib.set("ib", "1");
+    try std.testing.expect(ib.indexed);
 }
 
 test "db excise removes range" {
