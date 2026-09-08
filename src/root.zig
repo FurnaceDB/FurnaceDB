@@ -3,6 +3,7 @@
 
 const std = @import("std");
 
+// Storage engine layers (bottom-up): encoding -> memory -> log -> tables.
 pub const keys = @import("keys.zig");
 pub const util = @import("util.zig");
 pub const skiplist = @import("skiplist.zig");
@@ -10,27 +11,32 @@ pub const memtable = @import("memtable.zig");
 pub const wal = @import("wal.zig");
 pub const sstable = @import("sstable.zig");
 pub const manifest = @import("manifest.zig");
+// Database surface and write path.
 pub const batch = @import("batch.zig");
 pub const iterator = @import("iterator.zig");
 pub const db = @import("db.zig");
+pub const options = @import("options.zig");
+// Pluggable policies and codecs.
 pub const comparer = @import("comparer.zig");
 pub const compression = @import("compression.zig");
 pub const snappy = @import("snappy.zig");
 pub const lz4 = @import("lz4.zig");
+pub const blockprop = @import("blockprop.zig");
+// Supporting infrastructure.
 pub const filenames = @import("filenames.zig");
 pub const vfs = @import("vfs.zig");
 pub const events = @import("events.zig");
 pub const keyspan = @import("keyspan.zig");
 pub const filecache = @import("filecache.zig");
-pub const blockprop = @import("blockprop.zig");
 pub const blob = @import("blob.zig");
 pub const metamorphic = @import("metamorphic.zig");
 
+// Flat re-exports for the most common API surface.
 pub const DB = db.DB;
-pub const Options = db.Options;
-pub const WriteOptions = db.WriteOptions;
-pub const Metrics = db.Metrics;
-pub const Snapshot = db.Snapshot;
+pub const Options = options.Options;
+pub const WriteOptions = options.WriteOptions;
+pub const Metrics = options.Metrics;
+pub const Snapshot = options.Snapshot;
 pub const Batch = db.Batch;
 pub const DBIterator = db.DBIterator;
 pub const IterOptions = db.IterOptions;
@@ -52,6 +58,7 @@ test {
     _ = @import("batch.zig");
     _ = @import("iterator.zig");
     _ = @import("db.zig");
+    _ = @import("db_test.zig");
     _ = @import("comparer.zig");
     _ = @import("compression.zig");
     _ = @import("snappy.zig");
@@ -64,6 +71,7 @@ test {
     _ = @import("blockprop.zig");
     _ = @import("blob.zig");
     _ = @import("metamorphic.zig");
+    _ = @import("options.zig");
 }
 
 test "public API smoke" {

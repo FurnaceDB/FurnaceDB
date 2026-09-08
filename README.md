@@ -15,6 +15,8 @@ Requires Zig 0.16.0+ (`minimum_zig_version = "0.16.0"`).
 - `src/manifest.zig` — 7-level version metadata + persistence
 - `src/batch.zig` — atomic write batches (point/range/range-key/LogData ops)
 - `src/iterator.zig`, `src/db.zig` — merging iterators, snapshots, flush/compaction
+- `src/options.zig` — configuration and observability leaf types (no DB imports)
+- `src/db_test.zig` — DB-level integration tests (public API only)
 - `src/keyspan.zig` — range deletions + range keys
 - `src/snappy.zig`, `src/lz4.zig`, `src/compression.zig` — block codecs
 - `src/blob.zig` — large-value separation + GC
