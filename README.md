@@ -48,11 +48,13 @@ Timing is tick-based and transport is in-process, so clusters are fully
 deterministic under test (`raft_cluster.zig`: election, replication,
 kill/re-elect/restart, minority partition, snapshot catch-up).
 
-Deliberate deltas vs toydb: `RequestID` is a counter (not UUID), client
-requests carry `reply_to` for direct response routing, competing same-term
-leaders step down instead of panicking, and snapshots exist (toydb has none).
+Deliberate deltas vs toydb: `RequestID` is a counter (not UUID); client
+requests carry `reply_to`, rewritten by forwarders so answers complete
+exactly once locally (untracked arrivals are dropped); same-term leader
+*claims* step down instead of panicking while same-term campaigns are
+fast-denied (no spurious abdication); and snapshots exist (toydb has none).
 Out of scope (as in toydb): membership changes, leases/pre-vote, real network
-transport.
+transport, snapshot chunking.
 
 ## Scope notes (honest deltas vs upstream Pebble)
 

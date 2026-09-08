@@ -3,8 +3,10 @@
 //! Differences from toydb, all driven by in-process deterministic simulation:
 //! * Messages are moved between nodes (never serialized); there is no TCP.
 //! * `RequestID` is a harness counter, not a UUID.
-//! * `ClientRequest` carries `reply_to` (`0` = local client) so leaders can
-//!   route responses back through forwarders without extra round trips.
+//! * `ClientRequest` carries `reply_to` (`0` = local client). Forwarders
+//!   rewrite it to their own id and track the request, so answers come
+//!   straight back and complete exactly once; untracked arrivals are
+//!   dropped (the originator always has an abort/retry path).
 //! * Extra `snapshot` / `snapshot_response` messages: toydb has no log
 //!   compaction; we add snapshots so long-lived clusters stay bounded.
 

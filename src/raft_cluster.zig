@@ -644,6 +644,20 @@ test "cluster snapshot transfers to lagging follower" {
     }
     const healed = c.nodes.get(fid).?;
     try std.testing.expect(healed.log.base_index > 0);
+    // Kill + restart the leader: snapshot state must survive the restart.
+    const lid3 = c.leader().?;
+    try c.kill(lid3);
+    try c.restart(lid3);
+    try c.tickN(200);
+    try std.testing.expect(c.leader() != null);
+    const rebooted = c.nodes.get(lid3).?;
+    try std.testing.expect(rebooted.log.base_index > 0);
+    var jd: NodeID = 1;
+    while (jd <= 3) : (jd += 1) {
+        const v = (try readKey(c, gpa, jd, "k044")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v44", v);
+    }
 }
 
 test "cluster linearizable reads see committed writes" {

@@ -6,7 +6,9 @@
 //! toydb (`heartbeat` every 4 ticks, elections every 10..20 ticks).
 //!
 //! Deltas vs toydb, all documented at use sites:
-//! * Same-term competing leaders are stepped down from (toydb panics).
+//! * Same-term leader *claims* (heartbeat/append/snapshot) step us down
+//!   instead of panicking; same-term campaigns are fast-denied (leaders and
+//!   candidates already voted for themselves and cannot grant another).
 //! * Client requests carry `reply_to` for direct response routing.
 //! * Snapshots exist (toydb has none): install/serve/compact the log.
 //! * State-machine apply errors advance `applied` and reply `abort`
@@ -796,8 +798,16 @@ pub const Node = struct {
                 }
             },
             .client_response => |*c| {
-                // Answer to something routed through us: complete or forward.
-                try self.routeClientResponse(c.reply_to, c.id, &c.response);
+                // Complete only requests we actually forwarded (consuming the
+                // tracking); anything else is stale or confused routing and is
+                // dropped — the originator already got an abort or retry path.
+                // Multi-hop transit never arises: forwarders rewrite reply_to
+                // to themselves, so answers always come straight back.
+                if (f.forwarded.fetchRemove(c.id) != null) {
+                    const moved = c.response;
+                    c.response = .{ .err = .abort };
+                    try self.responses.append(self.allocator, .{ .id = c.id, .response = moved });
+                }
             },
             .campaign_response, .heartbeat_response, .append_response, .read_response, .snapshot_response => {},
         }
@@ -811,8 +821,13 @@ pub const Node = struct {
                 try c.votes.put(self.allocator, env.from, {});
                 try self.checkElectionWon();
             },
-            // Any same-term leader/candidate claim ends the candidacy.
-            .campaign, .heartbeat, .append, .snapshot => {
+            // A same-term campaign changes nothing (we already voted for
+            // ourselves, so deny fast and keep waiting for our own votes).
+            .campaign => {
+                try self.send(env.from, .{ .campaign_response = .{ .vote = false } });
+            },
+            // Any same-term leader claim ends the candidacy.
+            .heartbeat, .append, .snapshot => {
                 try self.stepDownSameTerm();
                 try self.onFollowerMessage(env);
             },
@@ -820,36 +835,23 @@ pub const Node = struct {
                 // No leader to serve or forward to while campaigning.
                 try self.respond(c.reply_to, c.id, .{ .err = .abort });
             },
-            .client_response => |*c| {
-                try self.routeClientResponse(c.reply_to, c.id, &c.response);
-            },
+            // Candidates complete nothing: pre-candidacy forwards were
+            // already aborted, and anything arriving now is stale.
+            .client_response => {},
             .heartbeat_response, .append_response, .read_response, .snapshot_response, .read => {},
-        }
-    }
-
-    /// Route a client response toward `reply_to`, moving ownership out of the
-    /// message (the envelope itself is freed by the caller).
-    fn routeClientResponse(self: *Node, reply_to: NodeID, id: RequestID, response: *Response) !void {
-        if (reply_to == types.local_client or reply_to == self.id) {
-            const moved = response.*;
-            response.* = .{ .err = .abort };
-            try self.responses.append(self.allocator, .{ .id = id, .response = moved });
-        } else {
-            // Multi-hop forward: clone (should not happen in direct topology).
-            const duped: Response = switch (response.*) {
-                .read => |b| .{ .read = try self.allocator.dupe(u8, b) },
-                .write => |b| .{ .write = try self.allocator.dupe(u8, b) },
-                .status => |s| .{ .status = s },
-                .err => |e| .{ .err = e },
-            };
-            try self.send(reply_to, .{ .client_response = .{ .reply_to = reply_to, .id = id, .response = duped } });
         }
     }
 
     fn onLeaderMessage(self: *Node, env: *Envelope) !void {
         switch (env.message) {
-            // A competing same-term leader/candidate: step down, then follow.
-            .campaign, .heartbeat, .append, .snapshot => {
+            // A same-term campaign is not a leadership claim (the candidate
+            // cannot win: we voted for ourselves this term), so deny fast
+            // instead of abdicating into a needless election.
+            .campaign => {
+                try self.send(env.from, .{ .campaign_response = .{ .vote = false } });
+            },
+            // A competing same-term leader claim: step down, then follow.
+            .heartbeat, .append, .snapshot => {
                 try self.stepDownSameTerm();
                 try self.onFollowerMessage(env);
             },
@@ -899,9 +901,9 @@ pub const Node = struct {
             .client_request => |*c| {
                 try self.serveClientRequest(c.reply_to, c.id, &c.request);
             },
-            .client_response => |*c| {
-                try self.routeClientResponse(c.reply_to, c.id, &c.response);
-            },
+            // Leaders never receive legitimate responses (local completions
+            // bypass messages; forwarded answers return to their forwarder).
+            .client_response => {},
             .campaign_response, .read => {},
         }
     }
