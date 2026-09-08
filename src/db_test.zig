@@ -1330,3 +1330,43 @@ test "db format upgrades on open, never downgrades" {
         try std.testing.expectEqual(manifest.FormatMajorVersion.columnar_blocks, db.formatMajorVersion());
     }
 }
+
+test "db custom merger end to end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-merger-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.merger_name = "test.SemicolonAppend";
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    try db.set("k", "base");
+    try db.merge("k", "m1");
+    try db.merge("k", "m2");
+    // Memtable read resolves through the configured operator.
+    const v = (try db.get("k")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("base;m1;m2", v);
+    // Survives flush + compaction: operands persist verbatim, assembly stays
+    // on the read path.
+    try db.flush();
+    try db.compact(null, null);
+    const v2 = (try db.get("k")).?;
+    defer gpa.free(v2);
+    try std.testing.expectEqualStrings("base;m1;m2", v2);
+    // Iterators resolve through it too.
+    var it = try db.newIter(.{});
+    defer it.deinit();
+    it.seekGE("k");
+    try std.testing.expect(it.valid());
+    try std.testing.expectEqualStrings("base;m1;m2", it.value());
+    // Merge-only chain without a base.
+    try db.merge("solo", "a");
+    try db.merge("solo", "b");
+    const v3 = (try db.get("solo")).?;
+    defer gpa.free(v3);
+    try std.testing.expectEqualStrings("a;b", v3);
+}

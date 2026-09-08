@@ -728,7 +728,7 @@ pub const DB = struct {
         if (chain.base) |b| {
             const inline_base = try self.resolveValue(key, b);
             defer self.allocator.free(inline_base);
-            return .{ .found = try util.assembleMergeChain(self.allocator, inline_base, acc.items) };
+            return .{ .found = try self.opts.merger().assemble(self.allocator, inline_base, acc.items) };
         }
         return .miss;
     }
@@ -785,7 +785,7 @@ pub const DB = struct {
                 }
             }
         }
-        return try util.assembleMergeChain(self.allocator, null, acc.items);
+        return try self.opts.merger().assemble(self.allocator, null, acc.items);
     }
 
     fn sstFileData(self: *DB, fm: *const manifest.FileMeta) ![]u8 {
@@ -946,6 +946,8 @@ pub const DB = struct {
     pub fn newIter(self: *DB, opts: IterOptions) !DBIterator {
         try self.checkOpen();
         var o = opts;
+        // Reads always resolve through the configured operator.
+        o.merger = self.opts.merger();
         if (o.snapshot == keys.kMaxSequenceNum and opts.snapshot == keys.kMaxSequenceNum) {
             // default: current seq (caller passing default gets latest)
             o.snapshot = self.last_seq;
@@ -1057,6 +1059,7 @@ pub const DB = struct {
             }
         }
         var o = opts;
+        o.merger = self.opts.merger();
         if (o.snapshot == keys.kMaxSequenceNum) o.snapshot = self.last_seq;
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
@@ -2122,7 +2125,10 @@ pub const DB = struct {
             }
         }
         // External files carry their own seqnums; default shows everything.
-        return DBIterator.init(self.allocator, borrowed.items, opts);
+        // Merge chains still resolve through the configured operator.
+        var o = opts;
+        o.merger = self.opts.merger();
+        return DBIterator.init(self.allocator, borrowed.items, o);
     }
 
     /// Levels view: file counts per level.

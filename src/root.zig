@@ -18,6 +18,7 @@ pub const db = @import("db.zig");
 pub const options = @import("options.zig");
 // Pluggable policies and codecs.
 pub const comparer = @import("comparer.zig");
+pub const merger = @import("merger.zig");
 pub const compression = @import("compression.zig");
 pub const snappy = @import("snappy.zig");
 pub const lz4 = @import("lz4.zig");
@@ -53,6 +54,7 @@ pub const InternalKey = keys.InternalKey;
 pub const SequenceNum = keys.SequenceNum;
 pub const Kind = keys.Kind;
 pub const Comparer = comparer.Comparer;
+pub const Merger = merger.Merger;
 pub const Compression = compression.Compression;
 pub const FormatMajorVersion = manifest.FormatMajorVersion;
 
@@ -69,6 +71,7 @@ test {
     _ = @import("db.zig");
     _ = @import("db_test.zig");
     _ = @import("comparer.zig");
+    _ = @import("merger.zig");
     _ = @import("compression.zig");
     _ = @import("snappy.zig");
     _ = @import("lz4.zig");

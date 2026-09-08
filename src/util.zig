@@ -433,51 +433,17 @@ test "joinPath" {
     try std.testing.expectEqualStrings("mydb/000001.sst", p);
 }
 
-/// Assemble one merge-operator value: SET base plus operands oldest-first,
-/// comma-joined (Pebble's default string-append merger). `merges` is ordered
-/// newest-first. Returns an owned buffer, or null when there is neither a
-/// base nor operands.
+/// Assemble one merge-operator value with the default operator
+/// (`merger.default_merger` is the single source of truth; this stays as a
+/// thin alias for existing callers). `merges` is ordered newest-first.
+/// Returns an owned buffer, or null when there is neither base nor operands.
 pub fn assembleMergeChain(
     allocator: std.mem.Allocator,
     base: ?[]const u8,
     merges_newest_first: []const []const u8,
 ) !?[]u8 {
-    if (base) |b| {
-        if (merges_newest_first.len == 0) return try allocator.dupe(u8, b);
-        var total: usize = b.len;
-        for (merges_newest_first) |p| total += 1 + p.len;
-        const out = try allocator.alloc(u8, total);
-        @memcpy(out[0..b.len], b);
-        var off = b.len;
-        var i = merges_newest_first.len;
-        while (i > 0) {
-            i -= 1;
-            out[off] = ',';
-            off += 1;
-            @memcpy(out[off .. off + merges_newest_first[i].len], merges_newest_first[i]);
-            off += merges_newest_first[i].len;
-        }
-        return out;
-    }
-    if (merges_newest_first.len == 0) return null;
-    var total: usize = 0;
-    for (merges_newest_first, 0..) |p, idx| {
-        total += p.len;
-        if (idx + 1 < merges_newest_first.len) total += 1;
-    }
-    const out = try allocator.alloc(u8, total);
-    var off: usize = 0;
-    var i = merges_newest_first.len;
-    while (i > 0) {
-        i -= 1;
-        @memcpy(out[off .. off + merges_newest_first[i].len], merges_newest_first[i]);
-        off += merges_newest_first[i].len;
-        if (i > 0) {
-            out[off] = ',';
-            off += 1;
-        }
-    }
-    return out;
+    const merger = @import("merger.zig");
+    return merger.default_merger.assemble(allocator, base, merges_newest_first);
 }
 
 test "assembleMergeChain" {

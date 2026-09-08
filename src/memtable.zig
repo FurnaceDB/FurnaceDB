@@ -135,6 +135,8 @@ pub const MemTable = struct {
 
     /// Point lookup with snapshot visibility + tombstone handling.
     /// Returns owned copy of value (caller frees) or null if not found/deleted.
+    /// Convenience helper using the default merger; cross-level production
+    /// reads go through `getChain` plus the configured operator instead.
     pub fn get(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum, allocator: std.mem.Allocator) !?[]u8 {
         var chain = try self.getChain(key, snapshot, allocator) orelse return null;
         defer chain.deinit(allocator);

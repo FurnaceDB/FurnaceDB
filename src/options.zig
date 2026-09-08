@@ -8,6 +8,7 @@ const manifest = @import("manifest.zig");
 const comparer_mod = @import("comparer.zig");
 const compression_mod = @import("compression.zig");
 const events_mod = @import("events.zig");
+const merger_mod = @import("merger.zig");
 
 /// Per-write durability options (Pebble WriteOptions analogue).
 pub const WriteOptions = struct {
@@ -42,6 +43,7 @@ pub const Options = struct {
     file_cache_capacity: usize = 32,
     format_major_version: manifest.FormatMajorVersion = .flushable_ingest,
     comparer_name: []const u8 = "leveldb.BytewiseComparator",
+    merger_name: []const u8 = "pebble.DefaultAppend",
     compression: compression_mod.Compression = .none,
     listener: events_mod.EventListener = .noop,
     compaction_style: CompactionStyle = .leveled,
@@ -79,6 +81,12 @@ pub const Options = struct {
     pub fn comparer(self: *const Options) *const comparer_mod.Comparer {
         if (std.mem.eql(u8, self.comparer_name, "test.Fixed4Prefix")) return &comparer_mod.fixed4_comparer;
         return &comparer_mod.default_comparer;
+    }
+
+    /// Active merge operator selected by `merger_name`.
+    pub fn merger(self: *const Options) *const merger_mod.Merger {
+        if (std.mem.eql(u8, self.merger_name, "test.SemicolonAppend")) return &merger_mod.semicolon_merger;
+        return &merger_mod.default_merger;
     }
 };
 
@@ -149,6 +157,15 @@ test "options defaults are sane" {
     const t = Options.forTests();
     try std.testing.expect(t.memtable_size_bytes < o.memtable_size_bytes);
     try std.testing.expect(t.target_file_size < o.target_file_size);
+}
+
+test "options merger selection" {
+    var o = Options.default();
+    try std.testing.expectEqualStrings("pebble.DefaultAppend", o.merger().name);
+    o.merger_name = "test.SemicolonAppend";
+    try std.testing.expectEqualStrings("test.SemicolonAppend", o.merger().name);
+    o.merger_name = "bogus.Unknown";
+    try std.testing.expectEqualStrings("pebble.DefaultAppend", o.merger().name);
 }
 
 test "options comparer selection" {

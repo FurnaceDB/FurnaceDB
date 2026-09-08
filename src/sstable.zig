@@ -584,7 +584,9 @@ pub const TableReader = struct {
     }
 
     /// Point lookup with snapshot visibility + merge assembly.
-    /// Returns owned copy or null.
+    /// Returns owned copy or null. Convenience helper using the default
+    /// merger; cross-level production reads go through `getChain` plus the
+    /// configured operator instead.
     pub fn get(self: *const TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?[]u8 {
         var chain = try self.getChain(user_key, snapshot, gpa) orelse return null;
         defer chain.deinit(gpa);

@@ -60,9 +60,10 @@ transport, snapshot chunking.
 
 - **File formats are original** (SST footer/magic, WAL batch encoding, MANIFEST
   snapshot): databases are **not** interchangeable with Pebble or RocksDB files.
-- **Fixed merge operator**: values merge by comma-appended strings; there is no
-  custom `Merger` interface. `DeleteSized` behaves as a tombstone; its size is
-  recorded in the WAL only (advisory, unused by GC heuristics).
+- **Merge operators are pluggable** (`Options.merger_name`, default
+  comma-append); see `docs/pluggable-merger.md`. `DeleteSized` behaves as a
+  tombstone; its size is recorded in the WAL only (advisory, unused by GC
+  heuristics).
 - **Iterators are detached snapshots** built at `newIter` time; `setBounds`
   only tightens (keys filtered at construction cannot come back).
 - **Single-threaded and synchronous**: no concurrent compactions, no async

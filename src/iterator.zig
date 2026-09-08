@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const keys = @import("keys.zig");
+const merger_mod = @import("merger.zig");
 
 /// Per-key predicate for table-filtered iteration.
 pub const TableFilterFn = *const fn (user_key: []const u8) bool;
@@ -15,6 +16,9 @@ pub const IterOptions = struct {
     prefix: ?[]const u8 = null, // if set, only keys with this prefix
     table_filter: ?TableFilterFn = null, // per-key filter hook (table-filter analogue)
     snapshot: keys.SequenceNum = keys.kMaxSequenceNum,
+    /// Merge operator applied when resolving chains. DB iterators override
+    /// this with the configured operator; batch iterators use the default.
+    merger: *const merger_mod.Merger = &merger_mod.default_merger,
 };
 
 /// One internal key/value pair borrowed from a level for iterator construction.
@@ -148,7 +152,6 @@ pub const DBIterator = struct {
                 // resolve group: newest visible wins, merges accumulate
                 var merge_parts: std.ArrayList([]const u8) = .empty;
                 defer merge_parts.deinit(allocator);
-                var resolved: ?[]const u8 = null;
                 var resolved_is_del = false;
                 var k = i;
                 while (k < j) {
@@ -160,36 +163,16 @@ pub const DBIterator = struct {
                     }
                     switch (d.kind) {
                         .set => {
-                            if (merge_parts.items.len == 0) {
-                                resolved = e.value;
-                            } else {
-                                // assemble base + merges oldest->newest.
-                                // merge_parts collected newest->oldest; so reverse.
-                                var total: usize = e.value.len;
-                                for (merge_parts.items) |p| total += 1 + p.len;
-                                const out = try allocator.alloc(u8, total);
-                                @memcpy(out[0..e.value.len], e.value);
-                                var off = e.value.len;
-                                var m = merge_parts.items.len;
-                                while (m > 0) {
-                                    m -= 1;
-                                    out[off] = ',';
-                                    off += 1;
-                                    @memcpy(out[off .. off + merge_parts.items[m].len], merge_parts.items[m]);
-                                    off += merge_parts.items[m].len;
-                                }
-                                resolved = out;
-                                // mark allocated so we don't double-free logic below:
-                                // append to vis directly and skip generic path
-                                const ukd = try allocator.dupe(u8, uk);
-                                errdefer allocator.free(ukd);
-                                try vis.append(allocator, .{ .user_key = ukd, .value = @constCast(resolved.?) });
-                                resolved = null; // consumed
-                                // free remaining? break group
-                                k = j;
-                                continue;
-                            }
-                            break;
+                            // The merger owns assembly (base + operands);
+                            // fall back to a plain copy if it yields nothing.
+                            const out = try opts.merger.assemble(allocator, e.value, merge_parts.items);
+                            const owned_out = out orelse try allocator.dupe(u8, e.value);
+                            errdefer allocator.free(owned_out);
+                            const ukd = try allocator.dupe(u8, uk);
+                            errdefer allocator.free(ukd);
+                            try vis.append(allocator, .{ .user_key = ukd, .value = owned_out });
+                            k = j;
+                            continue;
                         },
                         .merge => {
                             try merge_parts.append(allocator, e.value);
@@ -207,13 +190,7 @@ pub const DBIterator = struct {
                     }
                     break;
                 }
-                if (resolved) |rv| {
-                    const ukd = try allocator.dupe(u8, uk);
-                    errdefer allocator.free(ukd);
-                    const vd = try allocator.dupe(u8, rv);
-                    errdefer allocator.free(vd);
-                    try vis.append(allocator, .{ .user_key = ukd, .value = vd });
-                } else if (merge_parts.items.len > 0 and !resolved_is_del) {
+                if (merge_parts.items.len > 0 and !resolved_is_del) {
                     // check if group had any SET/DEL terminator; if only merges, emit them
                     // Determine if we broke due to SET (handled above) or exhausted group
                     var has_terminator = false;
@@ -231,26 +208,13 @@ pub const DBIterator = struct {
                         k2 += 1;
                     }
                     if (!has_terminator) {
-                        var total: usize = 0;
-                        for (merge_parts.items, 0..) |p, pi| {
-                            total += p.len;
-                            if (pi + 1 < merge_parts.items.len) total += 1;
+                        // Merge-only chain: the merger may also drop it (null).
+                        if (try opts.merger.assemble(allocator, null, merge_parts.items)) |owned_out| {
+                            errdefer allocator.free(owned_out);
+                            const ukd = try allocator.dupe(u8, uk);
+                            errdefer allocator.free(ukd);
+                            try vis.append(allocator, .{ .user_key = ukd, .value = owned_out });
                         }
-                        const out = try allocator.alloc(u8, total);
-                        var off: usize = 0;
-                        var m = merge_parts.items.len;
-                        while (m > 0) {
-                            m -= 1;
-                            @memcpy(out[off .. off + merge_parts.items[m].len], merge_parts.items[m]);
-                            off += merge_parts.items[m].len;
-                            if (m > 0) {
-                                out[off] = ',';
-                                off += 1;
-                            }
-                        }
-                        const ukd = try allocator.dupe(u8, uk);
-                        errdefer allocator.free(ukd);
-                        try vis.append(allocator, .{ .user_key = ukd, .value = out });
                     }
                 }
             }
