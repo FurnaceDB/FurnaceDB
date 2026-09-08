@@ -92,7 +92,10 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     }
 
     const shift: u5 = 32 - max_hash_table_bits;
-    var table: [max_hash_table_size]u16 = std.mem.zeroes([max_hash_table_size]u16);
+    // Heap-allocated: 32KB is too large for (fiber) stacks.
+    const table = try allocator.alloc(u16, max_hash_table_size);
+    defer allocator.free(table);
+    @memset(table, 0);
     // next_emit tracks start of pending literal run.
     var next_emit: usize = 0;
     // next_hash: skip-ahead (snappy "skip" optimization for incompressible data).

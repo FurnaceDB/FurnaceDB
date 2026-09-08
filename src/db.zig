@@ -173,6 +173,9 @@ pub const DB = struct {
     file_cache: filecache_mod.FileCache,
     block_cache: util.BlockCache,
     closed: bool,
+    /// True once on-disk state diverges from the last persist; lets `close`
+    /// skip redundant rewrites on read-only workloads.
+    dirty: bool,
     metrics: Metrics,
 
     // ---------------------------------------------------------------
@@ -239,6 +242,7 @@ pub const DB = struct {
             .file_cache = filecache_mod.FileCache.init(allocator, opts.file_cache_capacity),
             .block_cache = util.BlockCache.init(allocator, opts.block_cache_capacity),
             .closed = false,
+            .dirty = false,
             .metrics = .{},
         };
 
@@ -337,9 +341,10 @@ pub const DB = struct {
     pub fn close(self: *DB) void {
         if (self.closed) return;
         self.closed = true;
-        // Sync current WAL (contains unflushed writes). Read-only opens never
-        // mutate state, so skip all persistence side effects there.
-        if (!self.opts.read_only) {
+        // Persist only when state actually diverged (plus never on read-only
+        // opens, which cannot mutate). Fresh databases already wrote their
+        // manifest during open, so skipping here loses nothing.
+        if (!self.opts.read_only and self.dirty) {
             self.syncWal() catch {};
             self.persistManifest() catch {};
             self.persistKeyspans() catch {};
@@ -537,6 +542,7 @@ pub const DB = struct {
     pub fn applyWithOptions(self: *DB, b: *Batch, wopts: WriteOptions) !void {
         try self.checkWritable();
         if (b.isEmpty()) return;
+        self.dirty = true;
         const base = self.last_seq + 1;
         b.seq = base;
         var enc: std.ArrayList(u8) = .empty;
@@ -734,6 +740,7 @@ pub const DB = struct {
         self.mem = m;
         self.log.reset();
         self.wal_num = new_log;
+        self.dirty = true;
         try self.syncWal();
         try self.persistManifest();
     }
@@ -904,17 +911,47 @@ pub const DB = struct {
     }
 
     /// Resolve a possibly-blob-handled value to owned inline bytes.
-    /// Fail-open: unresolvable handles return a copy of the stored bytes.
+    /// Blob file images ride the block cache ("blob-<num>") so repeated
+    /// resolutions don't re-read the file. Fail-open: unresolvable handles
+    /// return a copy of the stored bytes.
     fn resolveValue(self: *DB, value: []const u8) ![]u8 {
         const h = blob_mod.BlobHandle.decode(value) orelse return self.allocator.dupe(u8, value);
-        const rec = blob_mod.readRecord(self.allocator, self.io, std.Io.Dir.cwd(), self.dirname, h.file_num, h.offset) catch {
+        const use_cache = self.opts.block_cache_capacity > 0;
+        var key_buf: [32]u8 = undefined;
+        const cache_key = if (use_cache)
+            std.fmt.bufPrint(&key_buf, "blob-{d}", .{h.file_num}) catch null
+        else
+            null;
+        if (cache_key) |ck| {
+            if (self.block_cache.lookup(ck)) |cached| {
+                self.metrics.block_cache_hits += 1;
+                return self.resolveFromBlobImage(cached, &h, value);
+            }
+            self.metrics.block_cache_misses += 1;
+        }
+        const path = try blob_mod.blobPath(self.allocator, self.dirname, h.file_num);
+        defer self.allocator.free(path);
+        const data = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .unlimited) catch {
             return self.allocator.dupe(u8, value);
+        };
+        defer self.allocator.free(data);
+        if (cache_key) |ck| {
+            self.block_cache.insert(ck, data) catch {};
+        }
+        return self.resolveFromBlobImage(data, &h, value);
+    }
+
+    /// Parse one record out of a blob file image with handle validation.
+    /// Returns owned bytes: the record value, or a copy of `fallback`.
+    fn resolveFromBlobImage(self: *DB, image: []const u8, h: *const blob_mod.BlobHandle, fallback: []const u8) ![]u8 {
+        const rec = blob_mod.readRecordFromData(self.allocator, image, h.offset) catch {
+            return self.allocator.dupe(u8, fallback);
         };
         defer self.allocator.free(rec.key);
         // Length check guards against magic collisions.
         if (rec.value.len != h.len) {
             self.allocator.free(rec.value);
-            return self.allocator.dupe(u8, value);
+            return self.allocator.dupe(u8, fallback);
         }
         return rec.value;
     }
@@ -934,9 +971,35 @@ pub const DB = struct {
     // Iterators & snapshots
     // ---------------------------------------------------------------
 
+    /// True iff a table's key span can contribute to an iteration with the
+    /// given bounds/prefix. Snapshot-independent, so skipping is exact:
+    /// any key the file could contribute lies inside its span.
+    fn fileRelevantForIter(fm: *const manifest.FileMeta, lower: ?[]const u8, upper: ?[]const u8, prefix: ?[]const u8) bool {
+        const sm = keys.InternalKey.decodeBorrowed(fm.smallest_enc) catch return true;
+        const lg = keys.InternalKey.decodeBorrowed(fm.largest_enc) catch return true;
+        if (lower) |lo| {
+            if (keys.compareUser(lg.user_key, lo) == .lt) return false;
+        }
+        if (upper) |hi| {
+            if (keys.compareUser(sm.user_key, hi) != .lt) return false;
+        }
+        if (prefix) |pfx| {
+            var pf = blockprop_mod.PrefixFilter{ .prefix = pfx };
+            const flt = pf.filter();
+            var props = blockprop_mod.TableProperties{ .smallest_user = sm.user_key, .largest_user = lg.user_key };
+            if (!flt.intersects(&props)) return false;
+        }
+        return true;
+    }
+
     /// Detached snapshot iterator over the whole keyspace.
     pub fn newIter(self: *DB, opts: IterOptions) !DBIterator {
         try self.checkOpen();
+        var o = opts;
+        if (o.snapshot == keys.kMaxSequenceNum and opts.snapshot == keys.kMaxSequenceNum) {
+            // default: current seq (caller passing default gets latest)
+            o.snapshot = self.last_seq;
+        }
         var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
         defer borrowed.deinit(self.allocator);
         // memtables
@@ -952,16 +1015,9 @@ pub const DB = struct {
                 try borrowed.append(self.allocator, .{ .enc_key = it.key(), .value = it.value() });
             }
         }
-        // SSTs: open each, append borrowed refs, keep readers alive until iterator built.
+        // SSTs via the shared reader cache; files outside the
+        // bounds/prefix span are skipped without any I/O or copying.
         // Blob handles resolve eagerly (temps freed after init dupes).
-        var readers: std.ArrayList(*sstable.TableReader) = .empty;
-        defer {
-            for (readers.items) |r| {
-                r.deinit();
-                self.allocator.destroy(r);
-            }
-            readers.deinit(self.allocator);
-        }
         var resolved_tmps: std.ArrayList([]u8) = .empty;
         defer {
             for (resolved_tmps.items) |b| self.allocator.free(b);
@@ -969,17 +1025,8 @@ pub const DB = struct {
         }
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
-                const data = self.sstFileData(fm) catch continue;
-                const r = self.allocator.create(sstable.TableReader) catch {
-                    self.allocator.free(data);
-                    continue;
-                };
-                r.* = sstable.TableReader.open(self.allocator, data) catch {
-                    self.allocator.destroy(r);
-                    self.allocator.free(data);
-                    continue;
-                };
-                try readers.append(self.allocator, r);
+                if (!fileRelevantForIter(fm, o.lower, o.upper, o.prefix)) continue;
+                const r = self.getCachedReader(fm.file_num) catch continue;
                 for (r.entries.items) |*e| {
                     if (blob_mod.BlobHandle.decode(e.value) != null) {
                         const inl = try self.resolveValue(e.value);
@@ -990,11 +1037,6 @@ pub const DB = struct {
                     }
                 }
             }
-        }
-        var o = opts;
-        if (o.snapshot == keys.kMaxSequenceNum and opts.snapshot == keys.kMaxSequenceNum) {
-            // default: current seq (caller passing default gets latest)
-            o.snapshot = self.last_seq;
         }
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
@@ -1017,14 +1059,6 @@ pub const DB = struct {
                 try borrowed.append(self.allocator, .{ .enc_key = it.key(), .value = it.value() });
             }
         }
-        var readers: std.ArrayList(*sstable.TableReader) = .empty;
-        defer {
-            for (readers.items) |r| {
-                r.deinit();
-                self.allocator.destroy(r);
-            }
-            readers.deinit(self.allocator);
-        }
         var resolved_tmps2: std.ArrayList([]u8) = .empty;
         defer {
             for (resolved_tmps2.items) |b| self.allocator.free(b);
@@ -1032,17 +1066,8 @@ pub const DB = struct {
         }
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
-                const data = self.sstFileData(fm) catch continue;
-                const r = self.allocator.create(sstable.TableReader) catch {
-                    self.allocator.free(data);
-                    continue;
-                };
-                r.* = sstable.TableReader.open(self.allocator, data) catch {
-                    self.allocator.destroy(r);
-                    self.allocator.free(data);
-                    continue;
-                };
-                try readers.append(self.allocator, r);
+                if (!fileRelevantForIter(fm, opts.lower, opts.upper, opts.prefix)) continue;
+                const r = self.getCachedReader(fm.file_num) catch continue;
                 const st = r.stats();
                 var props = blockprop_mod.TableProperties{
                     .num_entries = st.num_entries,
@@ -1252,7 +1277,10 @@ pub const DB = struct {
             removed_any = true;
             if (total_files == 0) break;
         }
-        if (removed_any) try self.persistManifest();
+        if (removed_any) {
+            self.dirty = true;
+            try self.persistManifest();
+        }
     }
 
     /// Universal: merge all files into a single sorted run at L6.
@@ -1612,6 +1640,7 @@ pub const DB = struct {
         defer kept_idx.deinit(self.allocator);
         const have = try self.collectCompactionKept(level, target, start, end, &input_nums, &input_levels, &owned, &kept_idx);
         if (!have) return;
+        self.dirty = true;
         const n_out = try self.emitPartitioned(target, owned.items, kept_idx.items, parts);
         for (input_nums.items, input_levels.items) |fn_, lv| {
             _ = self.version.removeFile(lv, fn_);
@@ -1714,6 +1743,13 @@ pub const DB = struct {
                 var cf = f;
                 cf.close(self.io);
                 dir.deleteFile(self.io, p) catch {};
+                if (self.opts.block_cache_capacity > 0) {
+                    var key_buf: [32]u8 = undefined;
+                    if (std.fmt.bufPrint(&key_buf, "blob-{d}", .{n})) |ck| {
+                        self.block_cache.remove(ck);
+                    } else |_| {}
+                }
+                self.dirty = true;
                 removed += 1;
             } else |err| switch (err) {
                 error.FileNotFound => {},
@@ -1736,16 +1772,14 @@ pub const DB = struct {
             error.PathAlreadyExists => {},
             else => |e| return e,
         };
-        // copy SSTs
+        // copy SSTs straight from the shared reader cache (no re-reads);
+        // missing/corrupt tables fail loudly rather than checkpointing gaps
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
-                const src = try manifest.sstPath(self.allocator, self.dirname, fm.file_num);
-                defer self.allocator.free(src);
-                const data = try dir.readFileAlloc(self.io, src, self.allocator, .unlimited);
-                defer self.allocator.free(data);
+                const r = try self.getCachedReader(fm.file_num);
                 const dst = try manifest.sstPath(self.allocator, dst_dirname, fm.file_num);
                 defer self.allocator.free(dst);
-                try dir.writeFile(self.io, .{ .sub_path = dst, .data = data });
+                try dir.writeFile(self.io, .{ .sub_path = dst, .data = r.data });
             }
         }
         // copy blob files referenced by SSTs (+ any extra live ones)
@@ -1834,7 +1868,6 @@ pub const DB = struct {
         return total;
     }
 
-    /// List all SSTables with stats (caller frees info slices + user keys).
     /// Owned per-table listing across all levels (caller frees each entry).
     pub fn sstables(self: *DB, gpa: std.mem.Allocator) !std.ArrayList(SstableInfo) {
         var out: std.ArrayList(SstableInfo) = .empty;
@@ -1942,6 +1975,7 @@ pub const DB = struct {
         if (@intFromEnum(v) < @intFromEnum(self.format_version)) return error.InvalidDowngrade;
         if (v == self.format_version) return;
         self.format_version = v;
+        self.dirty = true;
         try self.persistManifest();
     }
 
@@ -1950,6 +1984,7 @@ pub const DB = struct {
     /// (or the lowest non-overlapping level). Seqnums inside files are preserved.
     pub fn ingest(self: *DB, paths: []const []const u8) !void {
         try self.checkWritable();
+        if (paths.len > 0) self.dirty = true;
         const dir = std.Io.Dir.cwd();
         for (paths) |src| {
             const data = try dir.readFileAlloc(self.io, src, self.allocator, .unlimited);
@@ -2637,6 +2672,37 @@ test "db checkLevels reports corruption" {
         defer db.close();
         try std.testing.expectError(error.Corruption, db.checkLevels());
     }
+}
+
+test "db bounded iter over flushed tables" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-bounded-iter-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try DB.open(gpa, io, dirname, Options.forTests());
+    defer db.close();
+    try db.set("a", "1");
+    try db.set("b", "2");
+    try db.flush();
+    try db.set("m", "3");
+    try db.set("n", "4");
+    try db.flush();
+    // Bounds excluding the first table entirely.
+    var it = try db.newIter(.{ .lower = "m" });
+    defer it.deinit();
+    try std.testing.expect(it.first());
+    try std.testing.expectEqualStrings("m", it.key());
+    it.next();
+    try std.testing.expectEqualStrings("n", it.key());
+    it.next();
+    try std.testing.expect(!it.valid());
+    // Empty span selects nothing.
+    var it2 = try db.newIter(.{ .lower = "z" });
+    defer it2.deinit();
+    try std.testing.expect(!it2.first());
 }
 
 test "db merge operator" {

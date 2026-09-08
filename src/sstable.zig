@@ -406,6 +406,10 @@ pub const TableReader = struct {
     filter_bits: []u8,
     filter_probes_n: u8,
     num_entries: usize,
+    // O(1) stats rollup accumulated during parse(); bounds borrow entries.
+    cached_data_bytes: usize = 0,
+    cached_smallest: ?[]const u8 = null,
+    cached_largest: ?[]const u8 = null,
 
     /// Take ownership of `file_data` and eagerly decode the whole table.
     pub fn open(allocator: std.mem.Allocator, file_data: []u8) !TableReader {
@@ -477,10 +481,18 @@ pub const TableReader = struct {
                 errdefer gpa.free(kd);
                 const vd = try gpa.dupe(u8, bv);
                 errdefer gpa.free(vd);
+                self.cached_data_bytes += kd.len + vd.len;
                 try self.entries.append(gpa, .{ .enc_key = kd, .value = vd });
             }
         }
         self.num_entries = self.entries.items.len;
+        if (self.entries.items.len > 0) {
+            // Entries arrive in internal-key order: first/last bound the span.
+            const first = keys.InternalKey.decodeBorrowed(self.entries.items[0].enc_key) catch return error.Corruption;
+            const last = keys.InternalKey.decodeBorrowed(self.entries.items[self.entries.items.len - 1].enc_key) catch return error.Corruption;
+            self.cached_smallest = first.user_key;
+            self.cached_largest = last.user_key;
+        }
     }
 
     /// Bloom pre-check (no false negatives; empty filter allows all).
@@ -669,22 +681,15 @@ pub const TableReader = struct {
     };
 
     /// Aggregate table stats (borrowed smallest/largest; do not free).
+    /// O(1): accumulated once during `parse`.
     pub fn stats(self: *const TableReader) Stats {
-        var s = Stats{ .num_entries = self.entries.items.len, .data_bytes = 0, .file_bytes = self.data.len };
-        var first = true;
-        for (self.entries.items) |*e| {
-            s.data_bytes += e.enc_key.len + e.value.len;
-            const d = keys.InternalKey.decodeBorrowed(e.enc_key) catch continue;
-            if (first) {
-                s.smallest_user = d.user_key;
-                s.largest_user = d.user_key;
-                first = false;
-            } else {
-                if (keys.compareUser(d.user_key, s.smallest_user.?) == .lt) s.smallest_user = d.user_key;
-                if (keys.compareUser(d.user_key, s.largest_user.?) == .gt) s.largest_user = d.user_key;
-            }
-        }
-        return s;
+        return .{
+            .num_entries = self.entries.items.len,
+            .data_bytes = self.cached_data_bytes,
+            .file_bytes = self.data.len,
+            .smallest_user = self.cached_smallest,
+            .largest_user = self.cached_largest,
+        };
     }
 
     /// Prefix-aware filter check: exact bloom first, then prefix fallback.
@@ -736,6 +741,13 @@ test "sstable build/read roundtrip" {
     // snapshot visibility
     try std.testing.expect((try r.get("d", 4, gpa)) == null);
     if (try r.get("d", 4, gpa)) |x| gpa.free(x);
+    // cached stats match the decoded contents
+    const st = r.stats();
+    try std.testing.expectEqual(@as(usize, 4), st.num_entries);
+    try std.testing.expectEqualStrings("a", st.smallest_user.?);
+    try std.testing.expectEqualStrings("d", st.largest_user.?);
+    try std.testing.expect(st.data_bytes > 0);
+    try std.testing.expectEqual(r.data.len, st.file_bytes);
 }
 
 test "sstable tombstone" {

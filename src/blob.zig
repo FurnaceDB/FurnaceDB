@@ -64,27 +64,19 @@ pub fn appendRecord(
 ) !u64 {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);
-    // Determine current size (offset) by reading existing file, if any.
-    var offset: u64 = 0;
-    if (dir.readFileAlloc(io, path, gpa, .unlimited)) |old| {
-        defer gpa.free(old);
-        offset = old.len;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(gpa);
-        try buf.appendSlice(gpa, old);
-        try encodeRecord(&buf, gpa, key, seq, value, comp);
-        try dir.writeFile(io, .{ .sub_path = path, .data = buf.items });
-    } else |err| switch (err) {
-        error.FileNotFound => {
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(gpa);
-            try encodeRecord(&buf, gpa, key, seq, value, comp);
-            try dir.writeFile(io, .{ .sub_path = path, .data = buf.items });
-            offset = 0;
-        },
+    // Encode first, then append positionally at end-of-file: no full
+    // read-modify-write cycle per record.
+    var rec: std.ArrayList(u8) = .empty;
+    defer rec.deinit(gpa);
+    try encodeRecord(&rec, gpa, key, seq, value, comp);
+    var f = dir.openFile(io, path, .{ .mode = .write_only }) catch |err| switch (err) {
+        error.FileNotFound => try dir.createFile(io, path, .{}),
         else => |e| return e,
-    }
-    return offset;
+    };
+    defer f.close(io);
+    const st = try f.stat(io);
+    try f.writePositionalAll(io, rec.items, st.size);
+    return st.size;
 }
 
 fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8, seq: u64, value: []const u8, comp: compression_mod.Compression) !void {
@@ -105,13 +97,21 @@ fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8
     try buf.appendSlice(gpa, &cb);
 }
 
-/// Read + validate record at offset. Returns owned key/value (caller frees value; key freed too).
+/// One validated blob record with owned buffers.
+pub const Record = struct { key: []u8, seq: u64, value: []u8 };
+
 /// Read, CRC-verify and decompress one record (owned key/value).
-pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8, file_num: u64, offset: u64) !struct { key: []u8, seq: u64, value: []u8 } {
+pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8, file_num: u64, offset: u64) !Record {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);
     const data = try dir.readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(data);
+    return readRecordFromData(gpa, data, offset);
+}
+
+/// Parse + validate one record from a whole-file image (owned key/value).
+/// Split out so callers can serve records from a cached file image.
+pub fn readRecordFromData(gpa: std.mem.Allocator, data: []const u8, offset: u64) !Record {
     if (offset >= data.len) return error.Corruption;
     var pos: usize = @intCast(offset);
     const rec_start = pos;

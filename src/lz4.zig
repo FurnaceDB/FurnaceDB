@@ -42,8 +42,13 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
     if (input.len == 0) return out.toOwnedSlice(allocator);
 
-    var table: [hash_size]usize = std.mem.zeroes([hash_size]usize);
-    var has: [hash_size]bool = std.mem.zeroes([hash_size]bool);
+    // Heap-allocated: ~144KB combined is too large for (fiber) stacks.
+    const table = try allocator.alloc(usize, hash_size);
+    defer allocator.free(table);
+    @memset(table, 0);
+    const has = try allocator.alloc(bool, hash_size);
+    defer allocator.free(has);
+    @memset(has, false);
     var anchor: usize = 0;
     var i: usize = 0;
     const mflimit: usize = if (input.len > 12 + last_literals) input.len - 12 - last_literals else 0;

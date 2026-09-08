@@ -25,10 +25,12 @@ pub const WalWriter = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayList(u8),
     block_offset: usize,
+    /// Bytes of `buf` already persisted by `sync`.
+    synced_len: usize,
 
     /// Empty in-memory log buffer.
     pub fn init(allocator: std.mem.Allocator) WalWriter {
-        return .{ .allocator = allocator, .buf = .empty, .block_offset = 0 };
+        return .{ .allocator = allocator, .buf = .empty, .block_offset = 0, .synced_len = 0 };
     }
 
     /// Free the buffer.
@@ -90,16 +92,31 @@ pub const WalWriter = struct {
         }
     }
 
-    /// Persist buffered log to `dir/file` (overwrite). Caller provides Io.
-    /// Persist buffered bytes to `file` (overwrite).
+    /// Persist bytes appended since the last `sync` via a positional tail
+    /// write (no-op when fully synced). Falls back to a full rewrite when
+    /// the on-disk size disagrees (external truncation, torn tail, ...).
     pub fn sync(self: *WalWriter, io: std.Io, dir: std.Io.Dir, file: []const u8) !void {
-        try dir.writeFile(io, .{ .sub_path = file, .data = self.buf.items });
+        if (self.buf.items.len == self.synced_len) return;
+        const tail = self.buf.items[self.synced_len..];
+        var f = dir.openFile(io, file, .{ .mode = .write_only }) catch |err| switch (err) {
+            error.FileNotFound => try dir.createFile(io, file, .{}),
+            else => |e| return e,
+        };
+        defer f.close(io);
+        const st = try f.stat(io);
+        if (st.size != self.synced_len) {
+            try dir.writeFile(io, .{ .sub_path = file, .data = self.buf.items });
+        } else {
+            try f.writePositionalAll(io, tail, self.synced_len);
+        }
+        self.synced_len = self.buf.items.len;
     }
 
     /// Drop buffered bytes, keeping capacity.
     pub fn reset(self: *WalWriter) void {
         self.buf.clearRetainingCapacity();
         self.block_offset = 0;
+        self.synced_len = 0;
     }
 };
 
@@ -238,4 +255,33 @@ test "wal file persist via testing.io" {
     defer freeRecords(gpa, &recs);
     try std.testing.expectEqual(@as(usize, 1), recs.items.len);
     try std.testing.expectEqualStrings("persist-me", recs.items[0]);
+}
+
+test "wal incremental sync appends tails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const path = "test-wal-temp-002.log";
+    defer dir.deleteFile(io, path) catch {};
+    dir.deleteFile(io, path) catch {};
+    var w = WalWriter.init(gpa);
+    defer w.deinit();
+    try w.addRecord("one");
+    try w.sync(io, dir, path);
+    const size1 = (try dir.statFile(io, path, .{})).size;
+    try std.testing.expect(size1 > 0);
+    try w.addRecord("two");
+    try w.sync(io, dir, path);
+    const size2 = (try dir.statFile(io, path, .{})).size;
+    // Second sync appended exactly the new tail (no full rewrite).
+    try std.testing.expectEqual(w.buf.items.len, size2);
+    try std.testing.expect(size2 > size1);
+    // Re-sync without new records is a no-op.
+    try w.sync(io, dir, path);
+    try std.testing.expectEqual(size2, (try dir.statFile(io, path, .{})).size);
+    var recs = try readFileRecords(gpa, io, dir, path);
+    defer freeRecords(gpa, &recs);
+    try std.testing.expectEqual(@as(usize, 2), recs.items.len);
+    try std.testing.expectEqualStrings("one", recs.items[0]);
+    try std.testing.expectEqualStrings("two", recs.items[1]);
 }
