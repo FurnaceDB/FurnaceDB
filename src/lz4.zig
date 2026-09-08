@@ -105,6 +105,9 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Hostile-input bound, same rationale as snappy's `max_decode_bytes`.
+const max_decode_bytes: usize = 1 << 30;
+
 /// Decode framing + raw LZ4 block. Returns owned buffer.
 pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var pos: usize = 0;
@@ -119,6 +122,7 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         shift += 7;
         if (shift >= 35) return error.Corruption;
     }
+    if (uncompressed_len > max_decode_bytes) return error.Corruption;
     const out = try allocator.alloc(u8, uncompressed_len);
     errdefer allocator.free(out);
     var written: usize = 0;
@@ -220,6 +224,12 @@ test "lz4 tiny inputs" {
         defer gpa.free(dec);
         try std.testing.expectEqualSlices(u8, s, dec);
     }
+}
+
+test "lz4 oversized preamble is rejected" {
+    const gpa = std.testing.allocator;
+    const raw = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x08 };
+    try std.testing.expectError(error.Corruption, decode(gpa, &raw));
 }
 
 test "lz4 corrupt errors" {

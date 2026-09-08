@@ -408,9 +408,10 @@ fn readKey(c: *Cluster, gpa: std.mem.Allocator, id: NodeID, key: []const u8) !?[
     defer gpa.free(q);
     const raw = try c.readLocal(id, q);
     defer gpa.free(raw);
-    if (raw[0] == 0) return null;
+    if (raw.len < 1 or raw[0] == 0) return null;
     const vl = try util.decodeUvarint(raw[1..]);
-    return try gpa.dupe(u8, raw[1 + vl.len ..][0..@as(usize, @intCast(vl.value))]);
+    const vs = try util.checkedSlice(raw, 1 + vl.len, vl.value);
+    return try gpa.dupe(u8, vs);
 }
 
 test "cluster single node elects and serves" {
@@ -680,4 +681,64 @@ test "cluster linearizable reads see committed writes" {
     defer gpa.free(got);
     try std.testing.expect(got[0] == 1);
     try std.testing.expectEqualStrings("rv", got[2..]);
+}
+
+test "cluster uncommitted write is lost on leader failover" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cquorum-001";
+    var c = try openTestCluster(gpa, io, base, 3, 101);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    const op = try store_mod.encodeSet(gpa, "q", "1");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    // Kill the leader before any replication round runs: the write reached
+    // only one node, so the new majority must NOT observe it as committed.
+    try c.kill(lid);
+    const lid2 = try c.runUntilLeader(150);
+    try std.testing.expect(lid2 != lid);
+    const q = try store_mod.encodeGet(gpa, "q");
+    defer gpa.free(q);
+    const got = try c.readOnLeader(q, 200);
+    defer gpa.free(got);
+    try std.testing.expect(got[0] == 0); // absent: never committed
+    _ = p;
+}
+
+test "cluster two nodes commit only with both" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-c2quorum-002";
+    var c = try openTestCluster(gpa, io, base, 2, 102);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    const op = try store_mod.encodeSet(gpa, "q", "1");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    // With the follower reachable the write commits normally.
+    try c.waitCommitted(p.index, 200);
+    try c.waitApplied(p.index, 200);
+    const other: NodeID = if (lid == 1) 2 else 1;
+    const v = (try readKey(c, gpa, other, "q")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("1", v);
+    // Isolating the follower stalls further commits (upper median would
+    // wrongly commit on the leader alone).
+    try c.isolate(other);
+    const op2 = try store_mod.encodeSet(gpa, "q", "2");
+    defer gpa.free(op2);
+    const p2 = try c.propose(op2);
+    var i: usize = 0;
+    while (i < 30) : (i += 1) try c.tick();
+    const leader = c.nodes.get(c.leader().?).?;
+    try std.testing.expect(leader.log.commit_index < p2.index);
+    c.heal(other);
+    try c.waitCommitted(p2.index, 200);
 }

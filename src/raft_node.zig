@@ -588,7 +588,9 @@ pub const Node = struct {
         var it = l.progress.valueIterator();
         while (it.next()) |p| try matches.append(self.allocator, p.match_index);
         util.sortU64(matches.items);
-        const median = matches.items[matches.items.len / 2];
+        // Lower median: present on a majority (upper median over-commits
+        // on even cluster sizes, e.g. single-node "quorum" of two).
+        const median = matches.items[(matches.items.len - 1) / 2];
         if (median > self.log.commit_index) {
             const e = self.log.get(median) orelse return;
             if (e.term != self.term) return; // §5.4.2: only current-term entries
@@ -638,7 +640,8 @@ pub const Node = struct {
         var it = l.progress.valueIterator();
         while (it.next()) |p| try acks.append(self.allocator, p.read_ack);
         util.sortU64(acks.items);
-        const quorum = acks.items[acks.items.len / 2];
+        // Lower median, same majority argument as advanceCommit.
+        const quorum = acks.items[(acks.items.len - 1) / 2];
         var kept: std.ArrayList(PendingRead) = .empty;
         defer kept.deinit(self.allocator);
         for (l.pending_reads.items) |*r| {

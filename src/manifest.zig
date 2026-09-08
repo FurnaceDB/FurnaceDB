@@ -270,14 +270,12 @@ pub const Version = struct {
                 pos += 8;
                 const sl = try util.decodeUvarint(data[pos..]);
                 pos += sl.len;
-                if (pos + sl.value > data.len) return error.Corruption;
-                const small = data[pos .. pos + @as(usize, @intCast(sl.value))];
-                pos += @as(usize, @intCast(sl.value));
+                const small = try util.checkedSlice(data, pos, sl.value);
+                pos += small.len;
                 const ll = try util.decodeUvarint(data[pos..]);
                 pos += ll.len;
-                if (pos + ll.value > data.len) return error.Corruption;
-                const large = data[pos .. pos + @as(usize, @intCast(ll.value))];
-                pos += @as(usize, @intCast(ll.value));
+                const large = try util.checkedSlice(data, pos, ll.value);
+                pos += large.len;
                 const fm = try FileMeta.init(allocator, fn_, sz, small, large, ss, ls);
                 try v.levels[i].append(allocator, fm);
             }

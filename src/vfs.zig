@@ -106,11 +106,16 @@ pub const VFS = struct {
         }
     }
 
-    /// Owned copy of a file's contents.
+    /// Owned copy of a file's contents (always allocated with `allocator`,
+    /// even for the mem backend, so the caller frees with the same one).
     pub fn readFile(self: *VFS, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         switch (self.kind) {
             .disk => return std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, .unlimited),
-            .mem => return self.mem_fs.readFile(path),
+            .mem => {
+                const v = try self.mem_fs.readFile(path);
+                defer self.mem_fs.allocator.free(v);
+                return try allocator.dupe(u8, v);
+            },
         }
     }
 
@@ -127,19 +132,33 @@ pub const VFS = struct {
         switch (self.kind) {
             .disk => return std.Io.Dir.cwd().deleteTree(self.io, path),
             .mem => {
-                // remove all files with prefix path + "/"
+                // remove the exact path plus everything strictly under
+                // `path + "/"` (a bare prefix would also match "db2/...").
                 var to_del: std.ArrayList([]const u8) = .empty;
                 defer to_del.deinit(self.mem_fs.allocator);
                 var it = self.mem_fs.files.iterator();
                 while (it.next()) |kv| {
-                    if (std.mem.startsWith(u8, kv.key_ptr.*, path)) {
-                        try to_del.append(self.mem_fs.allocator, kv.key_ptr.*);
-                    }
+                    const k = kv.key_ptr.*;
+                    const exact = std.mem.eql(u8, k, path);
+                    const under = k.len > path.len and std.mem.startsWith(u8, k, path) and k[path.len] == '/';
+                    if (exact or under) try to_del.append(self.mem_fs.allocator, k);
                 }
                 for (to_del.items) |k| {
                     const kd = try self.mem_fs.allocator.dupe(u8, k);
                     defer self.mem_fs.allocator.free(kd);
                     self.deleteFile(kd) catch {};
+                }
+                var dit = self.mem_fs.dirs.iterator();
+                var ddel: std.ArrayList([]const u8) = .empty;
+                defer ddel.deinit(self.mem_fs.allocator);
+                while (dit.next()) |kv| {
+                    const k = kv.key_ptr.*;
+                    const exact = std.mem.eql(u8, k, path);
+                    const under = k.len > path.len and std.mem.startsWith(u8, k, path) and k[path.len] == '/';
+                    if (exact or under) try ddel.append(self.mem_fs.allocator, k);
+                }
+                for (ddel.items) |k| {
+                    if (self.mem_fs.dirs.fetchRemove(k)) |kv| self.mem_fs.allocator.free(kv.key);
                 }
                 return;
             },
@@ -158,6 +177,35 @@ test "memfs roundtrip" {
     try std.testing.expectEqualStrings("hello", d);
     try m.deleteFile("db/a");
     try std.testing.expectError(error.FileNotFound, m.readFile("db/a"));
+}
+
+test "vfs mem read returns owned copy" {
+    const gpa = std.testing.allocator;
+    var m = MemFS.init(gpa);
+    defer m.deinit();
+    var v = VFS.initMem(&m);
+    try v.writeFile("f", "data");
+    const d = try v.readFile(gpa, "f");
+    defer gpa.free(d);
+    // Mutating the copy must not affect the stored file.
+    d[0] = 'X';
+    const again = try m.readFile("f");
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings("data", again);
+}
+
+test "vfs mem deleteTree respects boundaries" {
+    const gpa = std.testing.allocator;
+    var m = MemFS.init(gpa);
+    defer m.deinit();
+    var v = VFS.initMem(&m);
+    try v.writeFile("db/a", "1");
+    try v.writeFile("db2/b", "2");
+    try v.deleteTree("db");
+    try std.testing.expectError(error.FileNotFound, m.readFile("db/a"));
+    const kept = try m.readFile("db2/b");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("2", kept);
 }
 
 test "vfs mem roundtrip" {

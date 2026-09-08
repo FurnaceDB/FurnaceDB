@@ -327,122 +327,178 @@ pub const Batch = struct {
     }
 
     /// Decode a batch produced by `encode` (tolerates older prefixes).
+    /// Two phases: borrowed views are fully validated first (no allocation,
+    /// so any throw is clean), then everything is duped in one fallible pass
+    /// owned by `b`'s errdefer. Unknown point kinds, out-of-range lengths and
+    /// absurd counts yield `error.Corruption`, never a panic or leak.
     pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Batch {
+        const TmpOp = struct { kind: keys.Kind, key: []const u8, value: []const u8, extra: u64 };
+        const TmpRange = struct { start: []const u8, end: []const u8 };
+        const TmpRangeKey = struct { kind: u8, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8 };
         var b = Batch.init(allocator);
         errdefer b.deinit();
         if (data.len < 12) return error.Corruption;
         const n = std.mem.readInt(u32, data[0..4], .little);
         b.seq = std.mem.readInt(u64, data[4..12], .little);
         var pos: usize = 12;
+        var tmp_ops: std.ArrayList(TmpOp) = .empty;
+        defer tmp_ops.deinit(allocator);
+        var tmp_logs: std.ArrayList([]const u8) = .empty;
+        defer tmp_logs.deinit(allocator);
+        var tmp_dels: std.ArrayList(TmpRange) = .empty;
+        defer tmp_dels.deinit(allocator);
+        var tmp_rks: std.ArrayList(TmpRangeKey) = .empty;
+        defer tmp_rks.deinit(allocator);
         for (0..n) |_| {
             if (pos + 1 > data.len) return error.Corruption;
             const kind: keys.Kind = keys.Kind.fromInt(data[pos]) orelse return error.Corruption;
+            switch (kind) {
+                .set, .merge, .del, .singledel, .deletesized => {},
+                .rangedel, _ => return error.Corruption,
+            }
             pos += 1;
             const kl = try util.decodeUvarint(data[pos..]);
             pos += kl.len;
-            if (pos + kl.value > data.len) return error.Corruption;
-            const kd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(kl.value))]);
-            pos += @as(usize, @intCast(kl.value));
-            var vd: []u8 = try allocator.alloc(u8, 0);
+            const ks = try util.checkedSlice(data, pos, kl.value);
+            pos += ks.len;
+            var vs: []const u8 = &.{};
             var extra: u64 = 0;
             const tombstone = kind == .del or kind == .singledel or kind == .deletesized;
             if (!tombstone) {
                 const vl = try util.decodeUvarint(data[pos..]);
                 pos += vl.len;
-                if (pos + vl.value > data.len) {
-                    allocator.free(kd);
-                    allocator.free(vd);
-                    return error.Corruption;
-                }
-                allocator.free(vd);
-                vd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(vl.value))]);
-                pos += @as(usize, @intCast(vl.value));
+                vs = try util.checkedSlice(data, pos, vl.value);
+                pos += vs.len;
             } else if (kind == .deletesized) {
                 const xl = try util.decodeUvarint(data[pos..]);
                 pos += xl.len;
                 extra = xl.value;
             }
-            try b.ops.append(allocator, .{ .kind = kind, .key = kd, .value = vd, .extra = extra });
+            try tmp_ops.append(allocator, .{ .kind = kind, .key = ks, .value = vs, .extra = extra });
         }
         // Extended sections (tolerate old encodings with no trailing data).
+        // Counts are bounded by the remaining bytes: every entry consumes at
+        // least one, so larger counts are corrupt rather than huge loops.
         if (pos < data.len) {
             const nl = try util.decodeUvarint(data[pos..]);
             pos += nl.len;
-            for (0..@as(usize, @intCast(nl.value))) |_| {
+            const nlogs: usize = std.math.cast(usize, nl.value) orelse return error.Corruption;
+            if (nlogs > data.len - pos) return error.Corruption;
+            for (0..nlogs) |_| {
                 const dl = try util.decodeUvarint(data[pos..]);
                 pos += dl.len;
-                if (pos + dl.value > data.len) return error.Corruption;
-                const dd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(dl.value))]);
-                pos += @as(usize, @intCast(dl.value));
-                try b.log_data.append(allocator, dd);
+                const ds = try util.checkedSlice(data, pos, dl.value);
+                pos += ds.len;
+                try tmp_logs.append(allocator, ds);
             }
         }
         if (pos < data.len) {
             const nr = try util.decodeUvarint(data[pos..]);
             pos += nr.len;
-            for (0..@as(usize, @intCast(nr.value))) |_| {
+            const nrds: usize = std.math.cast(usize, nr.value) orelse return error.Corruption;
+            if (nrds > data.len - pos) return error.Corruption;
+            for (0..nrds) |_| {
                 const sl = try util.decodeUvarint(data[pos..]);
                 pos += sl.len;
-                if (pos + sl.value > data.len) return error.Corruption;
-                const sd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(sl.value))]);
-                pos += @as(usize, @intCast(sl.value));
+                const ss = try util.checkedSlice(data, pos, sl.value);
+                pos += ss.len;
                 const el = try util.decodeUvarint(data[pos..]);
                 pos += el.len;
-                if (pos + el.value > data.len) {
-                    allocator.free(sd);
-                    return error.Corruption;
-                }
-                const ed = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(el.value))]);
-                pos += @as(usize, @intCast(el.value));
-                try b.range_dels.append(allocator, .{ .start = sd, .end = ed });
+                const es = try util.checkedSlice(data, pos, el.value);
+                pos += es.len;
+                try tmp_dels.append(allocator, .{ .start = ss, .end = es });
             }
         }
         if (pos < data.len) {
             const nk = try util.decodeUvarint(data[pos..]);
             pos += nk.len;
-            for (0..@as(usize, @intCast(nk.value))) |_| {
+            const nrks: usize = std.math.cast(usize, nk.value) orelse return error.Corruption;
+            if (nrks > data.len - pos) return error.Corruption;
+            for (0..nrks) |_| {
                 if (pos + 1 > data.len) return error.Corruption;
                 const rk_kind = data[pos];
+                if (rk_kind != 1 and rk_kind != 2 and rk_kind != 3) return error.Corruption;
                 pos += 1;
                 const sl = try util.decodeUvarint(data[pos..]);
                 pos += sl.len;
-                if (pos + sl.value > data.len) return error.Corruption;
-                const sd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(sl.value))]);
-                pos += @as(usize, @intCast(sl.value));
+                const ss = try util.checkedSlice(data, pos, sl.value);
+                pos += ss.len;
                 const el = try util.decodeUvarint(data[pos..]);
                 pos += el.len;
-                if (pos + el.value > data.len) {
-                    allocator.free(sd);
-                    return error.Corruption;
-                }
-                const ed = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(el.value))]);
-                pos += @as(usize, @intCast(el.value));
+                const es = try util.checkedSlice(data, pos, el.value);
+                pos += es.len;
                 const xl = try util.decodeUvarint(data[pos..]);
                 pos += xl.len;
-                if (pos + xl.value > data.len) {
-                    allocator.free(sd);
-                    allocator.free(ed);
-                    return error.Corruption;
-                }
-                const xd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(xl.value))]);
-                pos += @as(usize, @intCast(xl.value));
-                var vd: []u8 = try allocator.alloc(u8, 0);
+                const xs = try util.checkedSlice(data, pos, xl.value);
+                pos += xs.len;
+                var vs: []const u8 = &.{};
                 if (rk_kind == 1) {
                     const vl = try util.decodeUvarint(data[pos..]);
                     pos += vl.len;
-                    if (pos + vl.value > data.len) {
-                        allocator.free(sd);
-                        allocator.free(ed);
-                        allocator.free(xd);
-                        allocator.free(vd);
-                        return error.Corruption;
-                    }
-                    allocator.free(vd);
-                    vd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(vl.value))]);
-                    pos += @as(usize, @intCast(vl.value));
+                    vs = try util.checkedSlice(data, pos, vl.value);
+                    pos += vs.len;
                 }
-                try b.range_keys.append(allocator, .{ .kind = rk_kind, .start = sd, .end = ed, .suffix = xd, .value = vd });
+                try tmp_rks.append(allocator, .{ .kind = rk_kind, .start = ss, .end = es, .suffix = xs, .value = vs });
             }
+        }
+        // Materialize: duplicate borrowed views into owned batch state.
+        // b.deinit (errdefer) owns everything appended so far; each pending
+        // duplicate is freed explicitly if a later step in its group throws.
+        for (tmp_ops.items) |t| {
+            const kd = try allocator.dupe(u8, t.key);
+            const vd = allocator.dupe(u8, t.value) catch |err| {
+                allocator.free(kd);
+                return err;
+            };
+            b.ops.append(allocator, .{ .kind = t.kind, .key = kd, .value = vd, .extra = t.extra }) catch |err| {
+                allocator.free(kd);
+                allocator.free(vd);
+                return err;
+            };
+        }
+        for (tmp_logs.items) |d| {
+            const dd = try allocator.dupe(u8, d);
+            b.log_data.append(allocator, dd) catch |err| {
+                allocator.free(dd);
+                return err;
+            };
+        }
+        for (tmp_dels.items) |t| {
+            const sd = try allocator.dupe(u8, t.start);
+            const ed = allocator.dupe(u8, t.end) catch |err| {
+                allocator.free(sd);
+                return err;
+            };
+            b.range_dels.append(allocator, .{ .start = sd, .end = ed }) catch |err| {
+                allocator.free(sd);
+                allocator.free(ed);
+                return err;
+            };
+        }
+        for (tmp_rks.items) |t| {
+            const sd = try allocator.dupe(u8, t.start);
+            const ed = allocator.dupe(u8, t.end) catch |err| {
+                allocator.free(sd);
+                return err;
+            };
+            const xd = allocator.dupe(u8, t.suffix) catch |err| {
+                allocator.free(sd);
+                allocator.free(ed);
+                return err;
+            };
+            const vd = allocator.dupe(u8, t.value) catch |err| {
+                allocator.free(sd);
+                allocator.free(ed);
+                allocator.free(xd);
+                return err;
+            };
+            b.range_keys.append(allocator, .{ .kind = t.kind, .start = sd, .end = ed, .suffix = xd, .value = vd }) catch |err| {
+                allocator.free(sd);
+                allocator.free(ed);
+                allocator.free(xd);
+                allocator.free(vd);
+                return err;
+            };
         }
         return b;
     }
@@ -467,6 +523,66 @@ test "batch encode/decode roundtrip" {
     try std.testing.expectEqualStrings("k1", b2.ops.items[0].key);
     try std.testing.expectEqualStrings("v1", b2.ops.items[0].value);
     try std.testing.expectEqual(keys.Kind.del, b2.ops.items[1].kind);
+}
+
+test "batch decode rejects corrupt inputs" {
+    const gpa = std.testing.allocator;
+    // Unknown point kind.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, 1, .little);
+        try buf.appendSlice(gpa, &b4);
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, 0, .little);
+        try buf.appendSlice(gpa, &b8);
+        try buf.append(gpa, 99); // unknown kind
+        try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
+    }
+    // Huge key length in a tiny buffer (wrap hazard).
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, 1, .little);
+        try buf.appendSlice(gpa, &b4);
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, 0, .little);
+        try buf.appendSlice(gpa, &b8);
+        try buf.append(gpa, 1); // set
+        try util.encodeUvarint(&buf, gpa, std.math.maxInt(u64));
+        try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
+    }
+    // Absurd extended-section count in a tiny buffer.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, 0, .little);
+        try buf.appendSlice(gpa, &b4);
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, 0, .little);
+        try buf.appendSlice(gpa, &b8);
+        try util.encodeUvarint(&buf, gpa, std.math.maxInt(u64) - 1);
+        try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
+    }
+    // Bad range-key kind.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, 0, .little);
+        try buf.appendSlice(gpa, &b4);
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, 0, .little);
+        try buf.appendSlice(gpa, &b8);
+        try util.encodeUvarint(&buf, gpa, 0); // no log data
+        try util.encodeUvarint(&buf, gpa, 0); // no range dels
+        try util.encodeUvarint(&buf, gpa, 1); // one range key
+        try buf.append(gpa, 7); // invalid kind
+        try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
+    }
 }
 
 test "batch apply to memtable" {

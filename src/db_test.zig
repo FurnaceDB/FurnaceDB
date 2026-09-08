@@ -9,6 +9,7 @@ const util = @import("util.zig");
 const blockprop_mod = @import("blockprop.zig");
 const manifest = @import("manifest.zig");
 const events_mod = @import("events.zig");
+const blob_mod = @import("blob.zig");
 
 const DB = db_mod.DB;
 const Options = db_mod.Options;
@@ -556,6 +557,38 @@ test "db bounded iter over flushed tables" {
     var it2 = try db.newIter(.{ .lower = "z" });
     defer it2.deinit();
     try std.testing.expect(!it2.first());
+}
+
+test "db planted blob handle is corruption" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-planthandle-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    // Craft an external SST whose value is a handle to a missing blob file.
+    var builder = try sstable.TableBuilder.init(gpa, 256);
+    defer builder.deinit();
+    var ek: std.ArrayList(u8) = .empty;
+    defer ek.deinit(gpa);
+    try ek.appendSlice(gpa, "planted");
+    var tr: [8]u8 = undefined;
+    keys.encodeTrailer(&tr, 1, .set);
+    try ek.appendSlice(gpa, &tr);
+    var hb: [blob_mod.handle_len]u8 = undefined;
+    (blob_mod.BlobHandle{ .file_num = 9999, .offset = 0, .len = 5 }).encode(&hb);
+    try builder.add(ek.items, &hb);
+    const bytes = try builder.finish();
+    defer gpa.free(bytes);
+    const ext_path = try util.joinPath(gpa, dirname, "evil.sst");
+    defer gpa.free(ext_path);
+    try dir.writeFile(io, .{ .sub_path = ext_path, .data = bytes });
+    var db = try DB.open(gpa, io, dirname, Options.forTests());
+    defer db.close();
+    try db.ingest(&[_][]const u8{ext_path});
+    // Must surface as corruption, never as a garbage value.
+    try std.testing.expectError(error.Corruption, db.get("planted"));
 }
 
 test "db merge operator" {
@@ -1183,4 +1216,85 @@ test "db wal-created listener fires on rotate" {
     try db.set("k", "v");
     try db.flush(); // rotate allocates a fresh WAL -> fires
     try std.testing.expect(Counter.n >= 1);
+}
+
+test "db deleteRange survives reopen" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-rangedel-reopen-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try db.set("a", "1");
+        try db.set("b", "2");
+        try db.deleteRange("a", "z");
+        try std.testing.expect((try db.get("a")) == null);
+        if (try db.get("a")) |x| gpa.free(x);
+    }
+    {
+        // Eager point DELs are WAL-bypassed: without replay
+        // re-materialization the deleted keys would resurrect here.
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try std.testing.expect((try db.get("a")) == null);
+        if (try db.get("a")) |x| gpa.free(x);
+        try std.testing.expect((try db.get("b")) == null);
+        if (try db.get("b")) |x| gpa.free(x);
+    }
+}
+
+test "db deleteRange survives reopen after flush" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-rangedel-reopen-002";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try db.set("a", "1");
+        try db.flush();
+        try db.deleteRange("a", "z");
+        try db.flush();
+    }
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try std.testing.expect((try db.get("a")) == null);
+        if (try db.get("a")) |x| gpa.free(x);
+    }
+}
+
+test "db format upgrades on open, never downgrades" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-format-reopen-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try std.testing.expectEqual(manifest.FormatMajorVersion.flushable_ingest, db.formatMajorVersion());
+    }
+    {
+        var opts = Options.forTests();
+        opts.format_major_version = .columnar_blocks;
+        var db = try DB.open(gpa, io, dirname, opts);
+        defer db.close();
+        try std.testing.expectEqual(manifest.FormatMajorVersion.columnar_blocks, db.formatMajorVersion());
+    }
+    {
+        // Reopening with the older default must not downgrade.
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try std.testing.expectEqual(manifest.FormatMajorVersion.columnar_blocks, db.formatMajorVersion());
+    }
 }

@@ -93,21 +93,29 @@ pub const WalWriter = struct {
     }
 
     /// Persist bytes appended since the last `sync` via a positional tail
-    /// write (no-op when fully synced). Falls back to a full rewrite when
-    /// the on-disk size disagrees (external truncation, torn tail, ...).
+    /// write, fsynced so a `sync=true` acknowledgment survives an OS crash.
+    /// Falls back to a full rewrite when the on-disk size disagrees
+    /// (external truncation, torn tail, ...). No-op when fully synced.
     pub fn sync(self: *WalWriter, io: std.Io, dir: std.Io.Dir, file: []const u8) !void {
         if (self.buf.items.len == self.synced_len) return;
         const tail = self.buf.items[self.synced_len..];
-        var f = dir.openFile(io, file, .{ .mode = .write_only }) catch |err| switch (err) {
-            error.FileNotFound => try dir.createFile(io, file, .{}),
-            else => |e| return e,
-        };
-        defer f.close(io);
-        const st = try f.stat(io);
-        if (st.size != self.synced_len) {
-            try dir.writeFile(io, .{ .sub_path = file, .data = self.buf.items });
-        } else {
+        const repaired = blk: {
+            var f = dir.openFile(io, file, .{ .mode = .write_only }) catch |err| switch (err) {
+                error.FileNotFound => try dir.createFile(io, file, .{}),
+                else => |e| return e,
+            };
+            defer f.close(io);
+            const st = try f.stat(io);
+            if (st.size != self.synced_len) break :blk true;
             try f.writePositionalAll(io, tail, self.synced_len);
+            try f.sync(io);
+            break :blk false;
+        };
+        if (repaired) {
+            try dir.writeFile(io, .{ .sub_path = file, .data = self.buf.items });
+            var f2 = try dir.openFile(io, file, .{ .mode = .write_only });
+            defer f2.close(io);
+            try f2.sync(io);
         }
         self.synced_len = self.buf.items.len;
     }

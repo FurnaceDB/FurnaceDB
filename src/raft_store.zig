@@ -69,17 +69,15 @@ fn decodeOp(cmd: []const u8) !DecodedOp {
     var pos: usize = 1;
     const kl = try util.decodeUvarint(cmd[pos..]);
     pos += kl.len;
-    const klen: usize = @intCast(kl.value);
-    if (pos + klen > cmd.len) return error.Corruption;
-    const key = cmd[pos .. pos + klen];
-    pos += klen;
+    const key = try util.checkedSlice(cmd, pos, kl.value);
+    pos += key.len;
     var value: []const u8 = &.{};
     if (kind == .set) {
         const vl = try util.decodeUvarint(cmd[pos..]);
         pos += vl.len;
-        const vlen: usize = @intCast(vl.value);
-        if (pos + vlen != cmd.len) return error.Corruption;
-        value = cmd[pos .. pos + vlen];
+        value = try util.checkedSlice(cmd, pos, vl.value);
+        pos += value.len;
+        if (pos != cmd.len) return error.Corruption;
     } else if (pos != cmd.len) {
         return error.Corruption;
     }
@@ -166,6 +164,9 @@ pub const PebbleStateMachine = struct {
             return try self.allocator.alloc(u8, 0);
         }
         const op = try decodeOp(entry.command.?);
+        // Raft's own reserved keys are never valid user data: a replicated
+        // write targeting them would corrupt hard state, log or snapshots.
+        if (std.mem.startsWith(u8, op.key, persist.prefix)) return error.Corruption;
         var b = self.db.newBatch();
         defer b.deinit();
         switch (op.kind) {
@@ -199,6 +200,11 @@ pub const PebbleStateMachine = struct {
     fn readCommand(self: *PebbleStateMachine, command: []const u8) ![]u8 {
         const op = try decodeOp(command);
         if (op.kind != .get) return error.Corruption;
+        // Reserved keys are invisible to client reads (see applyEntry).
+        if (std.mem.startsWith(u8, op.key, persist.prefix)) {
+            var out: [1]u8 = .{0};
+            return try self.allocator.dupe(u8, &out);
+        }
         const v = try self.db.get(op.key);
         defer if (v) |x| self.allocator.free(x);
         var out: std.ArrayList(u8) = .empty;
@@ -269,16 +275,13 @@ pub const PebbleStateMachine = struct {
         while (i < n) : (i += 1) {
             const kl = try util.decodeUvarint(data[pos..]);
             pos += kl.len;
-            const klen: usize = @intCast(kl.value);
-            if (pos + klen > data.len) return error.Corruption;
-            const k = data[pos .. pos + klen];
-            pos += klen;
+            const k = try util.checkedSlice(data, pos, kl.value);
+            pos += k.len;
             const vl = try util.decodeUvarint(data[pos..]);
             pos += vl.len;
-            const vlen: usize = @intCast(vl.value);
-            if (pos + vlen > data.len) return error.Corruption;
-            try b.set(k, data[pos .. pos + vlen]);
-            pos += vlen;
+            const v = try util.checkedSlice(data, pos, vl.value);
+            pos += v.len;
+            try b.set(k, v);
         }
         if (pos != data.len) return error.Corruption;
         const ak = try appliedKey(self.allocator);
@@ -353,4 +356,31 @@ test "store snapshot install roundtrip" {
     const got = try sm.read(sm.ctx, q);
     defer gpa.free(got);
     try std.testing.expect(got[0] == 0); // "c" gone after restore
+}
+
+test "store rejects reserved prefix writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-raft-store-003";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer database.close();
+    var store = try PebbleStateMachine.open(gpa, database);
+    defer store.close();
+    var sm = store.stateMachine();
+    const evil = try encodeSet(gpa, "\x00__raft__/hs", "evil");
+    defer gpa.free(evil);
+    try std.testing.expectError(error.Corruption, sm.apply(sm.ctx, &.{ .index = 1, .term = 1, .command = evil }));
+    try std.testing.expectEqual(@as(Index, 0), sm.getAppliedIndex(sm.ctx));
+    // Hard state untouched.
+    try std.testing.expectEqualDeep(persist.HardState{}, try persist.loadHardState(database));
+    // Reserved keys are invisible to client reads.
+    const q = try encodeGet(gpa, "\x00__raft__/hs");
+    defer gpa.free(q);
+    const got = try sm.read(sm.ctx, q);
+    defer gpa.free(got);
+    try std.testing.expect(got[0] == 0);
 }

@@ -76,6 +76,8 @@ pub fn appendRecord(
     defer f.close(io);
     const st = try f.stat(io);
     try f.writePositionalAll(io, rec.items, st.size);
+    // Durable: blob records back SST handles referenced by the manifest.
+    try f.sync(io);
     return st.size;
 }
 
@@ -117,10 +119,10 @@ pub fn readRecordFromData(gpa: std.mem.Allocator, data: []const u8, offset: u64)
     const rec_start = pos;
     const kl = try util.decodeUvarint(data[pos..]);
     pos += kl.len;
-    if (pos + kl.value > data.len) return error.Corruption;
-    const kd = try gpa.dupe(u8, data[pos .. pos + @as(usize, @intCast(kl.value))]);
+    const ks = try util.checkedSlice(data, pos, kl.value);
+    pos += ks.len;
+    const kd = try gpa.dupe(u8, ks);
     errdefer gpa.free(kd);
-    pos += @as(usize, @intCast(kl.value));
     if (pos + 8 > data.len) {
         gpa.free(kd);
         return error.Corruption;
@@ -139,12 +141,11 @@ pub fn readRecordFromData(gpa: std.mem.Allocator, data: []const u8, offset: u64)
     }
     const vl = try util.decodeUvarint(data[pos..]);
     pos += vl.len;
-    if (pos + vl.value > data.len) {
+    const stored = util.checkedSlice(data, pos, vl.value) catch |err| {
         gpa.free(kd);
-        return error.Corruption;
-    }
-    const stored = data[pos .. pos + @as(usize, @intCast(vl.value))];
-    pos += @as(usize, @intCast(vl.value));
+        return err;
+    };
+    pos += stored.len;
     if (pos + 4 > data.len) {
         gpa.free(kd);
         return error.Corruption;

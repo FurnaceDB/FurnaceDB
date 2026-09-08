@@ -5,7 +5,10 @@
 
 const std = @import("std");
 
-const max_block_size: usize = 0xffffffff;
+/// Hostile-input bound on a single decoded block (our blocks are KBs;
+///
+/// anything larger is treated as corruption, never allocated).
+const max_decode_bytes: usize = 1 << 30;
 const max_hash_table_bits: u6 = 14;
 const max_hash_table_size: usize = @as(usize, 1) << max_hash_table_bits;
 const input_margin: usize = 16 - 1;
@@ -200,7 +203,7 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         shift += 7;
         if (shift >= 35) return error.Corruption;
     }
-    if (uncompressed_len > max_block_size) return error.TooLarge;
+    if (uncompressed_len > max_decode_bytes) return error.TooLarge;
     const out = try allocator.alloc(u8, uncompressed_len);
     errdefer allocator.free(out);
     var written: usize = 0;
@@ -328,6 +331,13 @@ test "snappy known vector (literal-only)" {
     const dec = try decode(gpa, &raw);
     defer gpa.free(dec);
     try std.testing.expectEqualStrings("foo", dec);
+}
+
+test "snappy oversized preamble is rejected" {
+    const gpa = std.testing.allocator;
+    // Claims 2 GiB output from a 6-byte input: must fail, never allocate.
+    const raw = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x08 };
+    try std.testing.expectError(error.TooLarge, decode(gpa, &raw));
 }
 
 test "snappy corrupt returns error" {

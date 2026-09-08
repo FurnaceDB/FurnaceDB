@@ -32,6 +32,14 @@ pub fn varintLen(v: u64) usize {
 /// Decoded varint value plus consumed byte count.
 pub const DecodeResult = struct { value: u64, len: usize };
 
+/// Bounds-checked slice of `len` bytes at `pos`, or `error.Corruption`.
+/// Overflow-safe where a naive `pos + len > data.len` check would wrap.
+pub fn checkedSlice(data: []const u8, pos: usize, len: u64) ![]const u8 {
+    const n: usize = std.math.cast(usize, len) orelse return error.Corruption;
+    if (pos > data.len or n > data.len - pos) return error.Corruption;
+    return data[pos .. pos + n];
+}
+
 /// Decode one LEB128 unsigned varint (`error.Truncated`/`error.Overflow`).
 pub fn decodeUvarint(buf: []const u8) !DecodeResult {
     var x: u64 = 0;
@@ -228,10 +236,12 @@ pub const BlockCache = struct {
     pub fn insert(self: *BlockCache, key: []const u8, value: []const u8) !void {
         if (value.len > self.capacity_bytes and self.capacity_bytes > 0) return; // too big
         if (self.map.get(key)) |idx| {
-            // replace
+            // replace (dupe first so OOM keeps state; capture len before free)
             const e = &self.entries.items[idx];
-            self.used_bytes -= e.value.len;
             const nv = try self.allocator.dupe(u8, value);
+            const old_len = e.value.len;
+            self.allocator.free(e.value);
+            self.used_bytes -= old_len;
             e.value = nv;
             self.used_bytes += nv.len;
             return;
@@ -384,6 +394,16 @@ test "block cache insert/lookup/evict" {
     }
     // cache still functional
     try std.testing.expect(c.hits + c.misses > 0);
+}
+
+test "block cache replace frees old value" {
+    const gpa = std.testing.allocator;
+    var c = BlockCache.init(gpa, 1024);
+    defer c.deinit();
+    try c.insert("k", "11111111");
+    try c.insert("k", "22");
+    try std.testing.expectEqualStrings("22", c.lookup("k").?);
+    try std.testing.expectEqual(@as(usize, 1 + 2), c.used_bytes);
 }
 
 test "block cache remove" {

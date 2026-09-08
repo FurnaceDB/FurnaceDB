@@ -116,8 +116,11 @@ pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock
     }
     if (block_data.len < 4) return error.Corruption;
     const num_restarts = std.mem.readInt(u32, block_data[block_data.len - 4 ..][0..4], .little);
-    const restarts_off = block_data.len - 4 - num_restarts * 4;
-    if (restarts_off > block_data.len) return error.Corruption;
+    // Overflow-checked bounds first: crafted counts must yield Corruption,
+    // never an underflowing subtraction.
+    const restarts_bytes = std.math.mul(u64, num_restarts, 4) catch return error.Corruption;
+    if (restarts_bytes + 4 > block_data.len) return error.Corruption;
+    const restarts_off: usize = block_data.len - 4 - @as(usize, @intCast(restarts_bytes));
     var pos: usize = 0;
     var last_key: std.ArrayList(u8) = .empty;
     defer last_key.deinit(gpa);
@@ -128,11 +131,12 @@ pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock
         pos += ns.len;
         const vl = try util.decodeUvarint(block_data[pos..]);
         pos += vl.len;
-        const shared: usize = @intCast(s.value);
-        const non_shared: usize = @intCast(ns.value);
-        const vlen: usize = @intCast(vl.value);
+        const shared: usize = std.math.cast(usize, s.value) orelse return error.Corruption;
+        const non_shared: usize = std.math.cast(usize, ns.value) orelse return error.Corruption;
+        const vlen: usize = std.math.cast(usize, vl.value) orelse return error.Corruption;
         if (shared > last_key.items.len) return error.Corruption;
-        if (pos + non_shared + vlen > restarts_off) return error.Corruption;
+        const need = std.math.add(usize, non_shared, vlen) catch return error.Corruption;
+        if (need > restarts_off - pos) return error.Corruption;
         // reconstruct key
         var full: std.ArrayList(u8) = .empty;
         errdefer full.deinit(gpa);
@@ -399,6 +403,15 @@ pub const Entry = struct {
 };
 
 /// Eager table reader: parses the whole file at `open` time.
+/// True iff [off, off+size+trailer) lies inside a buffer of `total` bytes.
+/// Overflow-safe: crafted offsets/sizes fail closed, never wrap or panic.
+fn rangeIn(total: usize, off: usize, size: usize, trailer: usize) bool {
+    if (off > total) return false;
+    const rem = total - off;
+    if (size > rem) return false;
+    return trailer <= rem - size;
+}
+
 pub const TableReader = struct {
     allocator: std.mem.Allocator,
     data: []u8, // owned file bytes
@@ -443,24 +456,24 @@ pub const TableReader = struct {
         const gpa = self.allocator;
         if (self.data.len < footer_len) return error.Corruption;
         const foff = self.data.len - footer_len;
-        const ioff: usize = @intCast(std.mem.readInt(u64, self.data[foff..][0..8], .little));
-        const ilen: usize = @intCast(std.mem.readInt(u64, self.data[foff + 8 ..][0..8], .little));
-        const foff2: usize = @intCast(std.mem.readInt(u64, self.data[foff + 16 ..][0..8], .little));
-        const flen: usize = @intCast(std.mem.readInt(u64, self.data[foff + 24 ..][0..8], .little));
+        const ioff: usize = std.math.cast(usize, std.mem.readInt(u64, self.data[foff..][0..8], .little)) orelse return error.Corruption;
+        const ilen: usize = std.math.cast(usize, std.mem.readInt(u64, self.data[foff + 8 ..][0..8], .little)) orelse return error.Corruption;
+        const foff2: usize = std.math.cast(usize, std.mem.readInt(u64, self.data[foff + 16 ..][0..8], .little)) orelse return error.Corruption;
+        const flen: usize = std.math.cast(usize, std.mem.readInt(u64, self.data[foff + 24 ..][0..8], .little)) orelse return error.Corruption;
         const mg = std.mem.readInt(u64, self.data[foff + 32 ..][0..8], .little);
         if (mg != magic) return error.Corruption;
         // filter block (with 5B trailer)
-        if (foff2 + flen + 5 > self.data.len) return error.Corruption;
+        if (!rangeIn(self.data.len, foff2, flen, 5)) return error.Corruption;
         const fraw = self.data[foff2 .. foff2 + flen + 5];
         const fdata = try verifyBlock(gpa, fraw);
         defer gpa.free(fdata);
         if (fdata.len < 5) return error.Corruption;
-        const blen = std.mem.readInt(u32, fdata[0..4], .little);
-        if (4 + blen + 1 > fdata.len) return error.Corruption;
+        const blen: usize = std.math.cast(usize, std.mem.readInt(u32, fdata[0..4], .little)) orelse return error.Corruption;
+        if (!rangeIn(fdata.len, 4, blen, 1)) return error.Corruption;
         self.filter_bits = try gpa.dupe(u8, fdata[4 .. 4 + blen]);
         self.filter_probes_n = fdata[4 + blen];
         // index block
-        if (ioff + ilen + 5 > self.data.len) return error.Corruption;
+        if (!rangeIn(self.data.len, ioff, ilen, 5)) return error.Corruption;
         const iraw = self.data[ioff .. ioff + ilen + 5];
         const idata = try verifyBlock(gpa, iraw);
         defer gpa.free(idata);
@@ -470,8 +483,10 @@ pub const TableReader = struct {
         for (idx.keys.items, idx.values.items) |_, hv| {
             const dh = try BlockHandle.decode(hv);
             const h = dh.h;
-            if (h.offset + h.size + 5 > self.data.len) return error.Corruption;
-            const braw = self.data[h.offset .. h.offset + h.size + 5];
+            const hoff: usize = std.math.cast(usize, h.offset) orelse return error.Corruption;
+            const hlen: usize = std.math.cast(usize, h.size) orelse return error.Corruption;
+            if (!rangeIn(self.data.len, hoff, hlen, 5)) return error.Corruption;
+            const braw = self.data[hoff .. hoff + hlen + 5];
             const bdata = try verifyBlock(gpa, braw);
             defer gpa.free(bdata);
             var blk = try decodeBlock(gpa, bdata);
@@ -748,6 +763,21 @@ test "sstable build/read roundtrip" {
     try std.testing.expectEqualStrings("d", st.largest_user.?);
     try std.testing.expect(st.data_bytes > 0);
     try std.testing.expectEqual(r.data.len, st.file_bytes);
+}
+
+test "sstable corrupt restart count is Corruption not panic" {
+    const gpa = std.testing.allocator;
+    var bad: [16]u8 = undefined;
+    @memset(&bad, 0);
+    // Claim 0xFFFFFFFF restarts in a 16-byte block (u32 multiply overflow).
+    std.mem.writeInt(u32, bad[12..16], 0xFFFFFFFF, .little);
+    var blk = decodeBlock(gpa, &bad);
+    if (blk) |*b| {
+        b.deinit(gpa);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.Corruption, err);
+    }
 }
 
 test "sstable tombstone" {

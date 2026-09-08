@@ -98,9 +98,9 @@ pub const DB = struct {
             ver = e.version;
             next_file = e.next_file;
             last_seq = e.last_seq;
-            fmt_ver = e.format;
-            // Ratchet-only: never downgrade below stored version.
-            if (@intFromEnum(fmt_ver) < @intFromEnum(e.format)) fmt_ver = e.format;
+            // Ratchet-only: adopt the requested version when newer, but never
+            // downgrade below the stored one. The branches below persist it.
+            if (@intFromEnum(e.format) > @intFromEnum(fmt_ver)) fmt_ver = e.format;
         } else {
             ver = manifest.Version.init(allocator);
         }
@@ -131,6 +131,15 @@ pub const DB = struct {
 
         // Replay existing WALs (try file nums 1..next_file+4).
         // Collect batches per log in order.
+        const ReplaySpan = struct { start: []u8, end: []u8, seq: keys.SequenceNum };
+        var replay_spans: std.ArrayList(ReplaySpan) = .empty;
+        defer {
+            for (replay_spans.items) |*sp| {
+                allocator.free(sp.start);
+                allocator.free(sp.end);
+            }
+            replay_spans.deinit(allocator);
+        }
         var replayed_max: keys.SequenceNum = last_seq;
         var has_live_logs = false;
         var n: u64 = 1;
@@ -172,6 +181,14 @@ pub const DB = struct {
                 for (b.range_dels.items) |*rd| {
                     self.range_dels.add(rd.start, rd.end, rseq) catch {};
                     if (rseq > replayed_max) replayed_max = rseq;
+                    // Remember for eager-DEL re-materialization below: point
+                    // DELs are WAL-bypassed, so the spans alone would not
+                    // shadow SST-resident keys after a restart.
+                    const sd = try allocator.dupe(u8, rd.start);
+                    errdefer allocator.free(sd);
+                    const ed = try allocator.dupe(u8, rd.end);
+                    errdefer allocator.free(ed);
+                    try replay_spans.append(allocator, .{ .start = sd, .end = ed, .seq = rseq });
                     rseq += 1;
                 }
                 for (b.range_keys.items) |*rk| {
@@ -207,6 +224,11 @@ pub const DB = struct {
             // Simplest: keep old logs AND new log; on flush we delete per-mem logs.
             // For now, leave new WAL empty; durability of replayed data relies on
             // old log files still present. That's fine.
+            // Re-materialize eager point DELs at their original tombstone seqs
+            // (snapshot-exact, no last_seq change needed).
+            for (replay_spans.items) |*sp| {
+                try self.materializeRangeDel(sp.start, sp.end, sp.seq);
+            }
             if (!self.opts.read_only) try self.persistManifest();
         } else {
             const m = try allocator.create(memtable.MemTable);
@@ -266,14 +288,29 @@ pub const DB = struct {
         return self.opts.wal_dir orelse self.dirname;
     }
 
+    /// fsync an existing file by path (durability for just-written data).
+    fn fsyncPath(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+        var f = try dir.openFile(io, path, .{ .mode = .write_only });
+        defer f.close(io);
+        try f.sync(io);
+    }
+
     fn persistManifest(self: *DB) !void {
         const dir = std.Io.Dir.cwd();
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         try self.version.encodeWithFormat(self.next_file, self.last_seq, self.format_version, &buf, self.allocator);
+        // Crash-safe replace: fsync a temp file, then atomically rename over
+        // MANIFEST (a torn in-place write would leave the DB unopenable).
+        // NOTE: no dir fsync available on this std version; a directory-entry
+        // loss on OS crash could hide the rename (file data itself is safe).
         const mpath = try util.joinPath(self.allocator, self.dirname, "MANIFEST");
         defer self.allocator.free(mpath);
-        try dir.writeFile(self.io, .{ .sub_path = mpath, .data = buf.items });
+        const tpath = try util.joinPath(self.allocator, self.dirname, "MANIFEST.tmp");
+        defer self.allocator.free(tpath);
+        try dir.writeFile(self.io, .{ .sub_path = tpath, .data = buf.items });
+        try fsyncPath(self.io, dir, tpath);
+        try std.Io.Dir.rename(dir, tpath, dir, mpath, self.io);
         const cpath = try util.joinPath(self.allocator, self.dirname, "CURRENT");
         defer self.allocator.free(cpath);
         try dir.writeFile(self.io, .{ .sub_path = cpath, .data = "MANIFEST\n" });
@@ -362,14 +399,12 @@ pub const DB = struct {
                 for (0..n) |_| {
                     const sl = util.decodeUvarint(data[pos..]) catch break;
                     pos += sl.len;
-                    if (pos + sl.value > data.len) break;
-                    const st = data[pos .. pos + @as(usize, @intCast(sl.value))];
-                    pos += @as(usize, @intCast(sl.value));
+                    const st = util.checkedSlice(data, pos, sl.value) catch break;
+                    pos += st.len;
                     const el = util.decodeUvarint(data[pos..]) catch break;
                     pos += el.len;
-                    if (pos + el.value > data.len) break;
-                    const en = data[pos .. pos + @as(usize, @intCast(el.value))];
-                    pos += @as(usize, @intCast(el.value));
+                    const en = util.checkedSlice(data, pos, el.value) catch break;
+                    pos += en.len;
                     if (pos + 8 > data.len) break;
                     const sq = std.mem.readInt(u64, data[pos..][0..8], .little);
                     pos += 8;
@@ -390,26 +425,22 @@ pub const DB = struct {
                     pos += 1;
                     const sl = util.decodeUvarint(data[pos..]) catch break;
                     pos += sl.len;
-                    if (pos + sl.value > data.len) break;
-                    const st = data[pos .. pos + @as(usize, @intCast(sl.value))];
-                    pos += @as(usize, @intCast(sl.value));
+                    const st = util.checkedSlice(data, pos, sl.value) catch break;
+                    pos += st.len;
                     const el = util.decodeUvarint(data[pos..]) catch break;
                     pos += el.len;
-                    if (pos + el.value > data.len) break;
-                    const en = data[pos .. pos + @as(usize, @intCast(el.value))];
-                    pos += @as(usize, @intCast(el.value));
+                    const en = util.checkedSlice(data, pos, el.value) catch break;
+                    pos += en.len;
                     const xl = util.decodeUvarint(data[pos..]) catch break;
                     pos += xl.len;
-                    if (pos + xl.value > data.len) break;
-                    const xs = data[pos .. pos + @as(usize, @intCast(xl.value))];
-                    pos += @as(usize, @intCast(xl.value));
+                    const xs = util.checkedSlice(data, pos, xl.value) catch break;
+                    pos += xs.len;
                     var vv: []const u8 = &.{};
                     if (kint == 1) {
                         const vl = util.decodeUvarint(data[pos..]) catch break;
                         pos += vl.len;
-                        if (pos + vl.value > data.len) break;
-                        vv = data[pos .. pos + @as(usize, @intCast(vl.value))];
-                        pos += @as(usize, @intCast(vl.value));
+                        vv = util.checkedSlice(data, pos, vl.value) catch break;
+                        pos += vv.len;
                     }
                     if (pos + 8 > data.len) break;
                     const sq = std.mem.readInt(u64, data[pos..][0..8], .little);
@@ -685,15 +716,15 @@ pub const DB = struct {
     /// Fold one level's borrowed chain into the owned cross-level merge
     /// accumulator (resolving blob handles). `.miss` continues descending;
     /// `.found` terminates with an owned value (or tombstone null).
-    fn foldLevelChain(self: *DB, acc: *std.ArrayList([]u8), chain_opt: ?keys.Chain) !LevelFold {
+    fn foldLevelChain(self: *DB, key: []const u8, acc: *std.ArrayList([]u8), chain_opt: ?keys.Chain) !LevelFold {
         var chain = chain_opt orelse return .miss;
         defer chain.deinit(self.allocator);
         for (chain.merges.items) |m| {
-            try acc.append(self.allocator, try self.resolveValue(m));
+            try acc.append(self.allocator, try self.resolveValue(key, m));
         }
         if (chain.deleted) return .{ .found = null };
         if (chain.base) |b| {
-            const inline_base = try self.resolveValue(b);
+            const inline_base = try self.resolveValue(key, b);
             defer self.allocator.free(inline_base);
             return .{ .found = try util.assembleMergeChain(self.allocator, inline_base, acc.items) };
         }
@@ -711,7 +742,7 @@ pub const DB = struct {
             for (acc.items) |p| self.allocator.free(p);
             acc.deinit(self.allocator);
         }
-        switch (try self.foldLevelChain(&acc, try self.mem.getChain(key, snapshot, self.allocator))) {
+        switch (try self.foldLevelChain(key, &acc, try self.mem.getChain(key, snapshot, self.allocator))) {
             .miss => {},
             .found => |v| {
                 self.metrics.memtable_hits += 1;
@@ -721,7 +752,7 @@ pub const DB = struct {
         var i = self.immutables.items.len;
         while (i > 0) {
             i -= 1;
-            switch (try self.foldLevelChain(&acc, try self.immutables.items[i].getChain(key, snapshot, self.allocator))) {
+            switch (try self.foldLevelChain(key, &acc, try self.immutables.items[i].getChain(key, snapshot, self.allocator))) {
                 .miss => {},
                 .found => |v| {
                     self.metrics.memtable_hits += 1;
@@ -734,7 +765,7 @@ pub const DB = struct {
         var li = self.version.levels[0].items.len;
         while (li > 0) {
             li -= 1;
-            switch (try self.foldLevelChain(&acc, try self.sstGetChain(&self.version.levels[0].items[li], key, snapshot))) {
+            switch (try self.foldLevelChain(key, &acc, try self.sstGetChain(&self.version.levels[0].items[li], key, snapshot))) {
                 .miss => {},
                 .found => |v| return v,
             }
@@ -746,7 +777,7 @@ pub const DB = struct {
                 const lg = keys.InternalKey.decodeBorrowed(fm.largest_enc) catch continue;
                 if (keys.compareUser(key, sm.user_key) == .lt) continue;
                 if (keys.compareUser(key, lg.user_key) == .gt) continue;
-                switch (try self.foldLevelChain(&acc, try self.sstGetChain(fm, key, snapshot))) {
+                switch (try self.foldLevelChain(key, &acc, try self.sstGetChain(fm, key, snapshot))) {
                     .miss => {},
                     .found => |v| return v,
                 }
@@ -822,9 +853,10 @@ pub const DB = struct {
 
     /// Resolve a possibly-blob-handled value to owned inline bytes.
     /// Blob file images ride the block cache ("blob-<num>") so repeated
-    /// resolutions don't re-read the file. Fail-open: unresolvable handles
-    /// return a copy of the stored bytes.
-    fn resolveValue(self: *DB, value: []const u8) ![]u8 {
+    /// resolutions don't re-read the file. Non-handles pass through as-is;
+    /// a handle that fails to resolve (missing file, bad record, key or
+    /// length mismatch) is corruption, never a silent garbage value.
+    fn resolveValue(self: *DB, key: []const u8, value: []const u8) ![]u8 {
         const h = blob_mod.BlobHandle.decode(value) orelse return self.allocator.dupe(u8, value);
         const use_cache = self.opts.block_cache_capacity > 0;
         var key_buf: [32]u8 = undefined;
@@ -835,33 +867,36 @@ pub const DB = struct {
         if (cache_key) |ck| {
             if (self.block_cache.lookup(ck)) |cached| {
                 self.metrics.block_cache_hits += 1;
-                return self.resolveFromBlobImage(cached, &h, value);
+                return self.resolveFromBlobImage(key, cached, &h);
             }
             self.metrics.block_cache_misses += 1;
         }
         const path = try blob_mod.blobPath(self.allocator, self.dirname, h.file_num);
         defer self.allocator.free(path);
-        const data = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .unlimited) catch {
-            return self.allocator.dupe(u8, value);
+        // A missing blob file behind a live handle is a dangling reference.
+        const data = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => return error.Corruption,
+            else => |e| return e,
         };
         defer self.allocator.free(data);
         if (cache_key) |ck| {
             self.block_cache.insert(ck, data) catch {};
         }
-        return self.resolveFromBlobImage(data, &h, value);
+        return self.resolveFromBlobImage(key, data, &h);
     }
 
-    /// Parse one record out of a blob file image with handle validation.
-    /// Returns owned bytes: the record value, or a copy of `fallback`.
-    fn resolveFromBlobImage(self: *DB, image: []const u8, h: *const blob_mod.BlobHandle, fallback: []const u8) ![]u8 {
-        const rec = blob_mod.readRecordFromData(self.allocator, image, h.offset) catch {
-            return self.allocator.dupe(u8, fallback);
-        };
+    /// Parse one record out of a blob file image with handle validation
+    /// (key + length). Any mismatch is corruption.
+    fn resolveFromBlobImage(self: *DB, key: []const u8, image: []const u8, h: *const blob_mod.BlobHandle) ![]u8 {
+        const rec = try blob_mod.readRecordFromData(self.allocator, image, h.offset);
         defer self.allocator.free(rec.key);
-        // Length check guards against magic collisions.
         if (rec.value.len != h.len) {
             self.allocator.free(rec.value);
-            return self.allocator.dupe(u8, fallback);
+            return error.Corruption;
+        }
+        if (!std.mem.eql(u8, rec.key, key)) {
+            self.allocator.free(rec.value);
+            return error.Corruption;
         }
         return rec.value;
     }
@@ -903,6 +938,9 @@ pub const DB = struct {
     }
 
     /// Detached snapshot iterator over the whole keyspace.
+    /// Cost is O(matching entries): file spans outside the bounds/prefix are
+    /// skipped without I/O, but everything retained is duped and sorted up
+    /// front (no lazy merge iterator yet).
     pub fn newIter(self: *DB, opts: IterOptions) !DBIterator {
         try self.checkOpen();
         var o = opts;
@@ -939,7 +977,8 @@ pub const DB = struct {
                 const r = self.getCachedReader(fm.file_num) catch continue;
                 for (r.entries.items) |*e| {
                     if (blob_mod.BlobHandle.decode(e.value) != null) {
-                        const inl = try self.resolveValue(e.value);
+                        const ed = try keys.InternalKey.decodeBorrowed(e.enc_key);
+                        const inl = try self.resolveValue(ed.user_key, e.value);
                         try resolved_tmps.append(self.allocator, inl);
                         try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = inl });
                     } else {
@@ -988,7 +1027,8 @@ pub const DB = struct {
                 if (!filter.intersects(&props)) continue; // skip whole table
                 for (r.entries.items) |*e| {
                     if (blob_mod.BlobHandle.decode(e.value) != null) {
-                        const inl = try self.resolveValue(e.value);
+                        const ed = try keys.InternalKey.decodeBorrowed(e.enc_key);
+                        const inl = try self.resolveValue(ed.user_key, e.value);
                         try resolved_tmps2.append(self.allocator, inl);
                         try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = inl });
                     } else {
@@ -1098,6 +1138,8 @@ pub const DB = struct {
             const sp = try manifest.sstPath(self.allocator, self.dirname, file_num);
             defer self.allocator.free(sp);
             try dir.writeFile(self.io, .{ .sub_path = sp, .data = file_bytes });
+            // Durable before the manifest may reference it.
+            try fsyncPath(self.io, dir, sp);
             try self.paranoidVerifyTable(file_num);
             const fm = try manifest.FileMeta.init(
                 self.allocator,
@@ -1444,6 +1486,8 @@ pub const DB = struct {
                 const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
                 defer self.allocator.free(sp);
                 try dir.writeFile(self.io, .{ .sub_path = sp, .data = fb });
+                // Durable before the manifest may reference it.
+                try fsyncPath(self.io, dir, sp);
                 try self.paranoidVerifyTable(fn_);
                 const fm = try manifest.FileMeta.init(self.allocator, fn_, fb.len, file_small.?, file_large.?, file_sseq, file_lseq);
                 try self.version.addFile(target, fm);
@@ -1474,6 +1518,8 @@ pub const DB = struct {
             const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
             defer self.allocator.free(sp);
             try dir.writeFile(self.io, .{ .sub_path = sp, .data = fb });
+            // Durable before the manifest may reference it.
+            try fsyncPath(self.io, dir, sp);
             try self.paranoidVerifyTable(fn_);
             const fm = try manifest.FileMeta.init(self.allocator, fn_, fb.len, file_small.?, file_large.?, file_sseq, file_lseq);
             try self.version.addFile(target, fm);
@@ -1679,7 +1725,9 @@ pub const DB = struct {
     /// Copy a consistent snapshot (tables, blobs, keyspans, manifest) to a new dir.
     pub fn checkpoint(self: *DB, dst_dirname: []const u8) !void {
         try self.checkOpen();
-        try self.flush();
+        // Read-only checkpoints reflect flushed state only: flushing would
+        // be a mutation and is refused on read-only handles.
+        if (!self.opts.read_only) try self.flush();
         const dir = std.Io.Dir.cwd();
         dir.createDirPath(self.io, dst_dirname) catch |err| switch (err) {
             error.PathAlreadyExists => {},
@@ -1809,7 +1857,9 @@ pub const DB = struct {
         return out;
     }
 
-    /// Aggregate table stats across all levels.
+    /// Aggregate table stats across all levels. Entry counts only cover
+    /// tables currently resident in the file cache (best-effort by design,
+    /// so stats never trigger I/O); use `sstables` for exact per-table data.
     pub fn tableStats(self: *DB) struct { num_files: usize, num_entries: usize, total_bytes: u64 } {
         var f: usize = 0;
         var e: usize = 0;
@@ -2043,7 +2093,8 @@ pub const DB = struct {
             try readers.append(self.allocator, r);
             for (r.entries.items) |*e| {
                 if (blob_mod.BlobHandle.decode(e.value) != null) {
-                    const inl = try self.resolveValue(e.value);
+                    const ed = try keys.InternalKey.decodeBorrowed(e.enc_key);
+                    const inl = try self.resolveValue(ed.user_key, e.value);
                     try ext_tmps.append(self.allocator, inl);
                     try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = inl });
                 } else {
