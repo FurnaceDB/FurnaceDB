@@ -6,11 +6,17 @@ const std = @import("std");
 const keys = @import("keys.zig");
 const util = @import("util.zig");
 const memtable = @import("memtable.zig");
+const iterator_mod = @import("iterator.zig");
 
 pub const Op = struct {
     kind: keys.Kind,
     key: []u8,
     value: []u8, // empty for DEL
+    extra: u64 = 0, // deletesized: deleted value size hint (advisory)
+
+    pub fn isTombstone(self: *const Op) bool {
+        return self.kind == .del or self.kind == .singledel or self.kind == .deletesized;
+    }
 
     pub fn deinit(self: *Op, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
@@ -121,6 +127,17 @@ pub const Batch = struct {
         });
     }
 
+    /// Sized tombstone (Pebble DeleteSized): behaves as DEL for reads while
+    /// recording the deleted value's size for GC accounting.
+    pub fn deleteSized(self: *Batch, key: []const u8, value_size: u64) !void {
+        try self.ops.append(self.allocator, .{
+            .kind = .deletesized,
+            .key = try self.allocator.dupe(u8, key),
+            .value = try self.allocator.alloc(u8, 0),
+            .extra = value_size,
+        });
+    }
+
     pub fn merge(self: *Batch, key: []const u8, value: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .merge,
@@ -172,6 +189,37 @@ pub const Batch = struct {
         });
     }
 
+    /// Iterate the batch's own point ops with commit-order semantics: later
+    /// ops shadow earlier ones, merges assemble, tombstones hide. Only
+    /// indexed batches qualify (Pebble: ErrNotIndexed otherwise). Range
+    /// dels/keys and log data are not point-iterable and are skipped. All
+    /// ops are visible regardless of `opts.snapshot` (uncommitted data).
+    pub fn iter(self: *const Batch, opts: iterator_mod.IterOptions) !iterator_mod.DBIterator {
+        if (!self.indexed) return error.NotIndexed;
+        var encs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (encs.items) |e| self.allocator.free(e);
+            encs.deinit(self.allocator);
+        }
+        var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
+        defer borrowed.deinit(self.allocator);
+        for (self.ops.items, 0..) |*o, idx| {
+            const seq: keys.SequenceNum = @intCast(idx + 1);
+            var eb: std.ArrayList(u8) = .empty;
+            defer eb.deinit(self.allocator);
+            try eb.appendSlice(self.allocator, o.key);
+            var tr: [8]u8 = undefined;
+            keys.encodeTrailer(&tr, seq, o.kind);
+            try eb.appendSlice(self.allocator, &tr);
+            const enc = try eb.toOwnedSlice(self.allocator);
+            try encs.append(self.allocator, enc);
+            try borrowed.append(self.allocator, .{ .enc_key = enc, .value = o.value });
+        }
+        var o = opts;
+        o.snapshot = keys.kMaxSequenceNum;
+        return iterator_mod.DBIterator.init(self.allocator, borrowed.items, o);
+    }
+
     /// Indexed-batch read: newest op for key within this batch (or null).
     /// Returns borrowed kind/value (do not free).
     pub fn getInBatch(self: *const Batch, key: []const u8) ?struct { kind: keys.Kind, value: []const u8 } {
@@ -208,6 +256,8 @@ pub const Batch = struct {
             if (o.kind == .set or o.kind == .merge) {
                 try util.encodeUvarint(list, gpa, o.value.len);
                 try list.appendSlice(gpa, o.value);
+            } else if (o.kind == .deletesized) {
+                try util.encodeUvarint(list, gpa, o.extra);
             }
         }
         // Extended sections (forward-compatible: old decoders ignore trailing).
@@ -247,6 +297,7 @@ pub const Batch = struct {
         for (self.ops.items) |*o| {
             n += 1 + util.varintLen(o.key.len) + o.key.len;
             if (o.kind == .set or o.kind == .merge) n += util.varintLen(o.value.len) + o.value.len;
+            if (o.kind == .deletesized) n += util.varintLen(o.extra);
         }
         n += util.varintLen(self.log_data.items.len);
         for (self.log_data.items) |d| n += util.varintLen(d.len) + d.len;
@@ -277,6 +328,7 @@ pub const Batch = struct {
             const kd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(kl.value))]);
             pos += @as(usize, @intCast(kl.value));
             var vd: []u8 = try allocator.alloc(u8, 0);
+            var extra: u64 = 0;
             if (kind == .set or kind == .merge) {
                 const vl = try util.decodeUvarint(data[pos..]);
                 pos += vl.len;
@@ -288,8 +340,12 @@ pub const Batch = struct {
                 allocator.free(vd);
                 vd = try allocator.dupe(u8, data[pos .. pos + @as(usize, @intCast(vl.value))]);
                 pos += @as(usize, @intCast(vl.value));
+            } else if (kind == .deletesized) {
+                const xl = try util.decodeUvarint(data[pos..]);
+                pos += xl.len;
+                extra = xl.value;
             }
-            try b.ops.append(allocator, .{ .kind = kind, .key = kd, .value = vd });
+            try b.ops.append(allocator, .{ .kind = kind, .key = kd, .value = vd, .extra = extra });
         }
         // Extended sections (tolerate old encodings with no trailing data).
         if (pos < data.len) {
@@ -436,6 +492,53 @@ test "batch extended encode/decode roundtrip" {
     try std.testing.expectEqual(@as(usize, 3), b2.range_keys.items.len);
     try std.testing.expectEqual(@as(u8, 1), b2.range_keys.items[0].kind);
     try std.testing.expectEqualStrings("rv", b2.range_keys.items[0].value);
+}
+
+test "batch deletesized roundtrip" {
+    const gpa = std.testing.allocator;
+    var b = Batch.init(gpa);
+    defer b.deinit();
+    try b.deleteSized("k", 12345);
+    try std.testing.expect(b.ops.items[0].isTombstone());
+    var sb = Batch.init(gpa);
+    defer sb.deinit();
+    try sb.set("plain", "v");
+    try std.testing.expect(!sb.ops.items[0].isTombstone());
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try b.encode(&buf, gpa);
+    try std.testing.expectEqual(buf.items.len, b.encodedLen());
+    var b2 = try Batch.decode(gpa, buf.items);
+    defer b2.deinit();
+    try std.testing.expectEqual(keys.Kind.deletesized, b2.ops.items[0].kind);
+    try std.testing.expectEqual(@as(u64, 12345), b2.ops.items[0].extra);
+    try std.testing.expectEqualStrings("k", b2.ops.items[0].key);
+}
+
+test "batch iter over own ops" {
+    const gpa = std.testing.allocator;
+    var b = Batch.initIndexed(gpa);
+    defer b.deinit();
+    try b.set("a", "1");
+    try b.set("b", "2");
+    try b.set("a", "3"); // shadows
+    try b.delete("b"); // hides
+    try b.merge("c", "m1");
+    var it = try b.iter(.{});
+    defer it.deinit();
+    try std.testing.expect(it.first());
+    try std.testing.expectEqualStrings("a", it.key());
+    try std.testing.expectEqualStrings("3", it.value());
+    it.next();
+    try std.testing.expectEqualStrings("c", it.key());
+    try std.testing.expectEqualStrings("m1", it.value());
+    it.next();
+    try std.testing.expect(!it.valid());
+
+    var plain = Batch.init(gpa);
+    defer plain.deinit();
+    try plain.set("a", "1");
+    try std.testing.expectError(error.NotIndexed, plain.iter(.{}));
 }
 
 test "batch indexed read" {

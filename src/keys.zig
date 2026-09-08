@@ -18,6 +18,7 @@ pub const Kind = enum(u8) {
     del = 4,
     singledel = 5,
     rangedel = 6,
+    deletesized = 7,
     _,
 
     pub fn fromInt(v: u8) ?Kind {

@@ -515,7 +515,7 @@ pub const TableReader = struct {
                     if (d.seq == 0) break :outer;
                     cur_seq = d.seq - 1;
                 },
-                .del, .singledel => {
+                .del, .singledel, .deletesized => {
                     chain.deleted = true;
                     chain.terminated = true;
                     break :outer;
@@ -563,7 +563,7 @@ pub const TableReader = struct {
             switch (d.kind) {
                 .set => return false,
                 .merge => continue,
-                .del, .singledel => return true,
+                .del, .singledel, .deletesized => return true,
                 else => continue,
             }
         }

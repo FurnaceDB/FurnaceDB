@@ -121,7 +121,7 @@ const Model = struct {
                     return out;
                 },
                 .merge => try parts.append(gpa, v.value),
-                .del, .singledel => return null,
+                .del, .singledel, .deletesized => return null,
                 else => continue,
             }
         }
@@ -360,7 +360,12 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
                     defer gpa.free(k);
                     var vb: [16]u8 = undefined;
                     const v = try std.fmt.bufPrint(&vb, "b{d}", .{model.next_seq + c});
-                    if (prng.below(4) == 0) try b.delete(k) else try b.set(k, v);
+                    switch (prng.below(6)) {
+                        0 => try b.delete(k),
+                        1 => try b.singleDelete(k),
+                        2 => try b.deleteSized(k, v.len),
+                        else => try b.set(k, v),
+                    }
                 }
                 const base = model.next_seq;
                 try db.apply(&b);

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const util = @import("util.zig");
+const compression_mod = @import("compression.zig");
 
 pub const magic: []const u8 = "\x00__pebble_blob_v1";
 pub const handle_len: usize = 16 + 8 + 8 + 8 + 4;
@@ -42,8 +43,9 @@ pub fn blobPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u
     return util.joinPath(gpa, dirname, name);
 }
 
-/// Append a record: key_len + key + seq u64 + val_len + value + masked crc.
-/// Returns record offset (for handles).
+/// Append a record: key_len + key + seq u64 + codec u8 + val_len + stored + masked crc.
+/// `stored` is the value compressed with `comp` (none/snappy/lz4). Handles keep
+/// the uncompressed length. Returns record offset (for handles).
 pub fn appendRecord(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -53,6 +55,7 @@ pub fn appendRecord(
     key: []const u8,
     seq: u64,
     value: []const u8,
+    comp: compression_mod.Compression,
 ) !u64 {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);
@@ -64,13 +67,13 @@ pub fn appendRecord(
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
         try buf.appendSlice(gpa, old);
-        try encodeRecord(&buf, gpa, key, seq, value);
+        try encodeRecord(&buf, gpa, key, seq, value, comp);
         try dir.writeFile(io, .{ .sub_path = path, .data = buf.items });
     } else |err| switch (err) {
         error.FileNotFound => {
             var buf: std.ArrayList(u8) = .empty;
             defer buf.deinit(gpa);
-            try encodeRecord(&buf, gpa, key, seq, value);
+            try encodeRecord(&buf, gpa, key, seq, value, comp);
             try dir.writeFile(io, .{ .sub_path = path, .data = buf.items });
             offset = 0;
         },
@@ -79,15 +82,18 @@ pub fn appendRecord(
     return offset;
 }
 
-fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8, seq: u64, value: []const u8) !void {
+fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8, seq: u64, value: []const u8, comp: compression_mod.Compression) !void {
     const start = buf.items.len;
     try util.encodeUvarint(buf, gpa, key.len);
     try buf.appendSlice(gpa, key);
     var b8: [8]u8 = undefined;
     std.mem.writeInt(u64, &b8, seq, .little);
     try buf.appendSlice(gpa, &b8);
-    try util.encodeUvarint(buf, gpa, value.len);
-    try buf.appendSlice(gpa, value);
+    try buf.append(gpa, comp.toU8());
+    const stored = try compression_mod.compress(gpa, comp, value);
+    defer gpa.free(stored);
+    try util.encodeUvarint(buf, gpa, stored.len);
+    try buf.appendSlice(gpa, stored);
     const c = util.maskCrc(util.crc32c(buf.items[start..], 0));
     var cb: [4]u8 = undefined;
     std.mem.writeInt(u32, &cb, c, .little);
@@ -115,26 +121,36 @@ pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: 
     }
     const sq = std.mem.readInt(u64, data[pos..][0..8], .little);
     pos += 8;
+    if (pos + 1 > data.len) {
+        gpa.free(kd);
+        return error.Corruption;
+    }
+    const codec = data[pos];
+    pos += 1;
+    if (codec != 0 and codec != 1 and codec != 3) {
+        gpa.free(kd);
+        return error.Corruption;
+    }
     const vl = try util.decodeUvarint(data[pos..]);
     pos += vl.len;
     if (pos + vl.value > data.len) {
         gpa.free(kd);
         return error.Corruption;
     }
-    const vd = try gpa.dupe(u8, data[pos .. pos + @as(usize, @intCast(vl.value))]);
-    errdefer gpa.free(vd);
+    const stored = data[pos .. pos + @as(usize, @intCast(vl.value))];
     pos += @as(usize, @intCast(vl.value));
     if (pos + 4 > data.len) {
         gpa.free(kd);
-        gpa.free(vd);
         return error.Corruption;
     }
     const want = std.mem.readInt(u32, data[pos..][0..4], .little);
     if (util.maskCrc(util.crc32c(data[rec_start..pos], 0)) != want) {
         gpa.free(kd);
-        gpa.free(vd);
         return error.Corruption;
     }
+    const comp = compression_mod.Compression.fromU8(codec);
+    const vd = try compression_mod.decompress(gpa, comp, stored);
+    errdefer gpa.free(vd);
     return .{ .key = kd, .seq = sq, .value = vd };
 }
 
@@ -162,11 +178,30 @@ test "blob append/read roundtrip" {
         else => |e| return e,
     };
     defer dir.deleteTree(io, dirname) catch {};
-    const off = try appendRecord(gpa, io, dir, dirname, 1, "k", 42, "large-value-here");
+    const off = try appendRecord(gpa, io, dir, dirname, 1, "k", 42, "large-value-here", .none);
     const rec = try readRecord(gpa, io, dir, dirname, 1, off);
     defer gpa.free(rec.key);
     defer gpa.free(rec.value);
     try std.testing.expectEqualStrings("k", rec.key);
     try std.testing.expectEqual(@as(u64, 42), rec.seq);
     try std.testing.expectEqualStrings("large-value-here", rec.value);
+}
+
+test "blob snappy record roundtrip" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-blob-snappy-001";
+    dir.createDirPath(io, dirname) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => |e| return e,
+    };
+    defer dir.deleteTree(io, dirname) catch {};
+    var big: [512]u8 = undefined;
+    @memset(&big, 'q');
+    const off = try appendRecord(gpa, io, dir, dirname, 1, "big", 7, &big, .snappy);
+    const rec = try readRecord(gpa, io, dir, dirname, 1, off);
+    defer gpa.free(rec.key);
+    defer gpa.free(rec.value);
+    try std.testing.expectEqualSlices(u8, &big, rec.value);
 }

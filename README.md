@@ -27,9 +27,26 @@ Requires Zig 0.16.0+ (`minimum_zig_version = "0.16.0"`).
 
 ```sh
 zig build          # library + CLI -> zig-out/
-zig build test     # unit tests (99 tests, leak-checked)
+zig build test     # unit tests (leak-checked)
 zig build check    # typecheck only
 zig build run      # run the CLI
 ./zig-out/bin/pebble-zig put /tmp/demo hello world
 ./zig-out/bin/pebble-zig get /tmp/demo hello
 ```
+
+## Scope notes (honest deltas vs upstream Pebble)
+
+- **File formats are original** (SST footer/magic, WAL batch encoding, MANIFEST
+  snapshot): databases are **not** interchangeable with Pebble or RocksDB files.
+- **Fixed merge operator**: values merge by comma-appended strings; there is no
+  custom `Merger` interface. `DeleteSized` behaves as a tombstone; its size is
+  recorded in the WAL only (advisory, unused by GC heuristics).
+- **Iterators are detached snapshots** built at `newIter` time; `setBounds`
+  only tightens (keys filtered at construction cannot come back).
+- **Single-threaded and synchronous**: no concurrent compactions, no async
+  flush, no block-level on-demand reads (SSTables decode eagerly; `BlockCache`
+  caches raw table bytes).
+- Supported extras beyond a minimal port: range-bounded `compact(start, end)`,
+  `DeleteSized`, indexed-batch iteration, `DisableWAL`/`WALDir`/`ReadOnly`,
+  Snappy+LZ4 table compression, blob value separation with GC, universal/FIFO
+  compaction styles, file/block caches, prefix + property-filtered iteration.

@@ -265,6 +265,23 @@ pub const BlockCache = struct {
         try self.map.put(self.allocator, kd, idx);
         self.used_bytes += kd.len + vd.len;
     }
+
+    pub fn remove(self: *BlockCache, key: []const u8) void {
+        const kv = self.map.fetchRemove(key) orelse return;
+        const idx = kv.value;
+        const e = self.entries.items[idx];
+        // NOTE: kv.key and e.key are the same allocation (insert stores one
+        // dupe in both places), so free it exactly once via e.key.
+        self.used_bytes -= e.key.len + e.value.len;
+        self.allocator.free(e.key);
+        self.allocator.free(e.value);
+        _ = self.entries.orderedRemove(idx);
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* > idx) entry.value_ptr.* -= 1;
+        }
+        if (self.clock_hand > 0) self.clock_hand -= 1;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -366,6 +383,19 @@ test "block cache insert/lookup/evict" {
     }
     // cache still functional
     try std.testing.expect(c.hits + c.misses > 0);
+}
+
+test "block cache remove" {
+    const gpa = std.testing.allocator;
+    var c = BlockCache.init(gpa, 1024);
+    defer c.deinit();
+    try c.insert("a", "1");
+    try c.insert("b", "2");
+    try std.testing.expectEqualStrings("1", c.lookup("a").?);
+    c.remove("a");
+    try std.testing.expect(c.lookup("a") == null);
+    try std.testing.expectEqualStrings("2", c.lookup("b").?);
+    c.remove("missing"); // no-op
 }
 
 test "sortU64" {

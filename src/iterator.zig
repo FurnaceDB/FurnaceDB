@@ -190,7 +190,7 @@ pub const DBIterator = struct {
                             k += 1;
                             continue;
                         },
-                        .del, .singledel => {
+                        .del, .singledel, .deletesized => {
                             resolved_is_del = true;
                             break;
                         },
@@ -218,7 +218,7 @@ pub const DBIterator = struct {
                             k2 += 1;
                             continue;
                         }
-                        if (d.kind == .set or d.kind == .del or d.kind == .singledel) {
+                        if (d.kind == .set or d.kind == .del or d.kind == .singledel or d.kind == .deletesized) {
                             has_terminator = true;
                             break;
                         }
@@ -290,6 +290,92 @@ pub const DBIterator = struct {
         }
         self.pos = lo;
         self.valid_flag = lo < self.items.items.len;
+    }
+
+    /// Position at the greatest key strictly below `target`.
+    pub fn seekLT(self: *DBIterator, target: []const u8) void {
+        var lo: usize = 0;
+        var hi: usize = self.items.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (keys.compareUser(self.items.items[mid].user_key, target) == .lt) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) {
+            self.valid_flag = false;
+            return;
+        }
+        self.pos = lo - 1;
+        self.valid_flag = true;
+    }
+
+    /// Position at the first entry; returns validity (Pebble First() style).
+    pub fn first(self: *DBIterator) bool {
+        self.seekToFirst();
+        return self.valid_flag;
+    }
+
+    /// Position at the last entry; returns validity (Pebble Last() style).
+    pub fn last(self: *DBIterator) bool {
+        self.seekToLast();
+        return self.valid_flag;
+    }
+
+    /// Always null: this in-memory iterator cannot hit I/O errors.
+    pub fn err(_: *const DBIterator) ?anyerror {
+        return null;
+    }
+
+    /// Deep copy of the iterator (independent position and buffers).
+    pub fn clone(self: *const DBIterator) !DBIterator {
+        var items: std.ArrayList(Visible) = .empty;
+        errdefer {
+            for (items.items) |*v| {
+                self.allocator.free(v.user_key);
+                self.allocator.free(v.value);
+            }
+            items.deinit(self.allocator);
+        }
+        for (self.items.items) |*v| {
+            try items.append(self.allocator, .{
+                .user_key = try self.allocator.dupe(u8, v.user_key),
+                .value = try self.allocator.dupe(u8, v.value),
+            });
+        }
+        return .{
+            .allocator = self.allocator,
+            .items = items,
+            .pos = self.pos,
+            .valid_flag = self.valid_flag,
+            .opts = self.opts,
+        };
+    }
+
+    /// Replace the lower/upper bounds, filtering the current list in place.
+    /// Only tightening is supported: keys excluded at construction time cannot
+    /// come back. Invalidates the current position (seek again afterwards).
+    pub fn setBounds(self: *DBIterator, lower: ?[]const u8, upper: ?[]const u8) void {
+        self.opts.lower = lower;
+        self.opts.upper = upper;
+        var w: usize = 0;
+        for (self.items.items) |*v| {
+            var keep = true;
+            if (lower) |lo| {
+                if (keys.compareUser(v.user_key, lo) == .lt) keep = false;
+            }
+            if (upper) |hi| {
+                if (keys.compareUser(v.user_key, hi) != .lt) keep = false;
+            }
+            if (keep) {
+                self.items.items[w] = v.*;
+                w += 1;
+            } else {
+                self.allocator.free(v.user_key);
+                self.allocator.free(v.value);
+            }
+        }
+        self.items.items.len = w;
+        self.pos = 0;
+        self.valid_flag = false;
     }
 
     pub fn valid(self: *const DBIterator) bool {
@@ -377,6 +463,69 @@ test "iterator tombstone hides key" {
     it2.seekToFirst();
     try std.testing.expect(it2.valid());
     try std.testing.expectEqualStrings("v", it2.value());
+}
+
+test "iterator first/last/seekLT/clone" {
+    const gpa = std.testing.allocator;
+    var encs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (encs.items) |e| gpa.free(e);
+        encs.deinit(gpa);
+    }
+    var brr: std.ArrayList(BorrowedEntry) = .empty;
+    defer brr.deinit(gpa);
+    const ks = [_][]const u8{ "a", "b", "c" };
+    for (ks, 0..) |k, i| {
+        const e = try mkEnc(gpa, k, @intCast(i + 1), .set);
+        try encs.append(gpa, e);
+        try brr.append(gpa, .{ .enc_key = e, .value = k });
+    }
+    var it = try DBIterator.init(gpa, brr.items, .{});
+    defer it.deinit();
+    try std.testing.expect(it.first());
+    try std.testing.expectEqualStrings("a", it.key());
+    try std.testing.expect(it.last());
+    try std.testing.expectEqualStrings("c", it.key());
+    it.seekLT("b");
+    try std.testing.expect(it.valid());
+    try std.testing.expectEqualStrings("a", it.key());
+    it.seekLT("a");
+    try std.testing.expect(!it.valid());
+    try std.testing.expect(it.err() == null);
+    var c2 = try it.clone();
+    defer c2.deinit();
+    try std.testing.expect(!c2.valid());
+    _ = c2.first();
+    try std.testing.expectEqualStrings("a", c2.key());
+    it.seekToFirst();
+    try std.testing.expectEqualStrings("a", it.key());
+}
+
+test "iterator setBounds tightens" {
+    const gpa = std.testing.allocator;
+    var encs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (encs.items) |e| gpa.free(e);
+        encs.deinit(gpa);
+    }
+    var brr: std.ArrayList(BorrowedEntry) = .empty;
+    defer brr.deinit(gpa);
+    const ks = [_][]const u8{ "a", "b", "c", "d" };
+    for (ks, 0..) |k, i| {
+        const e = try mkEnc(gpa, k, @intCast(i + 1), .set);
+        try encs.append(gpa, e);
+        try brr.append(gpa, .{ .enc_key = e, .value = k });
+    }
+    var it = try DBIterator.init(gpa, brr.items, .{});
+    defer it.deinit();
+    it.setBounds("b", "d");
+    try std.testing.expect(!it.valid()); // position invalidated
+    try std.testing.expect(it.first());
+    try std.testing.expectEqualStrings("b", it.key());
+    it.next();
+    try std.testing.expectEqualStrings("c", it.key());
+    it.next();
+    try std.testing.expect(!it.valid());
 }
 
 test "iterator bounds + seekGE" {

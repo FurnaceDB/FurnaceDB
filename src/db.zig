@@ -61,6 +61,15 @@ pub const Options = struct {
     compaction_style: CompactionStyle = .leveled,
     fifo_max_files: usize = 8,
     fifo_max_bytes: u64 = 64 * 1024 * 1024,
+    /// Skip WAL writes entirely (memtable still updated). Crash recovery of
+    /// unflushed data is lost; flushed SSTs are unaffected.
+    disable_wal: bool = false,
+    /// Optional separate directory for WAL files (created if missing).
+    /// Manifest/SSTs stay in the main directory.
+    wal_dir: ?[]const u8 = null,
+    /// Open without creating and reject all mutations with error.ReadOnly.
+    /// WAL replay still runs so reads see a consistent view.
+    read_only: bool = false,
     subcompaction_concurrency: usize = 1, // >1 partitions output by key range (sequential exec)
     blob_threshold_bytes: usize = 0, // 0 = disabled; else values >= threshold go to blob files
     blob_compression: compression_mod.Compression = .none,
@@ -90,6 +99,8 @@ pub const Metrics = struct {
     sst_reads: u64 = 0,
     file_cache_hits: u64 = 0,
     file_cache_misses: u64 = 0,
+    block_cache_hits: u64 = 0,
+    block_cache_misses: u64 = 0,
     flushes: u64 = 0,
     compactions: u64 = 0,
     wal_bytes: u64 = 0,
@@ -148,6 +159,7 @@ pub const DB = struct {
     range_dels: keyspan_mod.RangeDelStore,
     range_keys: keyspan_mod.RangeKeyStore,
     file_cache: filecache_mod.FileCache,
+    block_cache: util.BlockCache,
     closed: bool,
     metrics: Metrics,
 
@@ -157,13 +169,16 @@ pub const DB = struct {
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, dirname: []const u8, opts: Options) !*DB {
         const dir = std.Io.Dir.cwd();
-        dir.createDirPath(io, dirname) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => |e| return e,
-        };
+        // Read-only opens must not create anything as a side effect.
+        if (!opts.read_only) {
+            dir.createDirPath(io, dirname) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => |e| return e,
+            };
+        }
         // Check existence via MANIFEST
         const existing = try manifest.Version.load(allocator, io, dir, dirname);
-        if (existing == null and !opts.create_if_missing) return error.FileNotFound;
+        if (existing == null and (!opts.create_if_missing or opts.read_only)) return error.FileNotFound;
         if (existing != null and opts.error_if_exists) {
             var tmp = existing.?;
             tmp.version.deinit();
@@ -208,6 +223,7 @@ pub const DB = struct {
             .range_dels = keyspan_mod.RangeDelStore.init(allocator),
             .range_keys = keyspan_mod.RangeKeyStore.init(allocator),
             .file_cache = filecache_mod.FileCache.init(allocator, opts.file_cache_capacity),
+            .block_cache = util.BlockCache.init(allocator, opts.block_cache_capacity),
             .closed = false,
             .metrics = .{},
         };
@@ -224,8 +240,17 @@ pub const DB = struct {
         defer {
             if (!adopted) replay_mem.deinit();
         }
+        if (opts.wal_dir) |wd| {
+            if (!opts.read_only) {
+                dir.createDirPath(io, wd) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => |e| return e,
+                };
+            }
+        }
+        const wal_dirname: []const u8 = opts.wal_dir orelse dirname;
         while (n < upper) : (n += 1) {
-            const lp = try manifest.walPath(allocator, dirname, n);
+            const lp = try manifest.walPath(allocator, wal_dirname, n);
             defer allocator.free(lp);
             const recs = wal.readFileRecords(allocator, io, dir, lp) catch continue;
             var rl = recs;
@@ -314,6 +339,7 @@ pub const DB = struct {
         self.range_dels.deinit();
         self.range_keys.deinit();
         self.file_cache.deinit();
+        self.block_cache.deinit();
         self.allocator.free(self.dirname);
         const alloc = self.allocator;
         self.* = undefined;
@@ -322,6 +348,16 @@ pub const DB = struct {
 
     fn checkOpen(self: *const DB) !void {
         if (self.closed) return error.Closed;
+    }
+
+    fn checkWritable(self: *const DB) !void {
+        try self.checkOpen();
+        if (self.opts.read_only) return error.ReadOnly;
+    }
+
+    /// Directory holding this DB's WAL files (Options.wal_dir or the DB dir).
+    fn walDir(self: *const DB) []const u8 {
+        return self.opts.wal_dir orelse self.dirname;
     }
 
     fn persistManifest(self: *DB) !void {
@@ -457,8 +493,9 @@ pub const DB = struct {
     }
 
     fn syncWal(self: *DB) !void {
+        if (self.opts.disable_wal) return;
         const dir = std.Io.Dir.cwd();
-        const lp = try manifest.walPath(self.allocator, self.dirname, self.wal_num);
+        const lp = try manifest.walPath(self.allocator, self.walDir(), self.wal_num);
         defer self.allocator.free(lp);
         try self.log.sync(self.io, dir, lp);
     }
@@ -478,15 +515,17 @@ pub const DB = struct {
     }
 
     pub fn applyWithOptions(self: *DB, b: *Batch, wopts: WriteOptions) !void {
-        try self.checkOpen();
+        try self.checkWritable();
         if (b.isEmpty()) return;
         const base = self.last_seq + 1;
         b.seq = base;
         var enc: std.ArrayList(u8) = .empty;
         defer enc.deinit(self.allocator);
         try b.encode(&enc, self.allocator);
-        try self.log.addRecord(enc.items);
-        if (wopts.sync) try self.syncWal();
+        if (!self.opts.disable_wal) {
+            try self.log.addRecord(enc.items);
+            if (wopts.sync) try self.syncWal();
+        }
         self.metrics.wal_bytes += enc.items.len;
         for (b.log_data.items) |d| self.metrics.log_data_bytes += d.len;
         _ = try b.applyToMemtable(self.mem, base);
@@ -556,6 +595,13 @@ pub const DB = struct {
         var b = Batch.init(self.allocator);
         defer b.deinit();
         try b.singleDelete(key);
+        try self.apply(&b);
+    }
+
+    pub fn deleteSized(self: *DB, key: []const u8, value_size: u64) !void {
+        var b = Batch.init(self.allocator);
+        defer b.deinit();
+        try b.deleteSized(key, value_size);
         try self.apply(&b);
     }
 
@@ -774,13 +820,42 @@ pub const DB = struct {
         const dir = std.Io.Dir.cwd();
         const p = try manifest.sstPath(self.allocator, self.dirname, file_num);
         defer self.allocator.free(p);
-        const data = try dir.readFileAlloc(self.io, p, self.allocator, .unlimited);
+        // Raw file bytes go through the block cache so repeat opens of the
+        // same table avoid disk reads (capacity 0 disables the cache).
+        var cache_key_buf: [32]u8 = undefined;
+        const cache_key = std.fmt.bufPrint(&cache_key_buf, "sst-{d}", .{file_num}) catch "sst-?";
+        var data: []u8 = undefined;
+        var data_from_cache = false;
+        if (self.opts.block_cache_capacity > 0) {
+            if (self.block_cache.lookup(cache_key)) |cached| {
+                self.metrics.block_cache_hits += 1;
+                data = try self.allocator.dupe(u8, cached);
+                data_from_cache = true;
+            } else {
+                self.metrics.block_cache_misses += 1;
+            }
+        }
+        if (!data_from_cache) {
+            data = try dir.readFileAlloc(self.io, p, self.allocator, .unlimited);
+            if (self.opts.block_cache_capacity > 0) {
+                self.block_cache.insert(cache_key, data) catch {};
+            }
+        }
         errdefer self.allocator.free(data);
         const r = try self.allocator.create(sstable.TableReader);
         errdefer self.allocator.destroy(r);
         r.* = try sstable.TableReader.open(self.allocator, data);
         try self.file_cache.insert(file_num, r);
         return r;
+    }
+
+    /// Drop all cached state for a deleted table (both caches).
+    fn evictCaches(self: *DB, file_num: u64) void {
+        self.file_cache.evict(file_num);
+        if (self.opts.block_cache_capacity == 0) return;
+        var cache_key_buf: [32]u8 = undefined;
+        const cache_key = std.fmt.bufPrint(&cache_key_buf, "sst-{d}", .{file_num}) catch return;
+        self.block_cache.remove(cache_key);
     }
 
     /// Resolve a possibly-blob-handled value to owned inline bytes.
@@ -968,7 +1043,7 @@ pub const DB = struct {
     // ---------------------------------------------------------------
 
     pub fn flush(self: *DB) !void {
-        try self.checkOpen();
+        try self.checkWritable();
         if (!self.mem.isEmpty()) try self.rotateMemtable();
         try self.flushImmutables();
     }
@@ -983,7 +1058,7 @@ pub const DB = struct {
             if (m.isEmpty()) {
                 // delete its WAL
                 const dir = std.Io.Dir.cwd();
-                const lp = try manifest.walPath(self.allocator, self.dirname, m.log_num);
+                const lp = try manifest.walPath(self.allocator, self.walDir(), m.log_num);
                 defer self.allocator.free(lp);
                 dir.deleteFile(self.io, lp) catch {};
                 continue;
@@ -1017,7 +1092,7 @@ pub const DB = struct {
                         break :blk n;
                     };
                     const d2 = try keys.InternalKey.decodeBorrowed(it.key());
-                    const off = try blob_mod.appendRecord(self.allocator, self.io, std.Io.Dir.cwd(), self.dirname, bf, d2.user_key, d2.seq, v);
+                    const off = try blob_mod.appendRecord(self.allocator, self.io, std.Io.Dir.cwd(), self.dirname, bf, d2.user_key, d2.seq, v, self.opts.blob_compression);
                     const h = blob_mod.BlobHandle{ .file_num = bf, .offset = off, .len = v.len };
                     const hb = try self.allocator.alloc(u8, blob_mod.handle_len);
                     h.encode(hb[0..blob_mod.handle_len]);
@@ -1052,7 +1127,7 @@ pub const DB = struct {
             self.metrics.flushes += 1;
             self.opts.listener.flushEnd(&.{ .file_num = file_num, .num_entries = m.count(), .size_bytes = file_bytes.len });
             // delete WAL for flushed memtable
-            const lp = try manifest.walPath(self.allocator, self.dirname, m.log_num);
+            const lp = try manifest.walPath(self.allocator, self.walDir(), m.log_num);
             defer self.allocator.free(lp);
             dir.deleteFile(self.io, lp) catch {};
             try self.persistManifest();
@@ -1065,6 +1140,7 @@ pub const DB = struct {
     // ---------------------------------------------------------------
 
     fn maybeAutoCompact(self: *DB) !void {
+        if (self.opts.read_only) return;
         switch (self.opts.compaction_style) {
             .fifo => try self.maybeFifoCompact(),
             .universal => try self.maybeUniversalCompact(),
@@ -1116,7 +1192,7 @@ pub const DB = struct {
             // Peek size before removal.
             const sz = self.version.levels[lv].items[oldest_idx].size;
             _ = self.version.removeFile(lv, oldest_num);
-            self.file_cache.evict(oldest_num);
+            self.evictCaches(oldest_num);
             const dir = std.Io.Dir.cwd();
             const sp = try manifest.sstPath(self.allocator, self.dirname, oldest_num);
             defer self.allocator.free(sp);
@@ -1141,7 +1217,7 @@ pub const DB = struct {
     }
 
     pub fn compactUniversal(self: *DB) !void {
-        try self.checkOpen();
+        try self.checkWritable();
         // Collect every file across all levels as inputs, merge to L6.
         var n_inputs: usize = 0;
         for (0..manifest.num_levels) |lvl| n_inputs += self.version.levels[lvl].items.len;
@@ -1155,19 +1231,15 @@ pub const DB = struct {
         }
     }
 
+    /// Manual compaction. Both bounds null compacts everything; otherwise only
+    /// files overlapping [start, end) take part per level (a missing side is
+    /// unbounded).
     pub fn compact(self: *DB, start: ?[]const u8, end: ?[]const u8) !void {
-        try self.checkOpen();
-        _ = start;
-        _ = end;
-        // Full manual compaction: compact each level bottom-up.
+        try self.checkWritable();
         const parts = @max(self.opts.subcompaction_concurrency, 1);
         for (0..manifest.num_levels - 1) |lvl| {
             if (self.version.levels[lvl].items.len == 0) continue;
-            if (parts > 1) {
-                try self.compactLevelSubcompacted(lvl, parts);
-            } else {
-                try self.compactLevel(lvl);
-            }
+            try self.compactLevelInner(lvl, start, end, parts);
         }
     }
 
@@ -1191,7 +1263,7 @@ pub const DB = struct {
                     t += 1;
                     continue;
                 },
-                .set, .del, .singledel => break,
+                .set, .del, .singledel, .deletesized => break,
                 else => {
                     t += 1;
                     continue;
@@ -1202,7 +1274,7 @@ pub const DB = struct {
             for (i..j) |k| try kept_idx.append(self.allocator, k);
         } else {
             const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
-            if (dt.kind == .del or dt.kind == .singledel) {
+            if (dt.kind == .del or dt.kind == .singledel or dt.kind == .deletesized) {
                 try kept_idx.append(self.allocator, t);
             } else {
                 for (i..t + 1) |k| try kept_idx.append(self.allocator, k);
@@ -1210,15 +1282,33 @@ pub const DB = struct {
         }
     }
 
-    /// Shared compaction input path (mirrors compactLevel): collects level
-    /// files + overlapping target files, sorts by internal order and applies
-    /// snapshot GC. Fills input_nums/levels (for later removal), owned
-    /// (caller frees via defer) and kept_idx (sorted survivor indices).
+    /// True iff the table's user-key span intersects [start, end).
+    /// Missing sides are unbounded. Decode failures fail open (include).
+    fn fileInRange(fm: *const manifest.FileMeta, start: ?[]const u8, end: ?[]const u8) bool {
+        if (start == null and end == null) return true;
+        const sm = keys.InternalKey.decodeBorrowed(fm.smallest_enc) catch return true;
+        const lg = keys.InternalKey.decodeBorrowed(fm.largest_enc) catch return true;
+        if (start) |s| {
+            if (keys.compareUser(lg.user_key, s) == .lt) return false;
+        }
+        if (end) |e| {
+            if (keys.compareUser(sm.user_key, e) != .lt) return false;
+        }
+        return true;
+    }
+
+    /// Shared compaction input path (mirrors compactLevel): collects `level`
+    /// files (optionally restricted to those overlapping [start, end)) plus
+    /// overlapping target files, sorts by internal order and applies snapshot
+    /// GC. Fills input_nums/levels (for later removal), owned (caller frees
+    /// via defer) and kept_idx (sorted survivor indices).
     /// Returns false when no readable inputs exist.
     fn collectCompactionKept(
         self: *DB,
         level: usize,
         target: usize,
+        start: ?[]const u8,
+        end: ?[]const u8,
         input_nums: *std.ArrayList(u64),
         input_levels: *std.ArrayList(usize),
         owned: *std.ArrayList(CompactEntry),
@@ -1227,6 +1317,7 @@ pub const DB = struct {
         var range_small: ?[]const u8 = null;
         var range_large: ?[]const u8 = null;
         for (self.version.levels[level].items) |*f| {
+            if (!fileInRange(f, start, end)) continue;
             if (range_small == null) {
                 range_small = f.smallest_enc;
                 range_large = f.largest_enc;
@@ -1250,6 +1341,7 @@ pub const DB = struct {
             readers.deinit(self.allocator);
         }
         for (self.version.levels[level].items) |*fm| {
+            if (!fileInRange(fm, start, end)) continue;
             try input_nums.append(self.allocator, fm.file_num);
             try input_levels.append(self.allocator, level);
             const data = self.sstFileData(fm) catch continue;
@@ -1402,168 +1494,62 @@ pub const DB = struct {
         return n_out;
     }
 
-    /// Subcompacted compaction: identical inputs/GC to compactLevel, but the
-    /// sorted output is partitioned by user-key range into <= parts chunks
-    /// (splits land on user boundaries; no user group straddles chunks) and
-    /// each chunk is emitted separately. Partition builds share nothing but
-    /// the allocator, matching Pebble's parallel subcompaction boundaries;
-    /// execution here is sequential and deterministic.
-    pub fn compactLevelSubcompacted(self: *DB, level: usize, parts: usize) !void {
-        std.debug.assert(level + 1 < manifest.num_levels);
-        if (self.version.levels[level].items.len == 0) return;
-        if (!self.opts.compression.isSupported()) return error.UnsupportedCompression;
-        const target = level + 1;
-        const begin_info = events_mod.CompactionInfo{ .level_from = level, .level_to = target, .num_inputs = self.version.levels[level].items.len, .num_outputs = 0, .input_bytes = self.version.levelSize(level), .output_bytes = 0 };
-        self.opts.listener.compactionBegin(&begin_info);
-        var input_nums: std.ArrayList(u64) = .empty;
-        defer input_nums.deinit(self.allocator);
-        var input_levels: std.ArrayList(usize) = .empty;
-        defer input_levels.deinit(self.allocator);
-        var owned: std.ArrayList(CompactEntry) = .empty;
-        defer {
-            for (owned.items) |*e| {
-                self.allocator.free(e.enc);
-                self.allocator.free(e.val);
-            }
-            owned.deinit(self.allocator);
-        }
-        var kept_idx: std.ArrayList(usize) = .empty;
-        defer kept_idx.deinit(self.allocator);
-        const have = try self.collectCompactionKept(level, target, &input_nums, &input_levels, &owned, &kept_idx);
-        if (!have) return;
+    /// Emit sorted survivors partitioned into <= parts user-boundary chunks
+    /// (no user group straddles a split), one SST run per chunk. Partition
+    /// builds share nothing but the allocator, matching Pebble's parallel
+    /// subcompaction boundaries; execution here is sequential/deterministic.
+    /// Returns the number of output files.
+    fn emitPartitioned(
+        self: *DB,
+        target: usize,
+        owned: []CompactEntry,
+        kept_idx: []const usize,
+        parts: usize,
+    ) !usize {
+        if (kept_idx.len == 0) return 0;
+        if (parts <= 1) return try self.emitCompactionOutputs(target, owned, kept_idx);
         var n_out: usize = 0;
-        if (kept_idx.items.len > 0) {
-            // Partition kept (sorted) into contiguous user-boundary chunks.
-            const want = @max(@min(parts, kept_idx.items.len), 1);
-            var bounds: std.ArrayList(usize) = .empty;
-            defer bounds.deinit(self.allocator);
-            try bounds.append(self.allocator, 0);
-            var c: usize = 1;
-            while (c < want) : (c += 1) {
-                var pos = (kept_idx.items.len * c) / want;
-                // Snap forward to the next user boundary.
-                while (pos < kept_idx.items.len) {
-                    const cur_u = (try keys.InternalKey.decodeBorrowed(owned.items[kept_idx.items[pos]].enc)).user_key;
-                    const prev_u = (try keys.InternalKey.decodeBorrowed(owned.items[kept_idx.items[pos - 1]].enc)).user_key;
-                    if (!std.mem.eql(u8, cur_u, prev_u)) break;
-                    pos += 1;
-                }
-                if (pos < kept_idx.items.len) try bounds.append(self.allocator, pos);
+        const want = @max(@min(parts, kept_idx.len), 1);
+        var bounds: std.ArrayList(usize) = .empty;
+        defer bounds.deinit(self.allocator);
+        try bounds.append(self.allocator, 0);
+        var c: usize = 1;
+        while (c < want) : (c += 1) {
+            var pos = (kept_idx.len * c) / want;
+            // Snap forward to the next user boundary.
+            while (pos < kept_idx.len) {
+                const cur_u = (try keys.InternalKey.decodeBorrowed(owned[kept_idx[pos]].enc)).user_key;
+                const prev_u = (try keys.InternalKey.decodeBorrowed(owned[kept_idx[pos - 1]].enc)).user_key;
+                if (!std.mem.eql(u8, cur_u, prev_u)) break;
+                pos += 1;
             }
-            try bounds.append(self.allocator, kept_idx.items.len);
-            var b: usize = 0;
-            while (b + 1 < bounds.items.len) : (b += 1) {
-                const chunk = kept_idx.items[bounds.items[b]..bounds.items[b + 1]];
-                if (chunk.len == 0) continue;
-                n_out += try self.emitCompactionOutputs(target, owned.items, chunk);
-            }
+            if (pos < kept_idx.len) try bounds.append(self.allocator, pos);
         }
-        for (input_nums.items, input_levels.items) |fn_, lv| {
-            _ = self.version.removeFile(lv, fn_);
-            self.file_cache.evict(fn_);
-            const dir = std.Io.Dir.cwd();
-            const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
-            defer self.allocator.free(sp);
-            dir.deleteFile(self.io, sp) catch {};
+        try bounds.append(self.allocator, kept_idx.len);
+        var b: usize = 0;
+        while (b + 1 < bounds.items.len) : (b += 1) {
+            const chunk = kept_idx[bounds.items[b]..bounds.items[b + 1]];
+            if (chunk.len == 0) continue;
+            n_out += try self.emitCompactionOutputs(target, owned, chunk);
         }
-        try self.persistManifest();
-        self.metrics.compactions += 1;
-        const end_info = events_mod.CompactionInfo{ .level_from = level, .level_to = target, .num_inputs = input_nums.items.len, .num_outputs = n_out, .input_bytes = begin_info.input_bytes, .output_bytes = 0 };
-        self.opts.listener.compactionEnd(&end_info);
+        return n_out;
     }
 
-    fn compactLevel(self: *DB, level: usize) !void {
+    /// Unified compaction driver: merges `level` files (optionally restricted
+    /// to those overlapping [start, end)) with overlapping `level+1` files,
+    /// applies snapshot GC, and emits size-rolled outputs. Removes inputs,
+    /// persists the manifest, and notifies the listener.
+    fn compactLevelInner(self: *DB, level: usize, start: ?[]const u8, end: ?[]const u8, parts: usize) !void {
         std.debug.assert(level + 1 < manifest.num_levels);
         if (self.version.levels[level].items.len == 0) return;
         if (!self.opts.compression.isSupported()) return error.UnsupportedCompression;
         const target = level + 1;
         const begin_info = events_mod.CompactionInfo{ .level_from = level, .level_to = target, .num_inputs = self.version.levels[level].items.len, .num_outputs = 0, .input_bytes = self.version.levelSize(level), .output_bytes = 0 };
         self.opts.listener.compactionBegin(&begin_info);
-        // Gather inputs: all files in level + overlapping files in target.
         var input_nums: std.ArrayList(u64) = .empty;
         defer input_nums.deinit(self.allocator);
         var input_levels: std.ArrayList(usize) = .empty;
         defer input_levels.deinit(self.allocator);
-
-        // range of level
-        var range_small: ?[]const u8 = null;
-        var range_large: ?[]const u8 = null;
-        for (self.version.levels[level].items) |*f| {
-            if (range_small == null) {
-                range_small = f.smallest_enc;
-                range_large = f.largest_enc;
-            } else {
-                const s0 = try keys.InternalKey.decodeBorrowed(range_small.?);
-                const s1 = try keys.InternalKey.decodeBorrowed(f.smallest_enc);
-                if (keys.compareUser(s1.user_key, s0.user_key) == .lt) range_small = f.smallest_enc;
-                const l0 = try keys.InternalKey.decodeBorrowed(range_large.?);
-                const l1 = try keys.InternalKey.decodeBorrowed(f.largest_enc);
-                if (keys.compareUser(l1.user_key, l0.user_key) == .gt) range_large = f.largest_enc;
-            }
-        }
-        // collect readers' entries
-        var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
-        defer borrowed.deinit(self.allocator);
-        var readers: std.ArrayList(*sstable.TableReader) = .empty;
-        defer {
-            for (readers.items) |r| {
-                r.deinit();
-                self.allocator.destroy(r);
-            }
-            readers.deinit(self.allocator);
-        }
-        // helper to add file entries
-        for (self.version.levels[level].items) |*fm| {
-            try input_nums.append(self.allocator, fm.file_num);
-            try input_levels.append(self.allocator, level);
-            const data = self.sstFileData(fm) catch continue;
-            const r = try self.allocator.create(sstable.TableReader);
-            r.* = sstable.TableReader.open(self.allocator, data) catch {
-                self.allocator.destroy(r);
-                self.allocator.free(data);
-                continue;
-            };
-            try readers.append(self.allocator, r);
-            for (r.entries.items) |*e| {
-                try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = e.value });
-            }
-        }
-        // overlapping in target
-        var overlap_idx: std.ArrayList(usize) = .empty;
-        defer overlap_idx.deinit(self.allocator);
-        for (self.version.levels[target].items, 0..) |*fm, idx| {
-            if (range_small != null and fm.overlaps(range_small.?, range_large.?)) {
-                try overlap_idx.append(self.allocator, idx);
-            }
-        }
-        // stable order: iterate overlap indices ascending
-        for (overlap_idx.items) |idx| {
-            const fm = self.version.levels[target].items[idx];
-            try input_nums.append(self.allocator, fm.file_num);
-            try input_levels.append(self.allocator, target);
-            const data = self.sstFileData(&fm) catch continue;
-            const r = try self.allocator.create(sstable.TableReader);
-            r.* = sstable.TableReader.open(self.allocator, data) catch {
-                self.allocator.destroy(r);
-                self.allocator.free(data);
-                continue;
-            };
-            try readers.append(self.allocator, r);
-            for (r.entries.items) |*e| {
-                try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = e.value });
-            }
-        }
-        if (borrowed.items.len == 0) return;
-
-        // Sort borrowed by internal order (reuse iterator's sort via building
-        // a temp owned list? Simpler: build DBIterator with max snapshot to
-        // dedupe, then write its visible items back with fresh seqs? No -
-        // compaction must preserve seqs/kinds, not collapse to visible.
-        // So we need seq-preserving merge, not visible collapse.
-        //
-        // Correct approach: sort all entries by (user, seq desc), then for each
-        // user group, drop shadowed versions per GC rules, keeping survivors
-        // with original seq/kind.
         var owned: std.ArrayList(CompactEntry) = .empty;
         defer {
             for (owned.items) |*e| {
@@ -1572,58 +1558,14 @@ pub const DB = struct {
             }
             owned.deinit(self.allocator);
         }
-        for (borrowed.items) |be| {
-            try owned.append(self.allocator, .{
-                .enc = try self.allocator.dupe(u8, be.enc_key),
-                .val = try self.allocator.dupe(u8, be.value),
-            });
-        }
-        // insertion-style sort using InternalKey order (n log n avg via quicksort)
-        sortEntries(self.allocator, owned.items);
-
-        // GC per user group (shared rules; see gcGroupNoSnaps).
-        const has_snaps = self.snapshots.items.len > 0;
         var kept_idx: std.ArrayList(usize) = .empty;
         defer kept_idx.deinit(self.allocator);
-        var i: usize = 0;
-        while (i < owned.items.len) {
-            const d0 = try keys.InternalKey.decodeBorrowed(owned.items[i].enc);
-            var j = i + 1;
-            while (j < owned.items.len) {
-                const dj = try keys.InternalKey.decodeBorrowed(owned.items[j].enc);
-                if (!std.mem.eql(u8, dj.user_key, d0.user_key)) break;
-                j += 1;
-            }
-            // group [i, j), seq desc. No early frees here: `owned` defer
-            // frees everything; we only record survivors in kept_idx.
-            if (has_snaps) {
-                for (i..j) |k| try kept_idx.append(self.allocator, k);
-            } else {
-                try self.gcGroupNoSnaps(owned.items, &kept_idx, i, j);
-            }
-            i = j;
-        }
-        if (!has_snaps and kept_idx.items.len == 0) {
-            // All deleted: just remove inputs, no outputs.
-            for (input_nums.items, input_levels.items) |fn_, lv| {
-                _ = self.version.removeFile(lv, fn_);
-                const dir = std.Io.Dir.cwd();
-                const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
-                defer self.allocator.free(sp);
-                dir.deleteFile(self.io, sp) catch {};
-            }
-            try self.persistManifest();
-            self.metrics.compactions += 1;
-            return;
-        }
-        // Build output tables splitting by target_file_size (kept_idx is
-        // already in sorted order: groups visited in order, survivors per
-        // group newest-first; correct for the L1+ non-overlap invariant).
-        const n_out = try self.emitCompactionOutputs(target, owned.items, kept_idx.items);
-        // Remove inputs
+        const have = try self.collectCompactionKept(level, target, start, end, &input_nums, &input_levels, &owned, &kept_idx);
+        if (!have) return;
+        const n_out = try self.emitPartitioned(target, owned.items, kept_idx.items, parts);
         for (input_nums.items, input_levels.items) |fn_, lv| {
             _ = self.version.removeFile(lv, fn_);
-            self.file_cache.evict(fn_);
+            self.evictCaches(fn_);
             const dir = std.Io.Dir.cwd();
             const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
             defer self.allocator.free(sp);
@@ -1634,6 +1576,29 @@ pub const DB = struct {
         self.metrics.compactions += 1;
         const end_info = events_mod.CompactionInfo{ .level_from = level, .level_to = target, .num_inputs = input_nums.items.len, .num_outputs = n_out, .input_bytes = begin_info.input_bytes, .output_bytes = 0 };
         self.opts.listener.compactionEnd(&end_info);
+    }
+
+    /// Subcompacted compaction: identical inputs/GC to compactLevel, but the
+    /// sorted output is partitioned by user-key range into <= parts chunks
+    /// (splits land on user boundaries; no user group straddles chunks) and
+    /// each chunk is emitted separately. Partition builds share nothing but
+    /// the allocator, matching Pebble's parallel subcompaction boundaries;
+    /// execution here is sequential and deterministic.
+    pub fn compactLevelSubcompacted(self: *DB, level: usize, parts: usize) !void {
+        try self.checkWritable();
+        return self.compactLevelInner(level, null, null, @max(parts, 1));
+    }
+
+    /// Range-bounded single-level compaction: only files overlapping
+    /// [start, end) take part (missing sides are unbounded).
+    pub fn compactLevelRange(self: *DB, level: usize, start: ?[]const u8, end: ?[]const u8) !void {
+        try self.checkWritable();
+        const parts = @max(self.opts.subcompaction_concurrency, 1);
+        return self.compactLevelInner(level, start, end, parts);
+    }
+
+    fn compactLevel(self: *DB, level: usize) !void {
+        return self.compactLevelInner(level, null, null, 1);
     }
 
     fn sortEntries(allocator: std.mem.Allocator, items: []CompactEntry) void {
@@ -1672,7 +1637,7 @@ pub const DB = struct {
     /// Mark-and-sweep Blob GC: delete BLOB files unreferenced by any SST.
     /// Returns the number of files removed.
     pub fn gcBlobs(self: *DB) !usize {
-        try self.checkOpen();
+        try self.checkWritable();
         var live = std.AutoHashMapUnmanaged(u64, void){};
         defer live.deinit(self.allocator);
         // Mark: scan all SST entries for blob handles.
@@ -1862,6 +1827,7 @@ pub const DB = struct {
 
     /// Ratchet forward only (never downgrades). Persists manifest.
     pub fn ratchetFormatMajorVersion(self: *DB, v: manifest.FormatMajorVersion) !void {
+        try self.checkWritable();
         if (@intFromEnum(v) < @intFromEnum(self.format_version)) return error.InvalidDowngrade;
         if (v == self.format_version) return;
         self.format_version = v;
@@ -1872,7 +1838,7 @@ pub const DB = struct {
     /// Each path is copied into the DB dir as a new file number and added to L6
     /// (or the lowest non-overlapping level). Seqnums inside files are preserved.
     pub fn ingest(self: *DB, paths: []const []const u8) !void {
-        try self.checkOpen();
+        try self.checkWritable();
         const dir = std.Io.Dir.cwd();
         for (paths) |src| {
             const data = try dir.readFileAlloc(self.io, src, self.allocator, .unlimited);
@@ -1928,7 +1894,7 @@ pub const DB = struct {
     /// Excise (delete) all data in [start,end): removes fully-covered SSTs,
     /// writes eager tombstones for partial overlaps. Returns files removed.
     pub fn excise(self: *DB, span: ExciseSpan) !usize {
-        try self.checkOpen();
+        try self.checkWritable();
         var removed: usize = 0;
         for (0..manifest.num_levels) |lvl| {
             var i: usize = 0;
@@ -1947,7 +1913,7 @@ pub const DB = struct {
                 if (fully_inside) {
                     const fn_ = fm.file_num;
                     _ = self.version.removeFile(lvl, fn_);
-                    self.file_cache.evict(fn_);
+                    self.evictCaches(fn_);
                     const dir = std.Io.Dir.cwd();
                     const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
                     defer self.allocator.free(sp);
@@ -2236,6 +2202,211 @@ test "db checkpoint copies data" {
     const v = (try db2.get("x")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("y", v);
+}
+
+test "db deletesized hides key and survives flush" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-deletesized-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try DB.open(gpa, io, dirname, Options.forTests());
+    defer db.close();
+    try db.set("k", "v");
+    try db.deleteSized("k", 1);
+    try std.testing.expect((try db.get("k")) == null);
+    if (try db.get("k")) |x| gpa.free(x);
+    try db.flush();
+    try std.testing.expect((try db.get("k")) == null);
+    if (try db.get("k")) |x| gpa.free(x);
+    try db.compact(null, null);
+    try std.testing.expect((try db.get("k")) == null);
+    if (try db.get("k")) |x| gpa.free(x);
+    // Sized tombstone over a merge chain stays shadowing.
+    try db.set("m", "base");
+    try db.deleteSized("m", 4);
+    try db.merge("m", "late");
+    try std.testing.expect((try db.get("m")) == null);
+    if (try db.get("m")) |x| gpa.free(x);
+}
+
+test "db block cache serves repeat reads" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-blockcache-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.file_cache_capacity = 1; // thrash the reader cache
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    try db.set("a", "1");
+    try db.flush();
+    try db.set("b", "2");
+    try db.flush();
+    // Alternate reads across two tables with a 1-entry reader cache.
+    for (0..4) |_| {
+        const va = (try db.get("a")).?;
+        defer gpa.free(va);
+        const vb = (try db.get("b")).?;
+        defer gpa.free(vb);
+    }
+    const m = db.getMetrics();
+    try std.testing.expect(m.block_cache_hits >= 1);
+    try std.testing.expect(m.block_cache_misses >= 1);
+}
+
+test "db blob compression roundtrip" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-blobcomp-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.blob_threshold_bytes = 32;
+    opts.blob_compression = .snappy;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    var big: [256]u8 = undefined;
+    @memset(&big, 'y');
+    try db.set("big", &big);
+    try db.flush();
+    const v = (try db.get("big")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualSlices(u8, &big, v);
+}
+
+test "db ranged compact touches only overlap" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-rangecompact-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try DB.open(gpa, io, dirname, Options.forTests());
+    defer db.close();
+    try db.set("a", "1");
+    try db.set("b", "2");
+    try db.flush();
+    try db.set("m", "3");
+    try db.set("n", "4");
+    try db.flush();
+    try std.testing.expectEqual(@as(usize, 2), db.levels()[0]);
+    try db.compact("a", "c");
+    // Only the [a,b] file moved down (bottom-up to L2); [m,n] stays in L0.
+    try std.testing.expectEqual(@as(usize, 1), db.levels()[0]);
+    var below: usize = 0;
+    for (db.levels()[1..]) |n| below += n;
+    try std.testing.expect(below >= 1);
+    for ([_][]const u8{ "a", "b", "m", "n" }, [_][]const u8{ "1", "2", "3", "4" }) |k, want| {
+        const v = (try db.get(k)).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings(want, v);
+    }
+    // Single-level ranged compact is a no-op outside the range.
+    try db.compactLevelRange(0, "z", "zz");
+    try std.testing.expectEqual(@as(usize, 1), db.levels()[0]);
+}
+
+test "db read-only rejects writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-readonly-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    {
+        var db = try DB.open(gpa, io, dirname, Options.forTests());
+        defer db.close();
+        try db.set("k", "v");
+        try db.flush();
+    }
+    var opts = Options.forTests();
+    opts.read_only = true;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    const v = (try db.get("k")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v", v);
+    try std.testing.expectError(error.ReadOnly, db.set("k", "v2"));
+    try std.testing.expectError(error.ReadOnly, db.delete("k"));
+    try std.testing.expectError(error.ReadOnly, db.flush());
+    try std.testing.expectError(error.ReadOnly, db.compact(null, null));
+    // Missing DB cannot be opened read-only.
+    var opts2 = Options.forTests();
+    opts2.read_only = true;
+    try std.testing.expectError(error.FileNotFound, DB.open(gpa, io, "test-db-readonly-missing-xyz", opts2));
+}
+
+test "db disable-wal writes and flushes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-nowal-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.disable_wal = true;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    try db.set("k", "v");
+    // No WAL file is created.
+    const probe = try util.joinPath(gpa, dirname, "1.log");
+    defer gpa.free(probe);
+    try std.testing.expectError(error.FileNotFound, dir.readFileAlloc(io, probe, gpa, .limited(1)));
+    const v = (try db.get("k")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v", v);
+    try db.flush();
+    const v2 = (try db.get("k")).?;
+    defer gpa.free(v2);
+    try std.testing.expectEqualStrings("v", v2);
+}
+
+test "db wal-dir separates log files" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-waldir-001";
+    const waldir = "test-db-waldir-001-wal";
+    dir.deleteTree(io, dirname) catch {};
+    dir.deleteTree(io, waldir) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    defer dir.deleteTree(io, waldir) catch {};
+    var opts = Options.forTests();
+    opts.wal_dir = waldir;
+    {
+        var db = try DB.open(gpa, io, dirname, opts);
+        // WAL created lazily on first sync; force one via close path.
+        try db.set("k", "v");
+        db.close();
+    }
+    const in_wal = try util.joinPath(gpa, waldir, "1.log");
+    defer gpa.free(in_wal);
+    const wal_bytes = try dir.readFileAlloc(io, in_wal, gpa, .unlimited);
+    defer gpa.free(wal_bytes);
+    try std.testing.expect(wal_bytes.len > 0);
+    const in_main = try util.joinPath(gpa, dirname, "1.log");
+    defer gpa.free(in_main);
+    try std.testing.expectError(error.FileNotFound, dir.readFileAlloc(io, in_main, gpa, .limited(1)));
+    // Reopen recovers through the WAL dir.
+    {
+        var db = try DB.open(gpa, io, dirname, opts);
+        defer db.close();
+        const v = (try db.get("k")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v", v);
+    }
 }
 
 test "db merge operator" {

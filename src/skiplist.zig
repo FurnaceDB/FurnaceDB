@@ -194,7 +194,7 @@ pub const SkipList = struct {
                     cur = n.next[0];
                     continue;
                 },
-                .del, .singledel => return true,
+                .del, .singledel, .deletesized => return true,
                 else => {
                     cur = n.next[0];
                     continue;

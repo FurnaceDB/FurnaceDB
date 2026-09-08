@@ -65,7 +65,7 @@ pub const MemTable = struct {
         }
         // tombstones carry empty value
         const v: []const u8 = switch (kind) {
-            .del, .singledel, .rangedel => &.{},
+            .del, .singledel, .rangedel, .deletesized => &.{},
             else => value,
         };
         try self.list.put(enc, v);
@@ -106,7 +106,7 @@ pub const MemTable = struct {
                     if (e.seq == 0) break :outer;
                     cur_seq = e.seq - 1;
                 },
-                .del, .singledel => {
+                .del, .singledel, .deletesized => {
                     chain.deleted = true;
                     chain.terminated = true;
                     break :outer;
