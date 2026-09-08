@@ -1,0 +1,35 @@
+# pebble-zig
+
+A Zig port of [cockroachdb/pebble](https://github.com/cockroachdb/pebble),
+a LevelDB/RocksDB-inspired LSM key-value store. Written in zig-modern style
+(explicit allocators, unmanaged collections, `std.Io`, Juicy Main).
+
+Requires Zig 0.16.0+ (`minimum_zig_version = "0.16.0"`).
+
+## Layout
+
+- `src/keys.zig` — internal keys (`user ++ trailer`), sequence numbers, comparators
+- `src/skiplist.zig`, `src/memtable.zig` — mutable in-memory store
+- `src/wal.zig` — write-ahead log (32KB blocked, CRC-framed records)
+- `src/sstable.zig` — sorted string tables (prefix compression, bloom filter, CRC)
+- `src/manifest.zig` — 7-level version metadata + persistence
+- `src/batch.zig` — atomic write batches (point/range/range-key/LogData ops)
+- `src/iterator.zig`, `src/db.zig` — merging iterators, snapshots, flush/compaction
+- `src/keyspan.zig` — range deletions + range keys
+- `src/snappy.zig`, `src/lz4.zig`, `src/compression.zig` — block codecs
+- `src/blob.zig` — large-value separation + GC
+- `src/blockprop.zig`, `src/filecache.zig`, `src/filenames.zig` — table properties, handle cache, name parsing
+- `src/comparer.zig`, `src/events.zig`, `src/vfs.zig` — pluggable comparer, listeners, VFS (disk + mem)
+- `src/metamorphic.zig` — deterministic seeded conformance runner vs a reference model
+- `src/main.zig` — `pebble-zig` CLI (`put/get/delete/scan/bench/check`)
+
+## Build & test
+
+```sh
+zig build          # library + CLI -> zig-out/
+zig build test     # unit tests (99 tests, leak-checked)
+zig build check    # typecheck only
+zig build run      # run the CLI
+./zig-out/bin/pebble-zig put /tmp/demo hello world
+./zig-out/bin/pebble-zig get /tmp/demo hello
+```

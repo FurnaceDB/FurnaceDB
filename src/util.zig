@@ -1,0 +1,444 @@
+//! Shared utilities: varint, fixed-width ints, CRC32C, Bloom filter,
+//! simple LRU block cache and sorting helpers. zig-modern style:
+//! unmanaged ArrayLists, explicit allocators, no global state.
+
+const std = @import("std");
+
+// ---------------------------------------------------------------------------
+// Varint (LEB128 unsigned, compatible with LevelDB/Pebble)
+// ---------------------------------------------------------------------------
+
+pub fn encodeUvarint(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u64) !void {
+    var x = v;
+    while (x >= 0x80) {
+        try list.append(gpa, @as(u8, @truncate(x & 0x7f)) | 0x80);
+        x >>= 7;
+    }
+    try list.append(gpa, @as(u8, @truncate(x)));
+}
+
+pub fn varintLen(v: u64) usize {
+    var x = v;
+    var n: usize = 1;
+    while (x >= 0x80) {
+        x >>= 7;
+        n += 1;
+    }
+    return n;
+}
+
+pub const DecodeResult = struct { value: u64, len: usize };
+
+pub fn decodeUvarint(buf: []const u8) !DecodeResult {
+    var x: u64 = 0;
+    var s: u6 = 0;
+    for (buf, 0..) |b, i| {
+        if (i >= 10) return error.Overflow;
+        if (b < 0x80) {
+            x |= @as(u64, b) << s;
+            return .{ .value = x, .len = i + 1 };
+        }
+        x |= @as(u64, b & 0x7f) << s;
+        s += 7;
+    }
+    return error.Truncated;
+}
+
+pub fn encodeFixed32(out: *[4]u8, v: u32) void {
+    std.mem.writeInt(u32, out, v, .little);
+}
+
+pub fn decodeFixed32(b: *const [4]u8) u32 {
+    return std.mem.readInt(u32, b, .little);
+}
+
+pub fn encodeFixed64(out: *[8]u8, v: u64) void {
+    std.mem.writeInt(u64, out, v, .little);
+}
+
+pub fn decodeFixed64(b: *const [8]u8) u64 {
+    return std.mem.readInt(u64, b, .little);
+}
+
+// ---------------------------------------------------------------------------
+// CRC32C (Castagnoli, polynomial 0x1EDC6F41 reflected 0x82F63B78)
+// ---------------------------------------------------------------------------
+
+const crc_table: [256]u32 = blk: {
+    @setEvalBranchQuota(100000);
+    var t: [256]u32 = undefined;
+    const poly: u32 = 0x82F63B78;
+    for (0..256) |i| {
+        var c: u32 = @intCast(i);
+        for (0..8) |_| {
+            if (c & 1 != 0) {
+                c = poly ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+        }
+        t[i] = c;
+    }
+    break :blk t;
+};
+
+pub fn crc32c(data: []const u8, prev: u32) u32 {
+    var crc: u32 = ~prev;
+    for (data) |b| {
+        crc = crc_table[(crc ^ b) & 0xff] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+/// LevelDB-style masking for storing CRCs in logs/tables.
+pub fn maskCrc(c: u32) u32 {
+    return ((c >> 15) | (c << 17)) +% 0xa282ead8;
+}
+
+pub fn unmaskCrc(m: u32) u32 {
+    const rot = m -% 0xa282ead8;
+    return ((rot >> 17) | (rot << 15));
+}
+
+// ---------------------------------------------------------------------------
+// Bloom filter (Pebble/Table filter compatible approach)
+// ---------------------------------------------------------------------------
+
+pub const BloomFilter = struct {
+    bits: []u8,
+    num_probes: u8,
+    allocator: std.mem.Allocator,
+
+    pub fn bitsPerKeyToProbes(bits_per_key: u32) u8 {
+        // k = bits_per_key * ln2 ~= bits_per_key * 0.69
+        const k: u32 = (bits_per_key * 69) / 100;
+        if (k < 1) return 1;
+        if (k > 30) return 30;
+        return @intCast(k);
+    }
+
+    pub fn initForKeys(allocator: std.mem.Allocator, num_keys: usize, bits_per_key: u32) !BloomFilter {
+        const bpk: usize = if (bits_per_key < 1) 10 else bits_per_key;
+        var nbits = num_keys * bpk;
+        if (nbits < 64) nbits = 64;
+        // round up to bytes
+        const nbytes = (nbits + 7) / 8;
+        const bits = try allocator.alloc(u8, nbytes);
+        @memset(bits, 0);
+        return .{
+            .bits = bits,
+            .num_probes = bitsPerKeyToProbes(@intCast(bpk)),
+            .allocator = allocator,
+        };
+    }
+
+    pub fn initWithBytes(allocator: std.mem.Allocator, nbytes: usize, num_probes: u8) !BloomFilter {
+        const bits = try allocator.alloc(u8, nbytes);
+        @memset(bits, 0);
+        return .{ .bits = bits, .num_probes = num_probes, .allocator = allocator };
+    }
+
+    pub fn deinit(self: *BloomFilter) void {
+        self.allocator.free(self.bits);
+        self.* = undefined;
+    }
+
+    fn hashKey(key: []const u8) u32 {
+        // Use Wyhash 64 -> fold to 32 (stable across Zig versions).
+        const h = std.hash.Wyhash.hash(0, key);
+        return @truncate(h ^ (h >> 32));
+    }
+
+    pub fn add(self: *BloomFilter, key: []const u8) void {
+        const nbits: u32 = @intCast(self.bits.len * 8);
+        if (nbits == 0) return;
+        var h = hashKey(key);
+        const delta = (h >> 17) | (h << 15); // rotate 15
+        for (0..self.num_probes) |_| {
+            const bitpos = h % nbits;
+            self.bits[bitpos >> 3] |= @as(u8, 1) << @truncate(bitpos & 7);
+            h +%= delta;
+        }
+    }
+
+    pub fn mayContain(self: *const BloomFilter, key: []const u8) bool {
+        const nbits: u32 = @intCast(self.bits.len * 8);
+        if (nbits == 0) return true; // empty filter => allow
+        var h = hashKey(key);
+        const delta = (h >> 17) | (h << 15);
+        for (0..self.num_probes) |_| {
+            const bitpos = h % nbits;
+            if ((self.bits[bitpos >> 3] >> @truncate(bitpos & 7) & 1) == 0) return false;
+            h +%= delta;
+        }
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Simple LRU-ish block cache (FIFO-clock). Keys owned by caller.
+// ---------------------------------------------------------------------------
+
+pub const BlockCache = struct {
+    const Entry = struct {
+        key: []u8,
+        value: []u8,
+    };
+
+    allocator: std.mem.Allocator,
+    capacity_bytes: usize,
+    used_bytes: usize,
+    map: std.StringHashMapUnmanaged(usize),
+    entries: std.ArrayList(Entry),
+    clock_hand: usize,
+    hits: u64,
+    misses: u64,
+
+    pub fn init(allocator: std.mem.Allocator, capacity_bytes: usize) BlockCache {
+        return .{
+            .allocator = allocator,
+            .capacity_bytes = capacity_bytes,
+            .used_bytes = 0,
+            .map = .empty,
+            .entries = .empty,
+            .clock_hand = 0,
+            .hits = 0,
+            .misses = 0,
+        };
+    }
+
+    pub fn deinit(self: *BlockCache) void {
+        for (self.entries.items) |*e| {
+            self.allocator.free(e.key);
+            self.allocator.free(e.value);
+        }
+        self.entries.deinit(self.allocator);
+        self.map.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn lookup(self: *BlockCache, key: []const u8) ?[]const u8 {
+        if (self.map.get(key)) |idx| {
+            self.hits += 1;
+            return self.entries.items[idx].value;
+        }
+        self.misses += 1;
+        return null;
+    }
+
+    pub fn insert(self: *BlockCache, key: []const u8, value: []const u8) !void {
+        if (value.len > self.capacity_bytes and self.capacity_bytes > 0) return; // too big
+        if (self.map.get(key)) |idx| {
+            // replace
+            const e = &self.entries.items[idx];
+            self.used_bytes -= e.value.len;
+            const nv = try self.allocator.dupe(u8, value);
+            e.value = nv;
+            self.used_bytes += nv.len;
+            return;
+        }
+        // evict until fit (simple FIFO from clock_hand)
+        while (self.used_bytes + key.len + value.len > self.capacity_bytes and self.entries.items.len > 0) {
+            const idx = self.clock_hand % self.entries.items.len;
+            const e = self.entries.items[idx];
+            _ = self.map.remove(e.key);
+            self.used_bytes -= (e.key.len + e.value.len);
+            self.allocator.free(e.key);
+            self.allocator.free(e.value);
+            _ = self.entries.orderedRemove(idx);
+            if (self.entries.items.len == 0) {
+                self.clock_hand = 0;
+                break;
+            }
+            // fix indices in map for shifted entries
+            var it = self.map.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* > idx) kv.value_ptr.* -= 1;
+            }
+        }
+        const kd = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(kd);
+        const vd = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(vd);
+        const idx = self.entries.items.len;
+        try self.entries.append(self.allocator, .{ .key = kd, .value = vd });
+        try self.map.put(self.allocator, kd, idx);
+        self.used_bytes += kd.len + vd.len;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tiny sort helper (deterministic quicksort on index arrays to avoid
+// depending on std.sort API churn across 0.16/0.17).
+// ---------------------------------------------------------------------------
+
+pub fn sortU64(a: []u64) void {
+    if (a.len < 2) return;
+    quickU64(a, 0, a.len - 1);
+}
+
+fn quickU64(a: []u64, lo: usize, hi: usize) void {
+    if (lo >= hi) return;
+    var i = lo;
+    var j = hi;
+    const pivot = a[(lo + hi) / 2];
+    while (i <= j) {
+        while (a[i] < pivot) : (i += 1) {}
+        while (a[j] > pivot) : (j -= 1) {
+            if (j == 0) break;
+        }
+        if (i <= j) {
+            const t = a[i];
+            a[i] = a[j];
+            a[j] = t;
+            i += 1;
+            if (j == 0) break;
+            j -= 1;
+            if (j < lo) break;
+        }
+        if (i >= a.len) break;
+    }
+    if (j > lo and j < a.len) quickU64(a, lo, j);
+    if (i < hi) quickU64(a, i, hi);
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers (avoid std.fs.path churn; simple join)
+// ---------------------------------------------------------------------------
+
+pub fn joinPath(gpa: std.mem.Allocator, dir: []const u8, file: []const u8) ![]u8 {
+    if (dir.len == 0) return gpa.dupe(u8, file);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, dir);
+    if (dir[dir.len - 1] != '/') try out.append(gpa, '/');
+    try out.appendSlice(gpa, file);
+    return out.toOwnedSlice(gpa);
+}
+
+test "varint roundtrip" {
+    const gpa = std.testing.allocator;
+    const vals = [_]u64{ 0, 1, 127, 128, 255, 300, 16384, std.math.maxInt(u32), std.math.maxInt(u64) };
+    for (vals) |v| {
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(gpa);
+        try encodeUvarint(&list, gpa, v);
+        const d = try decodeUvarint(list.items);
+        try std.testing.expectEqual(v, d.value);
+        try std.testing.expectEqual(list.items.len, d.len);
+    }
+}
+
+test "crc32c known vector" {
+    // CRC32C("123456789") = 0xE3069283
+    const got = crc32c("123456789", 0);
+    try std.testing.expectEqual(@as(u32, 0xE3069283), got);
+    // mask/unmask roundtrip
+    const m = maskCrc(got);
+    try std.testing.expectEqual(got, unmaskCrc(m));
+}
+
+test "bloom basic" {
+    const gpa = std.testing.allocator;
+    var f = try BloomFilter.initForKeys(gpa, 100, 10);
+    defer f.deinit();
+    f.add("hello");
+    f.add("world");
+    try std.testing.expect(f.mayContain("hello"));
+    try std.testing.expect(f.mayContain("world"));
+    // almost certainly not contained
+    try std.testing.expect(!f.mayContain("xyz-not-inserted-qwerty-12345"));
+}
+
+test "block cache insert/lookup/evict" {
+    const gpa = std.testing.allocator;
+    var c = BlockCache.init(gpa, 128);
+    defer c.deinit();
+    try c.insert("k1", "v1-value");
+    try std.testing.expectEqualStrings("v1-value", c.lookup("k1").?);
+    try std.testing.expect(c.lookup("missing") == null);
+    // force eviction with big values
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const ks = try std.fmt.bufPrint(&kb, "key-{d}", .{i});
+        try c.insert(ks, "some-long-value-padding-1234567890");
+    }
+    // cache still functional
+    try std.testing.expect(c.hits + c.misses > 0);
+}
+
+test "sortU64" {
+    var a = [_]u64{ 5, 3, 8, 1, 9, 2, 7 };
+    sortU64(&a);
+    const exp = [_]u64{ 1, 2, 3, 5, 7, 8, 9 };
+    try std.testing.expectEqualSlices(u64, &exp, &a);
+}
+
+test "joinPath" {
+    const gpa = std.testing.allocator;
+    const p = try joinPath(gpa, "mydb", "000001.sst");
+    defer gpa.free(p);
+    try std.testing.expectEqualStrings("mydb/000001.sst", p);
+}
+
+/// Assemble one merge-operator value: SET base plus operands oldest-first,
+/// comma-joined (Pebble's default string-append merger). `merges` is ordered
+/// newest-first. Returns an owned buffer, or null when there is neither a
+/// base nor operands.
+pub fn assembleMergeChain(
+    allocator: std.mem.Allocator,
+    base: ?[]const u8,
+    merges_newest_first: []const []const u8,
+) !?[]u8 {
+    if (base) |b| {
+        if (merges_newest_first.len == 0) return try allocator.dupe(u8, b);
+        var total: usize = b.len;
+        for (merges_newest_first) |p| total += 1 + p.len;
+        const out = try allocator.alloc(u8, total);
+        @memcpy(out[0..b.len], b);
+        var off = b.len;
+        var i = merges_newest_first.len;
+        while (i > 0) {
+            i -= 1;
+            out[off] = ',';
+            off += 1;
+            @memcpy(out[off .. off + merges_newest_first[i].len], merges_newest_first[i]);
+            off += merges_newest_first[i].len;
+        }
+        return out;
+    }
+    if (merges_newest_first.len == 0) return null;
+    var total: usize = 0;
+    for (merges_newest_first, 0..) |p, idx| {
+        total += p.len;
+        if (idx + 1 < merges_newest_first.len) total += 1;
+    }
+    const out = try allocator.alloc(u8, total);
+    var off: usize = 0;
+    var i = merges_newest_first.len;
+    while (i > 0) {
+        i -= 1;
+        @memcpy(out[off .. off + merges_newest_first[i].len], merges_newest_first[i]);
+        off += merges_newest_first[i].len;
+        if (i > 0) {
+            out[off] = ',';
+            off += 1;
+        }
+    }
+    return out;
+}
+
+test "assembleMergeChain" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(try assembleMergeChain(gpa, null, &.{}) == null);
+    const solo = (try assembleMergeChain(gpa, "base", &.{})) orelse unreachable;
+    defer gpa.free(solo);
+    try std.testing.expectEqualStrings("base", solo);
+    const full = (try assembleMergeChain(gpa, "base", &.{ "m2", "m1" })) orelse unreachable;
+    defer gpa.free(full);
+    try std.testing.expectEqualStrings("base,m1,m2", full);
+    const partial = (try assembleMergeChain(gpa, null, &.{ "m2", "m1" })) orelse unreachable;
+    defer gpa.free(partial);
+    try std.testing.expectEqualStrings("m1,m2", partial);
+}

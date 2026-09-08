@@ -1,0 +1,82 @@
+//! Comparer: pluggable key ordering + prefix extraction.
+//! Mirrors Pebble's comparer.go (DefaultComparer + custom comparers).
+//! zig-modern: function-pointer struct, no globals, explicit allocator.
+
+const std = @import("std");
+
+pub const Comparer = struct {
+    name: []const u8,
+    compare: *const fn (a: []const u8, b: []const u8) std.math.Order,
+    split: *const fn (key: []const u8) usize,
+    prefix: *const fn (key: []const u8) []const u8,
+    separator: ?*const fn (a: []const u8, b: []const u8, dst: *std.ArrayList(u8), gpa: std.mem.Allocator) std.mem.Allocator.Error!void = null,
+    successor: ?*const fn (key: []const u8, dst: *std.ArrayList(u8), gpa: std.mem.Allocator) std.mem.Allocator.Error!void = null,
+
+    pub fn equal(self: *const Comparer, a: []const u8, b: []const u8) bool {
+        return self.compare(a, b) == .eq;
+    }
+
+    pub fn less(self: *const Comparer, a: []const u8, b: []const u8) bool {
+        return self.compare(a, b) == .lt;
+    }
+};
+
+fn bytewiseCompare(a: []const u8, b: []const u8) std.math.Order {
+    return std.mem.order(u8, a, b);
+}
+
+fn fullSplit(key: []const u8) usize {
+    return key.len;
+}
+
+fn fullPrefix(key: []const u8) []const u8 {
+    return key;
+}
+
+pub const default_comparer: Comparer = .{
+    .name = "leveldb.BytewiseComparator",
+    .compare = bytewiseCompare,
+    .split = fullSplit,
+    .prefix = fullPrefix,
+};
+
+// Fixed-prefix comparer: first N bytes are the prefix (for prefix bloom/iteration).
+pub fn fixedPrefixSplit(comptime n: usize) *const fn ([]const u8) usize {
+    const S = struct {
+        fn f(key: []const u8) usize {
+            return @min(n, key.len);
+        }
+    };
+    return S.f;
+}
+
+pub fn fixedPrefixFn(comptime n: usize) *const fn ([]const u8) []const u8 {
+    const S = struct {
+        fn f(key: []const u8) []const u8 {
+            return key[0..@min(n, key.len)];
+        }
+    };
+    return S.f;
+}
+
+/// Example: 4-byte fixed prefix comparer.
+pub const fixed4_comparer: Comparer = .{
+    .name = "test.Fixed4Prefix",
+    .compare = bytewiseCompare,
+    .split = fixedPrefixSplit(4),
+    .prefix = fixedPrefixFn(4),
+};
+
+test "default comparer orders bytewise" {
+    try std.testing.expect(default_comparer.compare("a", "b") == .lt);
+    try std.testing.expect(default_comparer.compare("b", "a") == .gt);
+    try std.testing.expect(default_comparer.compare("a", "a") == .eq);
+    try std.testing.expectEqualStrings("leveldb.BytewiseComparator", default_comparer.name);
+}
+
+test "fixed prefix comparer" {
+    const p = fixed4_comparer.prefix("abcdefgh");
+    try std.testing.expectEqualStrings("abcd", p);
+    try std.testing.expectEqual(@as(usize, 4), fixed4_comparer.split("abcdefgh"));
+    try std.testing.expectEqual(@as(usize, 2), fixed4_comparer.split("ab"));
+}
