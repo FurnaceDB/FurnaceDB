@@ -1,0 +1,935 @@
+//! Raft node state machine (toydb `raft/node.rs` + `mod.rs` driver analogue).
+//!
+//! Roles, elections, replication, commit/apply, ReadIndex reads, snapshots.
+//! Transport-agnostic: messages flow through `inbox`/`outbox` lists drained
+//! by the harness (`raft_cluster.zig`); timing is tick-based, mirroring
+//! toydb (`heartbeat` every 4 ticks, elections every 10..20 ticks).
+//!
+//! Deltas vs toydb, all documented at use sites:
+//! * Same-term competing leaders are stepped down from (toydb panics).
+//! * Client requests carry `reply_to` for direct response routing.
+//! * Snapshots exist (toydb has none): install/serve/compact the log.
+//! * State-machine apply errors advance `applied` and reply `abort`
+//!   (deterministic machines must be infallible; ours is).
+//!
+//! Ownership: envelopes in flight belong to whoever holds them; handlers
+//! borrow and must dupe anything retained. Responses accumulate in
+//! `responses` until the harness drains them.
+
+const std = @import("std");
+const types = @import("raft_types.zig");
+const message = @import("raft_message.zig");
+const rlog = @import("raft_log.zig");
+const persist = @import("raft_persist.zig");
+const db_mod = @import("db.zig");
+const util = @import("util.zig");
+
+pub const NodeID = types.NodeID;
+pub const Term = types.Term;
+pub const Index = types.Index;
+pub const ReadSequence = types.ReadSequence;
+pub const RequestID = types.RequestID;
+pub const Entry = types.Entry;
+pub const Envelope = message.Envelope;
+pub const Message = message.Message;
+pub const Request = message.Request;
+pub const Response = message.Response;
+pub const ClientResponse = message.ClientResponse;
+pub const RaftLog = rlog.RaftLog;
+
+pub const Config = struct {
+    election_timeout_min: u32 = 10,
+    election_timeout_max: u32 = 20, // exclusive upper bound
+    heartbeat_interval: u32 = 4,
+    max_append_entries: usize = 100,
+    /// Auto-snapshot once entries beyond the snapshot reach this; 0 disables.
+    snapshot_threshold: usize = 1024,
+};
+
+/// State machine boundary (vtable style, like `Comparer`).
+/// `anyerror` is honest here: failure modes are implementor-defined.
+/// Apply must be deterministic; on error the entry still counts as applied
+/// (toydb semantics) and the client gets an `abort` reply.
+pub const StateMachine = struct {
+    ctx: ?*anyopaque,
+    getAppliedIndex: *const fn (?*anyopaque) Index,
+    apply: *const fn (?*anyopaque, *const Entry) anyerror![]u8,
+    read: *const fn (?*anyopaque, []const u8) anyerror![]u8,
+    takeSnapshot: *const fn (?*anyopaque, std.mem.Allocator) anyerror![]u8,
+    installSnapshot: *const fn (?*anyopaque, []const u8) anyerror!void,
+};
+
+const Follower = struct {
+    leader: ?NodeID,
+    leader_seen: u32,
+    election_timeout: u32,
+    /// Locally-injected requests forwarded to the leader (for aborts).
+    forwarded: std.AutoHashMapUnmanaged(RequestID, void),
+};
+
+const Candidate = struct {
+    votes: std.AutoHashMapUnmanaged(NodeID, void),
+    elapsed: u32,
+    timeout: u32,
+};
+
+const Progress = struct {
+    match_index: Index,
+    next_index: Index,
+    read_ack: ReadSequence,
+};
+
+const PendingWrite = struct {
+    reply_to: NodeID,
+    id: RequestID,
+};
+
+const PendingRead = struct {
+    seq: ReadSequence,
+    reply_to: NodeID,
+    id: RequestID,
+    command: []u8, // owned
+};
+
+const Leader = struct {
+    progress: std.AutoHashMapUnmanaged(NodeID, Progress),
+    pending_writes: std.AutoHashMapUnmanaged(Index, PendingWrite),
+    pending_reads: std.ArrayList(PendingRead),
+    snapshot_inflight: std.AutoHashMapUnmanaged(NodeID, Index),
+    read_seq: ReadSequence,
+    heartbeat_elapsed: u32,
+};
+
+pub const RoleTag = enum { follower, candidate, leader };
+
+pub const Role = union(enum) {
+    follower: Follower,
+    candidate: Candidate,
+    leader: Leader,
+};
+
+pub const Node = struct {
+    allocator: std.mem.Allocator,
+    id: NodeID,
+    peers: []NodeID, // owned, excludes self
+    config: Config,
+    role: Role,
+    term: Term,
+    voted_for: ?NodeID,
+    log: RaftLog,
+    commit_index: Index,
+    applied_index: Index,
+    rng: u64,
+    inbox: std.ArrayList(Envelope),
+    outbox: std.ArrayList(Envelope),
+    responses: std.ArrayList(ClientResponse),
+    sm: StateMachine,
+    db: *db_mod.DB, // borrowed persistence handle; owner closes it
+
+    /// Open a node, recovering durable state (term/vote/log/commit/snapshot).
+    /// `peers` must exclude `id`. The DB and state machine stay owned by the
+    /// caller; `close` frees only node-internal state.
+    pub fn open(
+        allocator: std.mem.Allocator,
+        id: NodeID,
+        peers: []const NodeID,
+        config: Config,
+        sm: StateMachine,
+        db: *db_mod.DB,
+        seed: u64,
+    ) !*Node {
+        std.debug.assert(config.election_timeout_max > config.election_timeout_min);
+        for (peers) |p| std.debug.assert(p != id);
+        const self = try allocator.create(Node);
+        errdefer allocator.destroy(self);
+        const peer_list = try allocator.dupe(NodeID, peers);
+        errdefer allocator.free(peer_list);
+        self.* = .{
+            .allocator = allocator,
+            .id = id,
+            .peers = peer_list,
+            .config = config,
+            .role = undefined,
+            .term = 0,
+            .voted_for = null,
+            .log = RaftLog.init(allocator),
+            .commit_index = 0,
+            .applied_index = 0,
+            // NOTE: never fold the seed (e.g. `| 1`): adjacent seeds must
+            // yield distinct streams or elections lockstep forever.
+            .rng = if (seed == 0) 0x9E3779B97F4A7C15 else seed,
+            .inbox = .empty,
+            .outbox = .empty,
+            .responses = .empty,
+            .sm = sm,
+            .db = db,
+        };
+        // Recover durable state.
+        const hs = try persist.loadHardState(db);
+        self.term = hs.term;
+        self.voted_for = hs.voted_for;
+        if (try persist.loadSnapshot(db, allocator)) |snap| {
+            defer {
+                var s = snap;
+                s.deinit(allocator);
+            }
+            self.log.base_index = snap.last_index;
+            self.log.base_term = snap.last_term;
+        }
+        var loaded = try persist.loadLogEntries(db, allocator, self.log.base_index + 1);
+        defer {
+            for (loaded.items) |*e| if (e.command) |c| allocator.free(c);
+            loaded.deinit(allocator);
+        }
+        errdefer self.log.deinit();
+        for (loaded.items) |*e| {
+            const cmd = if (e.command) |c| try allocator.dupe(u8, c) else null;
+            errdefer if (cmd) |c| allocator.free(c);
+            try self.log.entries.append(allocator, .{ .index = e.index, .term = e.term, .command = cmd });
+        }
+        const commit = try persist.loadCommit(db);
+        const last = self.log.lastIndex();
+        std.debug.assert(commit.index <= @max(last, self.log.base_index));
+        self.commit_index = @min(commit.index, last);
+        const sm_applied = sm.getAppliedIndex(sm.ctx);
+        self.applied_index = @max(sm_applied, self.log.base_index);
+        self.role = .{
+            .follower = .{
+                .leader = null,
+                .leader_seen = 0,
+                .election_timeout = 0, // drawn below
+                .forwarded = .empty,
+            },
+        };
+        self.role.follower.election_timeout = self.drawElectionTimeout();
+        return self;
+    }
+
+    pub fn close(self: *Node) void {
+        for (self.inbox.items) |*e| e.deinit(self.allocator);
+        self.inbox.deinit(self.allocator);
+        for (self.outbox.items) |*e| e.deinit(self.allocator);
+        self.outbox.deinit(self.allocator);
+        for (self.responses.items) |*r| r.deinit(self.allocator);
+        self.responses.deinit(self.allocator);
+        self.deinitRole();
+        self.log.deinit();
+        self.allocator.free(self.peers);
+        const alloc = self.allocator;
+        self.* = undefined;
+        alloc.destroy(self);
+    }
+
+    fn deinitRole(self: *Node) void {
+        switch (self.role) {
+            .follower => |*f| f.forwarded.deinit(self.allocator),
+            .candidate => |*c| c.votes.deinit(self.allocator),
+            .leader => |*l| {
+                l.progress.deinit(self.allocator);
+                l.pending_writes.deinit(self.allocator);
+                for (l.pending_reads.items) |*r| self.allocator.free(r.command);
+                l.pending_reads.deinit(self.allocator);
+                l.snapshot_inflight.deinit(self.allocator);
+            },
+        }
+    }
+
+    pub fn roleTag(self: *const Node) RoleTag {
+        return self.role;
+    }
+
+    pub fn isLeader(self: *const Node) bool {
+        return self.role == .leader;
+    }
+
+    /// Known leader id, if any (self when leading).
+    pub fn leaderId(self: *const Node) ?NodeID {
+        return switch (self.role) {
+            .follower => |f| f.leader,
+            .candidate => null,
+            .leader => self.id,
+        };
+    }
+
+    pub fn clusterSize(self: *const Node) usize {
+        return self.peers.len + 1;
+    }
+
+    fn majority(self: *const Node) usize {
+        return self.clusterSize() / 2 + 1;
+    }
+
+    fn randBelow(self: *Node, n: u32) u32 {
+        std.debug.assert(n > 0);
+        var x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        const v = x *% 2685821657736338717;
+        return @intCast(v % n);
+    }
+
+    fn drawElectionTimeout(self: *Node) u32 {
+        const span = self.config.election_timeout_max - self.config.election_timeout_min;
+        return self.config.election_timeout_min + self.randBelow(span);
+    }
+
+    fn resetElectionTimer(self: *Node) void {
+        switch (self.role) {
+            .follower => |*f| {
+                f.leader_seen = 0;
+                f.election_timeout = self.drawElectionTimeout();
+            },
+            .candidate => |*c| {
+                c.elapsed = 0;
+                c.timeout = self.drawElectionTimeout();
+            },
+            .leader => {},
+        }
+    }
+
+    fn send(self: *Node, to: NodeID, msg: Message) !void {
+        try self.outbox.append(self.allocator, .{ .from = self.id, .to = to, .term = self.term, .message = msg });
+    }
+
+    fn broadcast(self: *Node, msg_fn: anytype) !void {
+        for (self.peers) |p| try self.send(p, try msg_fn(p));
+    }
+
+    /// Move the outbox out for transport; the node starts a fresh one.
+    pub fn takeOutbox(self: *Node) std.ArrayList(Envelope) {
+        const out = self.outbox;
+        self.outbox = .empty;
+        return out;
+    }
+
+    /// Move completed client responses out for the harness.
+    pub fn takeResponses(self: *Node) std.ArrayList(ClientResponse) {
+        const out = self.responses;
+        self.responses = .empty;
+        return out;
+    }
+
+    /// Deliver one remote envelope into the inbox (transport moves ownership).
+    pub fn receive(self: *Node, env: Envelope) !void {
+        try self.inbox.append(self.allocator, env);
+    }
+
+    /// Reply to a client: locally completed, or routed toward `reply_to`.
+    fn respond(self: *Node, reply_to: NodeID, id: RequestID, response: Response) !void {
+        if (reply_to == types.local_client or reply_to == self.id) {
+            try self.responses.append(self.allocator, .{ .id = id, .response = response });
+        } else {
+            try self.send(reply_to, .{ .client_response = .{ .reply_to = reply_to, .id = id, .response = response } });
+        }
+    }
+
+    /// One deterministic step: drain the inbox, then run role timers.
+    pub fn tick(self: *Node) !void {
+        while (self.inbox.items.len > 0) {
+            var env = self.inbox.orderedRemove(0);
+            defer env.deinit(self.allocator);
+            try self.onMessage(&env);
+        }
+        switch (self.role) {
+            .follower => {
+                const f = &self.role.follower;
+                f.leader_seen += 1;
+                const timeout = f.election_timeout;
+                if (f.leader_seen >= timeout) try self.startElection();
+            },
+            .candidate => {
+                const c = &self.role.candidate;
+                c.elapsed += 1;
+                const timeout = c.timeout;
+                if (c.elapsed >= timeout) try self.startElection();
+            },
+            .leader => {
+                const l = &self.role.leader;
+                l.heartbeat_elapsed += 1;
+                if (l.heartbeat_elapsed >= self.config.heartbeat_interval) {
+                    l.heartbeat_elapsed = 0;
+                    try self.broadcastHeartbeat();
+                }
+            },
+        }
+    }
+
+    fn onMessage(self: *Node, env: *Envelope) !void {
+        if (env.term < self.term) return; // stale: drop
+        if (env.term > self.term) try self.stepDown(env.term);
+        switch (self.role) {
+            .follower => try self.onFollowerMessage(env),
+            .candidate => try self.onCandidateMessage(env),
+            .leader => try self.onLeaderMessage(env),
+        }
+    }
+
+    /// Step down to a leaderless follower in a newer term, aborting everything
+    /// tied to the old term (pending writes/reads, forwarded requests).
+    fn stepDown(self: *Node, term: Term) !void {
+        std.debug.assert(term >= self.term);
+        self.term = term;
+        self.voted_for = null;
+        try persist.saveHardState(self.db, term, null);
+        try self.abortPending();
+        self.deinitRole();
+        self.role = .{
+            .follower = .{ .leader = null, .leader_seen = 0, .election_timeout = 0, .forwarded = .empty },
+        };
+        self.resetElectionTimer();
+    }
+
+    /// Step down within the same term on a competing leader/candidate claim.
+    /// Term and vote are preserved (we may already have voted this term).
+    fn stepDownSameTerm(self: *Node) !void {
+        try self.abortPending();
+        self.deinitRole();
+        self.role = .{
+            .follower = .{ .leader = null, .leader_seen = 0, .election_timeout = 0, .forwarded = .empty },
+        };
+        self.resetElectionTimer();
+    }
+
+    /// Abort everything tied to the current role/term with client-visible aborts.
+    fn abortPending(self: *Node) !void {
+        switch (self.role) {
+            .follower => |*f| {
+                var it = f.forwarded.keyIterator();
+                while (it.next()) |id| {
+                    try self.respond(types.local_client, id.*, .{ .err = .abort });
+                }
+                f.forwarded.clearRetainingCapacity();
+            },
+            .candidate => {},
+            .leader => |*l| {
+                var wit = l.pending_writes.iterator();
+                while (wit.next()) |kv| {
+                    try self.respond(kv.value_ptr.reply_to, kv.value_ptr.id, .{ .err = .abort });
+                }
+                l.pending_writes.clearRetainingCapacity();
+                for (l.pending_reads.items) |*r| {
+                    try self.respond(r.reply_to, r.id, .{ .err = .abort });
+                    self.allocator.free(r.command);
+                }
+                l.pending_reads.clearRetainingCapacity();
+                l.snapshot_inflight.clearRetainingCapacity();
+            },
+        }
+    }
+
+    /// Campaign for leadership: bump term, vote self, solicit peer votes.
+    fn startElection(self: *Node) !void {
+        try self.abortPending();
+        self.term += 1;
+        self.voted_for = self.id;
+        try persist.saveHardState(self.db, self.term, self.id);
+        self.deinitRole();
+        self.role = .{
+            .candidate = .{ .votes = .empty, .elapsed = 0, .timeout = 0 },
+        };
+        try self.role.candidate.votes.put(self.allocator, self.id, {});
+        self.resetElectionTimer();
+        for (self.peers) |p| {
+            try self.send(p, .{ .campaign = .{ .last_index = self.log.lastIndex(), .last_term = self.log.lastTerm() } });
+        }
+        try self.checkElectionWon();
+    }
+
+    fn checkElectionWon(self: *Node) !void {
+        const votes = switch (self.role) {
+            .candidate => |*c| c.votes.count(),
+            else => return,
+        };
+        if (votes >= self.majority()) try self.becomeLeader();
+    }
+
+    fn becomeLeader(self: *Node) !void {
+        std.debug.assert(self.role == .candidate);
+        var progress = std.AutoHashMapUnmanaged(NodeID, Progress){};
+        errdefer progress.deinit(self.allocator);
+        for (self.peers) |p| {
+            try progress.put(self.allocator, p, .{
+                .match_index = 0,
+                .next_index = self.log.lastIndex() + 1,
+                .read_ack = 0,
+            });
+        }
+        self.deinitRole();
+        self.role = .{
+            .leader = .{
+                .progress = progress,
+                .pending_writes = .empty,
+                .pending_reads = .empty,
+                .snapshot_inflight = .empty,
+                .read_seq = 0,
+                .heartbeat_elapsed = 0,
+            },
+        };
+        // Commit a noop in the new term (§5.4.2) and announce immediately.
+        _ = try self.appendAndReplicate(null);
+        try self.broadcastHeartbeat();
+    }
+
+    /// Append one entry at the current term, persist it, and eagerly push it
+    /// to every peer. Returns the entry index.
+    fn appendAndReplicate(self: *Node, command: ?[]const u8) !Index {
+        std.debug.assert(self.role == .leader);
+        const idx = try self.log.append(self.term, command);
+        const stored = self.log.get(idx).?;
+        try persist.writeLogEntry(self.db, stored);
+        for (self.peers) |p| try self.replicateTo(p);
+        // Single-node clusters (and already-quorate appends) commit here;
+        // otherwise the acks drive advancement.
+        try self.advanceCommit();
+        return idx;
+    }
+
+    /// Client write entrypoint (local). Non-leaders refuse; the harness routes.
+    pub fn propose(self: *Node, command: []const u8, reply_to: NodeID, id: RequestID) !Index {
+        if (self.role != .leader) return error.NotLeader;
+        const idx = try self.appendAndReplicate(command);
+        try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
+        return idx;
+    }
+
+    /// Client read entrypoint (local): ReadIndex flow. Non-leaders refuse.
+    pub fn clientRead(self: *Node, command: []const u8, reply_to: NodeID, id: RequestID) !void {
+        if (self.role != .leader) return error.NotLeader;
+        const l = &self.role.leader;
+        l.read_seq += 1;
+        const cmd = try self.allocator.dupe(u8, command);
+        errdefer self.allocator.free(cmd);
+        try l.pending_reads.append(self.allocator, .{ .seq = l.read_seq, .reply_to = reply_to, .id = id, .command = cmd });
+        for (self.peers) |p| try self.send(p, .{ .read = .{ .seq = l.read_seq } });
+        if (self.peers.len == 0) try self.advanceReads();
+    }
+
+    /// Client status entrypoint (local): served immediately by the leader.
+    pub fn clientStatus(self: *Node, reply_to: NodeID, id: RequestID) !void {
+        if (self.role != .leader) return error.NotLeader;
+        try self.respond(reply_to, id, .{ .status = .{
+            .leader = self.id,
+            .term = self.term,
+            .commit_index = self.log.commit_index,
+            .applied_index = self.applied_index,
+        } });
+    }
+
+    fn broadcastHeartbeat(self: *Node) !void {
+        std.debug.assert(self.role == .leader);
+        std.debug.assert(self.log.lastTerm() == self.term or self.log.lastIndex() == self.log.base_index);
+        const l = &self.role.leader;
+        for (self.peers) |p| {
+            try self.send(p, .{ .heartbeat = .{
+                .last_index = self.log.lastIndex(),
+                .commit_index = self.log.commit_index,
+                .read_seq = l.read_seq,
+            } });
+        }
+    }
+
+    /// Push entries (or a snapshot) toward one peer's `next_index`.
+    fn replicateTo(self: *Node, peer: NodeID) !void {
+        const l = &self.role.leader;
+        const prog = l.progress.getPtr(peer) orelse return;
+        // Send only when the peer lags or needs a probe; heartbeats cover the rest.
+        if (prog.next_index > self.log.lastIndex() + 1) prog.next_index = self.log.lastIndex() + 1;
+        const caught_up = prog.next_index == self.log.lastIndex() + 1 and prog.match_index == self.log.lastIndex();
+        if (caught_up) return;
+        if (prog.next_index <= self.log.base_index) {
+            if (l.snapshot_inflight.contains(peer)) return;
+            var snap = (try persist.loadSnapshot(self.db, self.allocator)) orelse return error.Corruption;
+            defer snap.deinit(self.allocator);
+            try l.snapshot_inflight.put(self.allocator, peer, snap.last_index);
+            const data = try self.allocator.dupe(u8, snap.data);
+            errdefer self.allocator.free(data);
+            try self.send(peer, .{ .snapshot = .{ .last_index = snap.last_index, .last_term = snap.last_term, .data = data } });
+            return;
+        }
+        const base_idx = prog.next_index - 1;
+        const base_term: Term = if (base_idx == 0)
+            0
+        else if (base_idx == self.log.base_index)
+            self.log.base_term
+        else if (self.log.get(base_idx)) |e|
+            e.term
+        else
+            return error.Corruption;
+        const end = @min(prog.next_index + self.config.max_append_entries, self.log.lastIndex() + 1);
+        var entries: std.ArrayList(Entry) = .empty;
+        errdefer {
+            for (entries.items) |*e| e.deinit(self.allocator);
+            entries.deinit(self.allocator);
+        }
+        var idx = prog.next_index;
+        while (idx < end) : (idx += 1) {
+            const e = self.log.get(idx) orelse return error.Corruption;
+            try entries.append(self.allocator, try e.clone(self.allocator));
+        }
+        try self.send(peer, .{ .append = .{
+            .base_index = base_idx,
+            .base_term = base_term,
+            .entries = try entries.toOwnedSlice(self.allocator),
+        } });
+        prog.next_index = end; // optimistic bump; regresses on reject
+    }
+
+    /// Advance the commit index to the majority median (current-term only).
+    fn advanceCommit(self: *Node) !void {
+        std.debug.assert(self.role == .leader);
+        const l = &self.role.leader;
+        var matches: std.ArrayList(Index) = .empty;
+        defer matches.deinit(self.allocator);
+        try matches.append(self.allocator, self.log.lastIndex());
+        var it = l.progress.valueIterator();
+        while (it.next()) |p| try matches.append(self.allocator, p.match_index);
+        util.sortU64(matches.items);
+        const median = matches.items[matches.items.len / 2];
+        if (median > self.log.commit_index) {
+            const e = self.log.get(median) orelse return;
+            if (e.term != self.term) return; // §5.4.2: only current-term entries
+            self.log.commit(median);
+            try persist.saveCommit(self.db, median, self.term);
+        }
+        try self.applyCommitted();
+    }
+
+    /// Apply newly committed entries in order, completing client writes.
+    fn applyCommitted(self: *Node) !void {
+        while (self.applied_index < self.log.commit_index) {
+            const next = self.applied_index + 1;
+            const e = self.log.get(next) orelse break; // compacted away; snapshot covers it
+            const res = self.sm.apply(self.sm.ctx, e) catch |err| {
+                // Deterministic machines must not fail; a failure still counts
+                // as applied (toydb) and aborts the client (defensive).
+                std.log.warn("state machine apply failed at index {d}: {s}", .{ next, @errorName(err) });
+                self.applied_index = next;
+                if (self.role == .leader) {
+                    if (self.role.leader.pending_writes.fetchRemove(next)) |kv| {
+                        try self.respond(kv.value.reply_to, kv.value.id, .{ .err = .abort });
+                    }
+                }
+                continue;
+            };
+            self.applied_index = next;
+            if (self.role == .leader) {
+                if (self.role.leader.pending_writes.fetchRemove(next)) |kv| {
+                    try self.respond(kv.value.reply_to, kv.value.id, .{ .write = res });
+                } else {
+                    self.allocator.free(res);
+                }
+            } else {
+                self.allocator.free(res);
+            }
+        }
+        try self.maybeSnapshot();
+    }
+
+    /// Confirm queued reads whose sequence reached a quorum (ReadIndex).
+    fn advanceReads(self: *Node) !void {
+        const l = &self.role.leader;
+        var acks: std.ArrayList(ReadSequence) = .empty;
+        defer acks.deinit(self.allocator);
+        try acks.append(self.allocator, l.read_seq); // leader counts itself
+        var it = l.progress.valueIterator();
+        while (it.next()) |p| try acks.append(self.allocator, p.read_ack);
+        util.sortU64(acks.items);
+        const quorum = acks.items[acks.items.len / 2];
+        var kept: std.ArrayList(PendingRead) = .empty;
+        defer kept.deinit(self.allocator);
+        for (l.pending_reads.items) |*r| {
+            if (r.seq > quorum) {
+                try kept.append(self.allocator, .{ .seq = r.seq, .reply_to = r.reply_to, .id = r.id, .command = r.command });
+                continue;
+            }
+            // Only serve when the commit belongs to this term and is applied.
+            const commit_term: Term = if (self.log.commit_index == 0)
+                self.term
+            else if (self.log.get(self.log.commit_index)) |e|
+                e.term
+            else
+                self.term;
+            if (commit_term != self.term or self.applied_index < self.log.commit_index) {
+                try kept.append(self.allocator, .{ .seq = r.seq, .reply_to = r.reply_to, .id = r.id, .command = r.command });
+                continue;
+            }
+            const out = self.sm.read(self.sm.ctx, r.command) catch |err| {
+                std.log.warn("state machine read failed: {s}", .{@errorName(err)});
+                try self.respond(r.reply_to, r.id, .{ .err = .abort });
+                self.allocator.free(r.command);
+                continue;
+            };
+            try self.respond(r.reply_to, r.id, .{ .read = out });
+            self.allocator.free(r.command);
+        }
+        l.pending_reads.clearRetainingCapacity();
+        try l.pending_reads.appendSlice(self.allocator, kept.items);
+    }
+
+    /// Snapshot the applied prefix once it outgrows the threshold.
+    fn maybeSnapshot(self: *Node) !void {
+        const threshold = self.config.snapshot_threshold;
+        if (threshold == 0) return;
+        if (self.log.lastIndex() - self.log.base_index < threshold) return;
+        if (self.applied_index <= self.log.base_index) return;
+        const data = try self.sm.takeSnapshot(self.sm.ctx, self.allocator);
+        defer self.allocator.free(data);
+        const term_at: Term = if (self.applied_index == self.log.base_index)
+            self.log.base_term
+        else if (self.log.get(self.applied_index)) |e|
+            e.term
+        else
+            return; // compacted concurrently; retry later
+        var snap = persist.Snapshot{ .last_index = self.applied_index, .last_term = term_at, .data = data };
+        try persist.saveSnapshot(self.db, &snap);
+        const old_base = self.log.base_index;
+        self.log.compact(self.applied_index, term_at);
+        try persist.deleteLogRange(self.db, old_base + 1, self.applied_index);
+    }
+
+    // -- role dispatch -----------------------------------------------------
+
+    fn onFollowerMessage(self: *Node, env: *Envelope) !void {
+        const f = &self.role.follower;
+        switch (env.message) {
+            .campaign => |c| {
+                const grant = (self.voted_for == null or self.voted_for.? == env.from) and
+                    (c.last_term > self.log.lastTerm() or
+                        (c.last_term == self.log.lastTerm() and c.last_index >= self.log.lastIndex()));
+                if (grant) {
+                    self.voted_for = env.from;
+                    try persist.saveHardState(self.db, self.term, env.from);
+                    self.resetElectionTimer();
+                    try self.send(env.from, .{ .campaign_response = .{ .vote = true } });
+                } else {
+                    try self.send(env.from, .{ .campaign_response = .{ .vote = false } });
+                }
+            },
+            .heartbeat => |h| {
+                if (f.leader) |known| {
+                    if (known != env.from) return; // competing same-term leader: ignore
+                } else {
+                    f.leader = env.from;
+                }
+                f.leader_seen = 0;
+                if (!self.log.has(h.last_index, self.term)) {
+                    // Divergent or lagging: report no match (leader will catch us up).
+                    try self.send(env.from, .{ .heartbeat_response = .{ .match_index = 0, .read_seq = h.read_seq } });
+                    return;
+                }
+                const commit_to = @min(h.commit_index, h.last_index);
+                if (commit_to > self.log.commit_index) {
+                    self.log.commit(commit_to);
+                    try persist.saveCommit(self.db, commit_to, self.term);
+                }
+                try self.applyCommitted();
+                try self.send(env.from, .{ .heartbeat_response = .{ .match_index = h.last_index, .read_seq = h.read_seq } });
+            },
+            .append => |*a| {
+                if (f.leader) |known| {
+                    if (known != env.from) return;
+                } else {
+                    f.leader = env.from;
+                }
+                f.leader_seen = 0;
+                if (a.base_index != 0 and !self.log.has(a.base_index, a.base_term)) {
+                    const reject = @min(a.base_index, self.log.lastIndex() + 1);
+                    try self.send(env.from, .{ .append_response = .{ .match_index = 0, .reject_index = reject } });
+                    return;
+                }
+                const old_last = self.log.lastIndex();
+                try self.log.splice(a.base_index + 1, a.entries);
+                if (self.log.lastIndex() > old_last) {
+                    try persist.writeLogEntries(self.db, self.log.entries.items[old_last - self.log.base_index ..]);
+                }
+                if (self.log.lastIndex() < old_last) {
+                    try persist.deleteLogRange(self.db, self.log.lastIndex() + 1, old_last);
+                }
+                try self.send(env.from, .{ .append_response = .{ .match_index = self.log.lastIndex(), .reject_index = 0 } });
+            },
+            .read => |r| {
+                // Only the followed leader gets a confirmation.
+                if (f.leader != null and f.leader.? == env.from) {
+                    try self.send(env.from, .{ .read_response = .{ .seq = r.seq } });
+                }
+            },
+            .snapshot => |*s| {
+                if (f.leader) |known| {
+                    if (known != env.from) return;
+                } else {
+                    f.leader = env.from;
+                }
+                f.leader_seen = 0;
+                if (s.last_index <= self.log.commit_index) {
+                    try self.send(env.from, .{ .snapshot_response = .{ .ok = true } });
+                    return;
+                }
+                var snap = persist.Snapshot{ .last_index = s.last_index, .last_term = s.last_term, .data = s.data };
+                try persist.saveSnapshot(self.db, &snap);
+                const old_base = self.log.base_index;
+                // Reset the in-memory log around the snapshot base.
+                for (self.log.entries.items) |*e| e.deinit(self.allocator);
+                self.log.entries.clearRetainingCapacity();
+                self.log.base_index = s.last_index;
+                self.log.base_term = s.last_term;
+                if (self.log.commit_index < s.last_index) {
+                    self.log.commit_index = s.last_index;
+                    try persist.saveCommit(self.db, s.last_index, s.last_term);
+                }
+                try persist.deleteLogRange(self.db, old_base + 1, s.last_index);
+                try self.sm.installSnapshot(self.sm.ctx, s.data);
+                self.applied_index = s.last_index;
+                try self.send(env.from, .{ .snapshot_response = .{ .ok = true } });
+            },
+            .client_request => |*c| {
+                if (f.leader) |leader| {
+                    // Rewrite reply_to to ourselves: the leader answers us and
+                    // we complete it locally (tracked in `forwarded`).
+                    var duped = try c.request.clone(self.allocator);
+                    errdefer duped.deinit(self.allocator);
+                    try self.send(leader, .{ .client_request = .{ .reply_to = self.id, .id = c.id, .request = duped } });
+                    try f.forwarded.put(self.allocator, c.id, {});
+                } else {
+                    try self.respond(c.reply_to, c.id, .{ .err = .abort });
+                }
+            },
+            .client_response => |*c| {
+                // Answer to something routed through us: complete or forward.
+                try self.routeClientResponse(c.reply_to, c.id, &c.response);
+            },
+            .campaign_response, .heartbeat_response, .append_response, .read_response, .snapshot_response => {},
+        }
+    }
+
+    fn onCandidateMessage(self: *Node, env: *Envelope) !void {
+        switch (env.message) {
+            .campaign_response => |r| {
+                if (!r.vote) return;
+                const c = &self.role.candidate;
+                try c.votes.put(self.allocator, env.from, {});
+                try self.checkElectionWon();
+            },
+            // Any same-term leader/candidate claim ends the candidacy.
+            .campaign, .heartbeat, .append, .snapshot => {
+                try self.stepDownSameTerm();
+                try self.onFollowerMessage(env);
+            },
+            .client_request => |*c| {
+                // No leader to serve or forward to while campaigning.
+                try self.respond(c.reply_to, c.id, .{ .err = .abort });
+            },
+            .client_response => |*c| {
+                try self.routeClientResponse(c.reply_to, c.id, &c.response);
+            },
+            .heartbeat_response, .append_response, .read_response, .snapshot_response, .read => {},
+        }
+    }
+
+    /// Route a client response toward `reply_to`, moving ownership out of the
+    /// message (the envelope itself is freed by the caller).
+    fn routeClientResponse(self: *Node, reply_to: NodeID, id: RequestID, response: *Response) !void {
+        if (reply_to == types.local_client or reply_to == self.id) {
+            const moved = response.*;
+            response.* = .{ .err = .abort };
+            try self.responses.append(self.allocator, .{ .id = id, .response = moved });
+        } else {
+            // Multi-hop forward: clone (should not happen in direct topology).
+            const duped: Response = switch (response.*) {
+                .read => |b| .{ .read = try self.allocator.dupe(u8, b) },
+                .write => |b| .{ .write = try self.allocator.dupe(u8, b) },
+                .status => |s| .{ .status = s },
+                .err => |e| .{ .err = e },
+            };
+            try self.send(reply_to, .{ .client_response = .{ .reply_to = reply_to, .id = id, .response = duped } });
+        }
+    }
+
+    fn onLeaderMessage(self: *Node, env: *Envelope) !void {
+        switch (env.message) {
+            // A competing same-term leader/candidate: step down, then follow.
+            .campaign, .heartbeat, .append, .snapshot => {
+                try self.stepDownSameTerm();
+                try self.onFollowerMessage(env);
+            },
+            .heartbeat_response => |h| {
+                const l = &self.role.leader;
+                const prog = l.progress.getPtr(env.from) orelse return;
+                if (h.read_seq > prog.read_ack) prog.read_ack = h.read_seq;
+                if (h.match_index > prog.match_index) {
+                    prog.match_index = h.match_index;
+                    if (prog.next_index < h.match_index + 1) prog.next_index = h.match_index + 1;
+                }
+                try self.advanceCommit();
+                try self.advanceReads();
+                try self.replicateTo(env.from);
+            },
+            .append_response => |r| {
+                const l = &self.role.leader;
+                const prog = l.progress.getPtr(env.from) orelse return;
+                if (r.match_index > 0) {
+                    if (r.match_index > prog.match_index) prog.match_index = r.match_index;
+                    if (prog.next_index < r.match_index + 1) prog.next_index = r.match_index + 1;
+                    try self.advanceCommit();
+                    try self.advanceReads();
+                    try self.replicateTo(env.from);
+                } else if (r.reject_index > 0 and r.reject_index > prog.match_index) {
+                    prog.next_index = @min(r.reject_index, self.log.lastIndex() + 1);
+                    try self.replicateTo(env.from);
+                }
+            },
+            .read_response => |r| {
+                const l = &self.role.leader;
+                const prog = l.progress.getPtr(env.from) orelse return;
+                if (r.seq > prog.read_ack) prog.read_ack = r.seq;
+                try self.advanceReads();
+            },
+            .snapshot_response => |r| {
+                if (!r.ok) return; // follower retries via heartbeat probes
+                const l = &self.role.leader;
+                const inflight = (l.snapshot_inflight.fetchRemove(env.from) orelse return).value;
+                const prog = l.progress.getPtr(env.from) orelse return;
+                prog.match_index = inflight;
+                prog.next_index = inflight + 1;
+                try self.advanceCommit();
+                try self.advanceReads();
+                try self.replicateTo(env.from);
+            },
+            .client_request => |*c| {
+                try self.serveClientRequest(c.reply_to, c.id, &c.request);
+            },
+            .client_response => |*c| {
+                try self.routeClientResponse(c.reply_to, c.id, &c.response);
+            },
+            .campaign_response, .read => {},
+        }
+    }
+
+    /// Serve one client request as leader, preserving the origin for replies.
+    fn serveClientRequest(self: *Node, reply_to: NodeID, id: RequestID, request: *Request) !void {
+        switch (request.*) {
+            .write => |cmd| {
+                const idx = try self.appendAndReplicate(cmd);
+                try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
+            },
+            .read => |cmd| {
+                const l = &self.role.leader;
+                l.read_seq += 1;
+                const duped = try self.allocator.dupe(u8, cmd);
+                errdefer self.allocator.free(duped);
+                try l.pending_reads.append(self.allocator, .{ .seq = l.read_seq, .reply_to = reply_to, .id = id, .command = duped });
+                for (self.peers) |p| try self.send(p, .{ .read = .{ .seq = l.read_seq } });
+                if (self.peers.len == 0) try self.advanceReads();
+            },
+            .status => {
+                try self.respond(reply_to, id, .{ .status = .{
+                    .leader = self.id,
+                    .term = self.term,
+                    .commit_index = self.log.commit_index,
+                    .applied_index = self.applied_index,
+                } });
+            },
+        }
+    }
+};

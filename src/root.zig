@@ -30,6 +30,15 @@ pub const keyspan = @import("keyspan.zig");
 pub const filecache = @import("filecache.zig");
 pub const blob = @import("blob.zig");
 pub const metamorphic = @import("metamorphic.zig");
+// Raft consensus (toydb-inspired): replicated log, node state machine,
+// pebble-backed persistence + state machine, deterministic cluster harness.
+pub const raft_types = @import("raft_types.zig");
+pub const raft_message = @import("raft_message.zig");
+pub const raft_log = @import("raft_log.zig");
+pub const raft_persist = @import("raft_persist.zig");
+pub const raft_store = @import("raft_store.zig");
+pub const raft_node = @import("raft_node.zig");
+pub const raft_cluster = @import("raft_cluster.zig");
 
 // Flat re-exports for the most common API surface.
 pub const DB = db.DB;
@@ -72,6 +81,13 @@ test {
     _ = @import("blob.zig");
     _ = @import("metamorphic.zig");
     _ = @import("options.zig");
+    _ = @import("raft_types.zig");
+    _ = @import("raft_message.zig");
+    _ = @import("raft_log.zig");
+    _ = @import("raft_persist.zig");
+    _ = @import("raft_store.zig");
+    _ = @import("raft_node.zig");
+    _ = @import("raft_cluster.zig");
 }
 
 test "public API smoke" {

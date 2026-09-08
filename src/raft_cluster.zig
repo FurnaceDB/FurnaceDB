@@ -1,0 +1,669 @@
+//! Deterministic Raft cluster simulator (toydb `testscripts/node` analogue).
+//!
+//! Owns N nodes, each with its own pebble DB + state machine + Raft node.
+//! Time advances in explicit `tick` rounds (inbox drain, timers, delivery),
+//! links can drop or isolate nodes, and nodes can be killed/restarted from
+//! their on-disk state. No threads, no sockets, no wall clock: every
+//! scenario test below is fully deterministic.
+
+const std = @import("std");
+const types = @import("raft_types.zig");
+const message = @import("raft_message.zig");
+const node_mod = @import("raft_node.zig");
+const store_mod = @import("raft_store.zig");
+const db_mod = @import("db.zig");
+const util = @import("util.zig");
+
+pub const NodeID = types.NodeID;
+pub const Index = types.Index;
+pub const Node = node_mod.Node;
+pub const Config = node_mod.Config;
+
+pub const Cluster = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_dir: []u8, // owned
+    seed: u64,
+    config: Config,
+    size: usize, // fixed cluster membership count (ids 1..=size)
+    nodes: std.AutoHashMapUnmanaged(NodeID, *Node),
+    stores: std.AutoHashMapUnmanaged(NodeID, *store_mod.PebbleStateMachine),
+    dbs: std.AutoHashMapUnmanaged(NodeID, *db_mod.DB),
+    dirs: std.AutoHashMapUnmanaged(NodeID, []u8),
+    down: std.AutoHashMapUnmanaged(NodeID, void),
+    isolated: std.AutoHashMapUnmanaged(NodeID, void),
+    next_req_id: u64,
+
+    /// Create `n` nodes (`1..=n`) with identical config under `base_dir`.
+    pub fn open(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        base_dir: []const u8,
+        n: usize,
+        config: Config,
+        seed: u64,
+    ) !*Cluster {
+        std.debug.assert(n >= 1);
+        const self = try allocator.create(Cluster);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .base_dir = try allocator.dupe(u8, base_dir),
+            .seed = seed,
+            .config = config,
+            .size = n,
+            .nodes = .empty,
+            .stores = .empty,
+            .dbs = .empty,
+            .dirs = .empty,
+            .down = .empty,
+            .isolated = .empty,
+            .next_req_id = 1,
+        };
+        errdefer {
+            self.closeParts();
+            allocator.free(self.base_dir);
+            allocator.destroy(self);
+        }
+        const dir = std.Io.Dir.cwd();
+        dir.createDirPath(io, base_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        var id: NodeID = 1;
+        while (id <= n) : (id += 1) {
+            try self.addNode(id);
+        }
+        return self;
+    }
+
+    fn nodeDirName(self: *Cluster, id: NodeID) ![]u8 {
+        var fb: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&fb, "n{d}", .{id});
+        return util.joinPath(self.allocator, self.base_dir, name);
+    }
+
+    /// Static membership: every node peers with all ids except itself,
+    /// regardless of liveness (down/restarted nodes keep their slot).
+    fn peerList(self: *Cluster, id: NodeID) ![]NodeID {
+        var out: std.ArrayList(NodeID) = .empty;
+        errdefer out.deinit(self.allocator);
+        var pid: NodeID = 1;
+        while (pid <= self.size) : (pid += 1) {
+            if (pid != id) try out.append(self.allocator, pid);
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    fn addNode(self: *Cluster, id: NodeID) !void {
+        const gpa = self.allocator;
+        const dir = std.Io.Dir.cwd();
+        const dirname = try self.nodeDirName(id);
+        errdefer gpa.free(dirname);
+        dir.createDirPath(self.io, dirname) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        try self.dirs.put(gpa, id, dirname);
+        errdefer _ = self.dirs.fetchRemove(id);
+        const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
+        errdefer db.close();
+        try self.dbs.put(gpa, id, db);
+        errdefer _ = self.dbs.fetchRemove(id);
+        const store = try store_mod.PebbleStateMachine.open(gpa, db);
+        errdefer store.close();
+        try self.stores.put(gpa, id, store);
+        errdefer _ = self.stores.fetchRemove(id);
+        const peers = try self.peerList(id);
+        defer gpa.free(peers);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), db, self.seed + id);
+        errdefer node.close();
+        try self.nodes.put(gpa, id, node);
+    }
+
+    fn closeParts(self: *Cluster) void {
+        var nit = self.nodes.valueIterator();
+        while (nit.next()) |np| np.*.close();
+        self.nodes.deinit(self.allocator);
+        var sit = self.stores.valueIterator();
+        while (sit.next()) |sp| sp.*.close();
+        self.stores.deinit(self.allocator);
+        var dit = self.dbs.valueIterator();
+        while (dit.next()) |dp| dp.*.close();
+        self.dbs.deinit(self.allocator);
+        var rit = self.dirs.valueIterator();
+        while (rit.next()) |dp| self.allocator.free(dp.*);
+        self.dirs.deinit(self.allocator);
+        self.down.deinit(self.allocator);
+        self.isolated.deinit(self.allocator);
+    }
+
+    pub fn close(self: *Cluster) void {
+        self.closeParts();
+        self.allocator.free(self.base_dir);
+        const alloc = self.allocator;
+        self.* = undefined;
+        alloc.destroy(self);
+    }
+
+    fn isUp(self: *Cluster, id: NodeID) bool {
+        return self.nodes.contains(id) and !self.down.contains(id);
+    }
+
+    /// One deterministic round: every live node ticks, then all outboxes are
+    /// delivered subject to down/isolated drops.
+    pub fn tick(self: *Cluster) !void {
+        var it = self.nodes.iterator();
+        while (it.next()) |kv| {
+            if (!self.isUp(kv.key_ptr.*)) continue;
+            try kv.value_ptr.*.tick();
+        }
+        var it2 = self.nodes.iterator();
+        while (it2.next()) |kv| {
+            if (!self.isUp(kv.key_ptr.*)) {
+                var dropped = kv.value_ptr.*.takeOutbox();
+                for (dropped.items) |*e| e.deinit(self.allocator);
+                dropped.deinit(self.allocator);
+                continue;
+            }
+            var out = kv.value_ptr.*.takeOutbox();
+            defer out.deinit(self.allocator);
+            for (out.items) |*e| {
+                // Transfer ownership into deliver(); it either routes or frees.
+                var env = e.*;
+                e.* = undefined;
+                try self.deliver(&env);
+            }
+        }
+    }
+
+    pub fn tickN(self: *Cluster, n: usize) !void {
+        var i: usize = 0;
+        while (i < n) : (i += 1) try self.tick();
+    }
+
+    fn deliver(self: *Cluster, env: *message.Envelope) !void {
+        const drop = !self.isUp(env.from) or !self.isUp(env.to) or
+            self.isolated.contains(env.from) or self.isolated.contains(env.to);
+        if (drop) {
+            env.deinit(self.allocator);
+            return;
+        }
+        const target = self.nodes.get(env.to) orelse {
+            env.deinit(self.allocator);
+            return;
+        };
+        const owned = env.*;
+        env.* = undefined;
+        target.receive(owned) catch |err| {
+            var m = owned;
+            m.deinit(self.allocator);
+            return err;
+        };
+    }
+
+    /// Live leader id, if exactly one node considers itself leader.
+    pub fn leader(self: *Cluster) ?NodeID {
+        var found: ?NodeID = null;
+        var it = self.nodes.iterator();
+        while (it.next()) |kv| {
+            if (!self.isUp(kv.key_ptr.*)) continue;
+            if (!kv.value_ptr.*.isLeader()) continue;
+            if (found != null) return null; // split brain: no single leader
+            found = kv.key_ptr.*;
+        }
+        return found;
+    }
+
+    /// Tick until a single leader emerges (bounded; deterministic).
+    pub fn runUntilLeader(self: *Cluster, max_rounds: usize) !NodeID {
+        var i: usize = 0;
+        while (i < max_rounds) : (i += 1) {
+            if (self.leader()) |id| return id;
+            try self.tick();
+        }
+        return error.NoLeader;
+    }
+
+    /// Propose a write command on the current leader.
+    pub fn propose(self: *Cluster, command: []const u8) !struct { leader: NodeID, index: Index, id: u64 } {
+        const lid = self.leader() orelse return error.NoLeader;
+        const node = self.nodes.get(lid).?;
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+        const idx = node.propose(command, types.local_client, id) catch |err| switch (err) {
+            error.NotLeader => return error.NoLeader,
+            else => |e| return e,
+        };
+        return .{ .leader = lid, .index = idx, .id = id };
+    }
+
+    /// Tick until some live node has committed `index`.
+    pub fn waitCommitted(self: *Cluster, index: Index, max_rounds: usize) !void {
+        var i: usize = 0;
+        while (i < max_rounds) : (i += 1) {
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                if (!self.isUp(kv.key_ptr.*)) continue;
+                if (kv.value_ptr.*.log.commit_index >= index) return;
+            }
+            try self.tick();
+        }
+        return error.Timeout;
+    }
+
+    /// Tick until every reachable live node applied `index`.
+    pub fn waitApplied(self: *Cluster, index: Index, max_rounds: usize) !void {
+        var i: usize = 0;
+        while (i < max_rounds) : (i += 1) {
+            var done = true;
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                if (!self.isUp(kv.key_ptr.*)) continue;
+                if (self.isolated.contains(kv.key_ptr.*)) continue;
+                if (kv.value_ptr.*.applied_index < index) done = false;
+            }
+            if (done) return;
+            try self.tick();
+        }
+        return error.Timeout;
+    }
+
+    /// Full linearizable read from the current leader (bounded).
+    pub fn readOnLeader(self: *Cluster, command: []const u8, max_rounds: usize) ![]u8 {
+        const lid = self.leader() orelse return error.NoLeader;
+        const node = self.nodes.get(lid).?;
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+        node.clientRead(command, types.local_client, id) catch |err| switch (err) {
+            error.NotLeader => return error.NoLeader,
+            else => |e| return e,
+        };
+        const Outcome = enum { pending, ok, aborted, unexpected };
+        var i: usize = 0;
+        while (i < max_rounds) : (i += 1) {
+            try self.tick();
+            var outcome: Outcome = .pending;
+            var out: []u8 = &.{};
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                if (!self.isUp(kv.key_ptr.*)) continue;
+                var resps = kv.value_ptr.*.takeResponses();
+                defer resps.deinit(self.allocator);
+                // Every drained response is consumed exactly once.
+                for (resps.items) |*r| {
+                    defer r.deinit(self.allocator);
+                    if (outcome != .pending or r.id != id) continue;
+                    switch (r.response) {
+                        .read => |b| {
+                            out = self.allocator.dupe(u8, b) catch {
+                                outcome = .aborted;
+                                continue;
+                            };
+                            outcome = .ok;
+                        },
+                        .err => outcome = .aborted,
+                        else => outcome = .unexpected,
+                    }
+                }
+            }
+            switch (outcome) {
+                .pending => {},
+                .ok => return out,
+                .aborted => return error.Aborted,
+                .unexpected => return error.UnexpectedResponse,
+            }
+        }
+        return error.Timeout;
+    }
+
+    /// Crash a node: close handles, keep its directory for restart.
+    pub fn kill(self: *Cluster, id: NodeID) !void {
+        const kv = self.nodes.fetchRemove(id) orelse return error.UnknownNode;
+        kv.value.close();
+        const skv = self.stores.fetchRemove(id).?;
+        skv.value.close();
+        const dkv = self.dbs.fetchRemove(id).?;
+        dkv.value.close();
+        try self.down.put(self.allocator, id, {});
+    }
+
+    /// Restart a killed node from its on-disk state.
+    pub fn restart(self: *Cluster, id: NodeID) !void {
+        if (self.nodes.contains(id)) return error.AlreadyUp;
+        _ = self.down.fetchRemove(id);
+        const dirname = self.dirs.get(id) orelse return error.UnknownNode;
+        const gpa = self.allocator;
+        const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
+        errdefer db.close();
+        try self.dbs.put(gpa, id, db);
+        errdefer _ = self.dbs.fetchRemove(id);
+        const store = try store_mod.PebbleStateMachine.open(gpa, db);
+        errdefer store.close();
+        try self.stores.put(gpa, id, store);
+        errdefer _ = self.stores.fetchRemove(id);
+        const peers = try self.peerList(id);
+        defer gpa.free(peers);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), db, self.seed + id);
+        errdefer node.close();
+        try self.nodes.put(gpa, id, node);
+    }
+
+    /// Symmetrically partition one node away (drops both directions).
+    pub fn isolate(self: *Cluster, id: NodeID) !void {
+        try self.isolated.put(self.allocator, id, {});
+    }
+
+    pub fn heal(self: *Cluster, id: NodeID) void {
+        _ = self.isolated.fetchRemove(id);
+    }
+
+    /// Drain one node's completed client responses (caller frees list shell;
+    /// entries are moved out and must be deinited by the caller).
+    pub fn takeResponses(self: *Cluster, id: NodeID) std.ArrayList(message.ClientResponse) {
+        const node = self.nodes.get(id) orelse return .empty;
+        return node.takeResponses();
+    }
+
+    /// Direct (possibly stale) read from one node's state machine.
+    pub fn readLocal(self: *Cluster, id: NodeID, command: []const u8) ![]u8 {
+        const store = self.stores.get(id) orelse return error.UnknownNode;
+        var sm = store.stateMachine();
+        return sm.read(sm.ctx, command);
+    }
+};
+
+const test_config: Config = .{
+    .election_timeout_min = 10,
+    .election_timeout_max = 20,
+    .heartbeat_interval = 4,
+    .max_append_entries = 100,
+    .snapshot_threshold = 0, // disabled unless a test opts in
+};
+
+fn openTestCluster(gpa: std.mem.Allocator, io: std.Io, base_dir: []const u8, n: usize, seed: u64) !*Cluster {
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base_dir) catch {};
+    return Cluster.open(gpa, io, base_dir, n, test_config, seed);
+}
+
+fn writeKeys(c: *Cluster, gpa: std.mem.Allocator, start: usize, count: usize) !void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var kb: [32]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>3}", .{start + i});
+        const v = try std.fmt.bufPrint(&vb, "v{d}", .{start + i});
+        const op = try store_mod.encodeSet(gpa, k, v);
+        defer gpa.free(op);
+        const p = try c.propose(op);
+        try c.waitCommitted(p.index, 200);
+        try c.waitApplied(p.index, 200);
+    }
+}
+
+fn readKey(c: *Cluster, gpa: std.mem.Allocator, id: NodeID, key: []const u8) !?[]u8 {
+    const q = try store_mod.encodeGet(gpa, key);
+    defer gpa.free(q);
+    const raw = try c.readLocal(id, q);
+    defer gpa.free(raw);
+    if (raw[0] == 0) return null;
+    const vl = try util.decodeUvarint(raw[1..]);
+    return try gpa.dupe(u8, raw[1 + vl.len ..][0..@as(usize, @intCast(vl.value))]);
+}
+
+test "cluster single node elects and serves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-c1-001";
+    var c = try openTestCluster(gpa, io, base, 1, 11);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(60);
+    try std.testing.expectEqual(@as(NodeID, 1), lid);
+    const op = try store_mod.encodeSet(gpa, "hello", "world");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    try c.waitCommitted(p.index, 100);
+    try c.waitApplied(p.index, 100);
+    const q = try store_mod.encodeGet(gpa, "hello");
+    defer gpa.free(q);
+    const got = try c.readOnLeader(q, 100);
+    defer gpa.free(got);
+    try std.testing.expect(got[0] == 1);
+    try std.testing.expectEqualStrings("world", got[2..]);
+    // Status from the leader.
+    const node = c.nodes.get(lid).?;
+    try node.clientStatus(types.local_client, 999);
+    try c.tickN(5);
+    var resps = c.takeResponses(lid);
+    defer {
+        for (resps.items) |*r| r.deinit(gpa);
+        resps.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 1), resps.items.len);
+    try std.testing.expect(resps.items[0].response == .status);
+    try std.testing.expectEqual(lid, resps.items[0].response.status.leader);
+}
+
+test "cluster three nodes elect one leader" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-c3-001";
+    var c = try openTestCluster(gpa, io, base, 3, 22);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    // Exactly one leader, all terms agree.
+    var leaders: usize = 0;
+    var term: u64 = 0;
+    var it = c.nodes.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.*.isLeader()) leaders += 1;
+        if (term == 0) {
+            term = kv.value_ptr.*.term;
+        } else {
+            try std.testing.expectEqual(term, kv.value_ptr.*.term);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), leaders);
+    _ = lid;
+    // Followers know the leader after heartbeats.
+    try c.tickN(8);
+    var it2 = c.nodes.iterator();
+    while (it2.next()) |kv| {
+        if (kv.value_ptr.*.isLeader()) continue;
+        try std.testing.expectEqual(c.leader(), kv.value_ptr.*.leaderId());
+    }
+}
+
+test "cluster replicates to all nodes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-c3repl-001";
+    var c = try openTestCluster(gpa, io, base, 3, 33);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 10);
+    // Every node (including followers, read directly) converged.
+    var id: NodeID = 1;
+    while (id <= 3) : (id += 1) {
+        const v = (try readKey(c, gpa, id, "k007")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v7", v);
+    }
+}
+
+test "cluster forwards follower client requests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cfwd-001";
+    var c = try openTestCluster(gpa, io, base, 3, 44);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    try c.tickN(8); // let followers learn the leader
+    // Pick a follower and inject a client request envelope as the harness.
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    const follower = c.nodes.get(fid).?;
+    try std.testing.expect(follower.leaderId() != null);
+    const op = try store_mod.encodeSet(gpa, "fw", "1");
+    defer gpa.free(op);
+    try follower.receive(.{
+        .from = types.local_client,
+        .to = fid,
+        .term = follower.term,
+        .message = .{ .client_request = .{ .reply_to = types.local_client, .id = 4242, .request = .{ .write = try gpa.dupe(u8, op) } } },
+    });
+    // Run until the follower completes the forwarded write.
+    var done = false;
+    var i: usize = 0;
+    while (i < 200 and !done) : (i += 1) {
+        try c.tick();
+        var resps = c.takeResponses(fid);
+        defer resps.deinit(gpa);
+        for (resps.items) |*r| {
+            if (r.id == 4242) {
+                try std.testing.expect(r.response == .write);
+                r.deinit(gpa);
+                done = true;
+            } else {
+                r.deinit(gpa);
+            }
+        }
+    }
+    try std.testing.expect(done);
+    const v = (try readKey(c, gpa, lid, "fw")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("1", v);
+}
+
+test "cluster re-elects after leader kill and heals on restart" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-ckill-001";
+    var c = try openTestCluster(gpa, io, base, 3, 55);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid1 = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 5);
+    try c.kill(lid1);
+    const lid2 = try c.runUntilLeader(150);
+    try std.testing.expect(lid2 != lid1);
+    try writeKeys(c, gpa, 5, 5);
+    // Restart the old leader; it must catch up without diverging.
+    try c.restart(lid1);
+    try c.tickN(120);
+    var id: NodeID = 1;
+    while (id <= 3) : (id += 1) {
+        const v = (try readKey(c, gpa, id, "k009")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v9", v);
+    }
+    // Exactly one leader again.
+    try std.testing.expect(c.leader() != null);
+}
+
+test "cluster minority stalls while majority proceeds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cpart-001";
+    var c = try openTestCluster(gpa, io, base, 3, 66);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 3);
+    // Isolate a follower: majority keeps committing.
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    try c.isolate(fid);
+    try writeKeys(c, gpa, 3, 4);
+    // Isolated node is stale.
+    const stale = try readKey(c, gpa, fid, "k006");
+    try std.testing.expect(stale == null);
+    if (stale) |s| gpa.free(s);
+    // Heal: stale node converges (terms settle first).
+    c.heal(fid);
+    try c.tickN(150);
+    const v = (try readKey(c, gpa, fid, "k006")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v6", v);
+    try std.testing.expect(c.leader() != null);
+}
+
+test "cluster snapshot transfers to lagging follower" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-csnap-001";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    defer dir.deleteTree(io, base) catch {};
+    var cfg = test_config;
+    cfg.snapshot_threshold = 8;
+    var c = try Cluster.open(gpa, io, base, 3, cfg, 77);
+    defer c.close();
+    const lid = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 5);
+    // Isolate a follower, then advance the majority past snapshots.
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    try c.isolate(fid);
+    try writeKeys(c, gpa, 5, 40);
+    // Leader compacted its log via snapshots.
+    const leader = c.nodes.get(c.leader().?).?;
+    try std.testing.expect(leader.log.base_index > 0);
+    c.heal(fid);
+    // Lagging follower converges (snapshot install + catch-up).
+    try c.tickN(300);
+    var id: NodeID = 1;
+    while (id <= 3) : (id += 1) {
+        const v = (try readKey(c, gpa, id, "k044")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v44", v);
+    }
+    const healed = c.nodes.get(fid).?;
+    try std.testing.expect(healed.log.base_index > 0);
+}
+
+test "cluster linearizable reads see committed writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cread-001";
+    var c = try openTestCluster(gpa, io, base, 3, 88);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(100);
+    const op = try store_mod.encodeSet(gpa, "rk", "rv");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    try c.waitCommitted(p.index, 200);
+    const q = try store_mod.encodeGet(gpa, "rk");
+    defer gpa.free(q);
+    const got = try c.readOnLeader(q, 200);
+    defer gpa.free(got);
+    try std.testing.expect(got[0] == 1);
+    try std.testing.expectEqualStrings("rv", got[2..]);
+}

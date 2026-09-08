@@ -23,6 +23,9 @@ Requires Zig 0.16.0+ (`minimum_zig_version = "0.16.0"`).
 - `src/blockprop.zig`, `src/filecache.zig`, `src/filenames.zig` — table properties, handle cache, name parsing
 - `src/comparer.zig`, `src/events.zig`, `src/vfs.zig` — pluggable comparer, listeners, VFS (disk + mem)
 - `src/metamorphic.zig` — deterministic seeded conformance runner vs a reference model
+- `src/raft_*.zig` — Raft consensus (toydb-inspired): replicated log, node
+  state machine (election/replication/commit/ReadIndex), pebble-backed
+  persistence + KV state machine with snapshots, deterministic cluster harness
 - `src/main.zig` — `pebble-zig` CLI (`put/get/delete/scan/bench/check`)
 
 ## Build & test
@@ -35,6 +38,21 @@ zig build run      # run the CLI
 ./zig-out/bin/pebble-zig put /tmp/demo hello world
 ./zig-out/bin/pebble-zig get /tmp/demo hello
 ```
+
+## Raft (toydb-inspired, in `src/raft_*.zig`)
+
+Leader election, log replication, commit/apply, ReadIndex linearizable
+reads, client forwarding with abort, snapshots with log compaction, and
+crash recovery — all persisted in pebble itself under a reserved key prefix.
+Timing is tick-based and transport is in-process, so clusters are fully
+deterministic under test (`raft_cluster.zig`: election, replication,
+kill/re-elect/restart, minority partition, snapshot catch-up).
+
+Deliberate deltas vs toydb: `RequestID` is a counter (not UUID), client
+requests carry `reply_to` for direct response routing, competing same-term
+leaders step down instead of panicking, and snapshots exist (toydb has none).
+Out of scope (as in toydb): membership changes, leases/pre-vote, real network
+transport.
 
 ## Scope notes (honest deltas vs upstream Pebble)
 
