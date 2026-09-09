@@ -42,6 +42,7 @@
 | 篇 | 核心概念 | 关键源码 | 实验 |
 |---|---|---|---|
 | `09-Raft-选馆长抄书.md` | 选主/复制/提交/ReadIndex | `raft_node.zig:1-49` | Lab4 |
+| `18-主从复制-一主多从.md` | 角色/读写分级/延迟/故障转移 | `replication.zig` | Lab4 |
 | `13-Raft深水区-日志与沙盘.md` | splice/compact、持久化、沙盘剧本 | `raft_log.zig:83-131` `raft_cluster.zig` | Lab4 |
 | `10-工具箱-旋钮与质检员.md` + 手记 `cli-stdout-ipc` | 配置、CLI、metamorphic 参考模型 | `options/main/metamorphic` | 全 Lab |
 
