@@ -364,6 +364,263 @@ test "replication failover keeps committed writes" {
     try std.testing.expectEqualStrings("fv10", got.?);
 }
 
+// Deterministic chaos through the primary-backup API: seeded writes,
+// deletes, kills, restarts, partitions and two failovers. Keys are used at
+// most once, so every receipted write has an exact expected value forever;
+// timed-out attempts land in `touched` (convergence only — they may commit
+// later). Invariants: receipted writes stay linearizable-readable, roles
+// stay honest, lag drains at rest, commitIndex never regresses.
+test "replication chaos keeps receipts, roles and lag honest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-repl-chaos-001";
+    var c = try openReplCluster(gpa, io, base, 505);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    var r = Replication.init(c);
+
+    const Prng = struct {
+        s: u64,
+        fn below(self: *@This(), n: usize) usize {
+            var x = self.s;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.s = x;
+            return @as(usize, @intCast((x *% 2685821657736338717) % @as(u64, @intCast(n))));
+        }
+    };
+    var rng = Prng{ .s = 0xBEEC40C5 };
+    // Exact expectations: receipted writes only (owned key -> owned value;
+    // empty value marks a receipted delete).
+    var expected: std.StringHashMapUnmanaged([]u8) = .empty;
+    defer {
+        var it = expected.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            gpa.free(kv.value_ptr.*);
+        }
+        expected.deinit(gpa);
+    }
+    // Convergence-only keys: attempted but unacked (may commit later).
+    var touched: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = touched.iterator();
+        while (it.next()) |kv| gpa.free(kv.key_ptr.*);
+        touched.deinit(gpa);
+    }
+    var down: [3]bool = .{ false, false, false };
+    var down_count: usize = 0;
+    var isolated: [3]bool = .{ false, false, false };
+    var cursor: usize = 0;
+    var last_commit: Index = 0;
+
+    const checkRoles = struct {
+        fn f(rr: *Replication) !void {
+            var primaries: usize = 0;
+            var id: NodeID = 1;
+            while (id <= 3) : (id += 1) {
+                const role = rr.role(id);
+                if (rr.cluster.nodes.get(id) == null) {
+                    try std.testing.expect(role == null);
+                    try std.testing.expect(rr.lag(id) == null);
+                } else if (role.? == .primary) {
+                    primaries += 1;
+                }
+            }
+            // At most one primary; zero is fine mid-election.
+            try std.testing.expect(primaries <= 1);
+            if (rr.primary()) |p| try std.testing.expectEqual(Role.primary, rr.role(p).?);
+        }
+    }.f;
+
+    _ = try c.runUntilLeader(200);
+    var round: usize = 0;
+    while (round < 100) : (round += 1) {
+        // Two deterministic failovers; receipts must survive both.
+        if (round == 40 or round == 75) {
+            if (r.primary() != null and down_count == 0) {
+                _ = try r.failover(300);
+            }
+        }
+        const op = rng.below(100);
+        if (op < 35) {
+            // Fresh key, single set attempt.
+            var kb: [32]u8 = undefined;
+            var vb: [32]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kb, "qk{d:0>5}", .{cursor});
+            const v = try std.fmt.bufPrint(&vb, "qv{d}", .{cursor});
+            cursor += 1;
+            const rcpt = r.write(gpa, k, v) catch {
+                try touched.put(gpa, try gpa.dupe(u8, k), {});
+                try c.tickN(2);
+                continue;
+            };
+            _ = rcpt;
+            try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, v));
+            try touched.put(gpa, try gpa.dupe(u8, k), {});
+            // Read-your-receipt: linearizable read sees it immediately.
+            const got = try r.read(gpa, k);
+            defer if (got) |x| gpa.free(x);
+            try std.testing.expectEqualStrings(v, got.?);
+            try c.tickN(2);
+        } else if (op < 45) {
+            // Fresh key, single delete attempt (tombstone of absent key).
+            var kb: [32]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kb, "qk{d:0>5}", .{cursor});
+            cursor += 1;
+            _ = r.delete(gpa, k) catch {
+                try touched.put(gpa, try gpa.dupe(u8, k), {});
+                try c.tickN(2);
+                continue;
+            };
+            try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, ""));
+            try touched.put(gpa, try gpa.dupe(u8, k), {});
+            try c.tickN(2);
+        } else if (op < 55) {
+            if (down_count > 0) {
+                try c.tickN(2);
+                continue;
+            }
+            const id: NodeID = @intCast(rng.below(3) + 1);
+            if (c.nodes.get(id) == null) {
+                try c.tickN(2);
+                continue;
+            }
+            c.kill(id) catch {
+                try c.tickN(2);
+                continue;
+            };
+            down[id - 1] = true;
+            down_count += 1;
+            try c.tickN(3);
+        } else if (op < 65) {
+            var id: ?NodeID = null;
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                if (down[i]) {
+                    id = @intCast(i + 1);
+                    break;
+                }
+            }
+            if (id) |nid| {
+                c.restart(nid) catch {};
+                down[nid - 1] = false;
+                down_count -= 1;
+            }
+            try c.tickN(3);
+        } else if (op < 75) {
+            var cands: [3]NodeID = .{ 0, 0, 0 };
+            var nc: usize = 0;
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                const nid: NodeID = @intCast(i + 1);
+                if (!down[i] and !isolated[i] and c.nodes.get(nid) != null) {
+                    cands[nc] = nid;
+                    nc += 1;
+                }
+            }
+            if (nc > 0) {
+                const pick = cands[rng.below(nc)];
+                c.isolate(pick) catch {};
+                isolated[pick - 1] = true;
+            }
+            try c.tickN(3);
+        } else if (op < 85) {
+            var cands: [3]NodeID = .{ 0, 0, 0 };
+            var nc: usize = 0;
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                if (isolated[i]) {
+                    cands[nc] = @intCast(i + 1);
+                    nc += 1;
+                }
+            }
+            if (nc > 0) {
+                const pick = cands[rng.below(nc)];
+                c.heal(pick);
+                isolated[pick - 1] = false;
+            }
+            try c.tickN(5);
+        } else {
+            try c.tickN(3);
+        }
+        // Per-round honesty: roles sane, commit monotonic.
+        try checkRoles(&r);
+        const ci = r.commitIndex();
+        try std.testing.expect(ci >= last_commit);
+        last_commit = ci;
+    }
+
+    // Heal + restart everything, elect, settle.
+    {
+        var i: usize = 0;
+        while (i < 3) : (i += 1) {
+            const nid: NodeID = @intCast(i + 1);
+            if (isolated[i]) {
+                c.heal(nid);
+                isolated[i] = false;
+            }
+            if (down[i]) {
+                c.restart(nid) catch {};
+                down[i] = false;
+                down_count -= 1;
+            }
+        }
+    }
+    _ = try c.runUntilLeader(300);
+    {
+        var max_applied: Index = 0;
+        var it = c.nodes.iterator();
+        while (it.next()) |kv| max_applied = @max(max_applied, kv.value_ptr.*.applied_index);
+        try c.waitApplied(max_applied, 300);
+    }
+    // Exact values for every receipted write/delete.
+    {
+        var eit = expected.iterator();
+        while (eit.next()) |kv| {
+            const got = try r.read(gpa, kv.key_ptr.*);
+            defer if (got) |x| gpa.free(x);
+            if (kv.value_ptr.*.len == 0) {
+                try std.testing.expect(got == null);
+            } else {
+                try std.testing.expect(got != null);
+                try std.testing.expectEqualStrings(kv.value_ptr.*, got.?);
+            }
+        }
+    }
+    // Convergence on every touched key across all nodes.
+    {
+        var tit = touched.iterator();
+        while (tit.next()) |kv| {
+            const first = try r.readStale(gpa, 1, kv.key_ptr.*);
+            defer if (first) |x| gpa.free(x);
+            var id: NodeID = 2;
+            while (id <= 3) : (id += 1) {
+                const got = try r.readStale(gpa, id, kv.key_ptr.*);
+                defer if (got) |x| gpa.free(x);
+                if (first) |v0| {
+                    try std.testing.expect(got != null);
+                    try std.testing.expectEqualStrings(v0, got.?);
+                } else {
+                    try std.testing.expect(got == null);
+                }
+            }
+        }
+    }
+    // Lag drains everywhere at rest; roles honest at the end.
+    {
+        var id: NodeID = 1;
+        while (id <= 3) : (id += 1) {
+            try std.testing.expectEqual(@as(?u64, 0), r.lag(id));
+        }
+        try checkRoles(&r);
+        try std.testing.expect(r.primary() != null);
+    }
+}
+
 test "replication write fails without majority" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
