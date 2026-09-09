@@ -1,0 +1,302 @@
+//! SQL end-to-end tests (public API only): DDL/DML, three-valued logic,
+//! joins, aggregation, strict typing, catalog view, persistence.
+
+const std = @import("std");
+const db_mod = @import("db.zig");
+const sql = @import("sql_exec.zig");
+
+fn openDb(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*db_mod.DB {
+    const d = std.Io.Dir.cwd();
+    d.deleteTree(io, dir) catch {};
+    try d.createDirPath(io, dir);
+    return db_mod.DB.open(gpa, io, dir, db_mod.Options.forTests());
+}
+
+/// Format a result set as "v|v" lines (NULL for null, hex for blobs).
+fn grid(gpa: std.mem.Allocator, rs: *sql.ResultSet) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |l| gpa.free(l);
+        out.deinit(gpa);
+    }
+    for (rs.rows) |row| {
+        var line: std.ArrayList(u8) = .empty;
+        errdefer line.deinit(gpa);
+        for (row, 0..) |*v, i| {
+            if (i > 0) try line.append(gpa, '|');
+            switch (v.*) {
+                .null => try line.appendSlice(gpa, "NULL"),
+                .integer => |x| try line.print(gpa, "{d}", .{x}),
+                .real => |x| try line.print(gpa, "{d}", .{x}),
+                .text => |s| try line.appendSlice(gpa, s),
+                .blob => |s| {
+                    for (s) |c| try line.print(gpa, "{X:0>2}", .{c});
+                },
+            }
+        }
+        try out.append(gpa, try line.toOwnedSlice(gpa));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn freeGrid(gpa: std.mem.Allocator, g: [][]u8) void {
+    for (g) |l| gpa.free(l);
+    gpa.free(g);
+}
+
+fn expectQuery(gpa: std.mem.Allocator, s: *sql.SQL, q: []const u8, want: []const []const u8) !void {
+    var rs = try s.query(gpa, q);
+    defer rs.deinit();
+    const got = try grid(gpa, &rs);
+    defer freeGrid(gpa, got);
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+fn expectExec(gpa: std.mem.Allocator, s: *sql.SQL, stmt: []const u8, want: u64) !void {
+    try std.testing.expectEqual(want, try s.exec(gpa, stmt));
+}
+
+test "sql crud basics" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-crud-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-crud-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO users VALUES (1, 'ann', 30), (2, 'bob', NULL), (3, 'cy', 25);", 3);
+    try expectQuery(gpa, &s, "SELECT id, name, age FROM users ORDER BY id;", &.{ "1|ann|30", "2|bob|NULL", "3|cy|25" });
+    try expectQuery(gpa, &s, "SELECT name FROM users WHERE age > 26;", &.{"ann"});
+    try expectExec(gpa, &s, "UPDATE users SET age = 31 WHERE name = 'ann';", 1);
+    try expectQuery(gpa, &s, "SELECT age FROM users WHERE id = 1;", &.{"31"});
+    try expectExec(gpa, &s, "DELETE FROM users WHERE age IS NULL;", 1);
+    try expectQuery(gpa, &s, "SELECT COUNT(*) FROM users;", &.{"2"});
+}
+
+test "sql ddl errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-ddl-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-ddl-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try std.testing.expectError(error.NoPrimaryKey, s.exec(gpa, "CREATE TABLE t (a INTEGER);"));
+    try std.testing.expectError(error.MultiPrimaryKey, s.exec(gpa, "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY);"));
+    try std.testing.expectError(error.DuplicateColumn, s.exec(gpa, "CREATE TABLE t (a INTEGER PRIMARY KEY, a TEXT);"));
+    try std.testing.expectError(error.ReservedName, s.exec(gpa, "CREATE TABLE sql_catalog (a INTEGER PRIMARY KEY);"));
+    try expectExec(gpa, &s, "CREATE TABLE t (a INTEGER PRIMARY KEY);", 0);
+    try std.testing.expectError(error.TableExists, s.exec(gpa, "CREATE TABLE t (a INTEGER PRIMARY KEY);"));
+    try expectExec(gpa, &s, "CREATE TABLE IF NOT EXISTS t (a INTEGER PRIMARY KEY);", 0);
+    try std.testing.expectError(error.TableNotFound, s.exec(gpa, "DROP TABLE nope;"));
+    try expectExec(gpa, &s, "DROP TABLE IF EXISTS nope;", 0);
+    try std.testing.expectError(error.TableNotFound, s.query(gpa, "SELECT * FROM nope;"));
+}
+
+test "sql insert validation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-ins-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-ins-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'anon', score REAL DEFAULT 1.5);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t (id) VALUES (1);", 1); // defaults + nulls
+    try expectQuery(gpa, &s, "SELECT name, score FROM t WHERE id = 1;", &.{"anon|1.5"});
+    try std.testing.expectError(error.NotNullViolation, s.exec(gpa, "INSERT INTO t (id, name) VALUES (2, NULL);"));
+    try std.testing.expectError(error.TypeMismatch, s.exec(gpa, "INSERT INTO t VALUES (3, 'x', 'not-a-real');"));
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (3, 'x', 2);", 1); // int -> real coercion
+    try expectQuery(gpa, &s, "SELECT score FROM t WHERE id = 3;", &.{"2"});
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "INSERT INTO t VALUES (3, 'y', 1.0);"));
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "INSERT INTO t VALUES (4, 'a', 1.0), (4, 'b', 2.0);"));
+    try std.testing.expectError(error.ColumnCountMismatch, s.exec(gpa, "INSERT INTO t VALUES (5, 'a');"));
+    try std.testing.expectError(error.NoSuchColumn, s.exec(gpa, "INSERT INTO t (nope) VALUES (1);"));
+    // Failed statements changed nothing (atomicity spot-check).
+    try expectQuery(gpa, &s, "SELECT COUNT(*) FROM t;", &.{"2"});
+}
+
+test "sql three-valued logic" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-3vl-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-3vl-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 1, 1), (2, 1, NULL), (3, NULL, 1), (4, NULL, NULL);", 4);
+    // NULL comparisons filter out (unknown is not true).
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = b ORDER BY id;", &.{"1"});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE NOT (a = b) ORDER BY id;", &.{});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a IS NULL ORDER BY id;", &.{ "3", "4" });
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE b IS NOT NULL ORDER BY id;", &.{ "1", "3" });
+    // AND/OR Kleene tables through WHERE.
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = 1 AND b = 1;", &.{"1"});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = 2 OR b = 2;", &.{});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = 1 OR b = 1 ORDER BY id;", &.{ "1", "2", "3" });
+    // IN with NULL: no false positives; unknown stays unknown.
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a IN (1) ORDER BY id;", &.{ "1", "2" });
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a IN (2, NULL) ORDER BY id;", &.{});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a NOT IN (2) ORDER BY id;", &.{ "1", "2" });
+    // BETWEEN is inclusive; NULL bounds filter.
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE id BETWEEN 2 AND 3 ORDER BY id;", &.{ "2", "3" });
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a BETWEEN 0 AND 5 ORDER BY id;", &.{ "1", "2" });
+}
+
+test "sql expressions, functions, like" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-expr-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-expr-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectQuery(gpa, &s, "SELECT 1 + 2 * 3, (1 + 2) * 3, 7 / 2, 7 % 3;", &.{"7|9|3|1"});
+    try expectQuery(gpa, &s, "SELECT 'a' || 'b' || 'c', LENGTH('hello'), UPPER('ab'), LOWER('AB');", &.{"abc|5|AB|ab"});
+    try expectQuery(gpa, &s, "SELECT ABS(-5), ABS(2.5), COALESCE(NULL, NULL, 'x'), COALESCE(NULL, 7);", &.{"5|2.5|x|7"});
+    try expectQuery(gpa, &s, "SELECT 1.5 + 1, 2 * 1.5;", &.{"2.5|3"});
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol');", 3);
+    try expectQuery(gpa, &s, "SELECT name FROM t WHERE name LIKE 'a%';", &.{"alice"});
+    try expectQuery(gpa, &s, "SELECT name FROM t WHERE name LIKE '%o%' ORDER BY id;", &.{ "bob", "carol" });
+    try expectQuery(gpa, &s, "SELECT name FROM t WHERE name LIKE 'b_b';", &.{"bob"});
+    try expectQuery(gpa, &s, "SELECT name FROM t WHERE name NOT LIKE '%a%';", &.{"bob"});
+    try expectQuery(gpa, &s, "SELECT DISTINCT 1, 1;", &.{"1|1"});
+    try expectQuery(gpa, &s, "SELECT DISTINCT 1 FROM t;", &.{"1"});
+    // Strict typing: no silent cross-type answers.
+    try std.testing.expectError(error.TypeMismatch, s.query(gpa, "SELECT 1 + 'a';"));
+    try std.testing.expectError(error.TypeMismatch, s.query(gpa, "SELECT 1 = 'a';"));
+    try std.testing.expectError(error.TypeMismatch, s.query(gpa, "SELECT 'a' AND 1;"));
+    try std.testing.expectError(error.DivisionByZero, s.query(gpa, "SELECT 1 / 0;"));
+    try std.testing.expectError(error.Overflow, s.query(gpa, "SELECT 9223372036854775807 + 1;"));
+    try std.testing.expectError(error.UnknownFunction, s.query(gpa, "SELECT nosuchfn(1);"));
+}
+
+test "sql join and group by" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-join-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-join-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);", 0);
+    try expectExec(gpa, &s, "CREATE TABLE orders (id INTEGER PRIMARY KEY, uid INTEGER, amt INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO users VALUES (1, 'ann'), (2, 'bob'), (3, 'cy');", 3);
+    try expectExec(gpa, &s, "INSERT INTO orders VALUES (10, 1, 100), (11, 1, 50), (12, 2, 75);", 3);
+    try expectQuery(
+        gpa,
+        &s,
+        "SELECT u.name, o.amt FROM users AS u INNER JOIN orders AS o ON o.uid = u.id ORDER BY o.id;",
+        &.{ "ann|100", "ann|50", "bob|75" },
+    );
+    // cy has no orders: inner join drops her.
+    try expectQuery(
+        gpa,
+        &s,
+        "SELECT name, COUNT(*), SUM(amt), MIN(amt), MAX(amt), AVG(amt) FROM users JOIN orders ON orders.uid = users.id GROUP BY name ORDER BY name;",
+        &.{ "ann|2|150|50|100|75", "bob|1|75|75|75|75" },
+    );
+    try expectQuery(
+        gpa,
+        &s,
+        "SELECT name, COUNT(*) AS c FROM users JOIN orders ON orders.uid = users.id GROUP BY name HAVING c > 1;",
+        &.{"ann|2"},
+    );
+    try expectQuery(gpa, &s, "SELECT COUNT(*), SUM(amt), AVG(amt) FROM orders;", &.{"3|225|75"});
+    // Aggregates over empty input: COUNT=0, rest NULL.
+    try expectExec(gpa, &s, "DELETE FROM orders;", 3);
+    try expectQuery(gpa, &s, "SELECT COUNT(*), SUM(amt), AVG(amt), MIN(amt) FROM orders;", &.{"0|NULL|NULL|NULL"});
+    try expectQuery(gpa, &s, "SELECT name, COUNT(*) FROM users GROUP BY name HAVING COUNT(*) > 5;", &.{});
+    // Bare non-grouped column rejected loudly.
+    try std.testing.expectError(error.NotGrouped, s.query(gpa, "SELECT amt, COUNT(*) FROM orders;"));
+}
+
+test "sql update delete pk moves" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-upd-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-upd-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    try expectExec(gpa, &s, "UPDATE t SET v = v * 2 WHERE id = 1;", 1);
+    try expectQuery(gpa, &s, "SELECT v FROM t WHERE id = 1;", &.{"20"});
+    // PK move onto a live key fails atomically.
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "UPDATE t SET id = 2 WHERE id = 1;"));
+    try expectQuery(gpa, &s, "SELECT id, v FROM t ORDER BY id;", &.{ "1|20", "2|20" });
+    // PK move onto free key works.
+    try expectExec(gpa, &s, "UPDATE t SET id = 5 WHERE id = 1;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM t ORDER BY id;", &.{ "2", "5" });
+    try expectExec(gpa, &s, "UPDATE t SET v = NULL WHERE id = 2;", 1);
+    try expectQuery(gpa, &s, "SELECT v FROM t WHERE id = 2;", &.{"NULL"});
+    try expectExec(gpa, &s, "DELETE FROM t WHERE v > 100;", 0);
+    try expectExec(gpa, &s, "DELETE FROM t;", 2);
+    try expectQuery(gpa, &s, "SELECT COUNT(*) FROM t;", &.{"0"});
+}
+
+test "sql insert select, catalog, order limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-misc-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-misc-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO a VALUES (3, 30), (1, 10), (2, 20);", 3);
+    try expectExec(gpa, &s, "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO b SELECT id, v FROM a WHERE v >= 20;", 2);
+    try expectQuery(gpa, &s, "SELECT id FROM b ORDER BY id;", &.{ "2", "3" });
+    try expectQuery(gpa, &s, "SELECT id FROM a ORDER BY id DESC LIMIT 2;", &.{ "3", "2" });
+    try expectQuery(gpa, &s, "SELECT id FROM a ORDER BY id LIMIT 1 OFFSET 1;", &.{"2"});
+    try expectQuery(gpa, &s, "SELECT id FROM a ORDER BY 1 LIMIT 2;", &.{ "1", "2" });
+    // Catalog view.
+    var rs = try s.query(gpa, "SELECT name FROM sql_catalog ORDER BY name;");
+    defer rs.deinit();
+    const got = try grid(gpa, &rs);
+    defer freeGrid(gpa, got);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("a", got[0]);
+    try std.testing.expectEqualStrings("b", got[1]);
+    // Script runner (multi-statement; returns total affected).
+    try std.testing.expectEqual(
+        @as(u64, 1),
+        try s.execScript(gpa, "CREATE TABLE c (id INTEGER PRIMARY KEY, v TEXT DEFAULT 'dflt'); INSERT INTO c (id) VALUES (1);"),
+    );
+    try expectQuery(gpa, &s, "SELECT v FROM c;", &.{"dflt"});
+}
+
+test "sql persistence across reopen" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "test-sql-persist-001";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    {
+        var db = try openDb(gpa, io, dir);
+        defer db.close();
+        var s = sql.SQL.init(db);
+        try expectExec(gpa, &s, "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT);", 0);
+        try expectExec(gpa, &s, "INSERT INTO a VALUES (1, 'x'), (2, 'y');", 2);
+    }
+    {
+        var db = try db_mod.DB.open(gpa, io, dir, db_mod.Options.forTests());
+        defer db.close();
+        var s = sql.SQL.init(db);
+        try expectQuery(gpa, &s, "SELECT id, v FROM a ORDER BY id;", &.{ "1|x", "2|y" });
+        try expectQuery(gpa, &s, "SELECT name, sql FROM sql_catalog;", &.{"a|CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT)"});
+    }
+}

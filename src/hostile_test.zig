@@ -17,6 +17,7 @@ const db_mod = @import("db.zig");
 const store_mod = @import("raft_store.zig");
 const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
+const sql_exec = @import("sql_exec.zig");
 
 /// Deterministic xorshift64* stream (same family as the skiplist heights).
 const Mut = struct {
@@ -289,6 +290,49 @@ test "hostile codecs: garbage in, clean error out" {
                 try std.testing.expect(out.len <= (1 << 30));
             } else |_| {}
         }
+    }
+}
+
+test "hostile sql: garbage statements error cleanly, never panic/leak" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-hostile-sql-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer database.close();
+    var s = sql_exec.SQL.init(database);
+    // A working table so some garbage resolves far into execution.
+    _ = try s.execScript(gpa, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');");
+
+    const frags = [_][]const u8{
+        "SELECT ", " FROM t",                    " WHERE ", "INSERT INTO t VALUES (", "x'",       "''",     "(",        ")",        ",",         "*",        "=",  "<>",
+        "NULL",    "99999999999999999999999999", "1.5",     "JOIN",                   "GROUP BY", "HAVING", "ORDER BY", "LIMIT -1", "'unclosed", "\"quoted", "/*", "--",
+        ";",       ".",                          " OR 1=1", "' OR '1'='1",
+    };
+    var m = Mut{ .s = mutSeed(std.testing.io) };
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        // Random splice of 1..4 fragments + occasional raw garbage.
+        var stmt: std.ArrayList(u8) = .empty;
+        defer stmt.deinit(gpa);
+        const n = 1 + m.below(4);
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            if (m.below(4) == 0) {
+                const g = try m.garbage(gpa, 12);
+                defer gpa.free(g);
+                try stmt.appendSlice(gpa, g);
+            } else {
+                try stmt.appendSlice(gpa, frags[m.below(frags.len)]);
+            }
+        }
+        // Any outcome is fine (rows / count / clean error) except panic
+        // and leak. SELECT results are always consumed.
+        var rs = s.query(gpa, stmt.items) catch continue;
+        defer rs.deinit();
     }
 }
 

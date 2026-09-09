@@ -33,6 +33,7 @@ const Command = enum {
     dump,
     bench,
     check,
+    sql,
 };
 
 fn parseCommand(s: []const u8) ?Command {
@@ -53,6 +54,7 @@ fn usageAndExit(io: std.Io) noreturn {
         \\  pebble-zig dump <dir>
         \\  pebble-zig bench <dir> [n]
         \\  pebble-zig check <dir>
+        \\  pebble-zig sql <dir> <statement...>
         \\
     ) catch {};
     std.process.exit(2);
@@ -207,6 +209,51 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 n, m.live_sst_files, m.flushes, m.compactions, db.formatMajorVersion().name(),
             });
         },
+        .sql => {
+            if (args.len < 4) return error.Usage;
+            var stmt: std.ArrayList(u8) = .empty;
+            defer stmt.deinit(gpa);
+            for (args[3..], 0..) |a, i| {
+                if (i > 0) try stmt.append(gpa, ' ');
+                try stmt.appendSlice(gpa, a);
+            }
+            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            defer db.close();
+            var sqldb = pebble.sql_exec.SQL.init(db);
+            // Single SELECT prints a header + v|v rows; anything else runs
+            // as an autocommit script printing the affected total.
+            var rs: ?pebble.sql_exec.ResultSet = sqldb.query(gpa, stmt.items) catch |err| ret: {
+                if (err == error.NotAQuery) {
+                    const n2 = try sqldb.execScript(gpa, stmt.items);
+                    try out.print("ok: {d}\n", .{n2});
+                    break :ret null;
+                }
+                return err;
+            };
+            if (rs) |*r| {
+                defer r.deinit();
+                for (r.cols, 0..) |*c, i| {
+                    if (i > 0) try out.writeAll("|");
+                    try out.writeAll(c.name);
+                }
+                try out.writeAll("\n");
+                for (r.rows) |row| {
+                    for (row, 0..) |*v, i| {
+                        if (i > 0) try out.writeAll("|");
+                        switch (v.*) {
+                            .null => try out.writeAll("NULL"),
+                            .integer => |x| try out.print("{d}", .{x}),
+                            .real => |x| try out.print("{d}", .{x}),
+                            .text => |s| try out.writeAll(s),
+                            .blob => |s| {
+                                for (s) |c| try out.print("{X:0>2}", .{c});
+                            },
+                        }
+                    }
+                    try out.writeAll("\n");
+                }
+            }
+        },
     }
 }
 
@@ -239,6 +286,26 @@ test "cli put/get/delete roundtrip" {
     try runQuiet(gpa, io, &.{ "pebble-zig", "check", dirname });
     try runQuiet(gpa, io, &.{ "pebble-zig", "verify", dirname });
     try runQuiet(gpa, io, &.{ "pebble-zig", "dump", dirname });
+}
+
+test "cli sql verb" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-cli-sql-001";
+    dir.deleteTree(io, dirname) catch {};
+    defer dir.deleteTree(io, dirname) catch {};
+    try runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);" });
+    try runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname, "INSERT INTO t VALUES (1, 'a'), (2, 'b');" });
+    // State asserted directly (stdout chatter is not captured).
+    var db = try pebble.DB.open(gpa, io, dirname, pebble.Options.default());
+    defer db.close();
+    var sqldb = pebble.sql_exec.SQL.init(db);
+    var rs = try sqldb.query(gpa, "SELECT COUNT(*) FROM t");
+    defer rs.deinit();
+    try std.testing.expectEqual(@as(usize, 1), rs.rows.len);
+    try runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname, "SELECT v FROM t WHERE id = 2;" });
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname }));
 }
 
 test "cli usage errors" {
