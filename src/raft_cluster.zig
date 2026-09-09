@@ -761,3 +761,301 @@ test "cluster two nodes commit only with both" {
     c.heal(other);
     try c.waitCommitted(p2.index, 200);
 }
+
+// Deterministic chaos: seeded faults (kill/restart/partition) interleaved
+// with writes, then full convergence + metrics assertions. Faults are
+// bounded (max one node down) so a majority always exists somewhere; every
+// fallible step has a round cap, so the test cannot hang.
+test "cluster chaos converges with metrics" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cchaos-001";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    defer dir.deleteTree(io, base) catch {};
+    var cfg = test_config;
+    cfg.snapshot_threshold = 16;
+    var c = try Cluster.open(gpa, io, base, 3, cfg, 20240);
+    defer c.close();
+
+    const Prng = struct {
+        s: u64,
+        fn below(self: *@This(), n: usize) usize {
+            var x = self.s;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.s = x;
+            return @as(usize, @intCast((x *% 2685821657736338717) % @as(u64, @intCast(n))));
+        }
+    };
+    var rng = Prng{ .s = 0xC0FFEE };
+    // Acked writes every node must eventually show (key -> owned value).
+    var expected: std.StringHashMapUnmanaged([]u8) = .empty;
+    defer {
+        var it = expected.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            gpa.free(kv.value_ptr.*);
+        }
+        expected.deinit(gpa);
+    }
+    // Every key ever proposed (acked or not): used only for cross-node
+    // convergence, never for exact values. A timed-out write may still have
+    // reached a majority and commit later, so exact assertions on unacked
+    // writes are unsound; agreement across nodes is the real invariant.
+    var touched: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it2 = touched.iterator();
+        while (it2.next()) |kv| gpa.free(kv.key_ptr.*);
+        touched.deinit(gpa);
+    }
+    const noteTouched = struct {
+        fn f(
+            gpa2: std.mem.Allocator,
+            touched2: *std.StringHashMapUnmanaged(void),
+            key: []const u8,
+        ) !void {
+            if (touched2.contains(key)) return;
+            try touched2.put(gpa2, try gpa2.dupe(u8, key), {});
+        }
+    }.f;
+    var down: [3]bool = .{ false, false, false };
+    var down_count: usize = 0;
+    var isolated: [3]bool = .{ false, false, false };
+    var ver: usize = 0;
+
+    // Phase 1: elect, then 10 acked writes.
+    _ = try c.runUntilLeader(200);
+    var kidx: usize = 0;
+    while (kidx < 10) : (kidx += 1) {
+        ver += 1;
+        var kb: [32]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "ck{d:0>3}", .{kidx});
+        const v = try std.fmt.bufPrint(&vb, "v{d}", .{ver});
+        const op = try store_mod.encodeSet(gpa, k, v);
+        defer gpa.free(op);
+        const p = try c.propose(op);
+        try c.waitCommitted(p.index, 200);
+        try c.waitApplied(p.index, 200);
+        try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, v));
+        try noteTouched(gpa, &touched, k);
+    }
+
+    // Phase 2: 120 seeded chaos rounds over a DISJOINT key range
+    // (ck100+): timed-out writes may commit later, so chaos keys get
+    // convergence assertions only — never exact ones that could collide
+    // with phase-1/3 pinned keys.
+    var round: usize = 0;
+    var key_cursor: usize = 100;
+    const nkeys = 20;
+    while (round < 120) : (round += 1) {
+        // Deterministic leader kill once, mid-chaos, to force re-election.
+        if (round == 60) {
+            if (c.leader()) |lid| {
+                if (down_count == 0) {
+                    try c.kill(lid);
+                    down[lid - 1] = true;
+                    down_count += 1;
+                }
+            }
+        }
+        const r = rng.below(100);
+        if (r < 30) {
+            // Write (fire-and-wait briefly; touched always, exact never:
+            // a timed-out write may still commit later).
+            const k = 100 + (key_cursor % nkeys);
+            key_cursor += 1;
+            ver += 1;
+            var kb: [32]u8 = undefined;
+            var vb: [32]u8 = undefined;
+            const ks = try std.fmt.bufPrint(&kb, "ck{d:0>3}", .{k});
+            const vs = try std.fmt.bufPrint(&vb, "v{d}", .{ver});
+            const op = try store_mod.encodeSet(gpa, ks, vs);
+            defer gpa.free(op);
+            const p = c.propose(op) catch {
+                try noteTouched(gpa, &touched, ks);
+                try c.tickN(2);
+                continue;
+            };
+            // Touched regardless of outcome; exact value recorded only if acked
+            // (a timed-out write may still commit later — see note above).
+            try noteTouched(gpa, &touched, ks);
+            c.waitApplied(p.index, 25) catch {
+                try c.tickN(2);
+                continue;
+            };
+            // Acked: replace any previous expectation (owned copies only;
+            // the stack buffers `ks`/`vs` never enter the map).
+            if (expected.fetchRemove(ks)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+            }
+            try expected.put(gpa, try gpa.dupe(u8, ks), try gpa.dupe(u8, vs));
+            try c.tickN(2);
+        } else if (r < 40) {
+            // Kill (at most one down at a time).
+            if (down_count > 0) {
+                try c.tickN(2);
+                continue;
+            }
+            const id: NodeID = @intCast(rng.below(3) + 1);
+            if (!c.nodes.contains(id)) {
+                try c.tickN(2);
+                continue;
+            }
+            c.kill(id) catch {
+                try c.tickN(2);
+                continue;
+            };
+            down[id - 1] = true;
+            down_count += 1;
+            try c.tickN(3);
+        } else if (r < 50) {
+            // Restart a down node.
+            var id: ?NodeID = null;
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                if (down[i]) {
+                    id = @intCast(i + 1);
+                    break;
+                }
+            }
+            if (id) |nid| {
+                c.restart(nid) catch {};
+                down[nid - 1] = false;
+                down_count -= 1;
+            }
+            try c.tickN(3);
+        } else if (r < 60) {
+            // Isolate a random up, non-isolated node.
+            var cands: [3]NodeID = .{ 0, 0, 0 };
+            var nc: usize = 0;
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                const nid: NodeID = @intCast(i + 1);
+                if (!down[i] and !isolated[i] and c.nodes.contains(nid)) {
+                    cands[nc] = nid;
+                    nc += 1;
+                }
+            }
+            if (nc > 0) {
+                const pick = cands[rng.below(nc)];
+                c.isolate(pick) catch {};
+                isolated[pick - 1] = true;
+            }
+            try c.tickN(3);
+        } else if (r < 70) {
+            // Heal a random isolated node.
+            var cands: [3]NodeID = .{ 0, 0, 0 };
+            var nc: usize = 0;
+            var i: usize = 0;
+            while (i < 3) : (i += 1) {
+                if (isolated[i]) {
+                    cands[nc] = @intCast(i + 1);
+                    nc += 1;
+                }
+            }
+            if (nc > 0) {
+                const pick = cands[rng.below(nc)];
+                c.heal(pick);
+                isolated[pick - 1] = false;
+            }
+            try c.tickN(5);
+        } else {
+            try c.tickN(3);
+        }
+    }
+
+    // Phase 3: heal + restart everything, elect, settle, verify.
+    {
+        var i: usize = 0;
+        while (i < 3) : (i += 1) {
+            const nid: NodeID = @intCast(i + 1);
+            if (isolated[i]) {
+                c.heal(nid);
+                isolated[i] = false;
+            }
+            if (down[i]) {
+                c.restart(nid) catch {};
+                down[i] = false;
+                down_count -= 1;
+            }
+        }
+    }
+    _ = try c.runUntilLeader(300);
+    var f: usize = 0;
+    while (f < 5) : (f += 1) {
+        ver += 1;
+        var kb: [32]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "ck{d:0>3}", .{30 + f});
+        const v = try std.fmt.bufPrint(&vb, "v{d}", .{ver});
+        const op = try store_mod.encodeSet(gpa, k, v);
+        defer gpa.free(op);
+        const p = try c.propose(op);
+        try c.waitCommitted(p.index, 200);
+        try c.waitApplied(p.index, 200);
+        try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, v));
+        try noteTouched(gpa, &touched, k);
+    }
+    // One linearizable read (also proves reads_served moves).
+    {
+        const q = try store_mod.encodeGet(gpa, "ck000");
+        defer gpa.free(q);
+        const got = try c.readOnLeader(q, 200);
+        defer gpa.free(got);
+        try std.testing.expect(got[0] == 1);
+    }
+    // Quiesce: every node applies everything anyone applied.
+    {
+        var max_applied: u64 = 0;
+        var it = c.nodes.iterator();
+        while (it.next()) |kv| {
+            max_applied = @max(max_applied, kv.value_ptr.*.applied_index);
+        }
+        try c.waitApplied(max_applied, 300);
+    }
+    // Full convergence over every touched key: all nodes agree (whatever
+    // the value — timed-out writes may legitimately have committed later).
+    {
+        var tit = touched.iterator();
+        while (tit.next()) |kv| {
+            const first = try readKey(c, gpa, 1, kv.key_ptr.*);
+            defer if (first) |x| gpa.free(x);
+            var id: NodeID = 2;
+            while (id <= 3) : (id += 1) {
+                const got = try readKey(c, gpa, id, kv.key_ptr.*);
+                defer if (got) |x| gpa.free(x);
+                if (first) |v0| {
+                    try std.testing.expect(got != null);
+                    try std.testing.expectEqualStrings(v0, got.?);
+                } else {
+                    try std.testing.expect(got == null);
+                }
+            }
+        }
+    }
+    // Exact values only for acked writes.
+    {
+        var eit = expected.iterator();
+        while (eit.next()) |kv| {
+            const got = try readKey(c, gpa, 1, kv.key_ptr.*);
+            defer if (got) |x| gpa.free(x);
+            try std.testing.expect(got != null);
+            try std.testing.expectEqualStrings(kv.value_ptr.*, got.?);
+        }
+    }
+    // Metrics moved on every axis.
+    {
+        const m = c.raftMetrics();
+        try std.testing.expect(m.elections_won >= 2); // initial + post-kill
+        try std.testing.expect(m.elections_started >= m.elections_won);
+        try std.testing.expect(m.heartbeats_sent > 0);
+        try std.testing.expect(m.appends_sent > 0);
+        try std.testing.expect(m.entries_applied >= 15);
+        try std.testing.expect(m.reads_served >= 1);
+        try std.testing.expect(m.snapshots_sent + m.snapshots_installed >= 1);
+    }
+}
