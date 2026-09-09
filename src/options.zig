@@ -58,7 +58,9 @@ pub const Options = struct {
     /// Open without creating and reject all mutations with error.ReadOnly.
     /// WAL replay still runs so reads see a consistent view.
     read_only: bool = false,
-    subcompaction_concurrency: usize = 1, // >1 partitions output by key range (sequential exec)
+    /// >1 partitions compaction output by key range and builds chunks
+    /// concurrently on Io workers (deterministic: publish stays ordered).
+    subcompaction_concurrency: usize = 1,
     blob_threshold_bytes: usize = 0, // 0 = disabled; else values >= threshold go to blob files
     blob_compression: compression_mod.Compression = .none,
 

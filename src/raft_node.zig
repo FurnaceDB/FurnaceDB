@@ -102,6 +102,33 @@ const Leader = struct {
     heartbeat_elapsed: u32,
 };
 
+/// Cumulative per-node Raft counters (best-effort observability, like
+/// Pebble's `Metrics` next to the engine). Survives role changes; resets on
+/// restart (only durable state is term/vote/log/commit/snapshot).
+pub const RaftMetrics = struct {
+    elections_started: u64 = 0,
+    elections_won: u64 = 0,
+    heartbeats_sent: u64 = 0,
+    appends_sent: u64 = 0,
+    snapshots_sent: u64 = 0,
+    snapshots_installed: u64 = 0,
+    entries_applied: u64 = 0,
+    reads_served: u64 = 0,
+    client_aborts: u64 = 0,
+
+    pub fn addInto(self: *const RaftMetrics, acc: *RaftMetrics) void {
+        acc.elections_started += self.elections_started;
+        acc.elections_won += self.elections_won;
+        acc.heartbeats_sent += self.heartbeats_sent;
+        acc.appends_sent += self.appends_sent;
+        acc.snapshots_sent += self.snapshots_sent;
+        acc.snapshots_installed += self.snapshots_installed;
+        acc.entries_applied += self.entries_applied;
+        acc.reads_served += self.reads_served;
+        acc.client_aborts += self.client_aborts;
+    }
+};
+
 pub const RoleTag = enum { follower, candidate, leader };
 
 pub const Role = union(enum) {
@@ -127,6 +154,7 @@ pub const Node = struct {
     responses: std.ArrayList(ClientResponse),
     sm: StateMachine,
     db: *db_mod.DB, // borrowed persistence handle; owner closes it
+    metrics: RaftMetrics,
 
     /// Open a node, recovering durable state (term/vote/log/commit/snapshot).
     /// `peers` must exclude `id`. The DB and state machine stay owned by the
@@ -165,6 +193,7 @@ pub const Node = struct {
             .responses = .empty,
             .sm = sm,
             .db = db,
+            .metrics = .{},
         };
         // Recover durable state.
         const hs = try persist.loadHardState(db);
@@ -401,6 +430,7 @@ pub const Node = struct {
                 var it = f.forwarded.keyIterator();
                 while (it.next()) |id| {
                     try self.respond(types.local_client, id.*, .{ .err = .abort });
+                    self.metrics.client_aborts += 1;
                 }
                 f.forwarded.clearRetainingCapacity();
             },
@@ -409,10 +439,12 @@ pub const Node = struct {
                 var wit = l.pending_writes.iterator();
                 while (wit.next()) |kv| {
                     try self.respond(kv.value_ptr.reply_to, kv.value_ptr.id, .{ .err = .abort });
+                    self.metrics.client_aborts += 1;
                 }
                 l.pending_writes.clearRetainingCapacity();
                 for (l.pending_reads.items) |*r| {
                     try self.respond(r.reply_to, r.id, .{ .err = .abort });
+                    self.metrics.client_aborts += 1;
                     self.allocator.free(r.command);
                 }
                 l.pending_reads.clearRetainingCapacity();
@@ -424,6 +456,7 @@ pub const Node = struct {
     /// Campaign for leadership: bump term, vote self, solicit peer votes.
     fn startElection(self: *Node) !void {
         try self.abortPending();
+        self.metrics.elections_started += 1;
         self.term += 1;
         self.voted_for = self.id;
         try persist.saveHardState(self.db, self.term, self.id);
@@ -449,6 +482,7 @@ pub const Node = struct {
 
     fn becomeLeader(self: *Node) !void {
         std.debug.assert(self.role == .candidate);
+        self.metrics.elections_won += 1;
         var progress = std.AutoHashMapUnmanaged(NodeID, Progress){};
         errdefer progress.deinit(self.allocator);
         for (self.peers) |p| {
@@ -522,6 +556,7 @@ pub const Node = struct {
     fn broadcastHeartbeat(self: *Node) !void {
         std.debug.assert(self.role == .leader);
         std.debug.assert(self.log.lastTerm() == self.term or self.log.lastIndex() == self.log.base_index);
+        self.metrics.heartbeats_sent += @as(u64, self.peers.len);
         const l = &self.role.leader;
         for (self.peers) |p| {
             try self.send(p, .{ .heartbeat = .{
@@ -548,6 +583,7 @@ pub const Node = struct {
             const data = try self.allocator.dupe(u8, snap.data);
             errdefer self.allocator.free(data);
             try self.send(peer, .{ .snapshot = .{ .last_index = snap.last_index, .last_term = snap.last_term, .data = data } });
+            self.metrics.snapshots_sent += 1;
             return;
         }
         const base_idx = prog.next_index - 1;
@@ -575,6 +611,7 @@ pub const Node = struct {
             .base_term = base_term,
             .entries = try entries.toOwnedSlice(self.allocator),
         } });
+        self.metrics.appends_sent += 1;
         prog.next_index = end; // optimistic bump; regresses on reject
     }
 
@@ -610,6 +647,7 @@ pub const Node = struct {
                 // as applied (toydb) and aborts the client (defensive).
                 std.log.warn("state machine apply failed at index {d}: {s}", .{ next, @errorName(err) });
                 self.applied_index = next;
+                self.metrics.entries_applied += 1;
                 if (self.role == .leader) {
                     if (self.role.leader.pending_writes.fetchRemove(next)) |kv| {
                         try self.respond(kv.value.reply_to, kv.value.id, .{ .err = .abort });
@@ -618,6 +656,7 @@ pub const Node = struct {
                 continue;
             };
             self.applied_index = next;
+            self.metrics.entries_applied += 1;
             if (self.role == .leader) {
                 if (self.role.leader.pending_writes.fetchRemove(next)) |kv| {
                     try self.respond(kv.value.reply_to, kv.value.id, .{ .write = res });
@@ -667,6 +706,7 @@ pub const Node = struct {
                 continue;
             };
             try self.respond(r.reply_to, r.id, .{ .read = out });
+            self.metrics.reads_served += 1;
             self.allocator.free(r.command);
         }
         l.pending_reads.clearRetainingCapacity();
@@ -786,6 +826,7 @@ pub const Node = struct {
                 try persist.deleteLogRange(self.db, old_base + 1, s.last_index);
                 try self.sm.installSnapshot(self.sm.ctx, s.data);
                 self.applied_index = s.last_index;
+                self.metrics.snapshots_installed += 1;
                 try self.send(env.from, .{ .snapshot_response = .{ .ok = true } });
             },
             .client_request => |*c| {

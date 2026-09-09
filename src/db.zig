@@ -16,6 +16,7 @@ const events_mod = @import("events.zig");
 const filecache_mod = @import("filecache.zig");
 const blockprop_mod = @import("blockprop.zig");
 const blob_mod = @import("blob.zig");
+const compression_mod = @import("compression.zig");
 const options_mod = @import("options.zig");
 
 pub const WriteOptions = options_mod.WriteOptions;
@@ -29,6 +30,136 @@ const CompactEntry = struct {
     enc: []u8,
     val: []u8,
 };
+
+/// One finished SSTable image plus its file-metadata inputs, all owned by
+/// the allocator passed to `buildChunkFiles`. `publishBuiltFiles` consumes
+/// these: bounds are duped into the version, bytes are freed after writing.
+const BuiltFile = struct {
+    bytes: []u8,
+    smallest: []u8,
+    largest: []u8,
+    sseq: keys.SequenceNum,
+    lseq: keys.SequenceNum,
+
+    fn deinit(self: *BuiltFile, gpa: std.mem.Allocator) void {
+        gpa.free(self.bytes);
+        gpa.free(self.smallest);
+        gpa.free(self.largest);
+        self.* = undefined;
+    }
+};
+
+/// Build size-rolled SSTable images for a sorted survivor slice (pure CPU:
+/// no file numbers, no I/O, no version edits — safe to run on a worker).
+/// Appends to `out`; on error, entries appended by this call are freed.
+fn buildChunkFiles(
+    alloc: std.mem.Allocator,
+    block_size: usize,
+    compression: compression_mod.Compression,
+    target_file_size: usize,
+    owned: []CompactEntry,
+    kept: []const usize,
+    out: *std.ArrayList(BuiltFile),
+) !void {
+    if (kept.len == 0) return;
+    const start = out.items.len;
+    errdefer {
+        for (out.items[start..]) |*f| f.deinit(alloc);
+        out.items.len = start;
+    }
+    var builder = try sstable.TableBuilder.initWithCompression(alloc, block_size, compression);
+    var builder_live = true;
+    defer if (builder_live) builder.deinit();
+    var cur_size: usize = 0;
+    var first_in_file: bool = true;
+    var file_small: ?[]u8 = null;
+    defer if (file_small) |b| alloc.free(b);
+    var file_large: ?[]u8 = null;
+    defer if (file_large) |b| alloc.free(b);
+    var file_sseq: keys.SequenceNum = keys.kMaxSequenceNum;
+    var file_lseq: keys.SequenceNum = 0;
+    for (kept) |idx| {
+        const e = owned[idx];
+        try builder.add(e.enc, e.val);
+        cur_size += e.enc.len + e.val.len;
+        const d = try keys.InternalKey.decodeBorrowed(e.enc);
+        if (first_in_file) {
+            if (file_small) |b| alloc.free(b);
+            file_small = try alloc.dupe(u8, e.enc);
+            file_sseq = d.seq;
+            first_in_file = false;
+        }
+        if (file_large) |b| alloc.free(b);
+        file_large = try alloc.dupe(u8, e.enc);
+        if (d.seq < file_sseq) file_sseq = d.seq;
+        if (d.seq > file_lseq) file_lseq = d.seq;
+        if (cur_size >= target_file_size) {
+            const fb = try builder.finish();
+            builder.deinit();
+            builder_live = false;
+            try out.append(alloc, .{
+                .bytes = fb,
+                .smallest = file_small.?,
+                .largest = file_large.?,
+                .sseq = file_sseq,
+                .lseq = file_lseq,
+            });
+            file_small = null;
+            file_large = null;
+            builder = try sstable.TableBuilder.initWithCompression(alloc, block_size, compression);
+            builder_live = true;
+            cur_size = 0;
+            first_in_file = true;
+            file_sseq = keys.kMaxSequenceNum;
+            file_lseq = 0;
+        }
+    }
+    if (!first_in_file) {
+        const fb = try builder.finish();
+        builder.deinit();
+        builder_live = false;
+        try out.append(alloc, .{
+            .bytes = fb,
+            .smallest = file_small.?,
+            .largest = file_large.?,
+            .sseq = file_sseq,
+            .lseq = file_lseq,
+        });
+        file_small = null;
+        file_large = null;
+    } else {
+        builder.deinit();
+        builder_live = false;
+    }
+}
+
+/// Split sorted survivor indices into <= parts contiguous chunks, snapping
+/// splits forward to user boundaries so no user group straddles files.
+/// Returns owned bound offsets starting with 0 and ending with kept.len.
+fn chunkBounds(
+    allocator: std.mem.Allocator,
+    owned: []CompactEntry,
+    kept: []const usize,
+    parts: usize,
+) !std.ArrayList(usize) {
+    var bounds: std.ArrayList(usize) = .empty;
+    errdefer bounds.deinit(allocator);
+    try bounds.append(allocator, 0);
+    const want = @max(@min(parts, kept.len), 1);
+    var c: usize = 1;
+    while (c < want) : (c += 1) {
+        var pos = (kept.len * c) / want;
+        while (pos < kept.len) {
+            const cur_u = (try keys.InternalKey.decodeBorrowed(owned[kept[pos]].enc)).user_key;
+            const prev_u = (try keys.InternalKey.decodeBorrowed(owned[kept[pos - 1]].enc)).user_key;
+            if (!std.mem.eql(u8, cur_u, prev_u)) break;
+            pos += 1;
+        }
+        if (pos < kept.len) try bounds.append(allocator, pos);
+    }
+    try bounds.append(allocator, kept.len);
+    return bounds;
+}
 
 pub const CompactionStyle = options_mod.CompactionStyle;
 
@@ -1464,6 +1595,40 @@ pub const DB = struct {
 
     /// Emit kept entries (indices into owned, sorted) as size-rolled SSTs at
     /// target. Returns the number of output files.
+    /// Publish built images: allocate file numbers in order, write + fsync +
+    /// verify each table, then install its metadata. Consumes `built`
+    /// (bounds are duped into the version). Buffers belong to `free_gpa`
+    /// (pass null when an arena owns them and dies elsewhere); partial
+    /// failures propagate with already-published files installed, matching
+    /// the previous inline behavior.
+    fn publishBuiltFiles(self: *DB, target: usize, built: []BuiltFile, free_gpa: ?std.mem.Allocator) !usize {
+        const dir = std.Io.Dir.cwd();
+        // On error everything is still owned here (published ones too:
+        // FileMeta duped, bytes on disk), so one errdefer covers the slice.
+        errdefer {
+            if (free_gpa) |g| {
+                for (built) |*f| f.deinit(g);
+            }
+        }
+        var n_out: usize = 0;
+        for (built) |*f| {
+            const fn_ = self.allocFileNum();
+            const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
+            defer self.allocator.free(sp);
+            try dir.writeFile(self.io, .{ .sub_path = sp, .data = f.bytes });
+            // Durable before the manifest may reference it.
+            try fsyncPath(self.io, dir, sp);
+            try self.paranoidVerifyTable(fn_);
+            const fm = try manifest.FileMeta.init(self.allocator, fn_, f.bytes.len, f.smallest, f.largest, f.sseq, f.lseq);
+            try self.version.addFile(target, fm);
+            n_out += 1;
+        }
+        if (free_gpa) |g| {
+            for (built) |*f| f.deinit(g);
+        }
+        return n_out;
+    }
+
     fn emitCompactionOutputs(
         self: *DB,
         target: usize,
@@ -1471,93 +1636,55 @@ pub const DB = struct {
         kept: []const usize,
     ) !usize {
         if (kept.len == 0) return 0;
-        var n_out: usize = 0;
-        var builder = try sstable.TableBuilder.initWithCompression(self.allocator, self.opts.block_size, self.opts.compression);
-        var builder_live = true;
-        defer if (builder_live) builder.deinit();
-        var cur_size: usize = 0;
-        var first_in_file: bool = true;
-        var file_small: ?[]u8 = null;
-        defer if (file_small) |b| self.allocator.free(b);
-        var file_large: ?[]u8 = null;
-        defer if (file_large) |b| self.allocator.free(b);
-        var file_sseq: keys.SequenceNum = keys.kMaxSequenceNum;
-        var file_lseq: keys.SequenceNum = 0;
-        for (kept) |idx| {
-            const e = owned[idx];
-            try builder.add(e.enc, e.val);
-            cur_size += e.enc.len + e.val.len;
-            const d = try keys.InternalKey.decodeBorrowed(e.enc);
-            if (first_in_file) {
-                if (file_small) |b| self.allocator.free(b);
-                file_small = try self.allocator.dupe(u8, e.enc);
-                file_sseq = d.seq;
-                first_in_file = false;
-            }
-            if (file_large) |b| self.allocator.free(b);
-            file_large = try self.allocator.dupe(u8, e.enc);
-            if (d.seq < file_sseq) file_sseq = d.seq;
-            if (d.seq > file_lseq) file_lseq = d.seq;
-            if (cur_size >= self.opts.target_file_size) {
-                const fb = try builder.finish();
-                defer self.allocator.free(fb);
-                builder.deinit();
-                builder_live = false;
-                const fn_ = self.allocFileNum();
-                const dir = std.Io.Dir.cwd();
-                const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
-                defer self.allocator.free(sp);
-                try dir.writeFile(self.io, .{ .sub_path = sp, .data = fb });
-                // Durable before the manifest may reference it.
-                try fsyncPath(self.io, dir, sp);
-                try self.paranoidVerifyTable(fn_);
-                const fm = try manifest.FileMeta.init(self.allocator, fn_, fb.len, file_small.?, file_large.?, file_sseq, file_lseq);
-                try self.version.addFile(target, fm);
-                n_out += 1;
-                builder = try sstable.TableBuilder.initWithCompression(self.allocator, self.opts.block_size, self.opts.compression);
-                builder_live = true;
-                cur_size = 0;
-                first_in_file = true;
-                if (file_small) |b| {
-                    self.allocator.free(b);
-                    file_small = null;
-                }
-                if (file_large) |b| {
-                    self.allocator.free(b);
-                    file_large = null;
-                }
-                file_sseq = keys.kMaxSequenceNum;
-                file_lseq = 0;
-            }
-        }
-        if (!first_in_file) {
-            const fb = try builder.finish();
-            defer self.allocator.free(fb);
-            builder.deinit();
-            builder_live = false;
-            const fn_ = self.allocFileNum();
-            const dir = std.Io.Dir.cwd();
-            const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
-            defer self.allocator.free(sp);
-            try dir.writeFile(self.io, .{ .sub_path = sp, .data = fb });
-            // Durable before the manifest may reference it.
-            try fsyncPath(self.io, dir, sp);
-            try self.paranoidVerifyTable(fn_);
-            const fm = try manifest.FileMeta.init(self.allocator, fn_, fb.len, file_small.?, file_large.?, file_sseq, file_lseq);
-            try self.version.addFile(target, fm);
-            n_out += 1;
-        } else {
-            builder.deinit();
-            builder_live = false;
-        }
-        return n_out;
+        var built: std.ArrayList(BuiltFile) = .empty;
+        defer built.deinit(self.allocator);
+        try buildChunkFiles(
+            self.allocator,
+            self.opts.block_size,
+            self.opts.compression,
+            self.opts.target_file_size,
+            owned,
+            kept,
+            &built,
+        );
+        return try self.publishBuiltFiles(target, built.items, self.allocator);
+    }
+
+    /// One subcompaction work item: everything the worker needs is borrowed
+    /// (alive across `await`); everything it produces is arena-owned.
+    /// File numbers, I/O and version edits stay on the main thread, so chunk
+    /// outputs publish in chunk order deterministically.
+    const PartitionSlot = struct {
+        arena: std.heap.ArenaAllocator,
+        block_size: usize,
+        compression: compression_mod.Compression,
+        target_file_size: usize,
+        owned: []CompactEntry,
+        kept: []const usize,
+        outputs: std.ArrayList(BuiltFile),
+        err: ?anyerror = null,
+    };
+
+    /// Worker body: build one chunk's SST images. Never throws outward —
+    /// real errors land in `slot.err` (the group swallows error unions).
+    /// Runs on an Io worker thread: touches only the slot arena plus
+    /// read-only shared slices, never the caller's allocator or the DB.
+    fn buildPartitionJob(slot: *PartitionSlot) std.Io.Cancelable!void {
+        buildChunkFiles(
+            slot.arena.allocator(),
+            slot.block_size,
+            slot.compression,
+            slot.target_file_size,
+            slot.owned,
+            slot.kept,
+            &slot.outputs,
+        ) catch |err| {
+            slot.err = err;
+        };
     }
 
     /// Emit sorted survivors partitioned into <= parts user-boundary chunks
-    /// (no user group straddles a split), one SST run per chunk. Partition
-    /// builds share nothing but the allocator, matching Pebble's parallel
-    /// subcompaction boundaries; execution here is sequential/deterministic.
-    /// Returns the number of output files.
+    /// (no user group straddles a split), one SST run per chunk.
     fn emitPartitioned(
         self: *DB,
         target: usize,
@@ -1567,29 +1694,67 @@ pub const DB = struct {
     ) !usize {
         if (kept_idx.len == 0) return 0;
         if (parts <= 1) return try self.emitCompactionOutputs(target, owned, kept_idx);
-        var n_out: usize = 0;
-        const want = @max(@min(parts, kept_idx.len), 1);
-        var bounds: std.ArrayList(usize) = .empty;
+        return try self.emitParallel(target, owned, kept_idx, parts);
+    }
+
+    /// Parallel subcompactions over `std.Io.Group`: one task per chunk builds
+    /// SST images into a thread-local arena; the main thread then publishes
+    /// in chunk order (file numbers, writes, version edits), so output is
+    /// identical to the sequential path for the same input.
+    fn emitParallel(
+        self: *DB,
+        target: usize,
+        owned: []CompactEntry,
+        kept_idx: []const usize,
+        parts: usize,
+    ) !usize {
+        var bounds = try chunkBounds(self.allocator, owned, kept_idx, parts);
         defer bounds.deinit(self.allocator);
-        try bounds.append(self.allocator, 0);
-        var c: usize = 1;
-        while (c < want) : (c += 1) {
-            var pos = (kept_idx.len * c) / want;
-            // Snap forward to the next user boundary.
-            while (pos < kept_idx.len) {
-                const cur_u = (try keys.InternalKey.decodeBorrowed(owned[kept_idx[pos]].enc)).user_key;
-                const prev_u = (try keys.InternalKey.decodeBorrowed(owned[kept_idx[pos - 1]].enc)).user_key;
-                if (!std.mem.eql(u8, cur_u, prev_u)) break;
-                pos += 1;
-            }
-            if (pos < kept_idx.len) try bounds.append(self.allocator, pos);
-        }
-        try bounds.append(self.allocator, kept_idx.len);
+        var nchunks: usize = 0;
         var b: usize = 0;
+        while (b + 1 < bounds.items.len) : (b += 1) {
+            if (bounds.items[b] < bounds.items[b + 1]) nchunks += 1;
+        }
+        if (nchunks == 0) return 0;
+        var slots: std.ArrayList(PartitionSlot) = .empty;
+        defer slots.deinit(self.allocator);
+        // Reserve first: task pointers must stay stable across spawns.
+        try slots.ensureTotalCapacity(self.allocator, nchunks);
+        b = 0;
         while (b + 1 < bounds.items.len) : (b += 1) {
             const chunk = kept_idx[bounds.items[b]..bounds.items[b + 1]];
             if (chunk.len == 0) continue;
-            n_out += try self.emitCompactionOutputs(target, owned, chunk);
+            slots.appendAssumeCapacity(.{
+                .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+                .block_size = self.opts.block_size,
+                .compression = self.opts.compression,
+                .target_file_size = self.opts.target_file_size,
+                .owned = owned,
+                .kept = chunk,
+                .outputs = .empty,
+                .err = null,
+            });
+        }
+        std.debug.assert(slots.items.len == nchunks);
+        // Single ownership point for arenas: every image is published first
+        // (FileMeta dupes bounds, bytes hit disk), then arenas die together
+        // on all paths — success, worker error, or publish failure.
+        defer {
+            for (slots.items) |*slot| slot.arena.deinit();
+        }
+        const io = self.io;
+        var g: std.Io.Group = .init;
+        errdefer g.cancel(io);
+        for (slots.items) |*slot| g.async(io, buildPartitionJob, .{slot});
+        try g.await(io);
+        for (slots.items) |*slot| {
+            if (slot.err) |e| return e;
+        }
+        var n_out: usize = 0;
+        for (slots.items) |*slot| {
+            // Buffers are arena-owned; the deferred arena deinits free them
+            // after FileMeta duped the bounds and bytes hit disk.
+            n_out += try self.publishBuiltFiles(target, slot.outputs.items, null);
         }
         return n_out;
     }
@@ -1641,9 +1806,9 @@ pub const DB = struct {
     /// Subcompacted compaction: identical inputs/GC to compactLevel, but the
     /// sorted output is partitioned by user-key range into <= parts chunks
     /// (splits land on user boundaries; no user group straddles chunks) and
-    /// each chunk is emitted separately. Partition builds share nothing but
-    /// the allocator, matching Pebble's parallel subcompaction boundaries;
-    /// execution here is sequential and deterministic.
+    /// each chunk builds concurrently on an Io worker with a thread-local
+    /// arena. Publishing stays on the calling thread in chunk order, so the
+    /// result is deterministic.
     pub fn compactLevelSubcompacted(self: *DB, level: usize, parts: usize) !void {
         try self.checkWritable();
         return self.compactLevelInner(level, null, null, @max(parts, 1));

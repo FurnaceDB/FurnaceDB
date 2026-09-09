@@ -216,6 +216,18 @@ pub const Cluster = struct {
         return found;
     }
 
+    /// Summed Raft counters over live nodes (killed nodes take their share
+    /// with them; use lower bounds, not exact values, in assertions).
+    pub fn raftMetrics(self: *Cluster) node_mod.RaftMetrics {
+        var acc = node_mod.RaftMetrics{};
+        var it = self.nodes.iterator();
+        while (it.next()) |kv| {
+            if (!self.isUp(kv.key_ptr.*)) continue;
+            kv.value_ptr.*.metrics.addInto(&acc);
+        }
+        return acc;
+    }
+
     /// Tick until a single leader emerges (bounded; deterministic).
     pub fn runUntilLeader(self: *Cluster, max_rounds: usize) !NodeID {
         var i: usize = 0;
@@ -448,6 +460,13 @@ test "cluster single node elects and serves" {
     try std.testing.expectEqual(@as(usize, 1), resps.items.len);
     try std.testing.expect(resps.items[0].response == .status);
     try std.testing.expectEqual(lid, resps.items[0].response.status.leader);
+    // Metrics observed the same story: one election won, entries applied,
+    // one read served, heartbeats flowing (single node still ticks them).
+    const m = c.raftMetrics();
+    try std.testing.expectEqual(@as(u64, 1), m.elections_won);
+    try std.testing.expect(m.elections_started >= 1);
+    try std.testing.expect(m.entries_applied >= 2); // noop + write
+    try std.testing.expectEqual(@as(u64, 1), m.reads_served);
 }
 
 test "cluster three nodes elect one leader" {

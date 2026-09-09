@@ -468,3 +468,12 @@ test "metamorphic seed 31337 (universal+lz4+blob)" {
     opts.compaction_style = .universal;
     try runSeed(gpa, std.testing.io, "test-meta-31337-001", 31337, opts, 600);
 }
+
+test "metamorphic seed 777 (parallel subcompactions)" {
+    const gpa = std.testing.allocator;
+    var opts = db_mod.Options.forTests();
+    opts.memtable_size_bytes = 4096;
+    opts.target_file_size = 4096;
+    opts.subcompaction_concurrency = 4;
+    try runSeed(gpa, std.testing.io, "test-meta-777-001", 777, opts, 600);
+}

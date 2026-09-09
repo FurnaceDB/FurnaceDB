@@ -1126,6 +1126,49 @@ test "db subcompacted edge cases" {
     }
 }
 
+test "db parallel subcompaction at scale" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-parsub-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.target_file_size = 2048; // force multi-file output per chunk
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "k{d:0>4}", .{i});
+        // Mix overwrites, merges and tombstones so workers see every kind.
+        if (i % 10 == 9) {
+            try db.delete(k);
+        } else if (i % 10 == 8) {
+            try db.merge(k, "m");
+        } else {
+            try db.set(k, k);
+        }
+        if (i % 500 == 499) try db.flush();
+    }
+    try db.compactLevelSubcompacted(0, 4);
+    // Force deeper parallel levels too.
+    try db.compactLevelSubcompacted(1, 4);
+    // Full keyspace intact (minus the deletes) and structurally valid.
+    var it = try db.newIter(.{});
+    defer it.deinit();
+    it.seekToFirst();
+    var n: usize = 0;
+    while (it.valid()) : (it.next()) n += 1;
+    try std.testing.expectEqual(@as(usize, 1800), n);
+    const st = try db.checkLevels();
+    try std.testing.expect(st.files_checked >= 2);
+    var total: usize = 0;
+    for (db.levels()) |l| total += l;
+    try std.testing.expect(total >= 2);
+}
+
 test "db blob gc removes orphaned files" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
