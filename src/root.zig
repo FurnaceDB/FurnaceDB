@@ -41,6 +41,9 @@ pub const raft_store = @import("raft_store.zig");
 pub const raft_node = @import("raft_node.zig");
 pub const raft_cluster = @import("raft_cluster.zig");
 pub const replication = @import("replication.zig");
+pub const repl_core = @import("repl_core.zig");
+pub const chain = @import("chain.zig");
+pub const primary_backup = @import("primary_backup.zig");
 
 // Flat re-exports for the most common API surface.
 pub const DB = db.DB;
@@ -93,6 +96,9 @@ test {
     _ = @import("raft_node.zig");
     _ = @import("raft_cluster.zig");
     _ = @import("replication.zig");
+    _ = @import("repl_core.zig");
+    _ = @import("chain.zig");
+    _ = @import("primary_backup.zig");
 }
 
 test "public API smoke" {
