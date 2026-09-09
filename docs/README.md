@@ -1,0 +1,58 @@
+# 文档地图：计算机学习者课程表
+
+> 共 20 篇：3 篇课前必读（`00导学/16地基/17实验`）+ 11 篇基础（`00总览-10工具箱`）
+> + 3 篇深水补完（`11边角/12内脏/13深水`）+ 2 篇工具（`14急诊/15FAQ`）+ 3 篇历史手记。
+
+## L0 开学（30 分钟，先读这三个）
+
+| 篇 | 解决什么 | 产出自测 |
+|---|---|---|
+| `00-课程导学-计算机学习者必读.md` | 学什么、顺序、每步产出、Zig 最小集、论文地图 | 能说出四周路线 |
+| `16-概念地基-CS视角.md` | 序/MVCC/RUM/布隆公式/ crash 模型/共识多数派 | 5 道自测全对 |
+| `00-总览-七层图书馆.md` | 建筑蓝图 + 数据的一生 | 能画 put/get 全路径 |
+
+## L1 单机读写（第 1 周，对应数据结构 + 数据库入门）
+
+| 篇 | 核心概念 | 关键源码 | 实验 |
+|---|---|---|---|
+| `01-内部键-时间邮戳.md` | 全序、MVCC 可见性 `seq≤snapshot` | `keys.zig:108-133` | Lab1 前半 |
+| `02-跳表与内存表-小黑板.md` | 跳表 `O(log n)`、版本链折叠 | `skiplist.zig:65-79` `memtable.zig:100-134` | Lab1 后半 |
+| `06-Batch与Iterator-打包员与导游.md` | 原子性、快照隔离、区间语义 | `batch.zig:55-72` `iterator.zig:13-22` | Lab1 |
+
+## L2 持久化（第 2 周，对应操作系统）
+
+| 篇 | 核心概念 | 关键源码 | 实验 |
+|---|---|---|---|
+| `03-WAL-黑匣子.md` | 帧化、CRC、撕裂截断、fsync | `wal.zig:67-121,132-204` | Lab2 |
+| `04-SSTable-压缩饼干.md` | 前缀压缩、restart、Bloom、trailer | `sstable.zig:30-88` | Lab2 |
+| `05-Manifest-楼层管理员.md` | L0 可重叠/L1+ 有序、原子换图 | `manifest.zig:12,43-79` | Lab2 |
+| `07-DB-城市大脑.md`（前半） | flush、恢复三步、Metrics | `db.zig` flush/恢复 | Lab2 |
+
+## L3 演进与代价（第 3 周，对应数据库进阶）
+
+| 篇 | 核心概念 | 关键源码 | 实验 |
+|---|---|---|---|
+| `07-DB-城市大脑.md`（后半） | compaction 三权分立、三种风格 | `db.zig:buildChunkFiles/publish` | Lab3 |
+| `08-压缩与Blob-行李托运.md` + `12-压缩双子星-内脏.md` | 熵、字典编码、分离式存储/GC | `compression/snappy/lz4/blob.zig` | Lab3 |
+| `11-边角关键-印章耳朵与缓存.md` | 文件分类、监听器、VFS、前缀过滤、LRU | `filenames/events/vfs/blockprop/filecache` | Lab3 |
+| 手记 `pluggable-merger` + `parallel-subcompaction` | 读时装配、arena 隔离、有序发表 | `merger.zig` `db.zig:emitParallel` | Lab3 |
+
+## L4 分布式（第 4 周，对应分布式系统）
+
+| 篇 | 核心概念 | 关键源码 | 实验 |
+|---|---|---|---|
+| `09-Raft-选馆长抄书.md` | 选主/复制/提交/ReadIndex | `raft_node.zig:1-49` | Lab4 |
+| `13-Raft深水区-日志与沙盘.md` | splice/compact、持久化、沙盘剧本 | `raft_log.zig:83-131` `raft_cluster.zig` | Lab4 |
+| `10-工具箱-旋钮与质检员.md` + 手记 `cli-stdout-ipc` | 配置、CLI、metamorphic 参考模型 | `options/main/metamorphic` | 全 Lab |
+
+## 工具篇（随时查）
+
+- `14-急诊手册-排查与调优.md`：症状表 → 四步法 → 旋钮表 → 内存清单
+- `15-术语表与FAQ.md`：30 词术语 + 10 问
+- `17-实验手册-四个Lab.md`：Lab1-4 步骤 + 预期 + 思考 + 自测卷
+
+## 约定
+
+- 引用格式 `src/xx.zig:行`，行号漂移后以符号名（函数/结构体）为准。
+- 定义/不变量/复杂度以源码 + 单测为准，比喻与代码冲突时删比喻。
+- 每章结构统一为：目标 → 前置 → 直觉 → 形式化 → 实现 → 实验 → 自测 → 扩展（老文档按此渐进改造）。
