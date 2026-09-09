@@ -425,6 +425,11 @@ pub const TableReader = struct {
     cached_largest: ?[]const u8 = null,
 
     /// Take ownership of `file_data` and eagerly decode the whole table.
+    /// Ownership split (established contract, see `DB` callers): on success
+    /// the reader owns everything (freed by `deinit`); on failure the caller
+    /// still owns `file_data` (must free it) while all partial decode state
+    /// (entry copies, filter) is released here. A bare list-deinit would
+    /// leak entry slices and the filter on corrupt inputs.
     pub fn open(allocator: std.mem.Allocator, file_data: []u8) !TableReader {
         // file_data owned; reader takes ownership (frees on deinit).
         var self = TableReader{
@@ -435,7 +440,14 @@ pub const TableReader = struct {
             .filter_probes_n = filter_probes,
             .num_entries = 0,
         };
-        errdefer self.entries.deinit(allocator);
+        errdefer {
+            for (self.entries.items) |*e| {
+                allocator.free(e.enc_key);
+                allocator.free(e.value);
+            }
+            self.entries.deinit(allocator);
+            if (self.filter_bits.len > 0) allocator.free(self.filter_bits);
+        }
         try self.parse();
         return self;
     }

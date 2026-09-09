@@ -95,6 +95,7 @@ test {
     _ = @import("raft_store.zig");
     _ = @import("raft_node.zig");
     _ = @import("raft_cluster.zig");
+    _ = @import("hostile_test.zig");
     _ = @import("replication.zig");
     _ = @import("repl_core.zig");
     _ = @import("chain.zig");

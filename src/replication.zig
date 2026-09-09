@@ -374,7 +374,8 @@ test "replication chaos keeps receipts, roles and lag honest" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const base = "test-repl-chaos-001";
-    var c = try openReplCluster(gpa, io, base, 505);
+    const seed = util.testSeed(io, gpa);
+    var c = try openReplCluster(gpa, io, base, if (seed == 0) 505 else seed);
     defer {
         c.close();
         std.Io.Dir.cwd().deleteTree(io, base) catch {};
@@ -392,7 +393,7 @@ test "replication chaos keeps receipts, roles and lag honest" {
             return @as(usize, @intCast((x *% 2685821657736338717) % @as(u64, @intCast(n))));
         }
     };
-    var rng = Prng{ .s = 0xBEEC40C5 };
+    var rng = Prng{ .s = if (seed == 0) 0xBEEC40C5 else seed *% 0x9e3779b97f4a7c15 };
     // Exact expectations: receipted writes only (owned key -> owned value;
     // empty value marks a receipted delete).
     var expected: std.StringHashMapUnmanaged([]u8) = .empty;

@@ -775,7 +775,9 @@ test "cluster chaos converges with metrics" {
     defer dir.deleteTree(io, base) catch {};
     var cfg = test_config;
     cfg.snapshot_threshold = 16;
-    var c = try Cluster.open(gpa, io, base, 3, cfg, 20240);
+    // Seed sweep: PEBBLE_SEED=0 keeps the baked-in scenario bit-identical.
+    const seed = util.testSeed(io, gpa);
+    var c = try Cluster.open(gpa, io, base, 3, cfg, if (seed == 0) 20240 else seed);
     defer c.close();
 
     const Prng = struct {
@@ -789,7 +791,7 @@ test "cluster chaos converges with metrics" {
             return @as(usize, @intCast((x *% 2685821657736338717) % @as(u64, @intCast(n))));
         }
     };
-    var rng = Prng{ .s = 0xC0FFEE };
+    var rng = Prng{ .s = if (seed == 0) 0xC0FFEE else seed *% 0x9e3779b97f4a7c15 };
     // Acked writes every node must eventually show (key -> owned value).
     var expected: std.StringHashMapUnmanaged([]u8) = .empty;
     defer {

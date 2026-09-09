@@ -41,15 +41,23 @@ pub fn checkedSlice(data: []const u8, pos: usize, len: u64) ![]const u8 {
 }
 
 /// Decode one LEB128 unsigned varint (`error.Truncated`/`error.Overflow`).
+/// Fail-closed on hostile input: an 11th byte never exists (`Overflow`),
+/// and a 10th byte carrying bits past u64 is `Overflow`, not silent
+/// truncation (a truncated length would misparse the rest of the buffer).
 pub fn decodeUvarint(buf: []const u8) !DecodeResult {
     var x: u64 = 0;
     var s: u6 = 0;
     for (buf, 0..) |b, i| {
         if (i >= 10) return error.Overflow;
         if (b < 0x80) {
+            // 10th byte contributes bits 63..69: only bit 0 fits u64.
+            if (i == 9 and b > 1) return error.Overflow;
             x |= @as(u64, b) << s;
             return .{ .value = x, .len = i + 1 };
         }
+        // A continuation 10th byte would need an 11th byte: no shift
+        // happens here, and `s` must not advance past 63 (u6 overflow).
+        if (i == 9) return error.Overflow;
         x |= @as(u64, b & 0x7f) << s;
         s += 7;
     }
@@ -444,6 +452,38 @@ pub fn assembleMergeChain(
 ) !?[]u8 {
     const merger = @import("merger.zig");
     return merger.default_merger.assemble(allocator, base, merges_newest_first);
+}
+
+/// Chaos seed override for tests, from `PEBBLE_SEED=N`; 0 (unset,
+/// unreadable or unparsable) means "run the baked-in default scenario".
+/// Lets CI sweep many seeds (`PEBBLE_SEED=1..N zig build test`) without
+/// slowing the default suite. Callers map 0 to their hardcoded constants
+/// so the default path stays bit-identical.
+///
+/// Implemented over `/proc/self/environ` (Linux-only; other platforms
+/// always get 0) because this toolchain exposes no stable env-var helper:
+/// `std.process.getEnvVarOwned` is gone and the new `Environ` block API is
+/// still churning. Every failure mode returns 0 — a seed override must
+/// never fail a test run.
+pub fn testSeed(io: std.Io, gpa: std.mem.Allocator) u64 {
+    if (comptime @import("builtin").os.tag != .linux) return 0;
+    var f = std.Io.Dir.openFileAbsolute(io, "/proc/self/environ", .{ .mode = .read_only }) catch return 0;
+    defer f.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var fr = f.reader(io, &rbuf);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    _ = fr.interface.streamRemaining(&aw.writer) catch return 0;
+    const data = aw.toOwnedSlice() catch return 0;
+    defer gpa.free(data);
+    const prefix = "PEBBLE_SEED=";
+    var it = std.mem.splitScalar(u8, data, 0);
+    while (it.next()) |e| {
+        if (std.mem.startsWith(u8, e, prefix)) {
+            return std.fmt.parseInt(u64, e[prefix.len..], 0) catch 0;
+        }
+    }
+    return 0;
 }
 
 test "assembleMergeChain" {

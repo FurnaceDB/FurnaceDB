@@ -401,7 +401,8 @@ test "pb chaos: receipts survive faults under majority" {
             return @as(usize, @intCast((x *% 2685821657736338717) % @as(u64, @intCast(n))));
         }
     };
-    var rng = Prng{ .s = 0x9BAC0A05 };
+    const seed = util.testSeed(io, gpa);
+    var rng = Prng{ .s = if (seed == 0) 0x9BAC0A05 else seed *% 0x9e3779b97f4a7c15 };
     // Exact expectations for acked ops (owned key -> owned value; empty
     // value marks an acked delete). Keys are used once, so later timed-out
     // attempts can never overwrite a receipted value.
