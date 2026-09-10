@@ -67,8 +67,10 @@ transport, snapshot chunking.
 - **Iterators are detached snapshots** built at `newIter` time; `setBounds`
   only tightens (keys filtered at construction cannot come back).
 - **Mostly single-threaded**: subcompaction chunk builds run on Io workers
-  (deterministic ordered publish); no async flush, no block-level on-demand
-  reads (SSTables decode eagerly; `BlockCache` caches raw table bytes).
+  (deterministic ordered publish); no async flush. Block reads are hybrid:
+  point lookups decode at most two blocks via a scratch ring (open only
+  parses footer/filter/index); full scans still decode once via
+  `ensureEntries` (`BlockCache` caches raw table bytes).
 - Supported extras beyond a minimal port: range-bounded `compact(start, end)`,
   `DeleteSized`, indexed-batch iteration, `DisableWAL`/`WALDir`/`ReadOnly`,
   Snappy+LZ4 table compression, blob value separation with GC, universal/FIFO

@@ -159,11 +159,15 @@ test "hostile sstable open: clean error or valid reader, never panic/leak" {
     const gpa = std.testing.allocator;
     const valid = try buildTestTable(gpa);
     defer gpa.free(valid);
-    // Control: the unmutated image always opens with 10 entries.
+    // Control: the unmutated image always opens (header/index only) and
+    // yields 10 entries once fully decoded.
     {
         const img = try gpa.dupe(u8, valid);
         var r = try sstable.TableReader.open(gpa, img);
         defer r.deinit();
+        try std.testing.expect(r.index.items.len > 0); // parsed...
+        try std.testing.expectEqual(@as(usize, 0), r.num_entries); // ...not decoded
+        try r.ensureEntries();
         try std.testing.expectEqual(@as(usize, 10), r.num_entries);
     }
     var m = Mut{ .s = mutSeed(std.testing.io) };

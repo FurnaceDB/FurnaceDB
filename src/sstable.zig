@@ -416,59 +416,118 @@ fn rangeIn(total: usize, off: usize, size: usize, trailer: usize) bool {
     return trailer <= rem - size;
 }
 
+/// One decoded index entry: block separator (owned last internal key of
+/// the block) plus the data-block location.
+pub const IndexEntry = struct {
+    last_key: []u8,
+    handle: BlockHandle,
+
+    pub fn deinit(self: *IndexEntry, gpa: std.mem.Allocator) void {
+        gpa.free(self.last_key);
+        self.* = undefined;
+    }
+};
+
+/// One decoded data block held for point lookups (owned copies).
+const ScratchSlot = struct {
+    block_idx: usize,
+    blk: DecodedBlock,
+
+    pub fn deinit(self: *ScratchSlot, gpa: std.mem.Allocator) void {
+        self.blk.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
 pub const TableReader = struct {
     allocator: std.mem.Allocator,
     data: []u8, // owned file bytes
-    entries: std.ArrayList(Entry),
+    /// Full entry list, decoded ONCE on first full access (`ensureEntries`).
+    /// Renamed from `entries` so every direct user fails to compile and is
+    /// routed through the gate deliberately — silent reads of an empty list
+    /// would corrupt queries, not just slow them.
+    all_entries: std.ArrayList(Entry),
+    entries_loaded: bool,
     filter_bits: []u8,
     filter_probes_n: u8,
-    num_entries: usize,
-    // O(1) stats rollup accumulated during parse(); bounds borrow entries.
+    num_entries: usize, // valid after ensureEntries (0 before)
+    // O(1) stats rollup accumulated during ensureEntries(); bounds borrow
+    // all_entries.
     cached_data_bytes: usize = 0,
     cached_smallest: ?[]const u8 = null,
     cached_largest: ?[]const u8 = null,
+    /// Decoded index (separators + handles), parsed at open: tiny next to
+    /// data, and required for both point seeks and stats-free filtering.
+    index: std.ArrayList(IndexEntry),
+    /// Two-slot ring of decoded data blocks for point lookups (forward-only
+    /// version walks touch at most two consecutive blocks).
+    scratch: [2]?ScratchSlot,
+    scratch_cursor: usize,
 
-    /// Take ownership of `file_data` and eagerly decode the whole table.
+    /// Take ownership of `file_data`; parse footer/filter/index only.
+    /// Data blocks decode on demand: point lookups (`getChain`) decode at
+    /// most two blocks into the scratch ring, full scans go through
+    /// `ensureEntries`. A table that only ever fails the bloom filter costs
+    /// ~index bytes, not a full decode.
     /// Ownership split (established contract, see `DB` callers): on success
     /// the reader owns everything (freed by `deinit`); on failure the caller
     /// still owns `file_data` (must free it) while all partial decode state
-    /// (entry copies, filter) is released here. A bare list-deinit would
-    /// leak entry slices and the filter on corrupt inputs.
+    /// is released here.
     pub fn open(allocator: std.mem.Allocator, file_data: []u8) !TableReader {
         // file_data owned; reader takes ownership (frees on deinit).
         var self = TableReader{
             .allocator = allocator,
             .data = file_data,
-            .entries = .empty,
+            .all_entries = .empty,
+            .entries_loaded = false,
             .filter_bits = &.{},
             .filter_probes_n = filter_probes,
             .num_entries = 0,
+            .index = .empty,
+            .scratch = .{ null, null },
+            .scratch_cursor = 0,
         };
         errdefer {
-            for (self.entries.items) |*e| {
+            for (self.all_entries.items) |*e| {
                 allocator.free(e.enc_key);
                 allocator.free(e.value);
             }
-            self.entries.deinit(allocator);
+            self.all_entries.deinit(allocator);
             if (self.filter_bits.len > 0) allocator.free(self.filter_bits);
+            for (self.index.items) |*ix| ix.deinit(allocator);
+            self.index.deinit(allocator);
+            self.freeScratch();
         }
-        try self.parse();
+        try self.parseHeader();
         return self;
     }
 
-    /// Free decoded entries, filter and the owned file image.
+    /// Free decoded entries, index, scratch, filter and file image.
     pub fn deinit(self: *TableReader) void {
-        for (self.entries.items) |*e| {
+        for (self.all_entries.items) |*e| {
             self.allocator.free(e.enc_key);
             self.allocator.free(e.value);
         }
-        self.entries.deinit(self.allocator);
+        self.all_entries.deinit(self.allocator);
+        for (self.index.items) |*ix| ix.deinit(self.allocator);
+        self.index.deinit(self.allocator);
+        self.freeScratch();
         if (self.filter_bits.len > 0) self.allocator.free(self.filter_bits);
         self.allocator.free(self.data);
         self.* = undefined;
     }
 
-    fn parse(self: *TableReader) !void {
+    fn freeScratch(self: *TableReader) void {
+        for (&self.scratch) |*slot| {
+            if (slot.*) |*s| s.deinit(self.allocator);
+            slot.* = null;
+        }
+    }
+
+    /// Parse footer + filter + index at open (small, always needed).
+    /// Data blocks stay on disk-bytes until `ensureEntries` (full scans) or
+    /// `getBlockData` (point lookups) decodes them.
+    fn parseHeader(self: *TableReader) !void {
         const gpa = self.allocator;
         if (self.data.len < footer_len) return error.Corruption;
         const foff = self.data.len - footer_len;
@@ -488,24 +547,53 @@ pub const TableReader = struct {
         if (!rangeIn(fdata.len, 4, blen, 1)) return error.Corruption;
         self.filter_bits = try gpa.dupe(u8, fdata[4 .. 4 + blen]);
         self.filter_probes_n = fdata[4 + blen];
-        // index block
+        // index block: separators (block last-keys) + handles
         if (!rangeIn(self.data.len, ioff, ilen, 5)) return error.Corruption;
         const iraw = self.data[ioff .. ioff + ilen + 5];
         const idata = try verifyBlock(gpa, iraw);
         defer gpa.free(idata);
         var idx = try decodeBlock(gpa, idata);
         defer idx.deinit(gpa);
-        // for each index entry, decode handle and read data block
-        for (idx.keys.items, idx.values.items) |_, hv| {
-            const dh = try BlockHandle.decode(hv);
-            const h = dh.h;
-            const hoff: usize = std.math.cast(usize, h.offset) orelse return error.Corruption;
-            const hlen: usize = std.math.cast(usize, h.size) orelse return error.Corruption;
-            if (!rangeIn(self.data.len, hoff, hlen, 5)) return error.Corruption;
-            const braw = self.data[hoff .. hoff + hlen + 5];
-            const bdata = try verifyBlock(gpa, braw);
-            defer gpa.free(bdata);
-            var blk = try decodeBlock(gpa, bdata);
+        for (idx.keys.items, idx.values.items) |ik, iv| {
+            const dh = try BlockHandle.decode(iv);
+            const sep = try gpa.dupe(u8, ik);
+            errdefer gpa.free(sep);
+            try self.index.append(gpa, .{ .last_key = sep, .handle = dh.h });
+        }
+    }
+
+    /// Decode one data block by index position (range-checked, CRC-verified).
+    fn decodeDataBlock(self: *TableReader, block_idx: usize) !DecodedBlock {
+        const gpa = self.allocator;
+        if (block_idx >= self.index.items.len) return error.Corruption;
+        const h = self.index.items[block_idx].handle;
+        const hoff: usize = std.math.cast(usize, h.offset) orelse return error.Corruption;
+        const hlen: usize = std.math.cast(usize, h.size) orelse return error.Corruption;
+        if (!rangeIn(self.data.len, hoff, hlen, 5)) return error.Corruption;
+        const braw = self.data[hoff .. hoff + hlen + 5];
+        const bdata = try verifyBlock(gpa, braw);
+        defer gpa.free(bdata);
+        return decodeBlock(gpa, bdata);
+    }
+
+    /// Full decode, once, for scans/verification/stats. Later calls are free.
+    /// Partial failure leaves prior state untouched (entries only grow on
+    /// success... see the length guard below).
+    pub fn ensureEntries(self: *TableReader) !void {
+        if (self.entries_loaded) return;
+        const gpa = self.allocator;
+        const start = self.all_entries.items.len;
+        errdefer {
+            // Roll back partial appends so a retry never duplicates.
+            while (self.all_entries.items.len > start) {
+                const e = self.all_entries.pop() orelse break;
+                gpa.free(e.enc_key);
+                gpa.free(e.value);
+            }
+        }
+        var bi: usize = 0;
+        while (bi < self.index.items.len) : (bi += 1) {
+            var blk = try self.decodeDataBlock(bi);
             defer blk.deinit(gpa);
             for (blk.keys.items, blk.values.items) |bk, bv| {
                 const kd = try gpa.dupe(u8, bk);
@@ -513,17 +601,59 @@ pub const TableReader = struct {
                 const vd = try gpa.dupe(u8, bv);
                 errdefer gpa.free(vd);
                 self.cached_data_bytes += kd.len + vd.len;
-                try self.entries.append(gpa, .{ .enc_key = kd, .value = vd });
+                try self.all_entries.append(gpa, .{ .enc_key = kd, .value = vd });
             }
         }
-        self.num_entries = self.entries.items.len;
-        if (self.entries.items.len > 0) {
+        self.num_entries = self.all_entries.items.len;
+        if (self.all_entries.items.len > 0) {
             // Entries arrive in internal-key order: first/last bound the span.
-            const first = keys.InternalKey.decodeBorrowed(self.entries.items[0].enc_key) catch return error.Corruption;
-            const last = keys.InternalKey.decodeBorrowed(self.entries.items[self.entries.items.len - 1].enc_key) catch return error.Corruption;
+            const first = keys.InternalKey.decodeBorrowed(self.all_entries.items[0].enc_key) catch return error.Corruption;
+            const last = keys.InternalKey.decodeBorrowed(self.all_entries.items[self.all_entries.items.len - 1].enc_key) catch return error.Corruption;
             self.cached_smallest = first.user_key;
             self.cached_largest = last.user_key;
         }
+        self.entries_loaded = true;
+    }
+
+    /// Fetch a decoded data block for point lookups (two-slot ring: the
+    /// version walk below touches at most two consecutive blocks, so the
+    /// current one is never evicted mid-walk). Borrows stay valid until the
+    /// ring turns over — callers consume them synchronously (same contract
+    /// `sstGetChain` documents for eager entries).
+    fn getBlockData(self: *TableReader, block_idx: usize) !*DecodedBlock {
+        for (&self.scratch) |*slot| {
+            if (slot.*) |*s| {
+                if (s.block_idx == block_idx) return &s.blk;
+            }
+        }
+        // Evict first (slot nulled before the fallible decode, so failure
+        // paths never see a dangling slot and never double-free).
+        const victim = &self.scratch[self.scratch_cursor];
+        if (victim.*) |*s| {
+            s.deinit(self.allocator);
+            victim.* = null;
+        }
+        const blk = try self.decodeDataBlock(block_idx);
+        victim.* = .{ .block_idx = block_idx, .blk = blk };
+        self.scratch_cursor = (self.scratch_cursor + 1) % self.scratch.len;
+        return &victim.*.?.blk;
+    }
+
+    /// First block whose last user-key >= `user_key`, if any. Separators
+    /// come from the CRC-verified index, so decode failure is corruption,
+    /// not absence (absence would silently miss data).
+    fn findStartBlock(self: *const TableReader, user_key: []const u8) !?usize {
+        var lo: usize = 0;
+        var hi: usize = self.index.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const d = try keys.InternalKey.decodeBorrowed(self.index.items[mid].last_key);
+            if (keys.compareUser(d.user_key, user_key) == .lt) {
+                lo = mid + 1;
+            } else hi = mid;
+        }
+        if (lo >= self.index.items.len) return null;
+        return lo;
     }
 
     /// Bloom pre-check (no false negatives; empty filter allows all).
@@ -542,55 +672,70 @@ pub const TableReader = struct {
         return true;
     }
 
-    /// Visible version chain for `user_key` within this table (borrowed).
-    /// Returns null when no version is visible at `snapshot`. A merge-only
-    /// chain is unterminated: cross-level reads must continue descending.
-    pub fn getChain(self: *const TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?keys.Chain {
+    /// Visible version chain for `user_key` within this table (borrowed
+    /// from the scratch ring: consume synchronously, same contract as the
+    /// old eager entries). Returns null when no version is visible at
+    /// `snapshot`. A merge-only chain is unterminated: cross-level reads
+    /// must continue descending. Decodes at most the blocks the key's
+    /// versions span (usually one); the full table is never touched.
+    pub fn getChain(self: *TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?keys.Chain {
         if (!self.mayContain(user_key)) return null;
-        // Binary search for the first entry with user >= key, then linear
-        // scan while the user matches (entries are seq desc per user).
-        var lo: usize = 0;
-        var hi: usize = self.entries.items.len;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            const d = try keys.InternalKey.decodeBorrowed(self.entries.items[mid].enc_key);
-            const c = keys.compareUser(d.user_key, user_key);
-            if (c == .lt) lo = mid + 1 else hi = mid;
-        }
+        var bi = try self.findStartBlock(user_key) orelse return null;
         var chain = keys.Chain{};
         errdefer chain.deinit(gpa);
-        var idx = lo;
         var cur_seq = snapshot;
-        var guard: usize = 0;
-        outer: while (idx < self.entries.items.len and guard < self.entries.items.len + 5) : ({
-            idx += 1;
-            guard += 1;
-        }) {
-            const e = self.entries.items[idx];
-            const d = try keys.InternalKey.decodeBorrowed(e.enc_key);
-            if (!std.mem.eql(u8, d.user_key, user_key)) break;
-            if (d.seq > cur_seq) continue;
-            switch (d.kind) {
-                .set => {
-                    chain.base = e.value;
-                    chain.terminated = true;
-                    break :outer;
-                },
-                .merge => {
-                    try chain.merges.append(gpa, e.value);
-                    if (d.seq == 0) break :outer;
-                    cur_seq = d.seq - 1;
-                },
-                .del, .singledel, .deletesized => {
-                    chain.deleted = true;
-                    chain.terminated = true;
-                    break :outer;
-                },
-                .rangedel, _ => {
-                    if (d.seq == 0) break :outer;
-                    cur_seq = d.seq - 1;
-                },
+        while (bi < self.index.items.len) : (bi += 1) {
+            const blk = try self.getBlockData(bi);
+            // First entry with user >= key inside this block.
+            var lo: usize = 0;
+            var hi: usize = blk.keys.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                const d = try keys.InternalKey.decodeBorrowed(blk.keys.items[mid]);
+                if (keys.compareUser(d.user_key, user_key) == .lt) {
+                    lo = mid + 1;
+                } else hi = mid;
             }
+            var idx = lo;
+            var spill = false;
+            while (idx < blk.keys.items.len) : (idx += 1) {
+                const d = try keys.InternalKey.decodeBorrowed(blk.keys.items[idx]);
+                if (!std.mem.eql(u8, d.user_key, user_key)) break;
+                if (idx == blk.keys.items.len - 1) spill = true;
+                if (d.seq > cur_seq) continue;
+                switch (d.kind) {
+                    // Any terminator ends the walk: deeper blocks (and the
+                    // rest of this one) hold only shadowed versions.
+                    .set => {
+                        chain.base = blk.values.items[idx];
+                        chain.terminated = true;
+                        return chain;
+                    },
+                    .merge => {
+                        try chain.merges.append(gpa, blk.values.items[idx]);
+                        if (d.seq == 0) {
+                            chain.terminated = true;
+                            return chain;
+                        }
+                        cur_seq = d.seq - 1;
+                    },
+                    .del, .singledel, .deletesized => {
+                        chain.deleted = true;
+                        chain.terminated = true;
+                        return chain;
+                    },
+                    .rangedel, _ => {
+                        if (d.seq == 0) {
+                            chain.terminated = true;
+                            return chain;
+                        }
+                        cur_seq = d.seq - 1;
+                    },
+                }
+            }
+            // Versions continue into the next block only when this one ends
+            // mid-key (versions are contiguous across the split).
+            if (!spill) break;
         }
         if (!chain.terminated and chain.merges.items.len == 0) {
             chain.deinit(gpa);
@@ -603,7 +748,7 @@ pub const TableReader = struct {
     /// Returns owned copy or null. Convenience helper using the default
     /// merger; cross-level production reads go through `getChain` plus the
     /// configured operator instead.
-    pub fn get(self: *const TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?[]u8 {
+    pub fn get(self: *TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?[]u8 {
         var chain = try self.getChain(user_key, snapshot, gpa) orelse return null;
         defer chain.deinit(gpa);
         if (chain.deleted) return null;
@@ -612,28 +757,36 @@ pub const TableReader = struct {
 
     /// Chain-aware tombstone shadowing: walks visible versions newest-first,
     /// through merge operands, until a SET (false) or DEL/SINGLEDEL (true).
-    pub fn isShadowed(self: *const TableReader, user_key: []const u8, snapshot: keys.SequenceNum) bool {
+    /// Block-walking twin of `getChain`; decode errors propagate.
+    pub fn isShadowed(self: *TableReader, user_key: []const u8, snapshot: keys.SequenceNum) !bool {
         if (!self.mayContain(user_key)) return false;
-        var lo: usize = 0;
-        var hi: usize = self.entries.items.len;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            const d = keys.InternalKey.decodeBorrowed(self.entries.items[mid].enc_key) catch return false;
-            const c = keys.compareUser(d.user_key, user_key);
-            if (c == .lt) lo = mid + 1 else hi = mid;
-        }
-        var idx = lo;
-        while (idx < self.entries.items.len) : (idx += 1) {
-            const e = self.entries.items[idx];
-            const d = keys.InternalKey.decodeBorrowed(e.enc_key) catch return false;
-            if (!std.mem.eql(u8, d.user_key, user_key)) break;
-            if (d.seq > snapshot) continue;
-            switch (d.kind) {
-                .set => return false,
-                .merge => continue,
-                .del, .singledel, .deletesized => return true,
-                .rangedel, _ => continue,
+        var bi = try self.findStartBlock(user_key) orelse return false;
+        while (bi < self.index.items.len) : (bi += 1) {
+            const blk = try self.getBlockData(bi);
+            var lo: usize = 0;
+            var hi: usize = blk.keys.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                const d = try keys.InternalKey.decodeBorrowed(blk.keys.items[mid]);
+                if (keys.compareUser(d.user_key, user_key) == .lt) {
+                    lo = mid + 1;
+                } else hi = mid;
             }
+            var idx = lo;
+            var spill = false;
+            while (idx < blk.keys.items.len) : (idx += 1) {
+                const d = try keys.InternalKey.decodeBorrowed(blk.keys.items[idx]);
+                if (!std.mem.eql(u8, d.user_key, user_key)) break;
+                if (idx == blk.keys.items.len - 1) spill = true;
+                if (d.seq > snapshot) continue;
+                switch (d.kind) {
+                    .set => return false,
+                    .merge => continue,
+                    .del, .singledel, .deletesized => return true,
+                    .rangedel, _ => continue,
+                }
+            }
+            if (!spill) break;
         }
         return false;
     }
@@ -646,29 +799,29 @@ pub const TableReader = struct {
 
         pub fn seekToFirst(self: *Iterator) void {
             self.pos = 0;
-            self.valid_flag = self.reader.entries.items.len > 0;
+            self.valid_flag = self.reader.all_entries.items.len > 0;
         }
 
         pub fn seekToLast(self: *Iterator) void {
-            if (self.reader.entries.items.len == 0) {
+            if (self.reader.all_entries.items.len == 0) {
                 self.valid_flag = false;
                 return;
             }
-            self.pos = self.reader.entries.items.len - 1;
+            self.pos = self.reader.all_entries.items.len - 1;
             self.valid_flag = true;
         }
 
         pub fn seekGE(self: *Iterator, enc_key: []const u8) void {
             var lo: usize = 0;
-            var hi: usize = self.reader.entries.items.len;
+            var hi: usize = self.reader.all_entries.items.len;
             while (lo < hi) {
                 const mid = (lo + hi) / 2;
-                if (keys.InternalKey.compareEncoded(self.reader.entries.items[mid].enc_key, enc_key) == .lt) {
+                if (keys.InternalKey.compareEncoded(self.reader.all_entries.items[mid].enc_key, enc_key) == .lt) {
                     lo = mid + 1;
                 } else hi = mid;
             }
             self.pos = lo;
-            self.valid_flag = lo < self.reader.entries.items.len;
+            self.valid_flag = lo < self.reader.all_entries.items.len;
         }
 
         pub fn valid(self: *const Iterator) bool {
@@ -678,7 +831,7 @@ pub const TableReader = struct {
         pub fn next(self: *Iterator) void {
             if (!self.valid_flag) return;
             self.pos += 1;
-            if (self.pos >= self.reader.entries.items.len) self.valid_flag = false;
+            if (self.pos >= self.reader.all_entries.items.len) self.valid_flag = false;
         }
 
         pub fn prev(self: *Iterator) void {
@@ -691,17 +844,20 @@ pub const TableReader = struct {
         }
 
         pub fn key(self: *const Iterator) []const u8 {
-            return self.reader.entries.items[self.pos].enc_key;
+            return self.reader.all_entries.items[self.pos].enc_key;
         }
 
         pub fn value(self: *const Iterator) []const u8 {
-            return self.reader.entries.items[self.pos].value;
+            return self.reader.all_entries.items[self.pos].value;
         }
     };
 
-    /// Raw internal-order cursor over all entries.
-    pub fn iterator(self: *const TableReader) Iterator {
-        return .{ .reader = self, .pos = 0, .valid_flag = self.entries.items.len > 0 };
+    /// Raw internal-order cursor over all entries. Ensures the full
+    /// decode first (fallible: an unensured reader would iterate nothing
+    /// and silently drop results — that failure mode is a deleted branch).
+    pub fn iterator(self: *TableReader) !Iterator {
+        try self.ensureEntries();
+        return .{ .reader = self, .pos = 0, .valid_flag = self.all_entries.items.len > 0 };
     }
 
     /// Borrowed rollup over decoded entries (see `stats`).
@@ -714,10 +870,12 @@ pub const TableReader = struct {
     };
 
     /// Aggregate table stats (borrowed smallest/largest; do not free).
-    /// O(1): accumulated once during `parse`.
-    pub fn stats(self: *const TableReader) Stats {
+    /// Ensures the full decode first (cached after); point lookups never
+    /// pay for stats they don't read.
+    pub fn stats(self: *TableReader) !Stats {
+        try self.ensureEntries();
         return .{
-            .num_entries = self.entries.items.len,
+            .num_entries = self.num_entries,
             .data_bytes = self.cached_data_bytes,
             .file_bytes = self.data.len,
             .smallest_user = self.cached_smallest,
@@ -727,12 +885,12 @@ pub const TableReader = struct {
 
     /// Prefix-aware filter check: exact bloom first, then prefix fallback.
     /// If `prefix_extractor` is null, behaves like mayContain.
-    pub fn mayContainPrefix(self: *const TableReader, user_key: []const u8, prefix_extractor: ?*const fn ([]const u8) []const u8) bool {
+    pub fn mayContainPrefix(self: *TableReader, user_key: []const u8, prefix_extractor: ?*const fn ([]const u8) []const u8) !bool {
         if (self.mayContain(user_key)) return true;
         // Prefix bloom analogue: if any stored key shares the prefix, allow.
-        // Eager tables are small in tests; linear scan is acceptable fallback.
         const pfx = if (prefix_extractor) |f| f(user_key) else return false;
-        for (self.entries.items) |*e| {
+        try self.ensureEntries();
+        for (self.all_entries.items) |*e| {
             const d = keys.InternalKey.decodeBorrowed(e.enc_key) catch continue;
             const ep = if (prefix_extractor) |f| f(d.user_key) else d.user_key;
             if (std.mem.eql(u8, ep, pfx)) return true;
@@ -762,9 +920,11 @@ test "sstable build/read roundtrip" {
         try b.add(ek.items, e.v);
     }
     const file_bytes = try b.finish();
-    // reader takes ownership
+    // reader takes ownership; open parses header/index only (lazy data)
     var r = try TableReader.open(gpa, file_bytes);
     defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 0), r.num_entries);
+    try r.ensureEntries();
     try std.testing.expectEqual(@as(usize, 4), r.num_entries);
     try std.testing.expect(r.mayContain("a"));
     try std.testing.expect(!r.mayContain("zzz-missing-qqq-12345"));
@@ -775,7 +935,7 @@ test "sstable build/read roundtrip" {
     try std.testing.expect((try r.get("d", 4, gpa)) == null);
     if (try r.get("d", 4, gpa)) |x| gpa.free(x);
     // cached stats match the decoded contents
-    const st = r.stats();
+    const st = (try r.stats());
     try std.testing.expectEqual(@as(usize, 4), st.num_entries);
     try std.testing.expectEqualStrings("a", st.smallest_user.?);
     try std.testing.expectEqualStrings("d", st.largest_user.?);
@@ -816,7 +976,7 @@ test "sstable tombstone" {
     defer r.deinit();
     try std.testing.expect((try r.get("k", 99, gpa)) == null);
     if (try r.get("k", 99, gpa)) |x| gpa.free(x);
-    try std.testing.expect(r.isShadowed("k", 99));
+    try std.testing.expect(try r.isShadowed("k", 99));
 }
 
 test "sstable iterator seek" {
@@ -836,7 +996,7 @@ test "sstable iterator seek" {
     const fb = try b.finish();
     var r = try TableReader.open(gpa, fb);
     defer r.deinit();
-    var it = r.iterator();
+    var it = try r.iterator();
     it.seekToFirst();
     var n: usize = 0;
     while (it.valid()) : (it.next()) {
@@ -918,8 +1078,145 @@ test "sstable snappy roundtrip" {
     const file_bytes = try b.finish();
     var r = try TableReader.open(gpa, file_bytes);
     defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 0), r.num_entries);
+    try r.ensureEntries();
     try std.testing.expectEqual(@as(usize, 3), r.num_entries);
     const v = try r.get("beta", keys.kMaxSequenceNum, gpa);
     defer if (v) |x| gpa.free(x);
     try std.testing.expectEqualStrings("value-beta-repetitive-value-beta", v.?);
+}
+
+/// Reference linear walk over fully-decoded entries (the old eager
+/// algorithm, kept as the oracle for lazy-path parity tests below).
+fn refChain(gpa: std.mem.Allocator, entries: []Entry, user_key: []const u8, snapshot: keys.SequenceNum) !?keys.Chain {
+    var chain = keys.Chain{};
+    errdefer chain.deinit(gpa);
+    var cur_seq = snapshot;
+    for (entries) |*e| {
+        const d = try keys.InternalKey.decodeBorrowed(e.enc_key);
+        const c = keys.compareUser(d.user_key, user_key);
+        if (c == .lt) continue;
+        if (c == .gt) break;
+        if (d.seq > cur_seq) continue;
+        switch (d.kind) {
+            .set => {
+                chain.base = e.value;
+                chain.terminated = true;
+                break;
+            },
+            .merge => {
+                try chain.merges.append(gpa, e.value);
+                if (d.seq == 0) break;
+                cur_seq = d.seq - 1;
+            },
+            .del, .singledel, .deletesized => {
+                chain.deleted = true;
+                chain.terminated = true;
+                break;
+            },
+            .rangedel, _ => {
+                if (d.seq == 0) break;
+                cur_seq = d.seq - 1;
+            },
+        }
+    }
+    if (!chain.terminated and chain.merges.items.len == 0) {
+        chain.deinit(gpa);
+        return null;
+    }
+    return chain;
+}
+
+fn chainsEqual(a: ?keys.Chain, b: ?keys.Chain) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    if (a.?.terminated != b.?.terminated) return false;
+    if (a.?.deleted != b.?.deleted) return false;
+    if (a.?.base == null and b.?.base != null) return false;
+    if (a.?.base != null and b.?.base == null) return false;
+    if (a.?.base != null and !std.mem.eql(u8, a.?.base.?, b.?.base.?)) return false;
+    if (a.?.merges.items.len != b.?.merges.items.len) return false;
+    for (a.?.merges.items, b.?.merges.items) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+test "sstable lazy point path matches eager walk" {
+    const gpa = std.testing.allocator;
+    // Tiny blocks force many block splits + boundary spills.
+    var b = try TableBuilder.initWithCompression(gpa, 128, .none);
+    defer b.deinit();
+    // key "hot": 40 versions (sets, merges, dels) spanning many blocks,
+    // added newest-first (internal order: same user, seq desc).
+    var seq: u64 = 40;
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        var ek: std.ArrayList(u8) = .empty;
+        defer ek.deinit(gpa);
+        try ek.appendSlice(gpa, "hot");
+        var tr: [8]u8 = undefined;
+        const kind: keys.Kind = switch (i % 5) {
+            0 => .set,
+            1, 2 => .merge,
+            3 => .del,
+            else => .set,
+        };
+        keys.encodeTrailer(&tr, seq, kind);
+        seq -= 1;
+        try ek.appendSlice(gpa, &tr);
+        var vb: [16]u8 = undefined;
+        const vv = try std.fmt.bufPrint(&vb, "v{d}", .{39 - i});
+        try b.add(ek.items, vv);
+    }
+    seq = 41;
+    // cold keys: few versions each.
+    var c: usize = 0;
+    while (c < 20) : (c += 1) {
+        var ek: std.ArrayList(u8) = .empty;
+        defer ek.deinit(gpa);
+        var kb: [16]u8 = undefined;
+        const kk = try std.fmt.bufPrint(&kb, "k{d:0>2}", .{c});
+        try ek.appendSlice(gpa, kk);
+        var tr: [8]u8 = undefined;
+        keys.encodeTrailer(&tr, seq, .set);
+        seq += 1;
+        try ek.appendSlice(gpa, &tr);
+        try b.add(ek.items, "cv");
+    }
+    const file_bytes = try b.finish();
+    // Twin readers over independent copies: one forced eager (oracle),
+    // one lazy (device under test).
+    var re = try TableReader.open(gpa, try gpa.dupe(u8, file_bytes));
+    defer re.deinit();
+    try re.ensureEntries();
+    var r = try TableReader.open(gpa, file_bytes);
+    defer r.deinit();
+    // Laziness: nothing decoded yet despite a parsed index.
+    try std.testing.expect(!r.entries_loaded);
+    try std.testing.expect(r.index.items.len > 3); // several blocks, really
+    try std.testing.expect(r.scratch[0] == null and r.scratch[1] == null);
+    // Bloom-negative lookups decode nothing at all (guarded by the
+    // actual filter answer: a false positive may legitimately decode).
+    if (!r.mayContain("zzz-no-such-key")) {
+        try std.testing.expect(try r.getChain("zzz-no-such-key", keys.kMaxSequenceNum, gpa) == null);
+        try std.testing.expect(r.scratch[0] == null and r.scratch[1] == null);
+    }
+    try std.testing.expect(!r.entries_loaded);
+    // Parity across keys x snapshots, including boundary spills, merge
+    // chains crossing blocks, tombstones and future-only versions.
+    const snapshots = [_]keys.SequenceNum{ 0, 1, 7, 20, 39, 40, 41, 100, keys.kMaxSequenceNum };
+    const probe = [_][]const u8{ "hot", "k00", "k07", "k19", "aaa", "zzz", "hot!", "k", "k2", "h", "ho", "hotx" };
+    for (snapshots) |snap| {
+        for (probe) |k| {
+            var got = try r.getChain(k, snap, gpa);
+            defer if (got) |*ch| ch.deinit(gpa);
+            var want = try refChain(gpa, re.all_entries.items, k, snap);
+            defer if (want) |*ch| ch.deinit(gpa);
+            try std.testing.expect(chainsEqual(got, want));
+            try std.testing.expectEqual(try re.isShadowed(k, snap), try r.isShadowed(k, snap));
+        }
+    }
+    // Point lookups never populated the full list.
+    try std.testing.expect(!r.entries_loaded);
 }

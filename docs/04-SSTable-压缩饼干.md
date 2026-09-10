@@ -40,8 +40,10 @@ magic   = 0x5a47454c42424550 ("PPEBLEGZ"-ish, sstable.zig:21, 自创格式!)
 3. **CRC 防伪**：每块 5 字节 trailer，`verifyBlock` 解包时验货（`sstable.zig:75-88`），
    坏了报 `error.Corruption`。压缩类型字节不对 → `UnsupportedCompression`。
 
-> 注意：`Reader` 是**饿汉式**（eager decode）—— 打开就全解进内存。简单正确、测试友好，
-> 代价是大表吃内存。`BlockCache` 缓的是整表原始字节，不是按需块缓存（README 诚实声明）。
+> 注意：`Reader` 是**懒汉式**（lazy decode）—— 打开只解析 footer/filter/index
+> （给点查留路），点查（`getChain`）经块索引二分、最多解两块进两槽 scratch，
+> 全量扫描才走 `ensureEntries` 一次解完。只被 bloom 拒掉的表约等于没花钱。
+> `BlockCache` 缓的仍是整表原始字节（解码块缓存是下一步，不在这轮）。
 
 ## 写书：TableBuilder
 
@@ -83,5 +85,6 @@ defer gpa.free(bytes);
 > 读书记三句：filter说没有→肯定没有；说有→可能有，去翻；CRC不过→书烂了，别读。
 
 - [ ] restarts每16条存完整key干嘛？（答：块内跳表入口，不然要从头解到尾）
-- [ ] 为啥Reader敢eager全解？代价是啥？（答：简单正确，代价大表吃内存）
+- [ ] 点查最多解几块？借用语义变了吗？（答：版本跨块时两块；没变——scratch 环借出、同步消费，和以前借 eager 条目同契约）
+- [ ] 全量扫描还解全表吗？（答：解，`ensureEntries` 一次；扫描本来就要全量，不亏）
 - [ ] add乱序会咋样？（答：调用方bug，flush/compaction保证有序）

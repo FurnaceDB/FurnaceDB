@@ -1154,7 +1154,8 @@ pub const DB = struct {
             for (self.version.levels[lvl].items) |*fm| {
                 if (!fileRelevantForIter(fm, o.lower, o.upper, o.prefix)) continue;
                 const r = self.getCachedReader(fm.file_num) catch continue;
-                for (r.entries.items) |*e| {
+                r.ensureEntries() catch continue;
+                for (r.all_entries.items) |*e| {
                     const kd = try self.allocator.dupe(u8, e.enc_key);
                     tmps.append(self.allocator, kd) catch |err| {
                         self.allocator.free(kd);
@@ -1204,7 +1205,7 @@ pub const DB = struct {
             for (self.version.levels[lvl].items) |*fm| {
                 if (!fileRelevantForIter(fm, opts.lower, opts.upper, opts.prefix)) continue;
                 const r = self.getCachedReader(fm.file_num) catch continue;
-                const st = r.stats();
+                const st = try r.stats();
                 var props = blockprop_mod.TableProperties{
                     .num_entries = st.num_entries,
                     .data_bytes = st.data_bytes,
@@ -1212,7 +1213,7 @@ pub const DB = struct {
                     .largest_user = st.largest_user,
                 };
                 if (!filter.intersects(&props)) continue; // skip whole table
-                for (r.entries.items) |*e| {
+                for (r.all_entries.items) |*e| {
                     const kd = try self.allocator.dupe(u8, e.enc_key);
                     tmps2.append(self.allocator, kd) catch |err| {
                         self.allocator.free(kd);
@@ -1812,7 +1813,13 @@ pub const DB = struct {
                 continue;
             };
             try readers.append(self.allocator, r);
-            for (r.entries.items) |*e| {
+            r.ensureEntries() catch {
+                _ = readers.pop();
+                r.deinit();
+                self.allocator.destroy(r);
+                continue;
+            };
+            for (r.all_entries.items) |*e| {
                 try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = e.value });
             }
         }
@@ -1835,7 +1842,13 @@ pub const DB = struct {
                 continue;
             };
             try readers.append(self.allocator, r);
-            for (r.entries.items) |*e| {
+            r.ensureEntries() catch {
+                _ = readers.pop();
+                r.deinit();
+                self.allocator.destroy(r);
+                continue;
+            };
+            for (r.all_entries.items) |*e| {
                 try borrowed.append(self.allocator, .{ .enc_key = e.enc_key, .value = e.value });
             }
         }
@@ -2152,7 +2165,8 @@ pub const DB = struct {
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
                 const r = try self.getCachedReader(fm.file_num);
-                for (r.entries.items) |*e| {
+                try r.ensureEntries();
+                for (r.all_entries.items) |*e| {
                     if (blob_mod.BlobHandle.decode(e.value)) |h| {
                         try live.put(self.allocator, h.file_num, {});
                     }
@@ -2220,7 +2234,8 @@ pub const DB = struct {
             for (0..manifest.num_levels) |lvl| {
                 for (self.version.levels[lvl].items) |*fm| {
                     const r = self.getCachedReader(fm.file_num) catch continue;
-                    for (r.entries.items) |*e| {
+                    r.ensureEntries() catch continue;
+                    for (r.all_entries.items) |*e| {
                         if (blob_mod.BlobHandle.decode(e.value)) |h| {
                             live.put(self.allocator, h.file_num, {}) catch {};
                         }
@@ -2312,7 +2327,7 @@ pub const DB = struct {
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
                 const r = self.getCachedReader(fm.file_num) catch continue;
-                const st = r.stats();
+                const st = r.stats() catch continue;
                 const sm = if (st.smallest_user) |s| try gpa.dupe(u8, s) else try gpa.dupe(u8, "");
                 errdefer gpa.free(sm);
                 const lg = if (st.largest_user) |l| try gpa.dupe(u8, l) else try gpa.dupe(u8, "");
@@ -2342,6 +2357,10 @@ pub const DB = struct {
                 f += 1;
                 b += fm.size;
                 if (self.file_cache.lookup(fm.file_num)) |r| {
+                    // Best-effort and I/O-free (bytes already resident), but
+                    // decoding is CPU work: a reader that never served a full
+                    // scan decodes here for exact counts, once.
+                    r.ensureEntries() catch continue;
                     e += r.num_entries;
                 } else {
                     // Best-effort: skip cache-miss stats to avoid I/O in stats path.
@@ -2375,17 +2394,18 @@ pub const DB = struct {
                     error.FileNotFound => return error.Corruption,
                     else => |e| return e,
                 };
+                try r.ensureEntries();
                 var prev_enc: ?[]const u8 = null;
-                for (r.entries.items) |*e| {
+                for (r.all_entries.items) |*e| {
                     if (prev_enc) |p| {
                         if (keys.InternalKey.compareEncoded(p, e.enc_key) == .gt) return error.Corruption;
                     }
                     prev_enc = e.enc_key;
                     st.entries_checked += 1;
                 }
-                if (r.entries.items.len > 0) {
-                    if (!std.mem.eql(u8, r.entries.items[0].enc_key, fm.smallest_enc)) return error.Corruption;
-                    if (!std.mem.eql(u8, r.entries.items[r.entries.items.len - 1].enc_key, fm.largest_enc)) return error.Corruption;
+                if (r.all_entries.items.len > 0) {
+                    if (!std.mem.eql(u8, r.all_entries.items[0].enc_key, fm.smallest_enc)) return error.Corruption;
+                    if (!std.mem.eql(u8, r.all_entries.items[r.all_entries.items.len - 1].enc_key, fm.largest_enc)) return error.Corruption;
                 }
                 st.files_checked += 1;
                 if (lvl > 0) {
@@ -2428,13 +2448,14 @@ pub const DB = struct {
                 return err;
             };
             defer r.deinit();
+            try r.ensureEntries();
             if (r.num_entries == 0) continue;
-            const st = r.stats();
-            const smallest_enc = r.entries.items[0].enc_key;
-            const largest_enc = r.entries.items[r.entries.items.len - 1].enc_key;
+            const st = try r.stats();
+            const smallest_enc = r.all_entries.items[0].enc_key;
+            const largest_enc = r.all_entries.items[r.all_entries.items.len - 1].enc_key;
             var sseq = keys.kMaxSequenceNum;
             var lseq: keys.SequenceNum = 0;
-            for (r.entries.items) |*e| {
+            for (r.all_entries.items) |*e| {
                 const d = try keys.InternalKey.decodeBorrowed(e.enc_key);
                 if (d.seq < sseq) sseq = d.seq;
                 if (d.seq > lseq) lseq = d.seq;
@@ -2564,7 +2585,13 @@ pub const DB = struct {
                 continue;
             };
             try readers.append(self.allocator, r);
-            for (r.entries.items) |*e| {
+            r.ensureEntries() catch {
+                _ = readers.pop();
+                r.deinit();
+                self.allocator.destroy(r);
+                continue;
+            };
+            for (r.all_entries.items) |*e| {
                 if (blob_mod.BlobHandle.decode(e.value) != null) {
                     const ed = try keys.InternalKey.decodeBorrowed(e.enc_key);
                     const inl = try self.resolveValue(ed.user_key, e.value);
