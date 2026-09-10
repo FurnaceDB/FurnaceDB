@@ -12,6 +12,13 @@
 # Usage: BIN=./zig-out/bin/pebble-zig DIR=/tmp/crashdb ./scripts/crash-loop.sh [iters]
 
 set -u
+# Job control on: each background subshell gets its OWN process group
+# (pgid == $!). The kill below must take the whole group — `kill -9 $WPID`
+# alone only kills the subshell and ORPHANS the in-flight `$BIN sql` writer,
+# which then races verify/select/rm -rf while sharing the fixed MANIFEST.tmp
+# name (one rename consumes the other's temp file -> FileNotFound) and leaks
+# writers across iterations. Kill the group, never just the parent.
+set -m
 BIN="${BIN:-./zig-out/bin/pebble-zig}"
 DIR="${DIR:-/tmp/crashdb}"
 ITERS="${1:-10}"
@@ -39,7 +46,10 @@ for ((i = 1; i <= ITERS; i++)); do
     ) &
     WPID=$!
     sleep "0.$((RANDOM % 45 + 5))"
-    kill -9 $WPID 2>/dev/null
+    # Negative PID = whole process group (see `set -m` above): the loop shell
+    # AND any in-flight `$BIN sql` child die together. No writer may survive
+    # past this point — that is the crash point the assertions assume.
+    kill -9 -- -$WPID 2>/dev/null
     wait $WPID 2>/dev/null
 
     "$BIN" verify "$DIR" >/dev/null || fail "iter $i: verify failed"

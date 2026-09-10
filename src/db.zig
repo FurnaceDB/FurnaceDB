@@ -370,6 +370,13 @@ pub const DB = struct {
         if (has_live_logs) {
             // Adopt replayed mem as active; assign it a fresh log number.
             const m = try allocator.create(memtable.MemTable);
+            errdefer {
+                // open() failing after adoption must not leak the memtable:
+                // self is destroyed without close(), so free it here.
+                // (The `adopted` flag keeps the outer replay_mem defer off.)
+                m.deinit();
+                allocator.destroy(m);
+            }
             m.* = replay_mem;
             adopted = true;
             m.log_num = self.next_file;
@@ -390,8 +397,15 @@ pub const DB = struct {
             if (!self.opts.read_only) try self.persistManifest();
         } else {
             const m = try allocator.create(memtable.MemTable);
-            errdefer allocator.destroy(m);
+            var m_init = false;
+            errdefer {
+                // init() cleans itself on failure (see MemTable.init), so only
+                // deinit once the table was actually constructed.
+                if (m_init) m.deinit();
+                allocator.destroy(m);
+            }
             m.* = try memtable.MemTable.init(allocator, self.next_file);
+            m_init = true;
             self.mem = m;
             self.wal_num = self.next_file;
             self.next_file += 1;
