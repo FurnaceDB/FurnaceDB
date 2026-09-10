@@ -1,0 +1,107 @@
+# 复制协议选型：主备 / 链式 / 同步主备 + 共享 journal
+
+> 一句话：解决“Raft 之外还有什么复制可选”——像选送货方式：专车直送（主备）、接力（链式）、双人签字（同步主备）；源码 `src/repl_core.zig:Journal/Op/Receipt` + `src/replication.zig:Cluster/Replication` + `src/chain.zig:ChainCluster` + `src/primary_backup.zig`，协议见 `680e19e/998307f`，混沌见 `aab5739`。
+> 行号漂移，以符号名为准。
+
+## 1 生活比喻（故事化开场）
+
+同城送蛋糕三选一：
+
+- **主备**：店长（primary）接单做蛋糕，骑手抄送分店（backup）。读分两档：要最新问店长（线性化经 ReadIndex），能忍旧问分店（可滞后，带 `lag(id)` 刻度）。
+- **链式**：蛋糕从头店传到尾店，每家都经手，尾店盖章才算数。写要走完全链，读问尾店就行——顺序天然保。
+- **同步主备 over 共享 journal**：先记公账本（shared journal，先验活再记账），再两边认领。账本在，店倒了也能接着送。
+
+铁律两条：先验活（成员/任期）再记账；failover 只保已确认写，未确认的认丢。
+
+## 2 为什么需要它（不做会怎样，对应 commit）
+
+| 不做 | 后果 | commit |
+|---|---|---|
+| 只有 Raft | 小集群/弱一致场景付过高代价 | `680e19e` 主备 + 分级读 + 故障转移 |
+| 无链式 | 顺序写场景无更简选项 | `998307f` 链式 + 同步主备 over 共享 journal |
+| receipts 撒谎 | 故障后客户端以为写成功 | `aab5739` receipts survive faults |
+| 无选型文档 | 乱选协议，上线背锅 | `docs/18-主从复制-一主多从.md`、`docs/19-多种复制算法-怎么选.md` |
+
+## 3 怎么做（步骤 + 图 + 代价表）
+
+主备：
+
+```
+write → primary 验活 → 记 journal → 复制 backup → 回 Receipt(已确认)
+read-newest → primary ReadIndex → 读主
+read-stale → 任一 backup → 带 lag 声明
+failover → 选新 primary → 只保已确认（committed），未确认丢
+```
+
+链式：
+
+```
+head 写 → 逐跳 propagate → tail 确认 → Receipt
+读问 tail（天然有序），杀头则重配链（reconfigure/rejoin）
+```
+
+共享 journal：
+
+```
+先 append journal（验活后）→ 各副本认领 apply → 双确认才回执
+```
+
+| 协议 | 写代价 | 读 | 故障转移 | 适用 |
+|---|---|---|---|---|
+| 主备 | 1 主+异步备 | 分级（新/旧） | 快，只保确认 | 读多写少 |
+| 链式 | O(链长) | 问尾 | 重配链 | 顺序流水线 |
+| 同步主备 | 2 确认 | 问主 | 靠账本接力 | 强一致小集群 |
+| Raft | 多数派 RTT | ReadIndex/日志读 | 自动选主 | 通用强一致 |
+
+## 4 源码实现（以符号名为准）
+
+- `src/repl_core.zig`：`Journal/Op/Seq/Receipt`、`Journal.get`（约 102），共享账本抽象。
+- `src/replication.zig`：`Cluster`（复用 raft Cluster）、`Replication.init`、分级读（`readOnLeader`/stale）、`tick/tickN` 驱动、`lag(id)`。
+- `src/chain.zig:ChainCluster.open/head/tail/write/delete/read/readStale/kill/reconfigure/rejoin/propagate`。
+- `src/primary_backup.zig`：`open/journal`、主备角色、同步变体、`appliedIndex`。
+- 不变量：`isMember/checkLive` 先验活；`Receipt` 只对 committed 签发。
+
+## 5 在本仓库的演进（git show 核实）
+
+- `680e19e` primary-backup replication…：角色/分级读/延迟/故障转移 + 测试 + docs/18。
+- `aab5739` replication chaos test…：receipts 在故障后诚实 + 角色/lag 诚实。
+- `998307f` multiple replication protocols…：链式 + 同步主备 over 共享 journal + docs/19。
+- `104d6f2` seed sweep…：多种子回归复制层。
+- `1caac21` real network transport…：复制可跑真 TCP（`NetCluster`）。
+
+## 6 动手玩（3 个实验）
+
+1. 主备读写分级：
+```sh
+zig test src/replication.zig
+zig test src/primary_backup.zig
+```
+
+2. 链式杀头重配：
+```sh
+zig test src/chain.zig
+# 找 kill/reconfigure/rejoin 用例，看尾读仍有序
+```
+
+3. 读选型文档做选择题：
+```sh
+# 打开 docs/19-多种复制算法-怎么选.md，按“写多/读多/能忍旧吗”走一遍决策树
+```
+
+## 7 自测 3 问（含答案）
+
+1. 问： stale 读能保证读到最新吗？
+答：不能。只保证“曾经确认过的某个版本”，延迟由 `lag(id)` 度量。要最新必须走 primary/ReadIndex。
+
+2. 问： failover 会丢已确认写吗？
+答：不会（这是铁律）。只丢未确认的；客户端对未确认用 id 重试，服务端去重。
+
+3. 问：链式为什么读问尾就行？
+答：写按头→尾顺序流过，尾看到即全链看到，天然全序。代价是写延迟 O(链长)。
+
+## 8 误区与扩展（3 误解纠正 + 读什么）
+
+- 误解“主备=最终一致所以可丢确认”：错。确认过的必须保，丢确认就是撒谎。
+- 误解“链越长越可靠”：错。链长增加写延迟与任一节点故障面，可靠性靠重配不是靠长。
+- 误解“共享 journal 是银弹”：错。账本本身的高可用还得另解（本仓用文件+复制兜底）。
+- 读什么：`docs/18-主从复制-一主多从.md`、`docs/19-多种复制算法-怎么选.md`、Chain Replication 论文、`.commit/680e19e-primary-backup.md`、`.commit/998307f-multi-protocols.md`。
