@@ -1,0 +1,37 @@
+# 数据结构地图：14 种结构的索引与路线
+
+> 给学数据结构 / 数据库的学生：每篇独立可读，中文写作，ASCII 图 + 表格。行号漂移时以符号名为准，不编造（核实方式：`git show <hash> --stat` + 搜符号名）。
+
+## 地图总表
+
+| # | 篇 | 解决什么 | 复杂度 | 源码 | 对应 commit | 先读哪篇 |
+|---|---|---|---|---|---|---|
+| 1 | [跳表](skiplist.md) | 内存有序+多版本+范围扫 | 期望 O(log n) | `skiplist.zig: max_height/Node/SkipList` | `68f5aed, 7a4bcbe` | 第 1 批 |
+| 2 | [内部键](internal-key.md) | 全序+MVCC 可见性 | O(key) 比较 | `keys.zig: SequenceNum/Kind/InternalKey/Chain` | `68f5aed, f74f507` | 第 1 批（最先） |
+| 3 | [内存表](memtable.md) | 攒写+版本链折叠 | 写 O(log n) | `memtable.zig: MemTable/getChain` | `68f5aed, 014ab8d` | 第 1 批 |
+| 4 | [SSTable](sstable.md) | 有序持久+压缩+目录 | 点查 O(log 块) | `sstable.zig: TableBuilder/TableReader/BlockHandle` | `68f5aed, 104d6f2, c64527f, 5e1dbca` | 第 2 批 |
+| 5 | [布隆过滤器](bloom-filter.md) | 跳过整文件 | O(7) | `sstable.zig: filter_bytes/filter_probes` + `util.zig: BloomFilter` | `870ba01, c64527f` | 随 SSTable |
+| 6 | [块缓存+文件缓存](block-cache.md) | 拿空间换 I/O | 命中 O(1) | `util.zig: BlockCache` + `filecache.zig: FileCache` | `e4c6e03, 870ba01, c64527f` | 随 SSTable |
+| 7 | [WAL](wal.md) | 掉电重放 | 写 O(payload) | `wal.zig: WalWriter/readRecords` | `68f5aed, 870ba01, 4db914b, f74f507` | 第 2 批 |
+| 8 | [Manifest](manifest.md) | 7 层版本集+原子换图 | 定位 O(文件数) | `manifest.zig: FileMeta/Version` | `ab92fea, f74f507` | 第 2 批 |
+| 9 | [合并迭代器](merging-iterator.md) | 多路归并+快照+煮锅 | 构造 O(n log n) | `iterator.zig: DBIterator/IterOptions` + `merger.zig: Merger` | `e4c6e03, 870ba01, c8c1320, 9130462, 014ab8d` | 第 3 批 |
+| 10 | [写批](batch.md) | 原子提交组 | O(ops log n) | `batch.zig: Batch` + `DB.apply` | `e4c6e03, ab92fea` | 第 3 批 |
+| 11 | [Blob](blob.md) | 大值分离+GC | 读写 O(val) | `blob.zig: BlobHandle/handle_len=44` | `e4c6e03, 870ba01, 8b69c1e, 4db914b` | 第 3 批 |
+| 12 | [Raft 日志](raft-log.md) | 选主复制提交 | 消息 O(n) | `raft_log.zig: RaftLog` + `raft_node.zig: Node` | `6dddbe5, dcdba66, f74f507` | 第 4 批 |
+| 13 | [复制状态](replication.md) | 角色回执延迟故障转移 | 写 O(n) 消息 | `replication.zig: Replication/Receipt` + `chain/primary_backup/repl_core` | `680e19e, aab5739, 998307f` | 随 Raft |
+| 14 | [MVCC 事务](mvcc-txn.md) | 快照隔离+UNIQUE 索引 | 提交 O(写集 log n) | `txn.zig: Txn/Savepoint/SeenSchema` | `ab7f6f0, a355461, 8b69c1e, 9308f35` | 第 4 批 |
+
+## 3 条学习路线
+
+**路线 A——应试速通（2 小时）**：内部键 → 跳表 → 内存表 → SSTable → WAL。每篇只看 §1/§3/§7，做 §7 自测；最后跑 `docs/17 Lab1+Lab2`。产出：能画 put/get 全路径、能背复杂度表。
+
+**路线 B——数据库进阶（1 周）**：A + Manifest → 合并迭代器 → 写批 → Blob → 布隆/缓存。每篇加看 §4 源码 + §6 实验；对照 `docs/01–08` 故事版；跑 `Lab3` 量压缩比与缓存命中。产出：能讲清 flush/compaction/GC/剪枝，能调 `block_cache_capacity`。
+
+**路线 C——分布式扩展（2 周）**：B + Raft 日志 → 复制状态 → MVCC 事务。每篇重点 §2（不用会怎样）+ §5 演进链；跑 `Lab4`（杀主/分区/重选）+ 双句柄隔离实验；读 `docs/09/13/18/19/22`。产出：能手推 failover，能解释 commit/apply、Receipt、WriteConflict。
+
+## 阅读约定
+
+- 引用格式 `src/xx.zig: 符号名`，行号仅作路标，漂移后以符号名为准。
+- 比喻与代码冲突时删比喻（`docs/README` 约定）。
+- 每篇 8 节固定结构：比喻 → 为什么 → 长相 → 源码 → 演进 → 动手 → 自测 → 误区。
+- 核实命令：`git show <hash> --stat` 看改了哪几个文件；搜符号名定位实现；`zig test src/root.zig --test-filter "<词>"` 跑对应单测。
