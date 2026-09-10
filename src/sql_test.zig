@@ -280,6 +280,92 @@ test "sql insert select, catalog, order limit" {
     try expectQuery(gpa, &s, "SELECT v FROM c;", &.{"dflt"});
 }
 
+test "sql transaction commit and rollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-txn-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-txn-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 10);", 1);
+    // Misuse errors.
+    try std.testing.expectError(error.NoTransaction, s.exec(gpa, "COMMIT;"));
+    try std.testing.expectError(error.NoTransaction, s.exec(gpa, "ROLLBACK;"));
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try std.testing.expect(s.inTransaction());
+    try std.testing.expectError(error.AlreadyInTransaction, s.exec(gpa, "BEGIN;"));
+    // Read-your-writes inside, invisible outside the txn handle... same
+    // handle, but a second handle sees only committed state.
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (2, 20);", 1);
+    try expectExec(gpa, &s, "UPDATE t SET v = 11 WHERE id = 1;", 1);
+    try expectQuery(gpa, &s, "SELECT id, v FROM t ORDER BY id;", &.{ "1|11", "2|20" });
+    try expectExec(gpa, &s, "ROLLBACK;", 0);
+    try std.testing.expect(!s.inTransaction());
+    try expectQuery(gpa, &s, "SELECT id, v FROM t ORDER BY id;", &.{"1|10"});
+    // Again, then commit this time.
+    try expectExec(gpa, &s, "BEGIN TRANSACTION;", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (3, 30);", 1);
+    try expectExec(gpa, &s, "DELETE FROM t WHERE id = 1;", 1);
+    try expectExec(gpa, &s, "COMMIT;", 0);
+    try expectQuery(gpa, &s, "SELECT id, v FROM t ORDER BY id;", &.{"3|30"});
+}
+
+test "sql transaction isolation between handles" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-txn-002");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-txn-002") catch {};
+    }
+    var s1 = sql.SQL.init(db);
+    defer s1.deinit();
+    var s2 = sql.SQL.init(db);
+    defer s2.deinit();
+    try expectExec(gpa, &s1, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (1, 10);", 1);
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (2, 20);", 1);
+    // s2 sees only committed state (snapshot isolation).
+    try expectQuery(gpa, &s2, "SELECT COUNT(*) FROM t;", &.{"1"});
+    // s1 sees its own write.
+    try expectQuery(gpa, &s1, "SELECT COUNT(*) FROM t;", &.{"2"});
+    try expectExec(gpa, &s1, "COMMIT;", 0);
+    try expectQuery(gpa, &s2, "SELECT COUNT(*) FROM t;", &.{"2"});
+    // Repeatable read: s2's new txn pins; s1's later commit invisible.
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (3, 30);", 1);
+    try expectQuery(gpa, &s2, "SELECT COUNT(*) FROM t;", &.{"2"});
+    try expectExec(gpa, &s2, "ROLLBACK;", 0);
+}
+
+test "sql transaction ddl and script" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-txn-003");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-txn-003") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    // DDL inside a txn: visible inside, gone after rollback.
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 1);", 1);
+    try expectQuery(gpa, &s, "SELECT name FROM sql_catalog;", &.{"t"});
+    try expectExec(gpa, &s, "ROLLBACK;", 0);
+    try expectQuery(gpa, &s, "SELECT COUNT(*) FROM sql_catalog;", &.{"0"});
+    // Whole script in one transaction via execScript.
+    const n = try s.execScript(gpa, "BEGIN; CREATE TABLE u (id INTEGER PRIMARY KEY); INSERT INTO u VALUES (7); COMMIT;");
+    try std.testing.expectEqual(@as(u64, 1), n);
+    try expectQuery(gpa, &s, "SELECT id FROM u;", &.{"7"});
+}
+
 test "sql persistence across reopen" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

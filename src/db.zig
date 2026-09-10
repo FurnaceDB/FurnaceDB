@@ -1195,6 +1195,11 @@ pub const DB = struct {
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
 
+    /// Active merge operator (for transaction merge-folding, etc.).
+    pub fn merger(self: *const DB) *const @import("merger.zig").Merger {
+        return self.opts.merger();
+    }
+
     /// Pin the current sequence number for consistent reads.
     pub fn newSnapshot(self: *DB) !Snapshot {
         try self.checkOpen();

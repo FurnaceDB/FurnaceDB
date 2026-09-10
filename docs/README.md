@@ -46,6 +46,7 @@
 | `19-多种复制算法-怎么选.md` | Raft/链式/主备选型+双铁律 | `repl_core/chain/primary_backup.zig` | Lab4 |
 | `20-种子与恶意输入.md` | 多种子矩阵+脏水电池+两战果 | `util.testSeed/hostile_test.zig` | 全 Lab |
 | `21-SQL-迷你数据库.md` | 词法/语法/执行+三铁律 | `sql_lex/parse/exec/test.zig` | 动手：CLI sql 动词 |
+| `22-事务-快照隔离.md` | 四件套+读合并+不保证 | `txn.zig` + SQL 事务语句 | 动手：双句柄隔离实验 |
 | `13-Raft深水区-日志与沙盘.md` | splice/compact、持久化、沙盘剧本 | `raft_log.zig:83-131` `raft_cluster.zig` | Lab4 |
 | `10-工具箱-旋钮与质检员.md` + 手记 `cli-stdout-ipc` | 配置、CLI、metamorphic 参考模型 | `options/main/metamorphic` | 全 Lab |
 

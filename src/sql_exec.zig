@@ -21,6 +21,7 @@
 const std = @import("std");
 const parse = @import("sql_parse.zig");
 const db_mod = @import("db.zig");
+const txn_mod = @import("txn.zig");
 const util = @import("util.zig");
 
 /// Runtime value (owned text/blob).
@@ -393,11 +394,106 @@ fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) !Tab
 
 // ---- SQL facade ----
 
+/// Write sink: buffered txn batch while a transaction is active, else a
+/// local batch applied immediately. Lets every DML path share one flow.
+const Sink = struct {
+    sql: *SQL,
+    local: ?db_mod.Batch,
+
+    fn init(sql: *SQL) Sink {
+        if (sql.txn != null) return .{ .sql = sql, .local = null };
+        return .{ .sql = sql, .local = sql.db.newBatch() };
+    }
+
+    fn deinit(self: *Sink) void {
+        if (self.local) |*b| b.deinit();
+    }
+
+    fn set(self: *Sink, k: []const u8, v: []const u8) !void {
+        if (self.sql.txn) |*t| {
+            try t.set(k, v);
+        } else {
+            try self.local.?.set(k, v);
+        }
+    }
+
+    fn delete(self: *Sink, k: []const u8) !void {
+        if (self.sql.txn) |*t| {
+            try t.delete(k);
+        } else {
+            try self.local.?.delete(k);
+        }
+    }
+
+    /// Persist (no-op inside a transaction: COMMIT persists).
+    fn apply(self: *Sink) !void {
+        if (self.local) |*b| try self.sql.db.apply(b);
+    }
+};
+
 pub const SQL = struct {
     db: *db_mod.DB,
+    txn: ?txn_mod.Txn = null,
 
     pub fn init(db: *db_mod.DB) SQL {
         return .{ .db = db };
+    }
+
+    /// Release an active transaction (auto-rollback). No-op otherwise;
+    /// call it whenever BEGIN was used.
+    pub fn deinit(self: *SQL) void {
+        if (self.txn) |*t| t.deinit();
+        self.* = undefined;
+    }
+
+    pub fn inTransaction(self: *SQL) bool {
+        return self.txn != null;
+    }
+
+    fn beginTxn(self: *SQL, gpa: std.mem.Allocator) !void {
+        if (self.txn != null) return error.AlreadyInTransaction;
+        self.txn = try txn_mod.Txn.begin(self.db, gpa);
+    }
+
+    fn commitTxn(self: *SQL) !void {
+        var t = self.txn orelse return error.NoTransaction;
+        self.txn = null;
+        defer t.deinit();
+        try t.commit();
+    }
+
+    fn rollbackTxn(self: *SQL) !void {
+        var t = self.txn orelse return error.NoTransaction;
+        self.txn = null;
+        defer t.deinit();
+        t.rollback();
+    }
+
+    /// Snapshot-aware point read (txn mirror first when active).
+    fn sGet(self: *SQL, gpa: std.mem.Allocator, key: []const u8) !?[]u8 {
+        _ = gpa;
+        if (self.txn) |*t| return t.get(key);
+        return self.db.get(key);
+    }
+
+    /// Snapshot-aware prefix scan (owned, key-sorted).
+    fn sScan(self: *SQL, gpa: std.mem.Allocator, pfx: []const u8) ![]txn_mod.KV {
+        if (self.txn) |*t| return t.scanPrefix(pfx);
+        var out: std.ArrayList(txn_mod.KV) = .empty;
+        errdefer {
+            for (out.items) |*kv| kv.deinit(gpa);
+            out.deinit(gpa);
+        }
+        var it = try self.db.newIter(.{ .prefix = pfx });
+        defer it.deinit();
+        it.seekToFirst();
+        while (it.valid()) : (it.next()) {
+            try out.append(gpa, .{
+                .key = try gpa.dupe(u8, it.key()),
+                .value = try gpa.dupe(u8, it.value()),
+            });
+        }
+        return out.toOwnedSlice(gpa);
     }
 
     /// Execute a DDL/DML statement; returns affected rows. SELECT is
@@ -449,17 +545,30 @@ pub const SQL = struct {
             .insert => |*ins| self.execInsert(gpa, ins),
             .update => |*u| self.execUpdate(gpa, u),
             .delete => |*d| self.execDelete(gpa, d),
+            .begin => {
+                try self.beginTxn(gpa);
+                return 0;
+            },
+            .commit => {
+                try self.commitTxn();
+                return 0;
+            },
+            .rollback => {
+                try self.rollbackTxn();
+                return 0;
+            },
             .select => error.IsQuery,
         };
     }
 
     /// Load a table schema (error.TableNotFound when absent; the
-    /// `sql_catalog` view has no stored schema).
+    /// `sql_catalog` view has no stored schema). Sees uncommitted DDL
+    /// inside a transaction via the snapshot-aware read.
     fn loadSchema(self: *SQL, gpa: std.mem.Allocator, table: []const u8) !TableSchema {
         if (std.mem.eql(u8, table, "sql_catalog")) return error.TableNotFound;
         const k = try catalogKey(gpa, table);
         defer gpa.free(k);
-        const v = try self.db.get(k);
+        const v = try self.sGet(gpa, k);
         defer if (v) |x| gpa.free(x);
         const raw = v orelse return error.TableNotFound;
         return decodeSchema(gpa, table, raw);
@@ -528,7 +637,10 @@ pub const SQL = struct {
         defer schema.deinit();
         const enc = try encodeSchema(gpa, &schema);
         defer gpa.free(enc);
-        try self.db.set(k, enc);
+        var sink = Sink.init(self);
+        defer sink.deinit();
+        try sink.set(k, enc);
+        try sink.apply();
         return 0;
     }
 
@@ -538,22 +650,21 @@ pub const SQL = struct {
             else => |e| return e,
         };
         defer schema.deinit();
-        var b = self.db.newBatch();
-        defer b.deinit();
+        var sink = Sink.init(self);
+        defer sink.deinit();
         const ck = try catalogKey(gpa, name);
         defer gpa.free(ck);
-        try b.delete(ck);
+        try sink.delete(ck);
         const pfx = try rowPrefix(gpa, name);
         defer gpa.free(pfx);
-        var it = try self.db.newIter(.{ .prefix = pfx });
-        defer it.deinit();
-        it.seekToFirst();
+        const rows = try self.sScan(gpa, pfx);
+        defer txn_mod.freeKVs(gpa, rows);
         var n: u64 = 0;
-        while (it.valid()) : (it.next()) {
-            try b.delete(it.key());
+        for (rows) |*kv| {
+            try sink.delete(kv.key);
             n += 1;
         }
-        try self.db.apply(&b);
+        try sink.apply();
         return n;
     }
 
@@ -628,7 +739,7 @@ pub const SQL = struct {
         for (rows.items) |row| {
             const kk = try rowKey(gpa, ins.table, &row[schema.pk_index]);
             errdefer gpa.free(kk);
-            if (try self.db.get(kk)) |v| {
+            if (try self.sGet(gpa, kk)) |v| {
                 gpa.free(v);
                 return error.DuplicateKey;
             }
@@ -637,20 +748,21 @@ pub const SQL = struct {
             }
             try pks.append(gpa, kk);
         }
-        var b = self.db.newBatch();
-        defer b.deinit();
+        var sink = Sink.init(self);
+        defer sink.deinit();
         for (rows.items, 0..) |row, i| {
             var vb: std.ArrayList(u8) = .empty;
             defer vb.deinit(gpa);
             try util.encodeUvarint(&vb, gpa, row.len);
             for (row) |*v| try encodeValue(&vb, gpa, v);
-            try b.set(pks.items[i], vb.items);
+            try sink.set(pks.items[i], vb.items);
         }
-        try self.db.apply(&b);
+        try sink.apply();
         return @intCast(rows.items.len);
     }
 
     /// Scan one table into owned row scopes (values cloned, schema order).
+    /// Snapshot-aware: inside a transaction this sees the txn's own writes.
     fn scanTable(self: *SQL, gpa: std.mem.Allocator, schema: *const TableSchema) !std.ArrayList(Scope) {
         var out: std.ArrayList(Scope) = .empty;
         errdefer {
@@ -659,12 +771,11 @@ pub const SQL = struct {
         }
         const pfx = try rowPrefix(gpa, schema.name);
         defer gpa.free(pfx);
-        var it = try self.db.newIter(.{ .prefix = pfx });
-        defer it.deinit();
-        it.seekToFirst();
-        while (it.valid()) : (it.next()) {
+        const kvs = try self.sScan(gpa, pfx);
+        defer txn_mod.freeKVs(gpa, kvs);
+        for (kvs) |*kv| {
             var pos: usize = 0;
-            const n = try util.decodeUvarint(it.value());
+            const n = try util.decodeUvarint(kv.value);
             pos += n.len;
             if (n.value != schema.cols.len) return error.Corruption;
             var blist: std.ArrayList(Binding) = .empty;
@@ -680,7 +791,7 @@ pub const SQL = struct {
             }
             var i: usize = 0;
             while (i < n.value) : (i += 1) {
-                const v = try decodeValue(gpa, it.value(), &pos);
+                const v = try decodeValue(gpa, kv.value, &pos);
                 const t = gpa.dupe(u8, schema.name) catch |e| {
                     var m = v;
                     m.deinit(gpa);
@@ -755,15 +866,15 @@ pub const SQL = struct {
         // PK-move uniqueness against untouched rows and within the batch.
         // PK chains (A->B while B->C in one statement) are rejected loudly:
         // batch order is not our semantic, so we refuse to guess.
-        var b = self.db.newBatch();
-        defer b.deinit();
+        var sink = Sink.init(self);
+        defer sink.deinit();
         for (ops.items) |*o| {
             const old_k = try rowKey(gpa, u.table, &o.old_pk);
             defer gpa.free(old_k);
             const new_k = try rowKey(gpa, u.table, &o.new_pk);
             defer gpa.free(new_k);
             if (!std.mem.eql(u8, old_k, new_k)) {
-                if (try self.db.get(new_k)) |v| {
+                if (try self.sGet(gpa, new_k)) |v| {
                     gpa.free(v);
                     return error.DuplicateKey;
                 }
@@ -776,15 +887,15 @@ pub const SQL = struct {
                     defer gpa.free(s2);
                     if (std.mem.eql(u8, new_k, s2)) return error.DuplicateKey;
                 }
-                try b.delete(old_k);
+                try sink.delete(old_k);
             }
             var vb: std.ArrayList(u8) = .empty;
             defer vb.deinit(gpa);
             try util.encodeUvarint(&vb, gpa, o.row.len);
             for (o.row) |*v| try encodeValue(&vb, gpa, v);
-            try b.set(new_k, vb.items);
+            try sink.set(new_k, vb.items);
         }
-        try self.db.apply(&b);
+        try sink.apply();
         return @intCast(ops.items.len);
     }
 
@@ -797,8 +908,8 @@ pub const SQL = struct {
             for (rows.items) |*s| s.deinit(gpa);
             rows.deinit(gpa);
         }
-        var b = self.db.newBatch();
-        defer b.deinit();
+        var sink = Sink.init(self);
+        defer sink.deinit();
         var n: u64 = 0;
         for (rows.items) |*scope| {
             if (!std.mem.eql(u8, alias, d.table)) try rescopeAlias(gpa, scope, alias);
@@ -809,10 +920,10 @@ pub const SQL = struct {
             defer pk.deinit(gpa);
             const kk = try rowKey(gpa, d.table, &pk);
             defer gpa.free(kk);
-            try b.delete(kk);
+            try sink.delete(kk);
             n += 1;
         }
-        if (n > 0) try self.db.apply(&b);
+        if (n > 0) try sink.apply();
         return n;
     }
 
@@ -923,14 +1034,13 @@ pub const SQL = struct {
             for (out.items) |*s| s.deinit(gpa);
             out.deinit(gpa);
         }
-        var it = try self.db.newIter(.{ .prefix = catalog_pfx });
-        defer it.deinit();
-        it.seekToFirst();
-        while (it.valid()) : (it.next()) {
-            const full = it.key();
+        const kvs = try self.sScan(gpa, catalog_pfx);
+        defer txn_mod.freeKVs(gpa, kvs);
+        for (kvs) |*kv| {
+            const full = kv.key;
             if (!std.mem.startsWith(u8, full, catalog_pfx)) continue;
             const tname = full[catalog_pfx.len..];
-            var schema = decodeSchema(gpa, tname, it.value()) catch continue;
+            var schema = decodeSchema(gpa, tname, kv.value) catch continue;
             defer schema.deinit();
             const sql = try renderCreate(gpa, &schema);
             errdefer gpa.free(sql);

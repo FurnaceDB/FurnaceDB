@@ -44,6 +44,7 @@ pub const replication = @import("replication.zig");
 pub const sql_lex = @import("sql_lex.zig");
 pub const sql_parse = @import("sql_parse.zig");
 pub const sql_exec = @import("sql_exec.zig");
+pub const txn = @import("txn.zig");
 pub const repl_core = @import("repl_core.zig");
 pub const chain = @import("chain.zig");
 pub const primary_backup = @import("primary_backup.zig");
@@ -99,6 +100,7 @@ test {
     _ = @import("raft_node.zig");
     _ = @import("raft_cluster.zig");
     _ = @import("hostile_test.zig");
+    _ = @import("txn.zig");
     _ = @import("replication.zig");
     _ = @import("sql_lex.zig");
     _ = @import("sql_parse.zig");

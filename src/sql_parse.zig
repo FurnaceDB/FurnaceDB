@@ -213,6 +213,9 @@ pub const DropTable = struct {
 pub const Stmt = union(enum) {
     create_table: CreateTable,
     drop_table: DropTable,
+    begin,
+    commit,
+    rollback,
     insert: Insert,
     update: Update,
     delete: Delete,
@@ -321,6 +324,21 @@ fn parseStmt(p: *Parser) !Stmt {
         .kw_insert => .{ .insert = try parseInsert(p) },
         .kw_update => .{ .update = try parseUpdate(p) },
         .kw_delete => .{ .delete = try parseDelete(p) },
+        .kw_begin => {
+            _ = p.next();
+            _ = p.eat(.kw_transaction); // optional TRANSACTION
+            return .begin;
+        },
+        .kw_commit => {
+            _ = p.next();
+            _ = p.eat(.kw_transaction);
+            return .commit;
+        },
+        .kw_rollback => {
+            _ = p.next();
+            _ = p.eat(.kw_transaction);
+            return .rollback;
+        },
         .kw_select, .lparen => .{ .select = try parseSelect(p) },
         else => ParseError.UnexpectedToken,
     };
@@ -918,6 +936,22 @@ test "parse dml shapes and precedence" {
     const w = pu.stmt.update.where_clause.?;
     try std.testing.expect(w.* == .binary and w.binary.op == .or_op);
     try std.testing.expect(w.binary.l.* == .unary);
+}
+
+test "parse transaction statements" {
+    const gpa = std.testing.allocator;
+    var b = try parse(gpa, "BEGIN;");
+    defer b.deinit();
+    try std.testing.expect(b.stmt == .begin);
+    var bt = try parse(gpa, "BEGIN TRANSACTION;");
+    defer bt.deinit();
+    try std.testing.expect(bt.stmt == .begin);
+    var c = try parse(gpa, "COMMIT;");
+    defer c.deinit();
+    try std.testing.expect(c.stmt == .commit);
+    var r = try parse(gpa, "ROLLBACK;");
+    defer r.deinit();
+    try std.testing.expect(r.stmt == .rollback);
 }
 
 test "parse errors" {
