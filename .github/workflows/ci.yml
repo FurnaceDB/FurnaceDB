@@ -7,9 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Pinned to the stable release from README.md (releases are never
+      # purged; nightlies are). Bump deliberately with a fmt+test pass.
       - uses: mlugg/setup-zig@v2
         with:
-          version: master
+          version: "0.16.0"
       - run: zig version
       - run: zig fmt --check src/ build.zig
       - run: zig build test
@@ -25,5 +27,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
-          version: master
+          version: "0.16.0"
       - run: PEBBLE_SEED=${{ matrix.seed }} zig build test
