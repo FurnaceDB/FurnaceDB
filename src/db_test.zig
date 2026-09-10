@@ -1493,3 +1493,44 @@ test "db blob snapshot pins across gc" {
     defer gpa.free(w);
     try std.testing.expectEqualSlices(u8, &big2, w);
 }
+
+test "db blob gc rerun converges, live data intact" {
+    // Crash-safety argument, locked by test: the sweep deletes exactly the
+    // files missing from the mark set computed at its start, so a kill
+    // mid-sweep only shrinks the deleted prefix — re-running recomputes the
+    // same live set (minus already-gone files, which are skipped) and
+    // finishes the job. Live files can never enter the delete set.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-blobgc-rerun-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.blob_threshold_bytes = 32;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    var big: [128]u8 = undefined;
+    @memset(&big, 'z');
+    // Doomed keys flush alone (own blob file), live key flushes after.
+    try db.set("gone1", &big);
+    try db.set("gone2", &big);
+    try db.flush();
+    try db.set("stays", &big);
+    try db.flush();
+    try db.delete("gone1");
+    try db.delete("gone2");
+    try db.flush();
+    try db.compact(null, null);
+    const r1 = try db.gcBlobs();
+    try std.testing.expect(r1 >= 1);
+    // Re-runs converge to zero deletions with live data intact.
+    const r2 = try db.gcBlobs();
+    try std.testing.expectEqual(@as(usize, 0), r2);
+    const r3 = try db.gcBlobs();
+    try std.testing.expectEqual(@as(usize, 0), r3);
+    const v = (try db.get("stays")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualSlices(u8, &big, v);
+}

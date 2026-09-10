@@ -17,6 +17,18 @@ jobs:
       - run: zig build test
       - run: zig build
 
+  crash:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.16.0"
+      - run: zig build
+      # Kill -9 loop: random kill point, deterministic assertions
+      # (batch prefix property + clean reopen, see scripts/crash-loop.sh).
+      - run: ./scripts/crash-loop.sh 10
+
   chaos-matrix:
     runs-on: ubuntu-latest
     strategy:

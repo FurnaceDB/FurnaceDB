@@ -130,6 +130,30 @@ fn buildTestTable(gpa: std.mem.Allocator) ![]u8 {
     return b.finish();
 }
 
+test "hostile wal truncation: every offset yields a record prefix" {
+    const gpa = std.testing.allocator;
+    // A kill -9 can land mid-byte: truncating a WAL image at ANY offset
+    // must decode to a prefix of the record stream (torn tail dropped),
+    // never panic, never leak, never reorder.
+    var w = wal.WalWriter.init(gpa);
+    defer w.deinit();
+    try w.addRecord("a");
+    try w.addRecord("bb");
+    try w.addRecord("ccc");
+    const valid = w.buf.items;
+    var cut: usize = 0;
+    while (cut <= valid.len) : (cut += 1) {
+        var recs = try wal.readRecords(gpa, valid[0..cut]);
+        defer wal.freeRecords(gpa, &recs);
+        try std.testing.expect(recs.items.len <= 3);
+        const want = [_][]const u8{ "a", "bb", "ccc" };
+        var i: usize = 0;
+        while (i < recs.items.len) : (i += 1) {
+            try std.testing.expectEqualStrings(want[i], recs.items[i]);
+        }
+    }
+}
+
 test "hostile sstable open: clean error or valid reader, never panic/leak" {
     const gpa = std.testing.allocator;
     const valid = try buildTestTable(gpa);

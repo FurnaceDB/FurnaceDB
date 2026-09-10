@@ -1179,6 +1179,8 @@ pub const SQL = struct {
                 try out_names.append(gpa, try gpa.dupe(u8, a));
             } else if (e.from_col) |*fc| {
                 try out_names.append(gpa, try gpa.dupe(u8, fc.name));
+            } else if (e.e != null and e.e.?.* == .column) {
+                try out_names.append(gpa, try gpa.dupe(u8, e.e.?.column.name));
             } else {
                 try out_names.append(gpa, try gpa.dupe(u8, "?column?"));
             }

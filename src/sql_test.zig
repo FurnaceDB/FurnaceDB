@@ -261,6 +261,15 @@ test "sql insert select, catalog, order limit" {
     try expectExec(gpa, &s, "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER);", 0);
     try expectExec(gpa, &s, "INSERT INTO b SELECT id, v FROM a WHERE v >= 20;", 2);
     try expectQuery(gpa, &s, "SELECT id FROM b ORDER BY id;", &.{ "2", "3" });
+    // Output column names: aliases, bare columns, then ?column?.
+    {
+        var rs = try s.query(gpa, "SELECT id, v + 1 AS w, 1 FROM b ORDER BY id LIMIT 1;");
+        defer rs.deinit();
+        try std.testing.expectEqual(@as(usize, 3), rs.cols.len);
+        try std.testing.expectEqualStrings("id", rs.cols[0].name);
+        try std.testing.expectEqualStrings("w", rs.cols[1].name);
+        try std.testing.expectEqualStrings("?column?", rs.cols[2].name);
+    }
     try expectQuery(gpa, &s, "SELECT id FROM a ORDER BY id DESC LIMIT 2;", &.{ "3", "2" });
     try expectQuery(gpa, &s, "SELECT id FROM a ORDER BY id LIMIT 1 OFFSET 1;", &.{"2"});
     try expectQuery(gpa, &s, "SELECT id FROM a ORDER BY 1 LIMIT 2;", &.{ "1", "2" });
