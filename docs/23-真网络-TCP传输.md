@@ -1,6 +1,6 @@
 # 真网络：Raft 包终于坐上了 TCP
 
-> 提交：待填——`src/raft_codec.zig`（13 种消息的线格式）、`src/raft_net.zig`
+> 提交：`1caac21` ——`src/raft_codec.zig`（13 种消息的线格式）、`src/raft_net.zig`
 > （TCP 网格 + 回环集群），`docs/23` 即本篇。
 > 对应需求：“都要”之真网络传输（此前 transport 一栏写的是 in-process）。
 
