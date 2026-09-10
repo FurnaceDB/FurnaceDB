@@ -1,16 +1,17 @@
 //! Compression abstraction. Mirrors Pebble's table compression options
 //! (NoCompression, Snappy, Zstd, LZ4). `none` is identity; `snappy` uses the
 //! in-repo block-format codec (golang/snappy compatible); `lz4` uses the
-//! in-repo raw-block codec (framing is ours: varint len + raw LZ4 block).
-//! Zstd remains an explicit stub (external-dependency sized; Pebble itself
-//! vendors it via klauspost/compress).
+//! in-repo raw-block codec (framing is ours: varint len + raw LZ4 block);
+//! `zstd` loads the system library at runtime (see `zstd.zig`) and fails
+//! loudly with `error.UnsupportedCompression` where it is absent.
 
 const std = @import("std");
 const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
+const zstd = @import("zstd.zig");
 
-/// Block codec selector. Only `none`/`snappy`/`lz4` are implemented;
-/// `zstd` fails loudly with `error.UnsupportedCompression`.
+/// Block codec selector. `zstd` availability is runtime-dependent
+/// (`zstd.available()`); the rest are always implemented.
 pub const Compression = enum(u8) {
     none = 0,
     snappy = 1,
@@ -29,9 +30,14 @@ pub const Compression = enum(u8) {
         };
     }
 
-    /// True for codecs with a working in-repo implementation.
+    /// True for usable codecs. `zstd` probes the runtime library, so this
+    /// can differ between machines (and between static/dynamic binaries).
     pub fn isSupported(self: Compression) bool {
-        return self == .none or self == .snappy or self == .lz4;
+        return switch (self) {
+            .none, .snappy, .lz4 => true,
+            .zstd => zstd.available(),
+            _ => false,
+        };
     }
 
     /// Block-trailer tag byte.
@@ -53,7 +59,8 @@ pub fn compress(allocator: std.mem.Allocator, c: Compression, input: []const u8)
         .none => return allocator.dupe(u8, input),
         .snappy => return snappy.encode(allocator, input),
         .lz4 => return lz4.encode(allocator, input),
-        .zstd, _ => return error.UnsupportedCompression,
+        .zstd => return zstd.encode(allocator, input),
+        _ => return error.UnsupportedCompression,
     }
 }
 
@@ -63,7 +70,8 @@ pub fn decompress(allocator: std.mem.Allocator, c: Compression, input: []const u
         .none => return allocator.dupe(u8, input),
         .snappy => return snappy.decode(allocator, input),
         .lz4 => return lz4.decode(allocator, input),
-        .zstd, _ => return error.UnsupportedCompression,
+        .zstd => return zstd.decode(allocator, input),
+        _ => return error.UnsupportedCompression,
     }
 }
 
@@ -95,13 +103,29 @@ test "lz4 roundtrips via facade" {
     try std.testing.expectEqualStrings("hello lz4 world hello lz4", dec);
 }
 
-test "unsupported returns error" {
+test "zstd roundtrips via facade when available" {
     const gpa = std.testing.allocator;
-    try std.testing.expectError(error.UnsupportedCompression, compress(gpa, .zstd, "x"));
-    try std.testing.expectError(error.UnsupportedCompression, decompress(gpa, .zstd, "x"));
+    if (!zstd.available()) return error.SkipZigTest;
+    try std.testing.expect(Compression.zstd.isSupported());
+    const enc = try compress(gpa, .zstd, "hello zstd world hello zstd");
+    defer gpa.free(enc);
+    const dec = try decompress(gpa, .zstd, enc);
+    defer gpa.free(dec);
+    try std.testing.expectEqualStrings("hello zstd world hello zstd", dec);
+}
+
+test "codecs report names and support" {
     try std.testing.expectEqualStrings("Snappy", Compression.snappy.name());
     try std.testing.expect(Compression.snappy.isSupported());
     try std.testing.expect(Compression.lz4.isSupported());
     try std.testing.expect(Compression.none.isSupported());
-    try std.testing.expect(!Compression.zstd.isSupported());
+    // zstd support is environment-dependent; both answers are valid as long
+    // as facade and probe agree with each other.
+    try std.testing.expectEqual(zstd.available(), Compression.zstd.isSupported());
+    // Unknown tags stay unsupported and fail loudly.
+    const bogus: Compression = @enumFromInt(@as(u8, 9));
+    try std.testing.expect(!bogus.isSupported());
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.UnsupportedCompression, compress(gpa, bogus, "x"));
+    try std.testing.expectError(error.UnsupportedCompression, decompress(gpa, bogus, "x"));
 }

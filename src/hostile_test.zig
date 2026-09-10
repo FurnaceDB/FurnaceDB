@@ -17,6 +17,7 @@ const db_mod = @import("db.zig");
 const store_mod = @import("raft_store.zig");
 const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
+const zstd = @import("zstd.zig");
 const sql_exec = @import("sql_exec.zig");
 
 /// Deterministic xorshift64* stream (same family as the skiplist heights).
@@ -288,31 +289,40 @@ test "hostile codecs: garbage in, clean error out" {
     const ldec = try lz4.decode(gpa, lenc);
     defer gpa.free(ldec);
     try std.testing.expectEqualStrings(payload, ldec);
+    // zstd participates only where the runtime library exists.
+    var zenc: ?[]u8 = null;
+    defer if (zenc) |z| gpa.free(z);
+    if (zstd.available()) {
+        zenc = try zstd.encode(gpa, payload);
+        const zdec = try zstd.decode(gpa, zenc.?);
+        defer gpa.free(zdec);
+        try std.testing.expectEqualStrings(payload, zdec);
+    }
 
     var m = Mut{ .s = mutSeed(std.testing.io) };
     var i: usize = 0;
     while (i < 300) : (i += 1) {
         // Mutated valid encodings (exercises preamble + tag paths) and
-        // pure garbage (exercises the length guards). Either codec, either
+        // pure garbage (exercises the length guards). Any codec, either
         // outcome — but never a panic, never a leak, and never a success
         // larger than the 1GB hostile-input bound.
-        const src = if (m.below(2) == 0) senc else lenc;
+        const which = m.below(if (zenc != null) 3 else 2);
+        const src = if (which == 0) senc else if (which == 1 or zenc == null) lenc else zenc.?;
         const input: []u8 = switch (m.below(3)) {
             0 => try m.flip(gpa, src),
             1 => try gpa.dupe(u8, src[0..m.below(src.len + 1)]),
             else => try m.garbage(gpa, 160),
         };
         defer gpa.free(input);
-        if (m.below(2) == 0) {
-            if (snappy.decode(gpa, input)) |out| {
-                defer gpa.free(out);
-                try std.testing.expect(out.len <= (1 << 30));
-            } else |_| {}
-        } else {
-            if (lz4.decode(gpa, input)) |out| {
-                defer gpa.free(out);
-                try std.testing.expect(out.len <= (1 << 30));
-            } else |_| {}
+        const decoded: ?[]u8 = if (which == 0)
+            snappy.decode(gpa, input) catch null
+        else if (which == 1 or zenc == null)
+            lz4.decode(gpa, input) catch null
+        else
+            zstd.decode(gpa, input) catch null;
+        if (decoded) |out| {
+            defer gpa.free(out);
+            try std.testing.expect(out.len <= (1 << 30));
         }
     }
 }

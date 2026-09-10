@@ -14,6 +14,10 @@ pub fn build(b: *std.Build) void {
         .name = "pebble",
         .root_module = mod,
     });
+    // The zstd codec loads libzstd at runtime via dlopen, which requires a
+    // libc-linked binary (without libc, std.DynLib falls back to a loader
+    // that cannot safely execute it; zstd.zig reports unsupported there).
+    mod.link_libc = true;
     b.installArtifact(lib);
 
     const exe_mod = b.createModule(.{
@@ -28,11 +32,13 @@ pub fn build(b: *std.Build) void {
         .name = "pebble-zig",
         .root_module = exe_mod,
     });
+    exe_mod.link_libc = true;
     b.installArtifact(exe);
 
     const lib_unit_tests = b.addTest(.{
         .root_module = mod,
     });
+
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
@@ -40,6 +46,7 @@ pub fn build(b: *std.Build) void {
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_mod,
     });
+
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
     test_step.dependOn(&run_exe_unit_tests.step);
 

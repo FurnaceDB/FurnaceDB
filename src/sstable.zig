@@ -22,6 +22,7 @@ pub const magic: u64 = 0x5a47454c42424550; // "PPEBLEGZ"-ish
 /// Block trailer codec tags.
 pub const compression_none: u8 = 0;
 pub const compression_snappy: u8 = 1;
+pub const compression_zstd: u8 = 2;
 pub const compression_lz4: u8 = 3;
 /// Bloom filter size in bytes and probe count.
 pub const filter_bytes: usize = 1024;
@@ -82,8 +83,11 @@ fn verifyBlock(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
     c = util.crc32c(&[_]u8{ctype}, c);
     if (util.maskCrc(c) != want) return error.Corruption;
     const comp = compression_mod.Compression.fromU8(ctype);
-    // Unknown trailing-enum values map to .none via fromU8; guard raw byte:
-    if (ctype != compression_none and ctype != compression_snappy and ctype != compression_lz4) return error.UnsupportedCompression;
+    // Unknown trailing-enum values map to .none via fromU8; guard raw byte.
+    // zstd tables decode only where the runtime library exists; elsewhere
+    // decompress() reports UnsupportedCompression (never silent garbage).
+    if (ctype != compression_none and ctype != compression_snappy and
+        ctype != compression_zstd and ctype != compression_lz4) return error.UnsupportedCompression;
     return compression_mod.decompress(gpa, comp, stored);
 }
 
@@ -844,6 +848,33 @@ test "sstable iterator seek" {
 test "sstable lz4 roundtrip" {
     const gpa = std.testing.allocator;
     var b = try TableBuilder.initWithCompression(gpa, 256, .lz4);
+    defer b.deinit();
+    const entries = [_]struct { k: []const u8, seq: u64, v: []const u8 }{
+        .{ .k = "k1", .seq = 2, .v = "repetitive-value-0123456789-repetitive" },
+        .{ .k = "k2", .seq = 1, .v = "another-repetitive-value-abcdef-another" },
+    };
+    for (entries) |e| {
+        var ek: std.ArrayList(u8) = .empty;
+        defer ek.deinit(gpa);
+        try ek.appendSlice(gpa, e.k);
+        var tr: [8]u8 = undefined;
+        keys.encodeTrailer(&tr, e.seq, .set);
+        try ek.appendSlice(gpa, &tr);
+        try b.add(ek.items, e.v);
+    }
+    const file_bytes = try b.finish();
+    var r = try TableReader.open(gpa, file_bytes);
+    defer r.deinit();
+    const v = try r.get("k1", keys.kMaxSequenceNum, gpa);
+    defer if (v) |x| gpa.free(x);
+    try std.testing.expectEqualStrings("repetitive-value-0123456789-repetitive", v.?);
+}
+
+test "sstable zstd roundtrip when available" {
+    const gpa = std.testing.allocator;
+    const zstd = @import("zstd.zig");
+    if (!zstd.available()) return error.SkipZigTest;
+    var b = try TableBuilder.initWithCompression(gpa, 256, .zstd);
     defer b.deinit();
     const entries = [_]struct { k: []const u8, seq: u64, v: []const u8 }{
         .{ .k = "k1", .seq = 2, .v = "repetitive-value-0123456789-repetitive" },

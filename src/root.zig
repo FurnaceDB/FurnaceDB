@@ -22,6 +22,7 @@ pub const merger = @import("merger.zig");
 pub const compression = @import("compression.zig");
 pub const snappy = @import("snappy.zig");
 pub const lz4 = @import("lz4.zig");
+pub const zstd = @import("zstd.zig");
 pub const blockprop = @import("blockprop.zig");
 // Supporting infrastructure.
 pub const filenames = @import("filenames.zig");
@@ -83,6 +84,7 @@ test {
     _ = @import("compression.zig");
     _ = @import("snappy.zig");
     _ = @import("lz4.zig");
+    _ = @import("zstd.zig");
     _ = @import("filenames.zig");
     _ = @import("vfs.zig");
     _ = @import("events.zig");

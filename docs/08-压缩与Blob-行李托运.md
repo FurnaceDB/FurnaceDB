@@ -21,7 +21,7 @@
 | `none` | 裸奔 | `dupe` 直接拷贝 | 最快，最大 |
 | `snappy` | 真空压缩袋 | 自研 block 格式，golang/snappy 兼容 | 快，压缩比中 |
 | `lz4` | 卷卷卷 | 自研 raw-block（varint len + raw 块， framing 自有） | 更快，压缩比略低 |
-| `zstd` | 留空的货架 | 显式 stub，调即 `UnsupportedCompression` | 外部依赖太大，Pebble 自家都 vendor，诚实空着 |
+| `zstd` | 物流外包 | `dlopen` 系统库（level 3），缺库则 `UnsupportedCompression`，零构建依赖 |
 
 ```zig
 // compression.zig:51-68, 分配器永远第一参 (std惯例)
@@ -34,7 +34,7 @@ defer gpa.free(dec);
 读侧守卫（`sstable.zig:84-87`）：先看**原始字节**是不是认识的标签，
 不认识直接报错，别信 `fromU8` 的 fail-open 默认（注释写明了为什么）。
 
-选型口诀：**热数据 lz4/snappy（CPU 换 I/O），冷数据 none（本来就不读），zstd 先别惦记**。
+选型口诀：**热数据 lz4/snappy（CPU 换 I/O），冷数据 zstd（压得最狠，解稍慢），本来就不读的用 none**。
 
 ## Blob：超大行李去托运
 
@@ -68,6 +68,6 @@ BLOB文件: key_len ++ key ++ seq u64 ++ codec u8 ++ val_len ++ stored(压缩后
 > 想象行李箱：常用衣物真空袋（snappy/lz4），already压缩的视频裸装；沙发走物流只留44B提货码，
 > GC天天查“还有谁的码指着它”，没人指就拖走。
 
-- [ ] zstd为啥调了就炸？（答：显式stub，依赖太大诚实空着）
+- [ ] 没装 libzstd 的机器上 zstd 会怎样？（答：`available()` 为假，读写报 `UnsupportedCompression`，绝不静默；静态链接二进制同理）
 - [ ] handle里len是压缩前还是后？（答：未压缩长）
 - [ ] 啥时开blob？（答：大小两极分化+写放大疼时）
