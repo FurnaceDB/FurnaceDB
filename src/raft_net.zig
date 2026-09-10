@@ -1,0 +1,840 @@
+//! TCP transport for Raft: length-prefixed `Envelope` frames over a static
+//! peer mesh. Mirrors the deterministic simulator's delivery contract, over
+//! real loopback sockets: at-most-once per envelope, loss tolerated (Raft
+//! timeouts + retries already assume an unreliable network), framing
+//! corruption fails the connection, never the process.
+//!
+//! Connection model (no handshake needed): the lower id dials, the higher
+//! id accepts; races resolve last-writer-wins under one mutex per peer.
+//! One listener thread + one dialer thread + one reader thread per live
+//! connection per node. The Raft `Node` itself is only ever touched on the
+//! driver thread (`pump`): sockets talk to a mutex inbox queue, never to
+//! the node directly — thread-safety by construction, not by auditing.
+//!
+//! Out of scope v1 (documented, not hidden): TLS, dynamic membership,
+//! snapshot chunking (frames cap at 64MB; oversize sends fail loudly),
+//! backpressure (bounded per-peer queues drop oldest... no: sends are
+//! synchronous from pump; a slow peer stalls its own sends only).
+
+const std = @import("std");
+const types = @import("raft_types.zig");
+const message = @import("raft_message.zig");
+const node_mod = @import("raft_node.zig");
+const store_mod = @import("raft_store.zig");
+const db_mod = @import("db.zig");
+const util = @import("util.zig");
+const codec = @import("raft_codec.zig");
+const cluster_mod = @import("raft_cluster.zig");
+
+pub const NodeID = types.NodeID;
+pub const Index = types.Index;
+pub const Node = node_mod.Node;
+pub const Config = node_mod.Config;
+
+const Io = std.Io;
+const Net = Io.net;
+
+/// Frame cap shared with the codec (oversize = sender bug, fail loudly).
+pub const max_frame_bytes: usize = codec.max_frame_bytes;
+
+/// Wall clock in milliseconds (for deadlines and dial backoff).
+fn nowMs(io: Io) i64 {
+    const ns = Io.Clock.awake.now(io).nanoseconds;
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+/// Cooperative sleep (test pacing only, never on a hot path).
+fn sleepMs(io: Io, ms: u64) void {
+    const dur = Io.Clock.Duration{
+        .raw = .{ .nanoseconds = @as(i96, @intCast(ms)) * std.time.ns_per_ms },
+        .clock = .awake,
+    };
+    dur.sleep(io) catch {};
+}
+
+/// Fixed loopback base; each test adds its own offset so parallel runs and
+/// TIME_WAIT leftovers never collide (plus SO_REUSEADDR).
+pub const test_port_base: u16 = 24800;
+
+/// One mesh edge (our dialed connection to a peer). Exactly one mutex
+/// guards the socket; the dialer is the only creator. Accepted connections
+/// are receive-only and never stored (their reader threads push straight
+/// to the inbox and die with the socket) — so there is no replace race
+/// and no handshake: at most two TCP connections per pair, each side
+/// sending on its own dialed one.
+const Peer = struct {
+    id: NodeID,
+    addr: Net.IpAddress,
+    mu: std.atomic.Mutex = .unlocked,
+    stream: ?Net.Stream = null,
+    last_dial_ms: i64 = 0,
+    sent: u64 = 0,
+    dropped: u64 = 0,
+};
+
+/// Decoded arrivals waiting for the driver thread.
+const Inbox = struct {
+    mu: std.atomic.Mutex = .unlocked,
+    list: std.ArrayList(message.Envelope) = .empty,
+
+    pub fn push(self: *Inbox, gpa: std.mem.Allocator, env: message.Envelope) void {
+        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        defer self.mu.unlock();
+        self.list.append(gpa, env) catch {
+            // OOM on the receive path: drop the envelope (Raft-tolerant
+            // loss) rather than unwind a reader thread mid-frame.
+            var m = env;
+            m.deinit(gpa);
+        };
+    }
+
+    pub fn drain(self: *Inbox) std.ArrayList(message.Envelope) {
+        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        defer self.mu.unlock();
+        const out = self.list;
+        self.list = .empty;
+        return out;
+    }
+};
+
+/// Read one exact frame (u32 LE length + payload) from a stream.
+/// Short reads loop (legal on streams); oversize fails closed.
+fn readFrame(gpa: std.mem.Allocator, io: Io, stream: *const Net.Stream) ![]u8 {
+    var rbuf: [8192]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var lb: [4]u8 = undefined;
+    try r.interface.readSliceAll(&lb);
+    const len = std.mem.readInt(u32, &lb, .little);
+    if (len == 0 or len > max_frame_bytes) return error.Corruption;
+    const out = try gpa.alloc(u8, len);
+    errdefer gpa.free(out);
+    try r.interface.readSliceAll(out);
+    return out;
+}
+
+/// Write one frame (best effort; any error drops the message).
+fn writeFrame(io: Io, stream: *const Net.Stream, payload: []const u8) !void {
+    if (payload.len == 0 or payload.len > max_frame_bytes) return error.Corruption;
+    var wbuf: [8192]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    var lb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lb, @intCast(payload.len), .little);
+    try w.interface.writeAll(&lb);
+    try w.interface.writeAll(payload);
+    try w.interface.flush();
+}
+
+pub const NetNode = struct {
+    id: NodeID,
+    allocator: std.mem.Allocator,
+    io: Io,
+    port: u16,
+    node: *Node,
+    store: *store_mod.PebbleStateMachine,
+    db: *db_mod.DB,
+    dirname: []u8,
+    peers: std.AutoHashMapUnmanaged(NodeID, *Peer),
+    inbox: Inbox,
+    running: std.atomic.Value(bool),
+    listener: ?Net.Server = null,
+    listener_thread: ?std.Thread = null,
+    dialer_thread: ?std.Thread = null,
+    /// Accepted-connection lifecycle (one mutex for both lists): every
+    /// accepted socket is tracked until its reader exits, and every reader
+    /// thread is joined in `stop`. Without this, readers outlive node
+    /// teardown and touch freed memory (observed segfault). Only the
+    /// remover closes a socket: exactly-once close by construction.
+    tmu: std.atomic.Mutex = .unlocked,
+    conns: std.ArrayList(Net.Stream),
+    readers: std.ArrayList(std.Thread),
+    next_req_id: u64 = 1,
+
+    pub fn open(
+        gpa: std.mem.Allocator,
+        io: Io,
+        id: NodeID,
+        dirname: []const u8,
+        port: u16,
+        peer_addrs: *const std.AutoHashMapUnmanaged(NodeID, Net.IpAddress),
+        config: Config,
+        seed: u64,
+    ) !*NetNode {
+        const self = try gpa.create(NetNode);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .id = id,
+            .allocator = gpa,
+            .io = io,
+            .port = port,
+            .node = undefined,
+            .store = undefined,
+            .db = undefined,
+            .dirname = try gpa.dupe(u8, dirname),
+            .peers = .empty,
+            .inbox = .{},
+            .running = std.atomic.Value(bool).init(false),
+            .conns = .empty,
+            .readers = .empty,
+        };
+        errdefer {
+            gpa.free(self.dirname);
+            self.peers.deinit(gpa);
+        }
+        const dir = Io.Dir.cwd();
+        dir.createDirPath(io, dirname) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        const db = try db_mod.DB.open(gpa, io, self.dirname, db_mod.Options.forTests());
+        errdefer db.close();
+        self.db = db;
+        const store = try store_mod.PebbleStateMachine.open(gpa, db);
+        errdefer store.close();
+        self.store = store;
+        var pit = peer_addrs.iterator();
+        while (pit.next()) |kv| {
+            if (kv.key_ptr.* == id) continue;
+            const p = try gpa.create(Peer);
+            errdefer gpa.destroy(p);
+            p.* = .{ .id = kv.key_ptr.*, .addr = kv.value_ptr.* };
+            try self.peers.put(gpa, kv.key_ptr.*, p);
+        }
+        errdefer {
+            var it = self.peers.valueIterator();
+            while (it.next()) |pp| gpa.destroy(pp.*);
+            self.peers.deinit(gpa);
+        }
+        var peer_ids: std.ArrayList(NodeID) = .empty;
+        defer peer_ids.deinit(gpa);
+        var it2 = self.peers.iterator();
+        while (it2.next()) |kv| try peer_ids.append(gpa, kv.key_ptr.*);
+        // Node.open dupes the peer list internally (same as the simulator).
+        const node = try Node.open(gpa, id, peer_ids.items, config, store.stateMachine(), db, seed);
+        errdefer node.close();
+        self.node = node;
+        return self;
+    }
+
+    /// Start listener + dialer threads (idempotent-ish: call once).
+    pub fn start(self: *NetNode) !void {
+        self.running.store(true, .release);
+        var addr = Net.IpAddress{ .ip4 = .loopback(self.port) };
+        self.listener = try Net.IpAddress.listen(&addr, self.io, .{ .reuse_address = true });
+        errdefer {
+            if (self.listener) |*l| l.deinit(self.io);
+            self.listener = null;
+        }
+        self.listener_thread = try std.Thread.spawn(.{}, listenLoop, .{self});
+        errdefer {
+            self.running.store(false, .release);
+            if (self.listener) |*l| l.deinit(self.io);
+            self.listener = null;
+            self.listener_thread.?.join();
+            self.listener_thread = null;
+        }
+        self.dialer_thread = try std.Thread.spawn(.{}, dialLoop, .{self});
+    }
+
+    /// Stop threads and close sockets/DB (directory kept for restart).
+    /// Wake-up discipline (measured: plain close() does NOT unblock a
+    /// parked accept under Threaded Io): the listener is woken with a
+    /// self-dial (a real connection event, always observed), peer reads
+    /// with shutdown()+close (shutdown is the documented concurrent
+    /// cancellation for streams).
+    pub fn stop(self: *NetNode) void {
+        self.running.store(false, .release);
+        // Wake the listener with a dummy self-connection.
+        var self_addr = Net.IpAddress{ .ip4 = .loopback(self.port) };
+        if (Net.IpAddress.connect(&self_addr, self.io, .{ .mode = .stream })) |*c| {
+            c.close(self.io);
+        } else |_| {}
+        if (self.listener) |*l| {
+            l.deinit(self.io);
+            self.listener = null;
+        }
+        var it = self.peers.valueIterator();
+        while (it.next()) |pp| {
+            const p = pp.*;
+            while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+            if (p.stream) |*s| {
+                s.shutdown(self.io, .both) catch {};
+                s.close(self.io);
+                p.stream = null;
+            }
+            p.mu.unlock();
+        }
+        if (self.listener_thread) |t| {
+            t.join();
+            self.listener_thread = null;
+        }
+        if (self.dialer_thread) |t| {
+            t.join();
+            self.dialer_thread = null;
+        }
+        // Drain accepted sockets + readers until quiescent. The listen
+        // protocol above guarantees no new tracks appear once observed, so
+        // this terminates (in practice, one round): sweep closes wake every
+        // parked reader, joins reap them, and the re-check catches any
+        // straggler tracked mid-sweep. Clearing (not just joining) keeps a
+        // second stop() (kill then close) from joining twice.
+        while (true) {
+            while (!self.tmu.tryLock()) std.atomic.spinLoopHint();
+            if (self.conns.items.len == 0 and self.readers.items.len == 0) {
+                self.tmu.unlock();
+                break;
+            }
+            for (self.conns.items) |*s| {
+                s.shutdown(self.io, .both) catch {};
+                s.close(self.io);
+            }
+            self.conns.clearRetainingCapacity();
+            const threads = self.readers.toOwnedSlice(self.allocator) catch {
+                // OOM mid-teardown: retry (the next round re-steals).
+                self.tmu.unlock();
+                continue;
+            };
+            self.tmu.unlock();
+            defer self.allocator.free(threads);
+            for (threads) |t| t.join();
+        }
+        // Drain the network inbox (owned envelopes).
+        var left = self.inbox.drain();
+        defer left.deinit(self.allocator);
+        for (left.items) |*e| e.deinit(self.allocator);
+    }
+
+    pub fn close(self: *NetNode) void {
+        const gpa = self.allocator;
+        self.stop();
+        self.node.close();
+        self.store.close();
+        self.db.close();
+        var it = self.peers.valueIterator();
+        while (it.next()) |pp| gpa.destroy(pp.*);
+        self.peers.deinit(gpa);
+        // Post-stop these hold no live threads/sockets (stop joins and
+        // clears both lists); deinit the backing arrays only.
+        std.debug.assert(self.conns.items.len == 0);
+        std.debug.assert(self.readers.items.len == 0);
+        self.conns.deinit(gpa);
+        self.readers.deinit(gpa);
+        gpa.free(self.dirname);
+        gpa.destroy(self);
+    }
+
+    /// Remove a socket from tracking; true iff we removed it (and thus own
+    /// its close). The stop sweep and exiting readers coordinate through
+    /// this: exactly one closer, never zero, never two.
+    fn untrackConn(self: *NetNode, conn: *const Net.Stream) bool {
+        while (!self.tmu.tryLock()) std.atomic.spinLoopHint();
+        defer self.tmu.unlock();
+        for (self.conns.items, 0..) |*s, i| {
+            if (s.socket.handle == conn.socket.handle) {
+                _ = self.conns.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn listenLoop(self: *NetNode) void {
+        while (self.running.load(.acquire)) {
+            var srv = self.listener orelse break;
+            const conn = srv.accept(self.io) catch break;
+            // Re-check under the same lock the stop sweep uses: after this
+            // point stop() is either already past (flag visible → close and
+            // track nothing) or will still see this track in its sweep.
+            // Either way no connection escapes both teardown paths.
+            while (!self.tmu.tryLock()) std.atomic.spinLoopHint();
+            if (!self.running.load(.acquire)) {
+                self.tmu.unlock();
+                var c = conn;
+                c.close(self.io);
+                break;
+            }
+            // Track the socket before spawning: stop() shutdowns every
+            // tracked socket, so no reader can outlive teardown.
+            self.conns.append(self.allocator, conn) catch {
+                self.tmu.unlock();
+                var c = conn;
+                c.close(self.io);
+                continue;
+            };
+            const t = std.Thread.spawn(.{}, readLoop, .{ self, conn }) catch {
+                _ = self.conns.pop();
+                self.tmu.unlock();
+                var c = conn;
+                c.close(self.io);
+                continue;
+            };
+            self.readers.append(self.allocator, t) catch {
+                self.tmu.unlock();
+                t.detach();
+                continue;
+            };
+            self.tmu.unlock();
+        }
+    }
+
+    fn dialLoop(self: *NetNode) void {
+        while (self.running.load(.acquire)) {
+            var it = self.peers.valueIterator();
+            while (it.next()) |pp| {
+                if (!self.running.load(.acquire)) break;
+                const p = pp.*;
+                while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+                const need = p.stream == null;
+                const now = nowMs(self.io);
+                const due = now - p.last_dial_ms >= 200;
+                p.mu.unlock();
+                if (!need or !due) continue;
+                const s = Net.IpAddress.connect(&p.addr, self.io, .{ .mode = .stream }) catch {
+                    while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+                    p.last_dial_ms = nowMs(self.io);
+                    p.mu.unlock();
+                    continue;
+                };
+                while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+                if (p.stream != null) {
+                    // Lost a redial race with ourselves (single dialer, so
+                    // only via stop/restart overlap): keep the old one.
+                    p.mu.unlock();
+                    var c = s;
+                    c.close(self.io);
+                } else {
+                    p.stream = s;
+                    p.last_dial_ms = now;
+                    p.mu.unlock();
+                }
+            }
+            sleepMs(self.io, 50);
+        }
+    }
+
+    /// Reader for an accepted connection: receive-only, routes by envelope,
+    /// dies with the connection. Closes its socket only if still tracked
+    /// (see `untrackConn`): the stop sweep may have closed it already.
+    fn readLoop(self: *NetNode, conn: Net.Stream) void {
+        var c = conn;
+        defer if (self.untrackConn(&c)) c.close(self.io);
+        while (self.running.load(.acquire)) {
+            const frame = readFrame(self.allocator, self.io, &c) catch break;
+            defer self.allocator.free(frame);
+            var env = codec.decode(self.allocator, frame) catch continue;
+            if (env.to != self.id) {
+                env.deinit(self.allocator);
+                continue;
+            }
+            self.inbox.push(self.allocator, env);
+        }
+    }
+
+    /// Driver-side pump: network inbox -> node, node tick, outbox -> net.
+    /// The ONLY place the node is touched (thread-safety by construction).
+    pub fn pump(self: *NetNode) !void {
+        var arrived = self.inbox.drain();
+        defer arrived.deinit(self.allocator);
+        for (arrived.items) |*e| {
+            // Move ownership into the node; on overload (OOM) drop the
+            // envelope (Raft-tolerant loss, counted implicitly by retry).
+            self.node.receive(e.*) catch {
+                var m = e.*;
+                m.deinit(self.allocator);
+            };
+        }
+        try self.node.tick();
+        var out = self.node.takeOutbox();
+        defer out.deinit(self.allocator);
+        for (out.items) |*e| {
+            self.send(e);
+        }
+    }
+
+    fn send(self: *NetNode, env: *message.Envelope) void {
+        const gpa = self.allocator;
+        const p = self.peers.get(env.to) orelse {
+            var m = env.*;
+            m.deinit(gpa);
+            return;
+        };
+        const bytes = codec.encode(gpa, env) catch {
+            var m = env.*;
+            m.deinit(gpa);
+            return;
+        };
+        defer gpa.free(bytes);
+        if (bytes.len > max_frame_bytes) {
+            // Oversize (huge snapshot): loud drop, counted. Chunking is the
+            // documented follow-up; truncation would corrupt the receiver.
+            var m = env.*;
+            m.deinit(gpa);
+            p.dropped += 1;
+            return;
+        }
+        while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+        defer p.mu.unlock();
+        const s = p.stream orelse {
+            // No connection yet (dialer working on it): drop, will retry
+            // at the Raft level (heartbeats/appends are periodic).
+            var m = env.*;
+            m.deinit(gpa);
+            p.dropped += 1;
+            return;
+        };
+        writeFrame(self.io, &s, bytes) catch {
+            // Dead connection: close under lock; dialer redials. Message
+            // dropped (Raft-tolerant loss).
+            s.close(self.io);
+            p.stream = null;
+            var m = env.*;
+            m.deinit(gpa);
+            p.dropped += 1;
+            return;
+        };
+        // Envelope ownership transfers into bytes above; free the shell.
+        // (encode duped everything, so just deinit the envelope.)
+        var m = env.*;
+        m.deinit(gpa);
+        p.sent += 1;
+    }
+};
+
+/// Wall-clock-driven cluster over loopback TCP: same scenarios as the
+/// deterministic simulator, with real sockets, threads and timeouts.
+/// Flakiness budget: generous deadlines (tens of seconds), sequential
+/// tests, distinct ports/dirs per test, SO_REUSEADDR everywhere.
+pub const NetCluster = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    base_dir: []u8, // owned
+    seed: u64,
+    config: Config,
+    size: usize,
+    port_base: u16,
+    nodes: std.AutoHashMapUnmanaged(NodeID, *NetNode),
+    dirs: std.AutoHashMapUnmanaged(NodeID, []u8),
+    down: std.AutoHashMapUnmanaged(NodeID, void),
+    next_req_id: u64,
+
+    /// Open `n` nodes (`1..=n`) on `port_base+1..=port_base+n`.
+    pub fn open(
+        allocator: std.mem.Allocator,
+        io: Io,
+        base_dir: []const u8,
+        n: usize,
+        port_base: u16,
+        config: Config,
+        seed: u64,
+    ) !*NetCluster {
+        std.debug.assert(n >= 1);
+        const self = try allocator.create(NetCluster);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .base_dir = try allocator.dupe(u8, base_dir),
+            .seed = seed,
+            .config = config,
+            .size = n,
+            .port_base = port_base,
+            .nodes = .empty,
+            .dirs = .empty,
+            .down = .empty,
+            .next_req_id = 1,
+        };
+        errdefer {
+            self.closeParts();
+            allocator.free(self.base_dir);
+            allocator.destroy(self);
+        }
+        const dir = Io.Dir.cwd();
+        dir.createDirPath(io, base_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        var addrs = std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress){};
+        defer addrs.deinit(allocator);
+        var id: NodeID = 1;
+        while (id <= n) : (id += 1) {
+            try addrs.put(allocator, id, .{ .ip4 = .loopback(port_base + @as(u16, @intCast(id))) });
+        }
+        id = 1;
+        while (id <= n) : (id += 1) {
+            try self.addNode(id, &addrs);
+        }
+        return self;
+    }
+
+    fn nodeDirName(self: *NetCluster, id: NodeID) ![]u8 {
+        var fb: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&fb, "n{d}", .{id});
+        return util.joinPath(self.allocator, self.base_dir, name);
+    }
+
+    fn addNode(
+        self: *NetCluster,
+        id: NodeID,
+        addrs: *const std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress),
+    ) !void {
+        const gpa = self.allocator;
+        const dirname = try self.nodeDirName(id);
+        errdefer gpa.free(dirname);
+        try self.dirs.put(gpa, id, dirname);
+        errdefer _ = self.dirs.fetchRemove(id);
+        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), addrs, self.config, self.seed + id);
+        errdefer node.close();
+        try self.nodes.put(gpa, id, node);
+        errdefer _ = self.nodes.fetchRemove(id);
+        try node.start();
+    }
+
+    fn closeParts(self: *NetCluster) void {
+        var nit = self.nodes.valueIterator();
+        while (nit.next()) |np| np.*.close();
+        self.nodes.deinit(self.allocator);
+        var dit = self.dirs.valueIterator();
+        while (dit.next()) |dp| self.allocator.free(dp.*);
+        self.dirs.deinit(self.allocator);
+        self.down.deinit(self.allocator);
+    }
+
+    pub fn close(self: *NetCluster) void {
+        const alloc = self.allocator;
+        self.closeParts();
+        alloc.free(self.base_dir);
+        alloc.destroy(self);
+    }
+
+    fn isUp(self: *NetCluster, id: NodeID) bool {
+        return !self.down.contains(id) and self.nodes.contains(id);
+    }
+
+    /// Pump every live node once (network in, tick, network out).
+    pub fn pumpAll(self: *NetCluster) !void {
+        var it = self.nodes.iterator();
+        while (it.next()) |kv| {
+            if (!self.isUp(kv.key_ptr.*)) continue;
+            try kv.value_ptr.*.pump();
+        }
+    }
+
+    /// Live leader id, if exactly one node considers itself leader.
+    pub fn leader(self: *NetCluster) ?NodeID {
+        var found: ?NodeID = null;
+        var it = self.nodes.iterator();
+        while (it.next()) |kv| {
+            if (!self.isUp(kv.key_ptr.*)) continue;
+            if (!kv.value_ptr.*.node.isLeader()) continue;
+            if (found != null) return null;
+            found = kv.key_ptr.*;
+        }
+        return found;
+    }
+
+    /// Poll until a single leader emerges or the deadline passes.
+    pub fn runUntilLeader(self: *NetCluster, deadline_ms: u64) !NodeID {
+        const end = nowMs(self.io) + @as(i64, @intCast(deadline_ms));
+        while (nowMs(self.io) < end) {
+            if (self.leader()) |id| return id;
+            try self.pumpAll();
+            sleepMs(self.io, 2);
+        }
+        return error.NoLeader;
+    }
+
+    /// Propose a write command on the current leader.
+    pub fn propose(self: *NetCluster, command: []const u8) !struct { leader: NodeID, index: Index, id: u64 } {
+        const lid = self.leader() orelse return error.NoLeader;
+        const node = self.nodes.get(lid).?;
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+        const idx = node.node.propose(command, types.local_client, id) catch |err| switch (err) {
+            error.NotLeader => return error.NoLeader,
+            else => |e| return e,
+        };
+        return .{ .leader = lid, .index = idx, .id = id };
+    }
+
+    /// Poll until some live node has committed `index`.
+    pub fn waitCommitted(self: *NetCluster, index: Index, deadline_ms: u64) !void {
+        const end = nowMs(self.io) + @as(i64, @intCast(deadline_ms));
+        while (nowMs(self.io) < end) {
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                if (!self.isUp(kv.key_ptr.*)) continue;
+                if (kv.value_ptr.*.node.log.commit_index >= index) return;
+            }
+            try self.pumpAll();
+            sleepMs(self.io, 2);
+        }
+        return error.Timeout;
+    }
+
+    /// Poll until every live node applied `index`.
+    pub fn waitApplied(self: *NetCluster, index: Index, deadline_ms: u64) !void {
+        const end = nowMs(self.io) + @as(i64, @intCast(deadline_ms));
+        while (nowMs(self.io) < end) {
+            var done = true;
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                if (!self.isUp(kv.key_ptr.*)) continue;
+                if (kv.value_ptr.*.node.applied_index < index) done = false;
+            }
+            if (done) return;
+            try self.pumpAll();
+            sleepMs(self.io, 2);
+        }
+        return error.Timeout;
+    }
+
+    /// Full linearizable read from the current leader.
+    pub fn readOnLeader(self: *NetCluster, command: []const u8, deadline_ms: u64) ![]u8 {
+        const lid = self.leader() orelse return error.NoLeader;
+        const node = self.nodes.get(lid).?;
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+        node.node.clientRead(command, types.local_client, id) catch |err| switch (err) {
+            error.NotLeader => return error.NoLeader,
+            else => |e| return e,
+        };
+        const end = nowMs(self.io) + @as(i64, @intCast(deadline_ms));
+        while (nowMs(self.io) < end) {
+            try self.pumpAll();
+            sleepMs(self.io, 2);
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                if (!self.isUp(kv.key_ptr.*)) continue;
+                var resps = kv.value_ptr.*.node.takeResponses();
+                defer resps.deinit(self.allocator);
+                for (resps.items) |*r| {
+                    defer r.deinit(self.allocator);
+                    if (r.id != id) continue;
+                    switch (r.response) {
+                        .read => |b| return try self.allocator.dupe(u8, b),
+                        .err => return error.Aborted,
+                        else => return error.UnexpectedResponse,
+                    }
+                }
+            }
+        }
+        return error.Timeout;
+    }
+
+    /// Crash a node: stop threads, close handles, keep its directory.
+    pub fn kill(self: *NetCluster, id: NodeID) !void {
+        const kv = self.nodes.fetchRemove(id) orelse return error.UnknownNode;
+        kv.value.close();
+        try self.down.put(self.allocator, id, {});
+    }
+
+    /// Restart a killed node from its on-disk state (same port).
+    pub fn restart(self: *NetCluster, id: NodeID) !void {
+        if (self.nodes.contains(id)) return error.AlreadyUp;
+        _ = self.down.fetchRemove(id);
+        const gpa = self.allocator;
+        var addrs = std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress){};
+        defer addrs.deinit(gpa);
+        var pid: NodeID = 1;
+        while (pid <= self.size) : (pid += 1) {
+            try addrs.put(gpa, pid, .{ .ip4 = .loopback(self.port_base + @as(u16, @intCast(pid))) });
+        }
+        const dirname = self.dirs.get(id) orelse return error.UnknownNode;
+        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), &addrs, self.config, self.seed + id);
+        errdefer node.close();
+        try self.nodes.put(gpa, id, node);
+        errdefer _ = self.nodes.fetchRemove(id);
+        try node.start();
+    }
+};
+
+const net_test_config: Config = .{
+    .election_timeout_min = 10,
+    .election_timeout_max = 20,
+    .heartbeat_interval = 4,
+    .max_append_entries = 100,
+    .snapshot_threshold = 0,
+};
+
+fn openNetCluster(gpa: std.mem.Allocator, io: Io, base: []const u8, n: usize, port_base: u16) !*NetCluster {
+    const dir = Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    return NetCluster.open(gpa, io, base, n, port_base, net_test_config, 9000);
+}
+
+test "net three nodes elect, replicate and read" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-n1-001";
+    var c = try openNetCluster(gpa, io, base, 3, 24801);
+    defer {
+        c.close();
+        Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(30000);
+    try std.testing.expect(lid >= 1 and lid <= 3);
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        var kb: [32]u8 = undefined;
+        var vb: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "nk{d:0>3}", .{i});
+        const v = try std.fmt.bufPrint(&vb, "nv{d}", .{i});
+        const op = try store_mod.encodeSet(gpa, k, v);
+        defer gpa.free(op);
+        const p = try c.propose(op);
+        try c.waitCommitted(p.index, 30000);
+        try c.waitApplied(p.index, 30000);
+        const q = try store_mod.encodeGet(gpa, k);
+        defer gpa.free(q);
+        const got = try c.readOnLeader(q, 30000);
+        defer gpa.free(got);
+        try std.testing.expect(got[0] == 1);
+    }
+}
+
+test "net leader kill fails over without losing committed writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-n2-001";
+    var c = try openNetCluster(gpa, io, base, 3, 24901);
+    defer {
+        c.close();
+        Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const p0 = try c.runUntilLeader(30000);
+    const op = try store_mod.encodeSet(gpa, "fk", "fv");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    try c.waitCommitted(p.index, 30000);
+    try c.waitApplied(p.index, 30000);
+    try c.kill(p0);
+    const p1 = try c.runUntilLeader(30000);
+    try std.testing.expect(p1 != p0);
+    // Committed write survives on the new leader.
+    const q = try store_mod.encodeGet(gpa, "fk");
+    defer gpa.free(q);
+    const got = try c.readOnLeader(q, 30000);
+    defer gpa.free(got);
+    try std.testing.expect(got[0] == 1);
+    // Old leader restarts and rejoins as a follower.
+    try c.restart(p0);
+    const p2 = try c.runUntilLeader(30000);
+    try std.testing.expect(p2 == p1);
+}
+
+test "net node lifecycle starts pumps stops cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-ndebug-001";
+    const dir = Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    defer dir.deleteTree(io, base) catch {};
+    var addrs = std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress){};
+    defer addrs.deinit(gpa);
+    var n = try NetNode.open(gpa, io, 1, "test-raft-ndebug-001/n1", 24991, &addrs, net_test_config, 777);
+    defer n.close();
+    try n.start();
+    var i: usize = 0;
+    while (i < 50) : (i += 1) {
+        try n.pump();
+    }
+}

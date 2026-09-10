@@ -43,6 +43,7 @@
 |---|---|---|---|
 | `09-Raft-选馆长抄书.md` | 选主/复制/提交/ReadIndex | `raft_node.zig:1-49` | Lab4 |
 | `18-主从复制-一主多从.md` | 角色/读写分级/延迟/故障转移 | `replication.zig` | Lab4 |
+| `23-真网络-TCP传输.md` | 线格式/连接模型/teardown 四仗 | `raft_codec/net.zig` | 动手：回环三节点 |
 | `19-多种复制算法-怎么选.md` | Raft/链式/主备选型+双铁律 | `repl_core/chain/primary_backup.zig` | Lab4 |
 | `20-种子与恶意输入.md` | 多种子矩阵+脏水电池+两战果 | `util.testSeed/hostile_test.zig` | 全 Lab |
 | `21-SQL-迷你数据库.md` | 词法/语法/执行+三铁律 | `sql_lex/parse/exec/test.zig` | 动手：CLI sql 动词 |

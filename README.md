@@ -53,8 +53,12 @@ requests carry `reply_to`, rewritten by forwarders so answers complete
 exactly once locally (untracked arrivals are dropped); same-term leader
 *claims* step down instead of panicking while same-term campaigns are
 fast-denied (no spurious abdication); and snapshots exist (toydb has none).
-Out of scope (as in toydb): membership changes, leases/pre-vote, real network
-transport, snapshot chunking.
+Out of scope (as in toydb): membership changes, leases/pre-vote, snapshot
+chunking. Real network transport exists as a separate layer
+(`raft_codec.zig` wire format v1 + `raft_net.zig` loopback TCP mesh with
+reconnect; loss-tolerant by Raft design, 64MB frame cap): the deterministic
+simulator stays the primary tested path, live-socket clusters cover
+elect/replicate/read/failover/restart end to end.
 
 ## Scope notes (honest deltas vs upstream Pebble)
 

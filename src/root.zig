@@ -41,6 +41,8 @@ pub const raft_persist = @import("raft_persist.zig");
 pub const raft_store = @import("raft_store.zig");
 pub const raft_node = @import("raft_node.zig");
 pub const raft_cluster = @import("raft_cluster.zig");
+pub const raft_codec = @import("raft_codec.zig");
+pub const raft_net = @import("raft_net.zig");
 pub const replication = @import("replication.zig");
 pub const sql_lex = @import("sql_lex.zig");
 pub const sql_parse = @import("sql_parse.zig");
@@ -101,6 +103,8 @@ test {
     _ = @import("raft_store.zig");
     _ = @import("raft_node.zig");
     _ = @import("raft_cluster.zig");
+    _ = @import("raft_codec.zig");
+    _ = @import("raft_net.zig");
     _ = @import("hostile_test.zig");
     _ = @import("txn.zig");
     _ = @import("replication.zig");
