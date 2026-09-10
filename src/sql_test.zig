@@ -391,6 +391,116 @@ test "sql transaction write conflict" {
     try std.testing.expectEqual(@as(u64, 1), db.getMetrics().write_conflicts);
 }
 
+test "sql transaction schema conflict" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-txn-005");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-txn-005") catch {};
+    }
+    var s1 = sql.SQL.init(db);
+    defer s1.deinit();
+    var s2 = sql.SQL.init(db);
+    defer s2.deinit();
+    try expectExec(gpa, &s1, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (1, 10);", 1);
+    // s1 pins the schema with a read, buffers a write while the schema
+    // is intact, then s2 drops the table: the commit must abort loudly
+    // instead of landing rows for a dropped table.
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectQuery(gpa, &s1, "SELECT v FROM t WHERE id = 1;", &.{"10"});
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (2, 20);", 1);
+    try expectExec(gpa, &s2, "DROP TABLE t;", 1);
+    try std.testing.expectError(error.WriteConflict, s1.exec(gpa, "COMMIT;"));
+    // Drop + recreate inside ONE txn (no concurrency) commits cleanly.
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "CREATE TABLE u (id INTEGER PRIMARY KEY);", 0);
+    try expectExec(gpa, &s1, "INSERT INTO u VALUES (7);", 1);
+    try expectExec(gpa, &s1, "COMMIT;", 0);
+    try expectQuery(gpa, &s1, "SELECT id FROM u;", &.{"7"});
+}
+
+test "sql select for update locks rows" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-forupd-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-forupd-001") catch {};
+    }
+    var s1 = sql.SQL.init(db);
+    defer s1.deinit();
+    var s2 = sql.SQL.init(db);
+    defer s2.deinit();
+    try expectExec(gpa, &s1, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    // Outside a transaction there is nothing to hold locks.
+    try std.testing.expectError(error.NoTransaction, s1.query(gpa, "SELECT v FROM t FOR UPDATE;"));
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try expectQuery(gpa, &s1, "SELECT v FROM t WHERE id = 1 FOR UPDATE;", &.{"10"});
+    // s2's locked read and direct write both fail fast.
+    try std.testing.expectError(error.LockConflict, s2.query(gpa, "SELECT v FROM t WHERE id = 1 FOR UPDATE;"));
+    try std.testing.expectError(error.LockConflict, s2.exec(gpa, "UPDATE t SET v = 11 WHERE id = 1;"));
+    // Unlocked row is unaffected; own txn proceeds.
+    try expectQuery(gpa, &s2, "SELECT v FROM t WHERE id = 2 FOR UPDATE;", &.{"20"});
+    try expectExec(gpa, &s1, "UPDATE t SET v = 11 WHERE id = 1;", 1);
+    try expectExec(gpa, &s1, "COMMIT;", 0);
+    // Released — but s2 still sees its old snapshot (repeatable read), so
+    // end it and start fresh before locking.
+    try expectExec(gpa, &s2, "ROLLBACK;", 0);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try expectQuery(gpa, &s2, "SELECT v FROM t WHERE id = 1 FOR UPDATE;", &.{"11"});
+    try expectExec(gpa, &s2, "UPDATE t SET v = 12 WHERE id = 1;", 1);
+    try expectExec(gpa, &s2, "COMMIT;", 0);
+    try expectQuery(gpa, &s1, "SELECT v FROM t WHERE id = 1;", &.{"12"});
+}
+
+test "sql for update restrictions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-forupd-002");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-forupd-002") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    try expectExec(gpa, &s, "CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try std.testing.expectError(error.ForUpdateUnsupported, s.query(gpa, "SELECT * FROM a JOIN b ON a.id = b.id FOR UPDATE;"));
+    try std.testing.expectError(error.ForUpdateUnsupported, s.query(gpa, "SELECT COUNT(*) FROM a FOR UPDATE;"));
+    try std.testing.expectError(error.ForUpdateUnsupported, s.query(gpa, "SELECT DISTINCT id FROM a FOR UPDATE;"));
+    try expectExec(gpa, &s, "ROLLBACK;", 0);
+}
+
+test "sql savepoint partial rollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-sp-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-sp-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    // Savepoints need a transaction.
+    try std.testing.expectError(error.NoTransaction, s.exec(gpa, "SAVEPOINT s1;"));
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 10);", 1);
+    try expectExec(gpa, &s, "SAVEPOINT s1;", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (2, 20);", 1);
+    try expectExec(gpa, &s, "ROLLBACK TO s1;", 0);
+    try expectQuery(gpa, &s, "SELECT id FROM t ORDER BY id;", &.{"1"});
+    try expectExec(gpa, &s, "RELEASE s1;", 0);
+    try std.testing.expectError(error.NoSuchSavepoint, s.exec(gpa, "ROLLBACK TO s1;"));
+    try expectExec(gpa, &s, "COMMIT;", 0);
+    try expectQuery(gpa, &s, "SELECT id FROM t ORDER BY id;", &.{"1"});
+}
+
 test "sql persistence across reopen" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

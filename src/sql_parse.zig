@@ -172,6 +172,7 @@ pub const Select = struct {
     order_by: []OrderItem,
     limit: ?i64,
     offset: ?i64,
+    for_update: bool,
 };
 
 pub const CreateTable = struct {
@@ -216,6 +217,9 @@ pub const Stmt = union(enum) {
     begin,
     commit,
     rollback,
+    savepoint: []u8,
+    rollback_to: []u8,
+    release_sp: []u8,
     insert: Insert,
     update: Update,
     delete: Delete,
@@ -336,8 +340,22 @@ fn parseStmt(p: *Parser) !Stmt {
         },
         .kw_rollback => {
             _ = p.next();
+            if (p.peek().kind == .ident and std.ascii.eqlIgnoreCase(p.peek().span, "to")) {
+                _ = p.next();
+                return .{ .rollback_to = try p.parseIdent() };
+            }
             _ = p.eat(.kw_transaction);
             return .rollback;
+        },
+        .kw_savepoint => {
+            _ = p.next();
+            return .{ .savepoint = try p.parseIdent() };
+        },
+        .kw_release => {
+            _ = p.next();
+            // Optional SAVEPOINT keyword (Postgres-compatible).
+            if (p.peek().kind == .kw_savepoint) _ = p.next();
+            return .{ .release_sp = try p.parseIdent() };
         },
         .kw_select, .lparen => .{ .select = try parseSelect(p) },
         else => ParseError.UnexpectedToken,
@@ -624,6 +642,11 @@ fn parseSelect(p: *Parser) !Select {
     } else if (p.eat(.kw_offset)) {
         offset = try parseLimitInt(p);
     }
+    var for_update = false;
+    if (p.eat(.kw_for)) {
+        _ = try p.expect(.kw_update);
+        for_update = true;
+    }
     return .{
         .distinct = distinct,
         .items = try items.toOwnedSlice(p.al),
@@ -634,6 +657,7 @@ fn parseSelect(p: *Parser) !Select {
         .order_by = order_by,
         .limit = limit,
         .offset = offset,
+        .for_update = for_update,
     };
 }
 
@@ -952,6 +976,21 @@ test "parse transaction statements" {
     var r = try parse(gpa, "ROLLBACK;");
     defer r.deinit();
     try std.testing.expect(r.stmt == .rollback);
+    var f = try parse(gpa, "SELECT a FROM t WHERE a > 1 ORDER BY a LIMIT 2 FOR UPDATE;");
+    defer f.deinit();
+    try std.testing.expect(f.stmt.select.for_update);
+    var nf = try parse(gpa, "SELECT a FROM t;");
+    defer nf.deinit();
+    try std.testing.expect(!nf.stmt.select.for_update);
+    var sp = try parse(gpa, "SAVEPOINT s1;");
+    defer sp.deinit();
+    try std.testing.expectEqualStrings("s1", sp.stmt.savepoint);
+    var rt = try parse(gpa, "ROLLBACK TO s1;");
+    defer rt.deinit();
+    try std.testing.expectEqualStrings("s1", rt.stmt.rollback_to);
+    var rel = try parse(gpa, "RELEASE SAVEPOINT s1;");
+    defer rel.deinit();
+    try std.testing.expectEqualStrings("s1", rel.stmt.release_sp);
 }
 
 test "parse errors" {

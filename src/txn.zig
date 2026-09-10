@@ -61,13 +61,81 @@ const State = enum {
     rolledback,
 };
 
+/// Named partial-rollback point: batch length + deep mirror clone.
+/// Locks and schema notes are NOT rolled back (kept superset fails safe:
+/// over-locking aborts loudly, schema re-checks stay valid).
+const Savepoint = struct {
+    name: []u8, // owned
+    batch_len: usize,
+    mirror: std.StringHashMapUnmanaged(MirrorOp),
+
+    pub fn deinit(self: *Savepoint, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        var it = self.mirror.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(gpa);
+        }
+        self.mirror.deinit(gpa);
+    }
+};
+
+/// Deep-clone a mirror map (for savepoints).
+fn cloneMirror(gpa: std.mem.Allocator, src: *const std.StringHashMapUnmanaged(MirrorOp)) !std.StringHashMapUnmanaged(MirrorOp) {
+    var out: std.StringHashMapUnmanaged(MirrorOp) = .empty;
+    errdefer {
+        var it = out.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(gpa);
+        }
+        out.deinit(gpa);
+    }
+    var it = src.iterator();
+    while (it.next()) |kv| {
+        const nk = try gpa.dupe(u8, kv.key_ptr.*);
+        errdefer gpa.free(nk);
+        var merges: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (merges.items) |m| gpa.free(m);
+            merges.deinit(gpa);
+        }
+        for (kv.value_ptr.merges.items) |m| {
+            try merges.append(gpa, try gpa.dupe(u8, m));
+        }
+        const base = if (kv.value_ptr.base) |b| try gpa.dupe(u8, b) else null;
+        errdefer if (base) |b| gpa.free(b);
+        try out.put(gpa, nk, .{ .base = base, .deleted = kv.value_ptr.deleted, .merges = merges });
+    }
+    return out;
+}
+
+/// Catalog observation for schema-conflict detection (all owned).
+const SeenSchema = struct {
+    catkey: []u8, // catalog key bytes (layout owned by the caller layer)
+    bytes: ?[]u8, // committed catalog value at first sight (null = absent)
+
+    pub fn deinit(self: *SeenSchema, gpa: std.mem.Allocator) void {
+        gpa.free(self.catkey);
+        if (self.bytes) |b| gpa.free(b);
+    }
+};
+
 /// Snapshot-isolated transaction (single-shot: begin -> commit/rollback).
 pub const Txn = struct {
     db: *db_mod.DB,
     gpa: std.mem.Allocator,
+    /// Unique id for row-lock ownership (see `lock`).
+    id: u64,
     snap: db_mod.Snapshot,
     batch: db_mod.Batch,
     mirror: std.StringHashMapUnmanaged(MirrorOp),
+    savepoints: std.ArrayList(Savepoint),
+    /// First-committed-schema sighting per table (SQL records via
+    /// `noteSchema`; first wins — later statements may observe more).
+    schema_seen: std.StringHashMapUnmanaged(SeenSchema),
+    /// Tables that received row writes this txn (SQL records).
+    rows_written: std.StringHashMapUnmanaged(void),
     state: State,
 
     /// Begin: pin the current sequence number and register for
@@ -78,13 +146,18 @@ pub const Txn = struct {
             var s = snap;
             db.releaseSnapshot(&s);
         }
-        try db.registerTxn(snap.seq);
+        const id = db.nextTxnId();
+        try db.registerTxn(id, snap.seq);
         return .{
             .db = db,
             .gpa = gpa,
+            .id = id,
             .snap = snap,
             .batch = db_mod.Batch.init(gpa),
             .mirror = .empty,
+            .savepoints = .empty,
+            .schema_seen = .empty,
+            .rows_written = .empty,
             .state = .active,
         };
     }
@@ -100,6 +173,17 @@ pub const Txn = struct {
             kv.value_ptr.deinit(self.gpa);
         }
         self.mirror.deinit(self.gpa);
+        for (self.savepoints.items) |*sp| sp.deinit(self.gpa);
+        self.savepoints.deinit(self.gpa);
+        var sit = self.schema_seen.iterator();
+        while (sit.next()) |kv| {
+            self.gpa.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(self.gpa);
+        }
+        self.schema_seen.deinit(self.gpa);
+        var rit = self.rows_written.iterator();
+        while (rit.next()) |kv| self.gpa.free(kv.key_ptr.*);
+        self.rows_written.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -118,8 +202,24 @@ pub const Txn = struct {
 
     /// Buffer a point write (visible to this txn immediately, to others
     /// only after commit).
+    /// Take the row lock (fail-fast NOWAIT): locked by another live txn
+    /// -> `error.LockConflict`. Own locks re-enter; released at commit /
+    /// rollback along with everything else (strict holding, no leasing).
+    pub fn lock(self: *Txn, key: []const u8) !void {
+        try self.checkActive();
+        try self.db.tryLock(key, self.id);
+    }
+
+    /// Point-write lock gate: a live foreign lock fails the write
+    /// immediately (earlier and louder than commit-time FCW). Own locks
+    /// and unlocked keys pass.
+    fn checkWriteLock(self: *Txn, key: []const u8) !void {
+        if (self.db.lockedByOther(key, self.id)) return error.LockConflict;
+    }
+
     pub fn set(self: *Txn, key: []const u8, value: []const u8) !void {
         try self.checkActive();
+        try self.checkWriteLock(key);
         try self.batch.set(key, value);
         const m = try self.mirrorFor(key);
         if (m.base) |b| self.gpa.free(b);
@@ -132,6 +232,7 @@ pub const Txn = struct {
     /// Buffer a point tombstone.
     pub fn delete(self: *Txn, key: []const u8) !void {
         try self.checkActive();
+        try self.checkWriteLock(key);
         try self.batch.delete(key);
         const m = try self.mirrorFor(key);
         if (m.base) |b| self.gpa.free(b);
@@ -144,6 +245,7 @@ pub const Txn = struct {
     /// Buffer a merge operand (folds over set-base or snapshot base).
     pub fn merge(self: *Txn, key: []const u8, value: []const u8) !void {
         try self.checkActive();
+        try self.checkWriteLock(key);
         try self.batch.merge(key, value);
         const m = try self.mirrorFor(key);
         try m.merges.append(self.gpa, try self.gpa.dupe(u8, value));
@@ -263,17 +365,43 @@ pub const Txn = struct {
     /// funnel here so the three cleanup steps cannot drift apart).
     fn abortActive(self: *Txn) void {
         std.debug.assert(self.state == .active);
-        self.db.unregisterTxn(self.snap.seq);
+        self.db.unregisterTxn(self.id);
         self.db.releaseSnapshot(&self.snap);
         self.state = .rolledback;
     }
 
+    /// Record a first-committed-schema sighting (first wins: later
+    /// statements may observe newer schemas, but the earliest observation
+    /// is what earlier statements ran against). `committed` is the direct
+    /// committed-state read (never mirror-aware), null when absent.
+    pub fn noteSchema(self: *Txn, table: []const u8, catkey: []const u8, committed: ?[]const u8) !void {
+        try self.checkActive();
+        if (self.schema_seen.contains(table)) return;
+        const ck = try self.gpa.dupe(u8, catkey);
+        errdefer self.gpa.free(ck);
+        const cb = if (committed) |b| try self.gpa.dupe(u8, b) else null;
+        errdefer if (cb) |b| self.gpa.free(b);
+        const tk = try self.gpa.dupe(u8, table);
+        errdefer self.gpa.free(tk);
+        try self.schema_seen.put(self.gpa, tk, .{ .catkey = ck, .bytes = cb });
+    }
+
+    /// Record that row writes targeted `table` (for schema check at commit).
+    pub fn noteRowWrite(self: *Txn, table: []const u8) !void {
+        try self.checkActive();
+        if (self.rows_written.contains(table)) return;
+        try self.rows_written.put(self.gpa, try self.gpa.dupe(u8, table), {});
+    }
+
     /// Commit with first-committer-wins: every key in the write-set must be
     /// untouched by concurrent committers (committed after our begin seq),
-    /// and no range op may have committed concurrently (conservative fence).
-    /// On conflict — or on apply failure — the txn auto-rolls-back (like
-    /// Postgres aborting the txn) and the original error is returned.
-    /// Read-only transactions (empty write-set) always commit cleanly.
+    /// no range op may have committed concurrently (conservative fence),
+    /// and every row-written table's committed catalog must still equal its
+    /// first sighting (catches concurrent DDL that key checks cannot see:
+    /// same-name drops, recreates, column changes). On conflict — or on
+    /// apply failure — the txn auto-rolls-back (like Postgres aborting the
+    /// txn) and the original error is returned. Read-only transactions
+    /// (empty write-set) always commit cleanly.
     pub fn commit(self: *Txn) !void {
         try self.checkActive();
         errdefer self.abortActive();
@@ -290,8 +418,19 @@ pub const Txn = struct {
             self.db.noteWriteConflict();
             return error.WriteConflict;
         }
+        var rit = self.rows_written.iterator();
+        while (rit.next()) |kv| {
+            const seen = self.schema_seen.get(kv.key_ptr.*) orelse return error.SchemaUntracked;
+            const cur = try self.db.get(seen.catkey);
+            defer if (cur) |x| self.gpa.free(x);
+            const same = if (seen.bytes) |b| (cur != null and std.mem.eql(u8, b, cur.?)) else (cur == null);
+            if (!same) {
+                self.db.noteWriteConflict();
+                return error.WriteConflict;
+            }
+        }
         try self.db.apply(&self.batch);
-        self.db.unregisterTxn(self.snap.seq);
+        self.db.unregisterTxn(self.id);
         self.db.releaseSnapshot(&self.snap);
         self.state = .committed;
     }
@@ -300,6 +439,74 @@ pub const Txn = struct {
     pub fn rollback(self: *Txn) void {
         if (self.state != .active) return;
         self.abortActive();
+    }
+
+    fn findSavepoint(self: *Txn, name: []const u8) ?usize {
+        for (self.savepoints.items, 0..) |*sp, i| {
+            if (std.mem.eql(u8, sp.name, name)) return i;
+        }
+        return null;
+    }
+
+    /// Mark a partial-rollback point (deep mirror clone + batch length).
+    /// Duplicate names are rejected (loud, instead of Postgres-style
+    /// shadowing games).
+    pub fn savepoint(self: *Txn, name: []const u8) !void {
+        try self.checkActive();
+        if (self.findSavepoint(name) != null) return error.DuplicateSavepoint;
+        const nm = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(nm);
+        const mc = try cloneMirror(self.gpa, &self.mirror);
+        errdefer {
+            var it = mc.iterator();
+            while (it.next()) |kv| {
+                self.gpa.free(kv.key_ptr.*);
+                kv.value_ptr.deinit(self.gpa);
+            }
+            var m = mc;
+            m.deinit(self.gpa);
+        }
+        try self.savepoints.append(self.gpa, .{
+            .name = nm,
+            .batch_len = self.batch.ops.items.len,
+            .mirror = mc,
+        });
+    }
+
+    /// Roll back to a savepoint: truncate the batch tail (dropping its ops)
+    /// and restore the mirror clone. The savepoint survives (re-rollable);
+    /// locks and schema notes are kept (fail-safe superset).
+    pub fn rollbackTo(self: *Txn, name: []const u8) !void {
+        try self.checkActive();
+        const idx = self.findSavepoint(name) orelse return error.NoSuchSavepoint;
+        // Txn batches only ever hold point ops (no range/log APIs exist on
+        // Txn); anything else here is an internal invariant violation.
+        if (self.batch.range_dels.items.len + self.batch.range_keys.items.len + self.batch.log_data.items.len > 0) {
+            return error.InternalError;
+        }
+        const sp = &self.savepoints.items[idx];
+        while (self.batch.ops.items.len > sp.batch_len) {
+            var op = self.batch.ops.pop() orelse break;
+            op.deinit(self.batch.allocator);
+        }
+        // Swap live mirror out, clone the savepoint back in (keeping the
+        // savepoint itself intact for repeated rollbacks).
+        var live = self.mirror;
+        self.mirror = try cloneMirror(self.gpa, &sp.mirror);
+        var it = live.iterator();
+        while (it.next()) |kv| {
+            self.gpa.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(self.gpa);
+        }
+        live.deinit(self.gpa);
+    }
+
+    /// Destroy a savepoint (unknown name is an error, like Postgres).
+    pub fn releaseSavepoint(self: *Txn, name: []const u8) !void {
+        try self.checkActive();
+        const idx = self.findSavepoint(name) orelse return error.NoSuchSavepoint;
+        var sp = self.savepoints.orderedRemove(idx);
+        sp.deinit(self.gpa);
     }
 };
 
@@ -530,4 +737,182 @@ test "txn concurrent range write conflicts conservatively" {
     const v = (try db.get("k")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("v0", v);
+}
+
+test "txn concurrent schema change aborts row writer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-schema-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+    try db.set("cat/T", "schema-v1");
+
+    var tx = try Txn.begin(db, gpa);
+    defer tx.deinit();
+    // Simulate loadSchema: record committed bytes, then write a row.
+    {
+        const c = try db.get("cat/T");
+        defer if (c) |x| gpa.free(x);
+        try tx.noteSchema("T", "cat/T", c);
+    }
+    try tx.set("row/1", "v");
+    try tx.noteRowWrite("T");
+    // Concurrent DDL lands before our commit.
+    try db.set("cat/T", "schema-v2");
+    try std.testing.expectError(error.WriteConflict, tx.commit());
+    try std.testing.expect(try db.get("row/1") == null);
+}
+
+test "txn own ddl does not self-conflict, concurrent create does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-schema-002";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+
+    var t1 = try Txn.begin(db, gpa);
+    defer t1.deinit();
+    var t2 = try Txn.begin(db, gpa);
+    defer t2.deinit();
+    // Both create the same table concurrently (nothing committed yet).
+    try t1.set("cat/T", "schema-v1");
+    try t1.noteSchema("T", "cat/T", null);
+    try t2.set("cat/T", "schema-v1");
+    try t2.noteSchema("T", "cat/T", null);
+    try t1.commit();
+    // t2's catalog write collides with t1's committed one.
+    try std.testing.expectError(error.WriteConflict, t2.commit());
+}
+
+test "txn row lock fail-fast, released on commit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-lock-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+    try db.set("k", "v0");
+
+    var t1 = try Txn.begin(db, gpa);
+    defer t1.deinit();
+    var t2 = try Txn.begin(db, gpa);
+    defer t2.deinit();
+    try t1.lock("k");
+    // Foreign lock fails writes immediately (not just at commit).
+    try std.testing.expectError(error.LockConflict, t2.set("k", "vX"));
+    try std.testing.expectError(error.LockConflict, t2.delete("k"));
+    try std.testing.expectError(error.LockConflict, t2.merge("k", "m"));
+    try std.testing.expectError(error.LockConflict, t2.lock("k"));
+    // Own writes pass under own lock; unrelated keys unaffected.
+    try t1.set("k", "v1");
+    try t2.set("other", "o");
+    try t1.commit();
+    // Disjoint write-set: t2 still commits (locks only guard "k").
+    try t2.commit();
+    // Released at commit: a fresh txn locks and writes the key cleanly.
+    var t3 = try Txn.begin(db, gpa);
+    defer t3.deinit();
+    try t3.lock("k");
+    try t3.set("k", "v2");
+    try t3.commit();
+    const v = (try db.get("k")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v2", v);
+}
+
+test "txn row lock released on rollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-lock-002";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+
+    var t1 = try Txn.begin(db, gpa);
+    defer t1.deinit();
+    try t1.lock("k");
+    t1.rollback();
+    var t2 = try Txn.begin(db, gpa);
+    defer t2.deinit();
+    // No stale lock survives the rollback.
+    try t2.lock("k");
+    try t2.set("k", "v");
+    try t2.commit();
+}
+
+test "txn savepoint partial rollback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-sp-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+
+    var tx = try Txn.begin(db, gpa);
+    defer tx.deinit();
+    try tx.set("a", "1");
+    try tx.savepoint("sp1");
+    try tx.set("b", "2");
+    try tx.delete("a");
+    // Roll back to sp1: "b" vanishes, "a" returns.
+    try tx.rollbackTo("sp1");
+    {
+        const v = (try tx.get("a")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("1", v);
+    }
+    try std.testing.expect(try tx.get("b") == null);
+    // Savepoint survives: roll back to it again after more writes.
+    try tx.set("c", "3");
+    try tx.rollbackTo("sp1");
+    try std.testing.expect(try tx.get("c") == null);
+    try tx.commit();
+    // Committed state has exactly "a".
+    {
+        const v = (try db.get("a")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("1", v);
+    }
+    try std.testing.expect(try db.get("b") == null);
+    try std.testing.expect(try db.get("c") == null);
+}
+
+test "txn savepoint errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-sp-002";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+
+    var tx = try Txn.begin(db, gpa);
+    defer tx.deinit();
+    try tx.savepoint("sp1");
+    try std.testing.expectError(error.DuplicateSavepoint, tx.savepoint("sp1"));
+    try std.testing.expectError(error.NoSuchSavepoint, tx.rollbackTo("nope"));
+    try std.testing.expectError(error.NoSuchSavepoint, tx.releaseSavepoint("nope"));
+    try tx.releaseSavepoint("sp1");
+    try std.testing.expectError(error.NoSuchSavepoint, tx.rollbackTo("sp1"));
+    try tx.commit();
+    try std.testing.expectError(error.TxnClosed, tx.savepoint("late"));
 }

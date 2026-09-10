@@ -195,8 +195,13 @@ pub const DB = struct {
     /// Populated only while transactions are active (zero-cost autocommit
     /// fast path otherwise); pruned to the oldest active txn begin.
     recent_writes: std.StringHashMapUnmanaged(keys.SequenceNum),
-    /// Begin seqs of live transactions (multiset; duplicates possible).
-    active_txn_begins: std.ArrayList(keys.SequenceNum),
+    /// Live transactions for FCW + row locks (ids unique, begins dupable).
+    active_txns: std.ArrayList(ActiveTxn),
+    /// Next transaction id (0 = none).
+    next_txn_id: u64,
+    /// Row locks: user key -> holder txn id (strict 2PL holding: released
+    /// at commit/rollback only; stale holders impossible by construction).
+    row_locks: std.StringHashMapUnmanaged(u64),
     /// Last seq consumed by a committed range op batch (0 if none).
     /// A concurrent range write conservatively conflicts with every active
     /// point txn (ranges are not point-indexed).
@@ -269,7 +274,9 @@ pub const DB = struct {
             .dirty = false,
             .metrics = .{},
             .recent_writes = .empty,
-            .active_txn_begins = .empty,
+            .active_txns = .empty,
+            .next_txn_id = 1,
+            .row_locks = .empty,
             .last_range_seq = 0,
         };
 
@@ -411,7 +418,10 @@ pub const DB = struct {
         var rit = self.recent_writes.iterator();
         while (rit.next()) |kv| self.allocator.free(kv.key_ptr.*);
         self.recent_writes.deinit(self.allocator);
-        self.active_txn_begins.deinit(self.allocator);
+        self.active_txns.deinit(self.allocator);
+        var lit = self.row_locks.iterator();
+        while (lit.next()) |kv| self.allocator.free(kv.key_ptr.*);
+        self.row_locks.deinit(self.allocator);
         self.range_dels.deinit();
         self.range_keys.deinit();
         self.file_cache.deinit();
@@ -1240,20 +1250,82 @@ pub const DB = struct {
         }
     }
 
-    /// Register a transaction begin for first-committer-wins tracking.
-    pub fn registerTxn(self: *DB, begin_seq: keys.SequenceNum) !void {
-        try self.active_txn_begins.append(self.allocator, begin_seq);
+    /// Live transaction record (id unique per DB lifetime).
+    pub const ActiveTxn = struct {
+        id: u64,
+        begin_seq: keys.SequenceNum,
+    };
+
+    /// Allocate a fresh transaction id.
+    pub fn nextTxnId(self: *DB) u64 {
+        const id = self.next_txn_id;
+        self.next_txn_id += 1;
+        return id;
     }
 
-    /// Unregister one transaction begin (removes a single instance).
-    pub fn unregisterTxn(self: *DB, begin_seq: keys.SequenceNum) void {
-        for (self.active_txn_begins.items, 0..) |s, i| {
-            if (s == begin_seq) {
-                _ = self.active_txn_begins.orderedRemove(i);
+    /// Register a transaction for first-committer-wins tracking.
+    pub fn registerTxn(self: *DB, id: u64, begin_seq: keys.SequenceNum) !void {
+        try self.active_txns.append(self.allocator, .{ .id = id, .begin_seq = begin_seq });
+    }
+
+    /// Unregister a transaction: drops its FCW entry and releases all row
+    /// locks it still holds (commit/rollback/deinit all funnel here, so a
+    /// lock can never outlive its holder — stale-holder checks unneeded).
+    pub fn unregisterTxn(self: *DB, id: u64) void {
+        for (self.active_txns.items, 0..) |t, i| {
+            if (t.id == id) {
+                _ = self.active_txns.orderedRemove(i);
                 break;
             }
         }
+        // Two-phase (map mutation invalidates live iterators). OOM here
+        // releases what was collected and still prunes: cleanup paths must
+        // not abort midway leaving stale locks behind.
+        var held: std.ArrayList([]const u8) = .empty;
+        defer held.deinit(self.allocator);
+        var lit = self.row_locks.iterator();
+        while (lit.next()) |kv| {
+            if (kv.value_ptr.* == id) {
+                held.append(self.allocator, kv.key_ptr.*) catch break;
+            }
+        }
+        for (held.items) |k| {
+            _ = self.row_locks.remove(k);
+            self.allocator.free(k);
+        }
         self.pruneRecentWrites();
+    }
+
+    /// True iff `id` belongs to a live transaction.
+    fn txnLive(self: *const DB, id: u64) bool {
+        for (self.active_txns.items) |t| {
+            if (t.id == id) return true;
+        }
+        return false;
+    }
+
+    /// Take the row lock for `id` (fail-fast NOWAIT): locked by another
+    /// live txn -> `error.LockConflict`. Own locks re-enter freely.
+    /// Stale entries (holder gone) are treated as free — they cannot occur
+    /// (unregister releases), the check is defense in depth.
+    pub fn tryLock(self: *DB, key: []const u8, id: u64) !void {
+        if (self.row_locks.get(key)) |holder| {
+            if (holder != id and self.txnLive(holder)) return error.LockConflict;
+        }
+        const gop = try self.row_locks.getOrPut(self.allocator, key);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.allocator.dupe(u8, key);
+        }
+        gop.value_ptr.* = id;
+    }
+
+    /// True iff `key` is locked by a live txn other than `id`.
+    pub fn lockedByOther(self: *const DB, key: []const u8, id: u64) bool {
+        // Fast path: no locks anywhere (common case) costs one branch.
+        if (self.row_locks.count() == 0) return false;
+        const holder = self.row_locks.get(key) orelse return false;
+        if (holder == id) return false;
+        return self.txnLive(holder);
     }
 
     /// True iff `key` was point-committed after `begin_seq` (concurrent
@@ -1281,8 +1353,8 @@ pub const DB = struct {
     fn pruneRecentWrites(self: *DB) void {
         if (self.recent_writes.count() == 0) return;
         var floor = self.last_seq + 1;
-        for (self.active_txn_begins.items) |s| {
-            if (s < floor) floor = s;
+        for (self.active_txns.items) |t| {
+            if (t.begin_seq < floor) floor = t.begin_seq;
         }
         // Two-phase: hash-map modification invalidates live iterators, so
         // collect first, remove after (a skipped stale entry would cause a
@@ -1305,7 +1377,7 @@ pub const DB = struct {
     /// their exact seqs; range presence bumps the range fence). Skipped
     /// entirely when no transaction is active.
     fn recordCommit(self: *DB, b: *const Batch, base: keys.SequenceNum) !void {
-        if (self.active_txn_begins.items.len == 0) return;
+        if (self.active_txns.items.len == 0) return;
         var i: usize = 0;
         while (i < b.ops.items.len) : (i += 1) {
             const seq = base + @as(u64, @intCast(i));
@@ -1996,10 +2068,14 @@ pub const DB = struct {
         try self.checkWritable();
         var live = std.AutoHashMapUnmanaged(u64, void){};
         defer live.deinit(self.allocator);
-        // Mark: scan all SST entries for blob handles.
+        // Mark: scan all SST entries for blob handles. Fail closed on
+        // unreadable tables: sweeping with an incomplete mark set could
+        // delete live blob files (a transient IO error is not proof of
+        // death). Memtables need no scan: separation happens at flush, so
+        // unflushed values are inline and reference no blob files.
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
-                const r = self.getCachedReader(fm.file_num) catch continue;
+                const r = try self.getCachedReader(fm.file_num);
                 for (r.entries.items) |*e| {
                     if (blob_mod.BlobHandle.decode(e.value)) |h| {
                         try live.put(self.allocator, h.file_num, {});

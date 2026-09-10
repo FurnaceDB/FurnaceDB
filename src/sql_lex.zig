@@ -57,6 +57,9 @@ pub const Kind = enum {
     kw_commit,
     kw_rollback,
     kw_transaction,
+    kw_for,
+    kw_savepoint,
+    kw_release,
     // symbols
     lparen,
     rparen,
@@ -130,6 +133,9 @@ const keywords: []const Keyword = &.{
     .{ .word = "commit", .kind = .kw_commit },
     .{ .word = "rollback", .kind = .kw_rollback },
     .{ .word = "transaction", .kind = .kw_transaction },
+    .{ .word = "for", .kind = .kw_for },
+    .{ .word = "savepoint", .kind = .kw_savepoint },
+    .{ .word = "release", .kind = .kw_release },
 };
 
 fn lookupKeyword(word: []const u8) ?Kind {

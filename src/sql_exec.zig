@@ -557,17 +557,40 @@ pub const SQL = struct {
                 try self.rollbackTxn();
                 return 0;
             },
+            .savepoint => |name| {
+                const t = &(self.txn orelse return error.NoTransaction);
+                try t.savepoint(name);
+                return 0;
+            },
+            .rollback_to => |name| {
+                const t = &(self.txn orelse return error.NoTransaction);
+                try t.rollbackTo(name);
+                return 0;
+            },
+            .release_sp => |name| {
+                const t = &(self.txn orelse return error.NoTransaction);
+                try t.releaseSavepoint(name);
+                return 0;
+            },
             .select => error.IsQuery,
         };
     }
 
     /// Load a table schema (error.TableNotFound when absent; the
     /// `sql_catalog` view has no stored schema). Sees uncommitted DDL
-    /// inside a transaction via the snapshot-aware read.
+    /// inside a transaction via the snapshot-aware read, and records the
+    /// COMMITTED bytes for commit-time schema-conflict detection (concurrent
+    /// DDL vs our row writes aborts with WriteConflict instead of silently
+    /// poisoning rows with a stale column count).
     fn loadSchema(self: *SQL, gpa: std.mem.Allocator, table: []const u8) !TableSchema {
         if (std.mem.eql(u8, table, "sql_catalog")) return error.TableNotFound;
         const k = try catalogKey(gpa, table);
         defer gpa.free(k);
+        if (self.txn) |*t| {
+            const committed = try self.db.get(k);
+            defer if (committed) |x| gpa.free(x);
+            try t.noteSchema(table, k, committed);
+        }
         const v = try self.sGet(gpa, k);
         defer if (v) |x| gpa.free(x);
         const raw = v orelse return error.TableNotFound;
@@ -694,6 +717,7 @@ pub const SQL = struct {
     fn execInsert(self: *SQL, gpa: std.mem.Allocator, ins: *parse.Insert) !u64 {
         var schema = try self.loadSchema(gpa, ins.table);
         defer schema.deinit();
+        if (self.txn) |*t| try t.noteRowWrite(ins.table);
         const targets = try self.insertTargets(gpa, &schema, ins.cols);
         defer gpa.free(targets);
         var rows: std.ArrayList([]Value) = .empty;
@@ -820,6 +844,7 @@ pub const SQL = struct {
     fn execUpdate(self: *SQL, gpa: std.mem.Allocator, u: *parse.Update) !u64 {
         var schema = try self.loadSchema(gpa, u.table);
         defer schema.deinit();
+        if (self.txn) |*t| try t.noteRowWrite(u.table);
         const alias = u.alias orelse u.table;
         var rows = try self.scanTable(gpa, &schema);
         defer {
@@ -902,6 +927,7 @@ pub const SQL = struct {
     fn execDelete(self: *SQL, gpa: std.mem.Allocator, d: *parse.Delete) !u64 {
         var schema = try self.loadSchema(gpa, d.table);
         defer schema.deinit();
+        if (self.txn) |*t| try t.noteRowWrite(d.table);
         const alias = d.alias orelse d.table;
         var rows = try self.scanTable(gpa, &schema);
         defer {
@@ -1126,7 +1152,6 @@ pub const SQL = struct {
         rows: []Scope,
         rw: *Rewriter,
     ) !WorkOut {
-        _ = self;
         const sample: ?*const Scope = if (rows.len > 0) &rows[0] else null;
         var exp: std.ArrayList(ExpItem) = .empty;
         defer {
@@ -1194,6 +1219,27 @@ pub const SQL = struct {
         if (having) |h| {
             if (exprHasAgg(h)) need_agg = true;
         }
+        // FOR UPDATE: single-table plain SELECTs inside a transaction only.
+        // No joins/aggregates/DISTINCT/catalog (row identity would be murky;
+        // Postgres restricts these too). Locks every WHERE-surviving row
+        // pre-LIMIT — a conservative superset of returned rows; over-locking
+        // fails safe (LockConflict aborts, never silently under-locks).
+        // Outside a transaction there is nothing to hold locks: rejected.
+        const LockTarget = struct {
+            table: []const u8, // borrowed (schema)
+            pk: usize,
+        };
+        var lock_target: ?LockTarget = null;
+        if (sel.for_update) {
+            if (self.txn == null) return error.NoTransaction;
+            if (sel.distinct) return error.ForUpdateUnsupported;
+            if (tables.items.len != 1) return error.ForUpdateUnsupported;
+            if (sel.from.len != 1 or sel.from[0].joins.len > 0) return error.ForUpdateUnsupported;
+            const bt = &tables.items[0];
+            const sch = &(bt.schema orelse return error.ForUpdateUnsupported);
+            if (need_agg) return error.ForUpdateUnsupported;
+            lock_target = .{ .table = sch.name, .pk = sch.pk_index };
+        }
         const names = try out_names.toOwnedSlice(gpa);
         if (!need_agg) {
             // `names` ownership moves into the WorkOut on success.
@@ -1207,6 +1253,14 @@ pub const SQL = struct {
                 wrows.deinit(gpa);
             }
             for (rows) |*scope| {
+                // Fail-fast lock before evaluating (single-table scopes
+                // carry schema-order bindings, so pk indexing is exact).
+                if (lock_target) |lt| {
+                    const t = &(self.txn orelse return error.NoTransaction);
+                    const kk = try rowKey(gpa, lt.table, &scope.bindings[lt.pk].val);
+                    defer gpa.free(kk);
+                    try t.lock(kk);
+                }
                 var vals: std.ArrayList(Value) = .empty;
                 errdefer {
                     for (vals.items) |*v| v.deinit(gpa);

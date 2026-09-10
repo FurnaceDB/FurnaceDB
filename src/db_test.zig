@@ -1459,3 +1459,37 @@ test "db snapshot reads survive compaction gc" {
     // Metrics expose the pinned snapshot.
     try std.testing.expectEqual(@as(u64, 1), db.getMetrics().pinned_snapshots);
 }
+
+test "db blob snapshot pins across gc" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-blobgc-snap-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.blob_threshold_bytes = 32;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    var big1: [128]u8 = undefined;
+    @memset(&big1, 'a');
+    var big2: [128]u8 = undefined;
+    @memset(&big2, 'b');
+    try db.set("k", &big1);
+    try db.flush();
+    var snap = try db.newSnapshot();
+    defer db.releaseSnapshot(&snap);
+    // Overwrite + compact: the old blob version is shadowed but pinned.
+    try db.set("k", &big2);
+    try db.flush();
+    try db.compact(null, null);
+    // GC must not reap the snapshot-pinned blob file.
+    _ = try db.gcBlobs();
+    const v = (try db.getAt("k", snap.seq)).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualSlices(u8, &big1, v);
+    const w = (try db.get("k")).?;
+    defer gpa.free(w);
+    try std.testing.expectEqualSlices(u8, &big2, w);
+}

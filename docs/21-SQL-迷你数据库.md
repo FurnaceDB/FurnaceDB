@@ -20,6 +20,7 @@
 - 查询：`WHERE`、`ORDER BY`（输出列/别名/序号；聚合查询限输出引用）、`LIMIT/OFFSET`（含 `LIMIT m, n`）、`DISTINCT`、`JOIN..ON`（内连接，可链）、逗号交叉、`GROUP BY`（列/序号）+`HAVING`（见别名）、聚合 `COUNT/SUM/MIN/MAX/AVG`、`INSERT..SELECT`
 - 表达式：比较/算术/`AND/OR/NOT`/`IS NULL`/`LIKE`（`%_`）/`IN`/`BETWEEN`/`||`、标量函数 `coalesce/length/upper/lower/abs`、`SELECT 1+1` 无表查询
 - 内省：只读视图 `sql_catalog(name, sql)`
+- 事务：`BEGIN [TRANSACTION]/COMMIT/ROLLBACK`、`SAVEPOINT/ROLLBACK TO/RELEASE`、`SELECT..FOR UPDATE`（单表，见 22 号文档）
 - 工具：`execScript` 分号脚本、`pebble-zig sql <dir> <语句...>`（SELECT 打表，其余报 affected）
 
 **明确不做**：多语句事务（autocommit）、视图/索引/外键/TRIGGER/ALTER、LEFT/RIGHT JOIN、子查询/CASE/UNION、预编译参数。autocommit 意味着长事务、读写快照隔离一律没有——要上生产先补事务。
