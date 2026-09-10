@@ -13,7 +13,7 @@ zig test src/root.zig --test-filter "memtable"  # 先看现有断言
 
 ```zig
 // 新建 scratch.zig 或在测试里加：
-var m = try MemTable.init(gpa, 1);
+var m = try MemTable.init(gpa, 1, .skiplist);
 defer m.deinit();
 try m.set(1, "k", "base");
 try m.merge(2, "k", "m1");
@@ -25,7 +25,10 @@ const v2 = try m.get("k", 2, gpa);   // → "base,m1"? 还是 "base"? 为什么?
 **预期**：`get(k,2)` 见 `base+m1`（merge 煮了），`get(k,99)` 为 null（DEL 盖帽），
 `isShadowed=true`（配料救不活销户）。`get(k,1)` 回 `base`（时光机）。
 
-**思考**：DEL 上面再叠 MERGE 能复活吗？`getChain` 哪一行决定了不能？（看 `memtable.zig:118-122`）
+**思考**：DEL 上面再叠 MERGE 能复活吗？`getChain` 哪一行决定了不能？（看 `memtable.zig: MemTable.getChain`）
+
+**小实验（换后端）**：把上面的 `.skiplist` 换成 `.rbtree`，同一套断言应完全相同——两后端契约逐项一致；
+再跑 `zig test src/root.zig --test-filter "rbtree"`，看红黑树不变量与 fuzz 对照模型怎么查。
 
 ## Lab2：Crash 恢复（对应 `03/04/05`）
 

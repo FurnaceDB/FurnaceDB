@@ -133,7 +133,7 @@
   <a href="#s6">7. 第六阶段：分布式共识与复制</a>
   <a href="#s7">8. 第七阶段：工程质量</a>
   <a href="#chron">附录 A. Commit 编年史（39 个）</a>
-  <a href="#idx-ds">附录 B. 数据结构索引（14）</a>
+  <a href="#idx-ds">附录 B. 数据结构索引（15）</a>
   <a href="#idx-al">附录 C. 算法索引（14）</a>
   <a href="#interview">附录 D. 必会面试题</a>
   <a href="#graduate">附录 E. 出师标准与下一步</a>
@@ -142,8 +142,8 @@
 
 <header class="hero">
   <h1>从零到初级后端：pebble-zig 实战学习指南</h1>
-  <p>以一个真实的 Zig 语言 KV 存储引擎为教材：从跳表到 SSTable，从 SQL 到 Raft，一条路走完后端核心功课。</p>
-  <p>综合仓库全部 39 个提交、14 种数据结构、14 种算法、28 篇 docs 编写，每一步都能在源码里找到对应位置。</p>
+  <p>以一个真实的 Zig 语言 KV 存储引擎为教材：从跳表/红黑树到 SSTable，从 SQL 到 Raft，一条路走完后端核心功课。</p>
+  <p>综合仓库全部 39 个提交、15 种数据结构、14 种算法、28 篇 docs 编写，每一步都能在源码里找到对应位置。</p>
   <p style="font-size:13.5px">右下角 ◐ 可切换暗夜模式（自动跟随系统，也可手动锁定）；代码块右上角可一键复制；勾选框进度自动保存。</p>
   <div class="meta-row">
     <span>读者：有任意一门语言基础的初学者</span>
@@ -271,15 +271,15 @@ git log --reverse --oneline | head -n 40</code></pre>
 
 <section class="card" id="s2">
   <h2>3. 第二阶段：内存数据结构 <span class="time">预计 1 周</span></h2>
-  <div class="tldr"><b class="t">本节一句话：</b>写请求先落内存：内部键给每个版本盖时间邮戳，跳表让内存有序且可范围扫，Batch 保证一批要么全进要么全不进。记住排序铁律“<b>user 升序、同 key 按 seq 降序</b>”——后面 MVCC、迭代器、事务全是它的延伸。</div>
+  <div class="tldr"><b class="t">本节一句话：</b>写请求先落内存：内部键给每个版本盖时间邮戳，有序索引（默认跳表，可红黑树）让内存有序且可范围扫，Batch 保证一批要么全进要么全不进。记住排序铁律“<b>user 升序、同 key 按 seq 降序</b>”——后面 MVCC、迭代器、事务全是它的延伸。</div>
   <h3>为什么先学它</h3>
-  <p>所有写请求先落内存：内存结构决定了写入有多快、读有多及时。跳表是全仓库最适合“第一口”的数据结构——300 行、无依赖、期望 O(log n)，啃下来信心大增。对应 <a href=".data-structures/skiplist.md">跳表</a>、<a href=".data-structures/internal-key.md">内部键</a>、<a href=".data-structures/memtable.md">内存表</a>、<a href=".data-structures/batch.md">写批</a>。</p>
+  <p>所有写请求先落内存：内存结构决定了写入有多快、读有多及时。跳表是全仓库最适合“第一口”的数据结构——300 行、无依赖、期望 O(log n)，啃下来信心大增。仓库另带 rbtree 后端（同一契约，经 <code>Options.memtable_backend</code> 切换，见 <a href=".data-structures/rbtree.md">红黑树</a>），跳表仍是默认入口。对应 <a href=".data-structures/skiplist.md">跳表</a>、<a href=".data-structures/internal-key.md">内部键</a>、<a href=".data-structures/memtable.md">内存表</a>、<a href=".data-structures/batch.md">写批</a>。</p>
   <h3>核心概念 <span class="tag interview">★ 内部键与跳表是面试必会</span></h3>
   <table>
     <tr><th>结构</th><th>比喻</th><th>复杂度</th><th>源码 / 手册</th></tr>
     <tr><td>内部键 InternalKey</td><td>用户键 + 8 字节时间邮戳（seq+kind）</td><td>比较 O(key)</td><td><code>src/keys.zig: InternalKey</code> / <a href=".data-structures/internal-key.md">手册</a> / <a href="docs/01-内部键-时间邮戳.md">docs/01</a></td></tr>
-    <tr><td>跳表 Skiplist</td><td>给链表修的高速公路（12 层）</td><td>期望 O(log n)</td><td><code>src/skiplist.zig: SkipList</code> / <a href=".data-structures/skiplist.md">手册</a> / <a href="docs/02-跳表与内存表-小黑板.md">docs/02</a></td></tr>
-    <tr><td>内存表 MemTable</td><td>只记最新的小黑板，版本链折叠</td><td>写 O(log n)</td><td><code>src/memtable.zig: MemTable</code> / <a href=".data-structures/memtable.md">手册</a></td></tr>
+    <tr><td>跳表 Skiplist</td><td>给链表修的高速公路（12 层）</td><td>期望 O(log n)</td><td><code>src/skiplist.zig: SkipList</code>（可选后端 <code>src/rbtree.zig: RBTree</code>）/ <a href=".data-structures/skiplist.md">手册</a> / <a href="docs/02-跳表与内存表-小黑板.md">docs/02</a></td></tr>
+    <tr><td>内存表 MemTable</td><td>只记最新的小黑板，版本链折叠（底座可选：跳表/红黑树）</td><td>写 O(log n)</td><td><code>src/memtable.zig: MemTable</code> / <a href=".data-structures/memtable.md">手册</a></td></tr>
     <tr><td>写批 Batch</td><td>要么全上桌的拼单小票（原子性）</td><td>O(ops log n)</td><td><code>src/batch.zig: Batch</code> / <a href=".data-structures/batch.md">手册</a> / <a href="docs/06-Batch与Iterator-打包员与导游.md">docs/06</a></td></tr>
   </table>
   <h3>关键理解：同一 key 的多版本怎么排？</h3>
@@ -292,6 +292,9 @@ git log --reverse --oneline | head -n 40</code></pre>
 # 跑跳表与内存表测试
 zig test src/root.zig --test-filter "skiplist"
 
+# 跑红黑树与双后端一致性测试（两后端逐项一致）
+zig test src/root.zig --test-filter "rbtree"
+
 # CLI 验证有序性（乱序写入，有序读出）
 ./zig-out/bin/pebble-zig put /tmp/ds b 2
 ./zig-out/bin/pebble-zig put /tmp/ds a 1
@@ -299,7 +302,7 @@ zig test src/root.zig --test-filter "skiplist"
 ./zig-out/bin/pebble-zig scan /tmp/ds   # 预期 a,b,c 有序</code></pre>
   <h3>自测</h3>
   <div class="qa">
-    <details><summary>1. 为什么不用红黑树而用跳表？哈希表为什么不行？</summary><p>红黑树旋转调色难一次写对；哈希表丢了“有序”和范围扫描，而 LSM 靠有序才能 flush 成 SSTable、做归并。</p></details>
+    <details><summary>1. 默认为什么是跳表？什么时候选红黑树？</summary><p>默认跳表：实现短、并发友好、期望 O(log n)。红黑树最坏 O(log n)、省塔指针、无 PRNG，经 <code>Options.memtable_backend</code> 切换；两者共享同一契约，有“backends agree”一致性测试兜底。（哈希表因丢了“有序”和范围扫描，做不了 LSM 底座。）</p></details>
     <details><summary>2. 跳表的 len 计数的是用户 key 吗？</summary><p>不是，是版本号总数（含旧版和墓碑）。每次新 internal key 都 +1，等键替换 value 才不加。</p></details>
     <details><summary>3. Batch 的原子性是谁保证的？</summary><p>apply 时连续分配 seq、要么整体落 WAL+内存表，要么都不落。见 <a href=".commit/e4c6e03-delete-sized-caches.md">.commit/e4c6e03</a>。</p></details>
   </div>
@@ -307,6 +310,7 @@ zig test src/root.zig --test-filter "skiplist"
   <div class="check" data-sec="s2">
     <label><input type="checkbox"><span>读完 .data-structures/skiplist + internal-key + memtable + batch</span></label>
     <label><input type="checkbox"><span>能默写“user 升序、seq 降序”并解释可见性规则</span></label>
+    <label><input type="checkbox"><span>能讲清 MemTable 双后端契约与一致性测试</span></label>
     <label><input type="checkbox"><span>读完 docs/01 + docs/02 + docs/06</span></label>
     <label><input type="checkbox"><span>完成 docs/17 的 Lab1（含思考题）</span></label>
   </div>
@@ -566,12 +570,12 @@ for s in 1 2 3 4 5 6; do PEBBLE_SEED=$s zig test src/raft_cluster.zig; done</cod
 </section>
 
 <section class="card" id="idx-ds">
-  <h2>附录 B. 数据结构索引（14 种）</h2>
+  <h2>附录 B. 数据结构索引（15 种）</h2>
   <table>
     <tr><th>#</th><th>结构</th><th>解决什么</th><th>复杂度</th><th>阶段</th></tr>
-    <tr><td>1</td><td><a href=".data-structures/skiplist.md">跳表</a></td><td>内存有序 + 多版本 + 范围扫</td><td>期望 O(log n)</td><td>二</td></tr>
+    <tr><td>1</td><td><a href=".data-structures/skiplist.md">跳表</a>（MemTable 默认后端）</td><td>内存有序 + 多版本 + 范围扫</td><td>期望 O(log n)</td><td>二</td></tr>
     <tr><td>2</td><td><a href=".data-structures/internal-key.md">内部键</a></td><td>全序 + MVCC 可见性</td><td>O(key) 比较</td><td>二</td></tr>
-    <tr><td>3</td><td><a href=".data-structures/memtable.md">内存表</a></td><td>攒写 + 版本链折叠</td><td>写 O(log n)</td><td>二</td></tr>
+    <tr><td>3</td><td><a href=".data-structures/memtable.md">内存表</a>（可选后端：跳表/红黑树）</td><td>攒写 + 版本链折叠</td><td>写 O(log n)</td><td>二</td></tr>
     <tr><td>4</td><td><a href=".data-structures/sstable.md">SSTable</a></td><td>有序持久 + 压缩 + 目录</td><td>点查 O(log 块)</td><td>三</td></tr>
     <tr><td>5</td><td><a href=".data-structures/bloom-filter.md">布隆过滤器</a></td><td>跳过整文件</td><td>O(探针数)</td><td>三</td></tr>
     <tr><td>6</td><td><a href=".data-structures/block-cache.md">块/文件缓存</a></td><td>拿空间换 I/O</td><td>命中 O(1)</td><td>三</td></tr>
@@ -583,6 +587,7 @@ for s in 1 2 3 4 5 6; do PEBBLE_SEED=$s zig test src/raft_cluster.zig; done</cod
     <tr><td>12</td><td><a href=".data-structures/raft-log.md">Raft 日志</a></td><td>选主复制提交</td><td>消息 O(n)</td><td>六</td></tr>
     <tr><td>13</td><td><a href=".data-structures/replication.md">复制状态</a></td><td>角色回执延迟故障转移</td><td>写 O(n) 消息</td><td>六</td></tr>
     <tr><td>14</td><td><a href=".data-structures/mvcc-txn.md">MVCC 事务</a></td><td>快照隔离 + UNIQUE 索引</td><td>提交 O(写集 log n)</td><td>五</td></tr>
+    <tr><td>15</td><td><a href=".data-structures/rbtree.md">红黑树</a></td><td>内存有序的最坏 O(log n) 备选</td><td>最坏 O(log n)</td><td>二</td></tr>
   </table>
   <p>地图与路线见 <a href=".data-structures/README.md">.data-structures/README</a>（应试速通 / 数据库进阶 / 分布式扩展三条路线）。</p>
 </section>
@@ -623,7 +628,7 @@ for s in 1 2 3 4 5 6; do PEBBLE_SEED=$s zig test src/raft_cluster.zig; done</cod
     <details><summary>★ 8. 你们怎么做测试保证正确性？（开放题加分项）</summary><p>四层：单测 → 确定性混沌（seeded 故障 + 收敛断言）→ 脏水 fuzzing（只能 Corruption 不 panic）→ kill-9 崩溃实测。并举两个真 bug。答案：<a href=".algorithms/chaos.md">chaos</a>、<a href=".algorithms/hostile.md">hostile</a>、<a href=".commit/4db914b-crash-evidence.md">.commit/4db914b</a>。</p></details>
     <details><summary>＋ 9. 主从复制和链式复制怎么选？</summary><p>看读写比与延迟要求：主备读可分流、写单点；链式写流水线、尾延迟高。failover 都保已确认写。答案：<a href="docs/19-多种复制算法-怎么选.md">docs/19</a>。</p></details>
     <details><summary>＋ 10. UNIQUE 索引在 LSM 里难在哪？</summary><p>写入是追加的，冲突检查要读；用 pending claims 占位 + 前缀 planner 加速。答案：<a href=".commit/9308f35-unique-index.md">.commit/9308f35</a>。</p></details>
-    <details><summary>＋ 11. 跳表和红黑树怎么选？</summary><p>都要 O(log n) 有序；跳表无旋转、并发友好、实现短；本仓库用确定性种子保证测试可重现。答案：<a href=".data-structures/skiplist.md">skiplist</a>。</p></details>
+    <details><summary>＋ 11. 跳表和红黑树怎么选？</summary><p>本仓库两者皆有：默认 skiplist（实现短、并发友好、期望 O(log n)，确定性种子保测试可重现），红黑树由 <code>rbtree.zig</code> 提供（最坏 O(log n)、省塔指针、无 PRNG），经 <code>Options.memtable_backend</code> 切换；两者共享同一契约与“backends agree”一致性单测。答案：<a href=".data-structures/skiplist.md">skiplist</a>、<a href=".data-structures/rbtree.md">rbtree</a>。</p></details>
     <details><summary>＋ 12. 传输层为什么不做 ACK 重传？</summary><p>Raft 活性本就建在不可靠网络假设上，心跳/复制重试兜底；加 ACK 只加延迟和 bug。答案：<a href=".commit/1caac21-raft-tcp-transport.md">.commit/1caac21</a>。</p></details>
   </div>
 </section>

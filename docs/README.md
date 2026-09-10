@@ -16,7 +16,7 @@
 | 篇 | 核心概念 | 关键源码 | 实验 |
 |---|---|---|---|
 | `01-内部键-时间邮戳.md` | 全序、MVCC 可见性 `seq≤snapshot` | `keys.zig:108-133` | Lab1 前半 |
-| `02-跳表与内存表-小黑板.md` | 跳表 `O(log n)`、版本链折叠 | `skiplist.zig:65-79` `memtable.zig:100-134` | Lab1 后半 |
+| `02-跳表与内存表-小黑板.md` | 跳表 `O(log n)`、后端可插拔、版本链折叠 | `skiplist.zig:65-79` `rbtree.zig: RBTree` `options.zig: MemtableBackend` `memtable.zig: MemTable.getChain` | Lab1 后半 |
 | `06-Batch与Iterator-打包员与导游.md` | 原子性、快照隔离、区间语义 | `batch.zig:55-72` `iterator.zig:13-22` | Lab1 |
 
 ## L2 持久化（第 2 周，对应操作系统）

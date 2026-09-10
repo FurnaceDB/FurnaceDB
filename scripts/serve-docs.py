@@ -341,7 +341,7 @@ TEXT_EXTS = {".zig", ".sh", ".zon", ".txt", ".json", ".yml", ".yaml", ".toml", "
 LIB_SECTIONS = [
     ("docs", "docs/", "课程文档（28 篇）：从导学到 Raft、SQL、真网络"),
     (".commit", ".commit/", "提交手记：每个 commit 的设计思考"),
-    (".data-structures", ".data-structures/", "数据结构手册：14 种结构"),
+    (".data-structures", ".data-structures/", "数据结构手册：15 种结构"),
     (".algorithms", ".algorithms/", "算法手册：14 种机制"),
 ]
 
@@ -412,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
             f"<p>{html.escape(desc)}</p><p class='meta'>{count} 篇 md</p></a>"
             for name, rel, desc, count in lib_stats(self.root))
         body = (f"<h1>pebble-zig 学习文档站</h1>"
-                f"<p>从跳表到 SSTable，从 SQL 到 Raft：所有 <code>.md</code> 都已渲染为网页，直接点进去学。</p>"
+                f"<p>从跳表/红黑树到 SSTable，从 SQL 到 Raft：所有 <code>.md</code> 都已渲染为网页，直接点进去学。</p>"
                 f'<div class="cards"><a class="acard" href="/junior-backend-guide.html">'
                 f"<b>初级后端学习指南</b><p>7 阶段路线 + 自测 + 面试题，从这里出发</p></a>{cards}</div>"
                 f"<h2>怎么用</h2><ul><li>左侧是四个文档库，点进去按篇目浏览</li>"

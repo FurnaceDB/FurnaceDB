@@ -7,7 +7,7 @@
 
 你是七层图书馆的前台馆员（`docs/00-总览-七层图书馆.md` 的延续）：
 
-- 读者递纸条 `put("hello","world")`：你先撕小票（WAL），再抄小黑板（MemTable 跳表），立刻回“记下了！”。
+- 读者递纸条 `put("hello","world")`：你先撕小票（WAL），再抄小黑板（MemTable，有序索引默认跳表、可红黑树），立刻回“记下了！”。
 - 黑板写满了（默认 4MB，测试 32KB）：你把黑板拍照装订成书，搬到 L0 暂存架——这叫 `flush`。
 - L0 乱书太多（默认 4 本）：理架员 `compaction` 把书归并到 L1–L6 正式书架。
 - 读者查书 `get("hello")`：你从黑板→L0→L1…从上往下找最新版，顺带把“合订本留言”（Merge 链）现场煮成一锅。
@@ -29,7 +29,7 @@
 
 ```
 put(k,v) → [1 拿号 seq++] → [2 Batch 打包 kind=SET]
-  → [3 WalWriter.addRecord + sync 落盘] → [4 MemTable.put 跳表插入]
+  → [3 WalWriter.addRecord + sync 落盘] → [4 MemTable.put 有序索引插入（默认跳表/可红黑树）]
   → 黑板满? → flushImmutables → flush → L0 新书
 ```
 
@@ -52,7 +52,7 @@ get(k) → MemTable.getChain
 
 | 操作 | 复杂度 | 代价/放大 |
 |---|---|---|
-| MemTable 读写 | O(log n) 跳表 | 内存快，无 IO |
+| MemTable 读写 | O(log n)（跳表期望/红黑树最坏） | 内存快，无 IO |
 | flush | O(n) 顺序写 | 写放大 ~1，顺序 IO 最划算 |
 | get 点查 | O(层数 × log 块数) | 读放大，随层数涨；Bloom/剪枝可降 |
 | compaction | O(n log n) 归并 | 写放大大头，用并行/分级摊薄 |
@@ -61,7 +61,7 @@ get(k) → MemTable.getChain
 ## 4 源码实现（src/xx.zig 符号 + 行，以符号名为准）
 
 - `src/db.zig`：`DB.open`（约 222 行）、`DB.apply/applyWithOptions`、`DB.set/delete/merge` 系列、`DB.get`（约 881）、`DB.getAt`（约 909，快照读）、`DB.getCachedReader`（约 971）、`DB.flush`（约 1477）、`flushImmutables`（约 1483）、`DB.compact/compactUniversal`（约 1658/1676）、`compactLevelRange/compactLevelSubcompacted`（约 2104/2111）、`publishBuiltFiles`（约 1896）、`emitParallel`（约 1996）、`DB.checkLevels`（约 2384）、`buildChunkFiles`（约 55）。
-- 协作件：`src/memtable.zig:MemTable.put/getChain/get`、`src/wal.zig:WalWriter.addRecord/sync/readRecords`、`src/sstable.zig:TableReader.get/getChain/ensureEntries`、`src/manifest.zig:num_levels=7`、`src/keys.zig:InternalKey/SequenceNum`、`src/merger.zig:Merger.assemble`（读时才煮，compaction 从不煮）。
+- 协作件：`src/memtable.zig:MemTable.put/getChain/get`、`src/rbtree.zig:RBTree`（可选后端）、`src/options.zig:memtable_backend`、`src/wal.zig:WalWriter.addRecord/sync/readRecords`、`src/sstable.zig:TableReader.get/getChain/ensureEntries`、`src/manifest.zig:num_levels=7`、`src/keys.zig:InternalKey/SequenceNum`、`src/merger.zig:Merger.assemble`（读时才煮，compaction 从不煮）。
 - 不变量：L0 可重叠，L1+ 层内不重叠有序；快照读只看 `seq ≤ snapshot`；行号漂移时以符号名检索为准。
 
 ## 5 在本仓库的演进（按时间，git show 核实）

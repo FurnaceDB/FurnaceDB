@@ -13,7 +13,8 @@
 | seq | 56位递增版本号，越大越新 | `keys.zig:8-14` |
 | kind | SET/MERGE/DEL/RANGEDEL... 信件种类 | `keys.zig:17-29` |
 | 快照 | pin 住的 seq，只看 `<=seq` 的世界 | `options.zig:119-122` |
-| MemTable | 跳表黑板，当日订单 | `memtable.zig` |
+| MemTable | 有序黑板（默认跳表，可换红黑树），当日订单 | `memtable.zig` |
+| MemtableBackend | MemTable 索引后端（skiplist/rbtree） | `options.zig` |
 | WAL | 小票黑匣子，先记后上菜 | `wal.zig` |
 | SSTable | 装订藏书，不可变有序 | `sstable.zig` |
 | Manifest | 楼层总图 + CURRENT 纸条 | `manifest.zig` |
@@ -64,6 +65,6 @@ A: 沙盘级：tick 时间 + in-process 搬运，无真网、无成员变更、�
 A: 显式分配器（谁分配谁释放）+ unmanaged 集合（`.empty` + 显式 alloc）+ `std.Io` 传参（可测/可替）+ Juicy Main + 无全局状态。`zig build test` 泄漏即失败是门禁。
 
 **Q: 从哪开始读代码？**
-A: 新人：`root.zig` → `keys` → `skiplist/memtable` → `wal` → `sstable` → `manifest` → `batch/iterator` → `db`（对照 00 号总览图）。
+A: 新人：`root.zig` → `keys` → `skiplist/rbtree/memtable` → `wal` → `sstable` → `manifest` → `batch/iterator` → `db`（对照 00 号总览图）。
 调 compaction：`db.zig:buildChunkFiles/publishBuiltFiles/emitParallel` + 并行文档。
 调 Raft：`raft_node.zig` 头注释 → `raft_log` 单测 → `raft_cluster` 剧本。

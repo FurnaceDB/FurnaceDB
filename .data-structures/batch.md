@@ -26,14 +26,14 @@ Batch{ ops, log_data, range_dels, range_keys, seq(提交时赋，0=未赋), inde
 | `len/isEmpty/pointLen` | 总数/是否空/点操作数 |
 | `reset` | 清空复用，留 capacity |
 
-复杂度：组装 O(ops)；提交 O(ops × log n)（逐条进 MemTable 跳表）；编码 O(总字节)。
+复杂度：组装 O(ops)；提交 O(ops × log n)（逐条进 MemTable，默认跳表/可红黑树）；编码 O(总字节)。
 
 ## 4 源码实现
 
 - `src/batch.zig: Op/RangeDelOp/RangeKeyOp`：三种操作体，`Op.deinit` 释放 key/value，注释写明编码格式。
 - `src/batch.zig: Batch`：`init/initIndexed/deinit/reset/len/isEmpty`，`indexed=true` 才可读/可迭代（省索引开销的取舍）。
 - `src/batch.zig: set/merge/delete/...` 系列 builder：攒 op 不赋 seq（seq 在 `DB.apply` 时连续分配，保证原子组的 seq 连续）。
-- 提交点 `src/db.zig: DB.apply`（以符号名为准）：判空→编码→`WalWriter.addRecord`+sync→逐 op `MemTable.put`→注册 seq/事件。失败则整批不生效（原子性落点）。
+- 提交点 `src/db.zig: DB.apply`（以符号名为准）：判空→编码→`WalWriter.addRecord`+sync→逐 op `MemTable.put`（默认跳表/可红黑树）→注册 seq/事件。失败则整批不生效（原子性落点）。
 - 恢复：WAL `readRecords` 解出 batch 编码→重放 `apply`（`f74f507` rangedel replay 即此处语义收紧）。
 - 以符号名为准：搜 `Batch.initIndexed`、`DB.apply`、`isTombstone` 即到。
 

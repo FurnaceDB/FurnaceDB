@@ -7,7 +7,7 @@
 
 | # | 篇（★=必会面试题） | 解决什么（输入→输出） | 复杂度/代价 | 核心源码（符号为准） | 关键 commit |
 |---|---|---|---|---|---|
-| 1 | ★ `lsm-path.md` 城市大脑 | put/get→持久有序KV；crash→前缀恢复 | 写 O(log n)+WAL；读 O(层×log)；恢复 O(WAL) | `src/db.zig:DB.open/get/flush/checkLevels/buildChunkFiles/publish` | `68f5aed, b7ec730, e4c6e03` |
+| 1 | ★ `lsm-path.md` 城市大脑 | put/get→持久有序KV；crash→前缀恢复 | 写 O(log n)+WAL；读 O(层×log)；恢复 O(WAL) | `src/db.zig:DB.open/get/flush/checkLevels/buildChunkFiles/publish` + `src/rbtree.zig:RBTree`（可选后端） | `68f5aed, b7ec730, e4c6e03` |
 | 2 | ★ `compaction.md` 理架 | 乱层→有序层；区间→小手术 | 归并 O(n log n)；range 只付区间 | `src/db.zig:compact/compactLevelRange/emitParallel/publishBuiltFiles` | `e4c6e03, 723bf33` |
 | 3 | ★ `wal-recovery.md` 黑匣子 | 操作→帧+CRC；kill-9→前缀重放 | 恢复 O(WAL)；sync 一次 fsync | `src/wal.zig:WalWriter.addRecord/sync/readRecords` | `f74f507, 4db914b` + `scripts/crash-loop.sh` |
 | 4 | `ondemand-read.md` 懒开书 | key→块内二分；扫→ensure快道 | 点查 O(log块+log内)；内存 O(2块) | `src/sstable.zig:TableReader.open/ensureEntries/scratch` | `c64527f` |

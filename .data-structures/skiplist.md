@@ -1,6 +1,6 @@
 # 跳表：给链表修高速公路的点单架
 
-> 一句话：它是有序链表的加速版，像咖啡馆按“名字+时间”插好的多层点单架，源码在 `src/skiplist.zig`（`max_height`/`Node`/`SkipList`），最早见 `68f5aed` first commit。（行号漂移，以符号名为准）
+> 一句话：它是有序链表的加速版，像咖啡馆按“名字+时间”插好的多层点单架，源码在 `src/skiplist.zig`（`max_height`/`Node`/`SkipList`），最早见 `68f5aed` first commit。本仓库另有可选 MemTable 后端红黑树（见 `rbtree.md`）。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -10,7 +10,7 @@
 
 ## 2 为什么需要它
 
-不用它会怎样？MemTable 需要一个**内存中有序、支持多版本、插入和点查都快、范围扫描能向右走**的结构。数组插入 O(n) 搬家太贵；红黑树/AVL 能做到 O(log n)，但旋转调色代码长、难一次写对；哈希表 O(1) 点查虽快，却丢了“有序”和“范围扫描”，而 LSM 恰恰靠有序才能 flush 成 SSTable、做归并。
+不用它会怎样？MemTable 需要一个**内存中有序、支持多版本、插入和点查都快、范围扫描能向右走**的结构。数组插入 O(n) 搬家太贵；跳表是默认（实现短、并发友好）；红黑树作为可选后端由 `rbtree.zig` 封装，最坏 O(log n)，经 `Options.memtable_backend` 切换；哈希表 O(1) 点查虽快，却丢了“有序”和“范围扫描”，而 LSM 恰恰靠有序才能 flush 成 SSTable、做归并。
 
 对应本仓库需求：`68f5aed` 第一版就要 `skiplist.zig + memtable.zig` 搭出 LSM 内存层；`7a4bcbe` 做 Zig 0.16 风格 pass 时给它补全 pub 文档与 exhaustive switch。没有跳表，内存表就没有“黑板”。
 
@@ -61,6 +61,7 @@ L0: HEAD → [a@3]→ [bar@100] ──→ [foo@10]→[foo@9]→ nil
 - `e4c6e03` cover DeleteSized/iterator/batch APIs：skiplist 侧仅 2 行级小改（`--stat` 显示 `skiplist.zig | 2 +-`），主战场在上层 iterator/batch。
 - `7a4bcbe` zig-0.16 style pass：exhaustive kind switch、收窄 error、补全 pub 文档，跳表注释与文档字符串被补齐。
 - 后续（`870ba01`/`c64527f` 等优化与按需读）：改的是 DB/SST/缓存层，跳表核心 `put/findGreaterOrEqual/randHeight` 保持稳定——侧面证明选型对了：底座不动，上层随便长。
+- `1626c68` red-black tree backend：新增 `src/rbtree.zig` 作为可选 MemTable 后端（CLRS 插入 + `checkInvariants`），并落地“双后端逐项一致”的一致性单测（`memtable.zig: backends agree`）——跳表仍是默认，多了一种换挡选择。
 
 ## 6 动手玩
 
@@ -77,7 +78,7 @@ zig test src/root.zig --test-filter "skiplist"
 
 ```zig
 // 在测试里加：
-var m = try MemTable.init(gpa, 1);
+var m = try MemTable.init(gpa, 1, .skiplist);
 defer m.deinit();
 try m.set(1, "k", "base");
 try m.set(1, "k", "base2"); // 同 seq 同 key 会发生什么？
@@ -104,11 +105,11 @@ zig build
    <details><summary>答案</summary>不是。是版本号总数，含旧版本和 tombstone。`put` 每次新 internal key 都 `len+=1`，等键替换才不加。</details>
 
 3. 为什么本实现不用系统随机数而用固定种子的 xorshift？
-   <details><summary>答案</summary>测试可重现、无 flaky（`docs/02` 原话）。p=1/4 让塔更矮，指针开销更小，期望仍是 O(log n)。</details>
+   <details><summary>答案</summary>测试可重现、无 flaky（`docs/02` 原话）。p=1/4 让塔更矮，指针开销更小，期望仍是 O(log n)。对比可选后端红黑树：最坏 O(log n)、省掉塔指针、也不依赖 PRNG，但旋转调色代码更长。</details>
 
 ## 8 误区与扩展
 
 - 误区 1：“跳表是 O(1) 的”→ 纠正：期望 O(log n)，最坏可退化（概率极低），靠 `max_height=12` 封顶。
 - 误区 2：“层数越高越好”→ 纠正：层高增加指针内存与常数，12 层已覆盖约 4^12 量级，够内存表用了。
 - 误区 3：“跳表存的是用户键”→ 纠正：存的是**编码后内部键**（user ++ trailer），同 user 多版本在跳表里是多个相邻节点，按 seq 降序排。
-- 下一步：读 `docs/02-跳表与内存表-小黑板.md`（故事版）→ 论文 *Pugh 1990 Skip Lists* → `.commit/68f5aed-lsm-foundation.md` 看第一版取舍。
+- 下一步：读 `docs/02-跳表与内存表-小黑板.md`（故事版）→ 论文 *Pugh 1990 Skip Lists* → `.commit/68f5aed-lsm-foundation.md` 看第一版取舍 → 可选后端 [红黑树](rbtree.md)。

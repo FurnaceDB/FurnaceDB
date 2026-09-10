@@ -34,7 +34,8 @@ magic   = 0x5a47454c42424550 ("PPEBLEGZ"-ish, sstable.zig:21, 自创格式!)
 **三个压缩饼干技巧**：
 
 1. **前缀压缩**：块内条目按序排，相邻 key 前缀相同的部分只存“和上一条相同几个字节”。
-   `sharedPrefix`（`sstable.zig:30-35`）算重叠，restarts 每 16 条（`restart_interval`）存一个完整 key 做跳表入口。
+   `sharedPrefix`（`sstable.zig:30-35`）算重叠，restarts 每 16 条（`restart_interval`）存一个完整 key 做跳表入口
+   （准确说是块内二分索引的锚点，与 MemTable 的 skiplist 后端是两回事）。
 2. **Bloom 过滤器**：1KB + 7 探针（`filter_bytes/filter_probes`）。`get` 前先问“这本书可能有这个 key 吗”，
    没有就跳过整本书 —— 读放大的守门员。
 3. **CRC 防伪**：每块 5 字节 trailer，`verifyBlock` 解包时验货（`sstable.zig:75-88`），
@@ -84,7 +85,7 @@ defer gpa.free(bytes);
 > 口诀：**前缀省墨，布隆看门，CRC盖章，乱序不收。**
 > 读书记三句：filter说没有→肯定没有；说有→可能有，去翻；CRC不过→书烂了，别读。
 
-- [ ] restarts每16条存完整key干嘛？（答：块内跳表入口，不然要从头解到尾）
+- [ ] restarts每16条存完整key干嘛？（答：块内二分索引的锚点，与 MemTable 的 skiplist 后端是两回事；不然要从头解到尾）
 - [ ] 点查最多解几块？借用语义变了吗？（答：版本跨块时两块；没变——scratch 环借出、同步消费，和以前借 eager 条目同契约）
 - [ ] 全量扫描还解全表吗？（答：解，`ensureEntries` 一次；扫描本来就要全量，不亏）
 - [ ] add乱序会咋样？（答：调用方bug，flush/compaction保证有序）
