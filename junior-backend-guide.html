@@ -471,8 +471,8 @@ zig test src/raft_node.zig
 zig test src/raft_net.zig
 
 # 多种子矩阵（ chaos 的精髓：换种子重跑）
-TEST_SEED=1 zig test src/raft_cluster.zig
-TEST_SEED=2 zig test src/raft_cluster.zig</code></pre>
+PEBBLE_SEED=1 zig test src/raft_cluster.zig
+PEBBLE_SEED=2 zig test src/raft_cluster.zig</code></pre>
   <h3>自测</h3>
   <div class="qa">
     <details><summary>1. 为什么必须是多数派？3 节点 quorum 是几？</summary><p>两多数派必交叠，保证“已提交”不被后任推翻。3 节点 quorum=2。</p></details>
@@ -483,7 +483,7 @@ TEST_SEED=2 zig test src/raft_cluster.zig</code></pre>
   <div class="check" data-sec="s6">
     <label><input type="checkbox"><span>读完 .algorithms/raft + replication-protocols + tcp-codec</span></label>
     <label><input type="checkbox"><span>能手推一次选举 + 一次写入复制 + 一次 failover</span></label>
-    <label><input type="checkbox"><span>跑通沙盘/混沌/真网络三套测试，换过 TEST_SEED</span></label>
+    <label><input type="checkbox"><span>跑通沙盘/混沌/真网络三套测试，换过 PEBBLE_SEED</span></label>
     <label><input type="checkbox"><span>完成 docs/17 的 Lab4</span></label>
   </div>
 </section>
@@ -509,7 +509,7 @@ zig test src/hostile_test.zig
 bash scripts/crash-loop.sh 3
 
 # 种子矩阵（1..6 全跑一遍，体会“换种子换命运”）
-for s in 1 2 3 4 5 6; do TEST_SEED=$s zig test src/raft_cluster.zig; done</code></pre>
+for s in 1 2 3 4 5 6; do PEBBLE_SEED=$s zig test src/raft_cluster.zig; done</code></pre>
   <div class="progress"><div data-bar="s7"></div></div><div class="sec-progress" data-text="s7"></div>
   <div class="check" data-sec="s7">
     <label><input type="checkbox"><span>读完 .algorithms/chaos + hostile</span></label>
