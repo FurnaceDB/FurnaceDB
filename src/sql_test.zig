@@ -449,9 +449,13 @@ test "sql select for update locks rows" {
     try expectExec(gpa, &s1, "BEGIN;", 0);
     try expectExec(gpa, &s2, "BEGIN;", 0);
     try expectQuery(gpa, &s1, "SELECT v FROM t WHERE id = 1 FOR UPDATE;", &.{"10"});
-    // s2's locked read and direct write both fail fast.
+    // s2's locked read and direct write both fail fast (and poison s2).
     try std.testing.expectError(error.LockConflict, s2.query(gpa, "SELECT v FROM t WHERE id = 1 FOR UPDATE;"));
     try std.testing.expectError(error.LockConflict, s2.exec(gpa, "UPDATE t SET v = 11 WHERE id = 1;"));
+    // Poisoned txn replays the root error until rolled back.
+    try std.testing.expectError(error.LockConflict, s2.query(gpa, "SELECT v FROM t WHERE id = 2 FOR UPDATE;"));
+    try expectExec(gpa, &s2, "ROLLBACK;", 0);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
     // Unlocked row is unaffected; own txn proceeds.
     try expectQuery(gpa, &s2, "SELECT v FROM t WHERE id = 2 FOR UPDATE;", &.{"20"});
     try expectExec(gpa, &s1, "UPDATE t SET v = 11 WHERE id = 1;", 1);
@@ -508,6 +512,144 @@ test "sql savepoint partial rollback" {
     try std.testing.expectError(error.NoSuchSavepoint, s.exec(gpa, "ROLLBACK TO s1;"));
     try expectExec(gpa, &s, "COMMIT;", 0);
     try expectQuery(gpa, &s, "SELECT id FROM t ORDER BY id;", &.{"1"});
+}
+
+test "sql unique index enforcement" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-idx-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-idx-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT, age INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 'a@x', 1), (2, 'b@x', 2);", 2);
+    try expectExec(gpa, &s, "CREATE UNIQUE INDEX ux_email ON t (email);", 0);
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "INSERT INTO t VALUES (3, 'a@x', 3);"));
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "INSERT INTO t VALUES (4, 'c@x', 4), (5, 'c@x', 5);"));
+    // NULLs never conflict (Postgres rule).
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (6, NULL, 6), (7, NULL, 7);", 2);
+    // Non-unique index allows duplicates.
+    try expectExec(gpa, &s, "CREATE INDEX ix_age ON t (age);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (8, 'd@x', 2);", 1);
+    // UPDATE onto a taken value fails atomically.
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "UPDATE t SET email = 'a@x' WHERE id = 8;"));
+    try expectQuery(gpa, &s, "SELECT email FROM t WHERE id = 8;", &.{"d@x"});
+    try expectExec(gpa, &s, "UPDATE t SET email = 'e@x' WHERE id = 8;", 1);
+    // DELETE frees the value for reuse.
+    try expectExec(gpa, &s, "DELETE FROM t WHERE id = 1;", 1);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (9, 'a@x', 9);", 1);
+}
+
+test "sql index planner and explain" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-idx-002");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-idx-002") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 10, 100), (2, 10, 200), (3, 20, 100);", 3);
+    try expectExec(gpa, &s, "CREATE INDEX ix_ab ON t (a, b);", 0);
+    // Full prefix seeks; non-prefix scans; results identical either way.
+    try expectQuery(gpa, &s, "EXPLAIN SELECT * FROM t WHERE a = 10 AND b = 200;", &.{"Index Seek ix_ab ON t (a, b)"});
+    try expectQuery(gpa, &s, "EXPLAIN SELECT * FROM t WHERE a = 10;", &.{"Index Seek ix_ab ON t (a)"});
+    try expectQuery(gpa, &s, "EXPLAIN SELECT * FROM t WHERE b = 100;", &.{"Seq Scan on t"});
+    try expectQuery(gpa, &s, "EXPLAIN SELECT * FROM t;", &.{"Seq Scan on t"});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = 10 AND b = 200;", &.{"2"});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = 10 ORDER BY id;", &.{ "1", "2" });
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE b = 100 ORDER BY id;", &.{ "1", "3" });
+    // NULL equality never seeks (and never matches).
+    try expectQuery(gpa, &s, "EXPLAIN SELECT * FROM t WHERE a = NULL;", &.{"Seq Scan on t"});
+    try expectQuery(gpa, &s, "SELECT id FROM t WHERE a = NULL;", &.{});
+}
+
+test "sql index ddl lifecycle" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-idx-003");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-idx-003") catch {};
+    }
+    var s = sql.SQL.init(db);
+    defer s.deinit();
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 1), (2, 2);", 2);
+    // Backfill over duplicate data fails with nothing applied.
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (3, 1);", 1);
+    try std.testing.expectError(error.DuplicateKey, s.exec(gpa, "CREATE UNIQUE INDEX ux ON t (v);"));
+    try expectExec(gpa, &s, "DELETE FROM t WHERE id = 3;", 1);
+    try expectExec(gpa, &s, "CREATE UNIQUE INDEX ux ON t (v);", 0);
+    try expectExec(gpa, &s, "CREATE UNIQUE INDEX IF NOT EXISTS ux ON t (v);", 0);
+    try std.testing.expectError(error.IndexExists, s.exec(gpa, "CREATE INDEX ux ON t (id);"));
+    try std.testing.expectError(error.NoSuchColumn, s.exec(gpa, "CREATE INDEX bad ON t (nope);"));
+    // View shows the index.
+    try expectQuery(gpa, &s, "SELECT name, tbl, is_unique, cols FROM sql_indexes;", &.{"ux|t|1|v"});
+    // Drop re-allows duplicates; drop is idempotent with IF EXISTS.
+    try expectExec(gpa, &s, "DROP INDEX ux;", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (4, 1);", 1);
+    try expectExec(gpa, &s, "DROP INDEX IF EXISTS ux;", 0);
+    try std.testing.expectError(error.NoSuchIndex, s.exec(gpa, "DROP INDEX ux;"));
+    try expectQuery(gpa, &s, "SELECT COUNT(*) FROM sql_indexes;", &.{"0"});
+    // DROP TABLE cleans index entries (recreate + dup must succeed).
+    try expectExec(gpa, &s, "DROP TABLE t;", 3);
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "INSERT INTO t VALUES (1, 1), (2, 1);", 2);
+}
+
+test "sql index transactional behavior" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-idx-004");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-idx-004") catch {};
+    }
+    var s1 = sql.SQL.init(db);
+    defer s1.deinit();
+    var s2 = sql.SQL.init(db);
+    defer s2.deinit();
+    try expectExec(gpa, &s1, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s1, "CREATE UNIQUE INDEX ux ON t (v);", 0);
+    // Uncommitted index entries are visible in-txn, invisible out.
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (1, 100);", 1);
+    try expectQuery(gpa, &s1, "SELECT id FROM t WHERE v = 100;", &.{"1"});
+    try expectQuery(gpa, &s2, "SELECT id FROM t WHERE v = 100;", &.{});
+    try expectExec(gpa, &s1, "ROLLBACK;", 0);
+    try expectQuery(gpa, &s1, "SELECT COUNT(*) FROM t;", &.{"0"});
+    // Concurrent duplicate across txns conflicts at commit.
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (1, 100);", 1);
+    // Same unique values concurrently: fail-fast NOWAIT at the statement
+    // (no waiting for s1's verdict).
+    try std.testing.expectError(error.LockConflict, s2.exec(gpa, "INSERT INTO t VALUES (2, 100);"));
+    try expectExec(gpa, &s1, "COMMIT;", 0);
+    // s2's poisoned txn reports the root cause on COMMIT too.
+    try std.testing.expectError(error.LockConflict, s2.exec(gpa, "COMMIT;"));
+    try expectQuery(gpa, &s1, "SELECT id, v FROM t ORDER BY id;", &.{"1|100"});
+    // Savepoint rollback retracts our own pending claim: a peer blocked
+    // before now proceeds.
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "SAVEPOINT sp;", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (3, 300);", 1);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try std.testing.expectError(error.LockConflict, s2.exec(gpa, "INSERT INTO t VALUES (4, 300);"));
+    try expectExec(gpa, &s1, "ROLLBACK TO sp;", 0);
+    // s2's poisoned txn must restart before retrying.
+    try expectExec(gpa, &s2, "ROLLBACK;", 0);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try expectExec(gpa, &s2, "INSERT INTO t VALUES (4, 300);", 1);
+    try expectExec(gpa, &s2, "COMMIT;", 0);
+    try expectExec(gpa, &s1, "COMMIT;", 0);
+    try expectQuery(gpa, &s1, "SELECT id FROM t ORDER BY id;", &.{ "1", "4" });
 }
 
 test "sql persistence across reopen" {

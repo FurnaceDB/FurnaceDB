@@ -138,17 +138,23 @@ pub const ResultSet = struct {
 const catalog_pfx: []const u8 = "\x00__sql__/c/";
 const data_pfx: []const u8 = "\x00__sql__/d/";
 
-/// In-memory schema (owned).
+/// In-memory schema (owned), secondary indexes included. Index defs ride
+/// the same encoding (and the same commit-time schema-bytes check), so
+/// concurrent index DDL vs row writes aborts instead of silently leaving
+/// an incomplete index behind.
 pub const TableSchema = struct {
     name: []u8,
     cols: []ColSchema,
     pk_index: usize,
+    indexes: []IndexDef,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *TableSchema) void {
         self.allocator.free(self.name);
         for (self.cols) |*c| c.deinit(self.allocator);
         self.allocator.free(self.cols);
+        for (self.indexes) |*ix| ix.deinit(self.allocator);
+        self.allocator.free(self.indexes);
     }
 
     pub fn colIndex(self: *const TableSchema, name: []const u8) ?usize {
@@ -169,6 +175,27 @@ pub const ColSchema = struct {
     pub fn deinit(self: *ColSchema, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         if (self.default) |*d| d.deinit(gpa);
+    }
+};
+
+/// Secondary index definition (owned). Uniqueness is Postgres-style: rows
+/// with any NULL indexed column occupy no entry and never conflict.
+pub const IndexDef = struct {
+    name: []u8, // globally unique
+    cols: [][]u8, // >= 1, no duplicates
+    unique: bool,
+
+    pub fn deinit(self: *IndexDef, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        for (self.cols) |c| gpa.free(c);
+        gpa.free(self.cols);
+    }
+
+    pub fn colIndex(self: *const IndexDef, col: []const u8) ?usize {
+        for (self.cols, 0..) |c, i| {
+            if (std.mem.eql(u8, c, col)) return i;
+        }
+        return null;
     }
 };
 
@@ -242,8 +269,8 @@ fn decodeValue(gpa: std.mem.Allocator, buf: []const u8, pos: *usize) !Value {
 
 // ---- primary-key order-preserving encoding ----
 
-/// Encode a PK value so byte order == value order (for prefix scans).
-fn encodePk(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
+/// Order-preserving body encoding shared by PKs and index columns.
+fn encodeOrdered(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
     switch (v.*) {
         .integer => |x| {
             const u: u64 = @as(u64, @bitCast(x)) ^ (@as(u64, 1) << 63);
@@ -273,6 +300,185 @@ fn encodePk(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !
         },
         .null => return error.NullPk,
     }
+}
+
+/// Encode a PK value so byte order == value order (for prefix scans).
+fn encodePk(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
+    return encodeOrdered(list, gpa, v);
+}
+
+const index_pfx: []const u8 = "\x00__sql__/x/";
+
+/// Tagged column-value bytes shared by full keys and prefixes: NULL is
+/// tag 0x00 alone (sorts first); non-null is 0x01 + ordered body.
+fn encodeIndexCols(list: *std.ArrayList(u8), gpa: std.mem.Allocator, colvals: []const Value) !void {
+    for (colvals) |*v| {
+        if (v.* == .null) {
+            try list.append(gpa, 0x00);
+        } else {
+            try list.append(gpa, 0x01);
+            try encodeOrdered(list, gpa, v);
+        }
+    }
+}
+
+/// Index entry key: `x/<table>/<iname>/<tagged col vals>/<pkenc>`.
+/// The trailing pk encoding disambiguates non-unique duplicates. The entry
+/// VALUE carries the full row key, so readers never parse entry keys.
+fn indexEntryKey(
+    gpa: std.mem.Allocator,
+    table: []const u8,
+    def: *const IndexDef,
+    colvals: []const Value,
+    pkenc: []const u8,
+) ![]u8 {
+    std.debug.assert(colvals.len == def.cols.len);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, def.name);
+    try out.append(gpa, '/');
+    try encodeIndexCols(&out, gpa, colvals);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, pkenc);
+    return out.toOwnedSlice(gpa);
+}
+
+/// Prefix for leading indexed columns (planner seeks). NULL has no
+/// equality matches (three-valued logic), so planner-side values are
+/// always non-null; the error is defense in depth.
+fn indexPrefix(
+    gpa: std.mem.Allocator,
+    table: []const u8,
+    def: *const IndexDef,
+    colvals: []const Value,
+) ![]u8 {
+    std.debug.assert(colvals.len <= def.cols.len);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, def.name);
+    try out.append(gpa, '/');
+    for (colvals) |*v| {
+        if (v.* == .null) return error.NullInPrefix;
+        try out.append(gpa, 0x01);
+        try encodeOrdered(&out, gpa, v);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn indexRowPrefix(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    return out.toOwnedSlice(gpa);
+}
+
+/// Whether this row occupies an entry under `def`: always, except UNIQUE
+/// rows with any NULL indexed column (Postgres NULLs-distinct rule).
+fn indexHasEntry(def: *const IndexDef, colvals: []const Value) bool {
+    if (!def.unique) return true;
+    for (colvals) |*v| {
+        if (v.* == .null) return false;
+    }
+    return true;
+}
+
+/// Gather a row's values for an index's columns (schema order -> def order).
+fn indexColVals(gpa: std.mem.Allocator, schema: *const TableSchema, def: *const IndexDef, row: []const Value) ![]Value {
+    const out = try gpa.alloc(Value, def.cols.len);
+    errdefer gpa.free(out);
+    for (def.cols, 0..) |c, i| {
+        const ci = schema.colIndex(c) orelse return error.Corruption;
+        out[i] = try row[ci].clone(gpa);
+    }
+    return out;
+}
+
+/// Built index entry: full key, row key (entry value), and the colenc
+/// prefix length inside the key (for prefix scans and dup detection).
+const BuiltEntry = struct {
+    key: []u8,
+    rowkey: []u8,
+    pfxlen: usize,
+
+    pub fn deinit(self: *BuiltEntry, gpa: std.mem.Allocator) void {
+        gpa.free(self.key);
+        gpa.free(self.rowkey);
+    }
+};
+
+/// Build one row's entry under one def, or null for UNIQUE-skipped NULLs.
+/// Deterministic: insert and delete paths share it, so entries can never
+/// strand (same row + def = same key, always).
+fn buildIndexEntry(
+    gpa: std.mem.Allocator,
+    table: []const u8,
+    schema: *const TableSchema,
+    def: *const IndexDef,
+    row: []const Value,
+) !?BuiltEntry {
+    const cvals = try indexColVals(gpa, schema, def, row);
+    defer freeValues(gpa, cvals);
+    if (!indexHasEntry(def, cvals)) return null;
+    const rowkey = try rowKey(gpa, table, &row[schema.pk_index]);
+    errdefer gpa.free(rowkey);
+    // pkenc starts after "data_pfx + table + '/' " (rowKey's own format).
+    const pkenc = rowkey[data_pfx.len + table.len + 1 ..];
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, def.name);
+    try out.append(gpa, '/');
+    try encodeIndexCols(&out, gpa, cvals);
+    const pfxlen = out.items.len;
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, pkenc);
+    return .{ .key = try out.toOwnedSlice(gpa), .rowkey = rowkey, .pfxlen = pfxlen };
+}
+
+/// UNIQUE enforcement: no *other* row may hold these indexed values.
+/// Checks this statement's seen prefixes plus committed/own-uncommitted
+/// entries under the prefix (`ignore_key`, when given, is our own entry
+/// being moved away — UPDATE PK/column moves must not self-collide).
+fn checkUnique(
+    self: *SQL,
+    gpa: std.mem.Allocator,
+    be: *const BuiltEntry,
+    ignore_key: ?[]const u8,
+    seen: *std.ArrayList([]u8),
+) !void {
+    const pfx = be.key[0..be.pfxlen];
+    for (seen.items) |prev| {
+        if (std.mem.eql(u8, prev, pfx)) return error.DuplicateKey;
+    }
+    const hits = try self.sScan(gpa, pfx);
+    defer txn_mod.freeKVs(gpa, hits);
+    for (hits) |*h| {
+        if (std.mem.eql(u8, h.key, be.key)) continue;
+        if (ignore_key) |ig| {
+            if (std.mem.eql(u8, h.key, ig)) continue;
+        }
+        return error.DuplicateKey;
+    }
+    // Concurrent live txns holding the same values (invisible to the scan
+    // above): fail fast here; our own claim is registered by the caller.
+    const me: u64 = if (self.txn) |*t| t.id else 0;
+    try self.db.checkUniquePending(pfx, me);
+    try seen.append(gpa, try gpa.dupe(u8, pfx));
+}
+
+fn freeValues(gpa: std.mem.Allocator, vals: []Value) void {
+    for (vals) |*v| v.deinit(gpa);
+    gpa.free(vals);
 }
 
 fn rowKey(gpa: std.mem.Allocator, table: []const u8, pk: *const Value) ![]u8 {
@@ -329,6 +535,19 @@ fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
             try out.append(gpa, 0);
         }
     }
+    // Trailing index section (absent in pre-index databases, which decode
+    // as zero indexes below — backward compatible by construction).
+    try util.encodeUvarint(&out, gpa, s.indexes.len);
+    for (s.indexes) |*ix| {
+        try util.encodeUvarint(&out, gpa, ix.name.len);
+        try out.appendSlice(gpa, ix.name);
+        try out.append(gpa, if (ix.unique) 1 else 0);
+        try util.encodeUvarint(&out, gpa, ix.cols.len);
+        for (ix.cols) |c| {
+            try util.encodeUvarint(&out, gpa, c.len);
+            try out.appendSlice(gpa, c);
+        }
+    }
     return out.toOwnedSlice(gpa);
 }
 
@@ -383,11 +602,71 @@ fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) !Tab
             .default = def,
         });
     }
-    if (pos != buf.len) return error.Corruption;
+    // Optional trailing index section (missing = zero indexes).
+    var indexes: std.ArrayList(IndexDef) = .empty;
+    errdefer {
+        for (indexes.items) |*ix| ix.deinit(gpa);
+        indexes.deinit(gpa);
+    }
+    if (pos != buf.len) {
+        const ni = try util.decodeUvarint(buf[pos..]);
+        pos += ni.len;
+        var ii: usize = 0;
+        while (ii < ni.value) : (ii += 1) {
+            const nl = try util.decodeUvarint(buf[pos..]);
+            pos += nl.len;
+            const nm = try util.checkedSlice(buf, pos, nl.value);
+            pos += nm.len;
+            if (pos + 1 > buf.len) return error.Corruption;
+            if (buf[pos] != 0 and buf[pos] != 1) return error.Corruption;
+            const unique = buf[pos] == 1;
+            pos += 1;
+            const nc = try util.decodeUvarint(buf[pos..]);
+            pos += nc.len;
+            if (nc.value == 0 or nc.value > 32) return error.Corruption;
+            var icols: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (icols.items) |c| gpa.free(c);
+                icols.deinit(gpa);
+            }
+            var ci: usize = 0;
+            while (ci < nc.value) : (ci += 1) {
+                const cl = try util.decodeUvarint(buf[pos..]);
+                pos += cl.len;
+                const cn = try util.checkedSlice(buf, pos, cl.value);
+                pos += cn.len;
+                if (cn.len == 0) return error.Corruption;
+                try icols.append(gpa, try gpa.dupe(u8, cn));
+            }
+            // Duplicate columns inside one hostile index: reject.
+            var a: usize = 0;
+            while (a < icols.items.len) : (a += 1) {
+                var bb: usize = a + 1;
+                while (bb < icols.items.len) : (bb += 1) {
+                    if (std.mem.eql(u8, icols.items[a], icols.items[bb])) return error.Corruption;
+                }
+            }
+            try indexes.append(gpa, .{
+                .name = try gpa.dupe(u8, nm),
+                .cols = try icols.toOwnedSlice(gpa),
+                .unique = unique,
+            });
+        }
+        if (pos != buf.len) return error.Corruption;
+    }
+    // Duplicate index names in hostile data: reject.
+    var di: usize = 0;
+    while (di < indexes.items.len) : (di += 1) {
+        var dj: usize = di + 1;
+        while (dj < indexes.items.len) : (dj += 1) {
+            if (std.mem.eql(u8, indexes.items[di].name, indexes.items[dj].name)) return error.Corruption;
+        }
+    }
     return .{
         .name = try gpa.dupe(u8, table),
         .cols = try cols.toOwnedSlice(gpa),
         .pk_index = pk_index orelse return error.Corruption,
+        .indexes = try indexes.toOwnedSlice(gpa),
         .allocator = gpa,
     };
 }
@@ -434,6 +713,12 @@ const Sink = struct {
 pub const SQL = struct {
     db: *db_mod.DB,
     txn: ?txn_mod.Txn = null,
+    /// First statement error inside the active txn, if any. A poisoned txn
+    /// replays this error for every non-recovery statement (Postgres
+    /// "current transaction is aborted"); only ROLLBACK (full) and
+    /// ROLLBACK TO (savepoint recovery) clear it. Txn-control misuse never
+    /// poisons: it buffers nothing.
+    txn_err: ?anyerror = null,
 
     pub fn init(db: *db_mod.DB) SQL {
         return .{ .db = db };
@@ -456,7 +741,18 @@ pub const SQL = struct {
     }
 
     fn commitTxn(self: *SQL) !void {
-        var t = self.txn orelse return error.NoTransaction;
+        if (self.txn == null) return error.NoTransaction;
+        // Aborted txn: roll back and report the root cause (Postgres ends
+        // the same way, with a warning where we return the error).
+        if (self.txn_err) |e| {
+            var t = self.txn.?;
+            self.txn = null;
+            self.txn_err = null;
+            t.rollback();
+            t.deinit();
+            return e;
+        }
+        var t = self.txn.?;
         self.txn = null;
         defer t.deinit();
         try t.commit();
@@ -465,8 +761,25 @@ pub const SQL = struct {
     fn rollbackTxn(self: *SQL) !void {
         var t = self.txn orelse return error.NoTransaction;
         self.txn = null;
-        defer t.deinit();
+        self.txn_err = null;
         t.rollback();
+        t.deinit();
+    }
+
+    /// Record a statement failure against the active txn (first wins).
+    /// Recovery-capable statements (begin/commit/rollback/rollback-to)
+    /// never call this: they buffer nothing partial.
+    fn poison(self: *SQL, e: anyerror) void {
+        if (self.txn != null and self.txn_err == null) self.txn_err = e;
+    }
+
+    /// Recovery-capable statements bypass the poison gate (they end or
+    /// heal the transaction instead of doing more work in it).
+    fn recoversTxn(stmt: *const parse.Stmt) bool {
+        return switch (stmt.*) {
+            .begin, .commit, .rollback, .rollback_to => true,
+            else => false,
+        };
     }
 
     /// Snapshot-aware point read (txn mirror first when active).
@@ -501,16 +814,42 @@ pub const SQL = struct {
     pub fn exec(self: *SQL, gpa: std.mem.Allocator, sql: []const u8) !u64 {
         var parsed = try parse.parse(gpa, sql);
         defer parsed.deinit();
-        if (parsed.stmt == .select) return error.IsQuery;
-        return self.execStmt(gpa, &parsed.stmt);
+        if (parsed.stmt == .select or parsed.stmt == .explain) return error.IsQuery;
+        if (!recoversTxn(&parsed.stmt)) {
+            if (self.txn_err) |e| return e;
+        }
+        return self.execStmt(gpa, &parsed.stmt) catch |e| {
+            if (!isControlStmt(&parsed.stmt)) self.poison(e);
+            return e;
+        };
     }
 
-    /// Run a SELECT; returns the owned result set.
+    /// Run a SELECT (or EXPLAIN); returns the owned result set.
     pub fn query(self: *SQL, gpa: std.mem.Allocator, sql: []const u8) !ResultSet {
         var parsed = try parse.parse(gpa, sql);
         defer parsed.deinit();
-        if (parsed.stmt != .select) return error.NotAQuery;
-        return self.execSelect(gpa, &parsed.stmt.select);
+        // Poisoned txns replay the root error (recovery via ROLLBACK or
+        // ROLLBACK TO only); EXPLAIN stays available as introspection.
+        if (self.txn_err) |e| {
+            if (parsed.stmt == .select) return e;
+        }
+        return switch (parsed.stmt) {
+            .select => |*s| self.execSelect(gpa, s) catch |e| {
+                self.poison(e);
+                return e;
+            },
+            .explain => |s| self.execExplain(gpa, s),
+            else => error.NotAQuery,
+        };
+    }
+
+    /// True for statements that never buffer partial state (txn-control and
+    /// savepoints are atomic; their errors must NOT nuke the transaction).
+    fn isControlStmt(stmt: *const parse.Stmt) bool {
+        return switch (stmt.*) {
+            .begin, .commit, .rollback, .savepoint, .rollback_to, .release_sp => true,
+            else => false,
+        };
     }
 
     /// Run `;`-separated statements (each autocommit); SELECT results are
@@ -528,14 +867,266 @@ pub const SQL = struct {
             var parsed = try parse.parseOne(gpa, toks.items, &pos);
             defer parsed.deinit();
             while (pos < toks.items.len and toks.items[pos].kind == .semicolon) pos += 1;
+            if (!recoversTxn(&parsed.stmt)) {
+                if (self.txn_err) |e| return e;
+            }
             if (parsed.stmt == .select) {
-                var rs = try self.execSelect(gpa, &parsed.stmt.select);
+                var rs = self.execSelect(gpa, &parsed.stmt.select) catch |e| {
+                    self.poison(e);
+                    return e;
+                };
+                rs.deinit();
+            } else if (parsed.stmt == .explain) {
+                var rs = try self.execExplain(gpa, parsed.stmt.explain);
                 rs.deinit();
             } else {
-                total += try self.execStmt(gpa, &parsed.stmt);
+                total += self.execStmt(gpa, &parsed.stmt) catch |e| {
+                    if (!isControlStmt(&parsed.stmt)) self.poison(e);
+                    return e;
+                };
             }
         }
         return total;
+    }
+
+    /// Locate the table owning index `name` (global namespace).
+    fn findIndexTable(self: *SQL, gpa: std.mem.Allocator, name: []const u8) !?[]u8 {
+        const kvs = try self.sScan(gpa, catalog_pfx);
+        defer txn_mod.freeKVs(gpa, kvs);
+        for (kvs) |*kv| {
+            const full = kv.key;
+            if (!std.mem.startsWith(u8, full, catalog_pfx)) continue;
+            const tname = full[catalog_pfx.len..];
+            var schema = decodeSchema(gpa, tname, kv.value) catch |e| return e;
+            defer schema.deinit();
+            for (schema.indexes) |*ix| {
+                if (std.mem.eql(u8, ix.name, name)) return try gpa.dupe(u8, tname);
+            }
+        }
+        return null;
+    }
+
+    fn execCreateIndex(self: *SQL, gpa: std.mem.Allocator, ci: *parse.CreateIndex) !u64 {
+        if (try self.findIndexTable(gpa, ci.name)) |t| {
+            gpa.free(t);
+            if (ci.if_not_exists) return 0;
+            return error.IndexExists;
+        }
+        var schema = try self.loadSchema(gpa, ci.table);
+        defer schema.deinit();
+        for (ci.cols) |c| {
+            if (schema.colIndex(c) == null) return error.NoSuchColumn;
+        }
+        var def = IndexDef{
+            .name = try gpa.dupe(u8, ci.name),
+            .cols = try gpa.alloc([]u8, ci.cols.len),
+            .unique = ci.unique,
+        };
+        var def_live = true;
+        errdefer if (def_live) def.deinit(gpa);
+        for (ci.cols, 0..) |c, i| def.cols[i] = try gpa.dupe(u8, c);
+        // Backfill: scan rows, build entries, enforce uniqueness up front
+        // so a violation aborts with zero partial effects.
+        var rows = try self.scanTable(gpa, &schema, null);
+        defer {
+            for (rows.items) |*s| s.deinit(gpa);
+            rows.deinit(gpa);
+        }
+        var seen: std.ArrayList([]u8) = .empty;
+        defer {
+            for (seen.items) |s| gpa.free(s);
+            seen.deinit(gpa);
+        }
+        var entries: std.ArrayList(BuiltEntry) = .empty;
+        defer {
+            for (entries.items) |*be| be.deinit(gpa);
+            entries.deinit(gpa);
+        }
+        for (rows.items) |*scope| {
+            const row = try scopeRow(gpa, schema.cols.len, scope);
+            defer freeRow(gpa, row);
+            var be = try buildIndexEntry(gpa, schema.name, &schema, &def, row) orelse continue;
+            var be_live = true;
+            errdefer if (be_live) be.deinit(gpa);
+            if (def.unique) {
+                const pfx = be.key[0..be.pfxlen];
+                for (seen.items) |prev| {
+                    if (std.mem.eql(u8, prev, pfx)) return error.DuplicateKey;
+                }
+                // Live-txn pending peers (fail-fast) + our own claim.
+                const me: u64 = if (self.txn) |*t| t.id else 0;
+                try self.db.checkUniquePending(pfx, me);
+                try seen.append(gpa, try gpa.dupe(u8, pfx));
+                if (self.txn) |*t| try t.registerUnique(pfx);
+            }
+            try entries.append(gpa, be);
+            be_live = false;
+        }
+        // Rewrite the schema with the new def + write entries, atomically.
+        // (*_moved flags disarm each errdefer once ownership transfers into
+        // `newschema`, whose own deinit then covers failures below.)
+        const cloned_cols = try cloneCols(gpa, schema.cols);
+        var cols_moved = false;
+        errdefer if (!cols_moved) freeCols(gpa, cloned_cols);
+        const newidx = try gpa.alloc(IndexDef, schema.indexes.len + 1);
+        var nfilled: usize = 0;
+        var idx_moved = false;
+        errdefer if (!idx_moved) {
+            var ii: usize = 0;
+            while (ii < nfilled) : (ii += 1) newidx[ii].deinit(gpa);
+            gpa.free(newidx);
+        };
+        for (schema.indexes) |*ix| {
+            var nc: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (nc.items) |c| gpa.free(c);
+                nc.deinit(gpa);
+            }
+            for (ix.cols) |c| try nc.append(gpa, try gpa.dupe(u8, c));
+            newidx[nfilled] = .{ .name = try gpa.dupe(u8, ix.name), .cols = try nc.toOwnedSlice(gpa), .unique = ix.unique };
+            nfilled += 1;
+        }
+        newidx[nfilled] = def;
+        def_live = false;
+        nfilled += 1;
+        var newschema = TableSchema{
+            .name = try gpa.dupe(u8, schema.name),
+            .cols = cloned_cols,
+            .pk_index = schema.pk_index,
+            .indexes = newidx,
+            .allocator = gpa,
+        };
+        cols_moved = true;
+        idx_moved = true;
+        defer newschema.deinit();
+        const ck = try catalogKey(gpa, schema.name);
+        defer gpa.free(ck);
+        const enc = try encodeSchema(gpa, &newschema);
+        defer gpa.free(enc);
+        var sink = Sink.init(self);
+        defer sink.deinit();
+        try sink.set(ck, enc);
+        for (entries.items) |*be| try sink.set(be.key, be.rowkey);
+        try sink.apply();
+        return 0;
+    }
+
+    /// Scope bindings (schema order) -> owned row values.
+    fn scopeRow(gpa: std.mem.Allocator, ncols: usize, scope: *const Scope) ![]Value {
+        if (scope.bindings.len != ncols) return error.Corruption;
+        const row = try gpa.alloc(Value, ncols);
+        var n: usize = 0;
+        errdefer {
+            var i: usize = 0;
+            while (i < n) : (i += 1) row[i].deinit(gpa);
+            gpa.free(row);
+        }
+        for (scope.bindings) |*bd| {
+            row[n] = try bd.val.clone(gpa);
+            n += 1;
+        }
+        return row;
+    }
+
+    /// Free a cloned column list.
+    fn freeCols(gpa: std.mem.Allocator, cols: []ColSchema) void {
+        for (cols) |*c| c.deinit(gpa);
+        gpa.free(cols);
+    }
+
+    /// Deep-clone one index definition.
+    fn cloneIndexDef(gpa: std.mem.Allocator, ix: *const IndexDef) !IndexDef {
+        const name = try gpa.dupe(u8, ix.name);
+        errdefer gpa.free(name);
+        const cols = try gpa.alloc([]u8, ix.cols.len);
+        errdefer gpa.free(cols);
+        var n: usize = 0;
+        errdefer {
+            var i: usize = 0;
+            while (i < n) : (i += 1) gpa.free(cols[i]);
+        }
+        for (ix.cols) |c| {
+            cols[n] = try gpa.dupe(u8, c);
+            n += 1;
+        }
+        return .{ .name = name, .cols = cols, .unique = ix.unique };
+    }
+
+    /// Clone column schemas (for schema-rewrite DDL).
+    fn cloneCols(gpa: std.mem.Allocator, cols: []const ColSchema) ![]ColSchema {
+        const out = try gpa.alloc(ColSchema, cols.len);
+        errdefer gpa.free(out);
+        for (cols, 0..) |*c, i| {
+            out[i] = .{
+                .name = try gpa.dupe(u8, c.name),
+                .ctype = c.ctype,
+                .not_null = c.not_null,
+                .pk = c.pk,
+                .default = if (c.default) |*d| try d.clone(gpa) else null,
+            };
+        }
+        return out;
+    }
+
+    fn execDropIndex(self: *SQL, gpa: std.mem.Allocator, name: []const u8, if_exists: bool) !u64 {
+        const owner = try self.findIndexTable(gpa, name);
+        defer if (owner) |t| gpa.free(t);
+        const tname = owner orelse {
+            if (if_exists) return 0;
+            return error.NoSuchIndex;
+        };
+        var schema = try self.loadSchema(gpa, tname);
+        defer schema.deinit();
+        var keep: std.ArrayList(IndexDef) = .empty;
+        defer {
+            for (keep.items) |*ix| ix.deinit(gpa);
+            keep.deinit(gpa);
+        }
+        var found = false;
+        for (schema.indexes) |*ix| {
+            if (std.mem.eql(u8, ix.name, name)) {
+                found = true;
+                continue;
+            }
+            // Explicit handoff (append OOM must not strand the clone).
+            const one = try cloneIndexDef(gpa, ix);
+            keep.append(gpa, one) catch |e| {
+                var m = one;
+                m.deinit(gpa);
+                return e;
+            };
+        }
+        if (!found) return error.NoSuchIndex;
+        var newschema = TableSchema{
+            .name = try gpa.dupe(u8, schema.name),
+            .cols = try cloneCols(gpa, schema.cols),
+            .pk_index = schema.pk_index,
+            .indexes = try keep.toOwnedSlice(gpa),
+            .allocator = gpa,
+        };
+        defer newschema.deinit();
+        const ck = try catalogKey(gpa, tname);
+        defer gpa.free(ck);
+        const enc = try encodeSchema(gpa, &newschema);
+        defer gpa.free(enc);
+        // Delete every entry key under x/<table>/<name>/.
+        var xpfx: std.ArrayList(u8) = .empty;
+        defer xpfx.deinit(gpa);
+        try xpfx.appendSlice(gpa, index_pfx);
+        try xpfx.appendSlice(gpa, tname);
+        try xpfx.append(gpa, '/');
+        try xpfx.appendSlice(gpa, name);
+        try xpfx.append(gpa, '/');
+        const stale = try self.sScan(gpa, xpfx.items);
+        defer txn_mod.freeKVs(gpa, stale);
+        var sink = Sink.init(self);
+        defer sink.deinit();
+        try sink.set(ck, enc);
+        for (stale) |*kv| try sink.delete(kv.key);
+        try sink.apply();
+        // DDL convention: 0 affected (DROP TABLE's row count is the legacy
+        // exception, kept for its mass-delete reading).
+        return 0;
     }
 
     fn execStmt(self: *SQL, gpa: std.mem.Allocator, stmt: *parse.Stmt) !u64 {
@@ -565,6 +1156,8 @@ pub const SQL = struct {
             .rollback_to => |name| {
                 const t = &(self.txn orelse return error.NoTransaction);
                 try t.rollbackTo(name);
+                // Savepoint recovery heals a poisoned txn (Postgres-compatible).
+                self.txn_err = null;
                 return 0;
             },
             .release_sp => |name| {
@@ -572,7 +1165,10 @@ pub const SQL = struct {
                 try t.releaseSavepoint(name);
                 return 0;
             },
+            .create_index => |*ci| return self.execCreateIndex(gpa, ci),
+            .drop_index => |*di| return self.execDropIndex(gpa, di.name, di.if_exists),
             .select => error.IsQuery,
+            .explain => error.IsQuery,
         };
     }
 
@@ -584,6 +1180,7 @@ pub const SQL = struct {
     /// poisoning rows with a stale column count).
     fn loadSchema(self: *SQL, gpa: std.mem.Allocator, table: []const u8) !TableSchema {
         if (std.mem.eql(u8, table, "sql_catalog")) return error.TableNotFound;
+        if (std.mem.eql(u8, table, "sql_indexes")) return error.TableNotFound;
         const k = try catalogKey(gpa, table);
         defer gpa.free(k);
         if (self.txn) |*t| {
@@ -655,6 +1252,7 @@ pub const SQL = struct {
             .name = try gpa.dupe(u8, ct.name),
             .cols = try cols.toOwnedSlice(gpa),
             .pk_index = pk_index.?,
+            .indexes = try gpa.alloc(IndexDef, 0),
             .allocator = gpa,
         };
         defer schema.deinit();
@@ -686,6 +1284,15 @@ pub const SQL = struct {
         for (rows) |*kv| {
             try sink.delete(kv.key);
             n += 1;
+        }
+        // Secondary-index entries live under a separate prefix; drop them
+        // too (row count returned covers data rows only).
+        if (schema.indexes.len > 0) {
+            const xpfx = try indexRowPrefix(gpa, name);
+            defer gpa.free(xpfx);
+            const xrows = try self.sScan(gpa, xpfx);
+            defer txn_mod.freeKVs(gpa, xrows);
+            for (xrows) |*kv| try sink.delete(kv.key);
         }
         try sink.apply();
         return n;
@@ -772,6 +1379,39 @@ pub const SQL = struct {
             }
             try pks.append(gpa, kk);
         }
+        // Secondary-index writes (+ UNIQUE checks vs DB and statement).
+        var idx_seen: std.ArrayList([]u8) = .empty;
+        defer {
+            for (idx_seen.items) |s| gpa.free(s);
+            idx_seen.deinit(gpa);
+        }
+        var idx_writes: std.ArrayList(BuiltEntry) = .empty;
+        defer {
+            for (idx_writes.items) |*be| be.deinit(gpa);
+            idx_writes.deinit(gpa);
+        }
+        for (rows.items) |row| {
+            for (schema.indexes) |*def| {
+                // Explicit ownership handoff (no errdefer across the
+                // transfer: a later failure must not free moved entries).
+                var be = try buildIndexEntry(gpa, ins.table, &schema, def, row) orelse continue;
+                if (def.unique) {
+                    checkUnique(self, gpa, &be, null, &idx_seen) catch |e| {
+                        be.deinit(gpa);
+                        return e;
+                    };
+                    // Claim for concurrent txns (fail-fast NOWAIT).
+                    if (self.txn) |*t| t.registerUnique(be.key[0..be.pfxlen]) catch |e| {
+                        be.deinit(gpa);
+                        return e;
+                    };
+                }
+                idx_writes.append(gpa, be) catch |e| {
+                    be.deinit(gpa);
+                    return e;
+                };
+            }
+        }
         var sink = Sink.init(self);
         defer sink.deinit();
         for (rows.items, 0..) |row, i| {
@@ -781,62 +1421,95 @@ pub const SQL = struct {
             for (row) |*v| try encodeValue(&vb, gpa, v);
             try sink.set(pks.items[i], vb.items);
         }
+        for (idx_writes.items) |*be| {
+            try sink.set(be.key, be.rowkey);
+        }
         try sink.apply();
         return @intCast(rows.items.len);
     }
 
+    /// Decode one stored row image into an owned scope (schema order).
+    fn decodeScope(gpa: std.mem.Allocator, schema: *const TableSchema, raw: []const u8) !Scope {
+        var pos: usize = 0;
+        const n = try util.decodeUvarint(raw);
+        pos += n.len;
+        if (n.value != schema.cols.len) return error.Corruption;
+        var blist: std.ArrayList(Binding) = .empty;
+        var blen: usize = 0; // initialized prefix length for errdefer
+        errdefer {
+            var bi: usize = 0;
+            while (bi < blen) : (bi += 1) {
+                gpa.free(blist.items[bi].table);
+                gpa.free(blist.items[bi].col);
+                blist.items[bi].val.deinit(gpa);
+            }
+            blist.deinit(gpa);
+        }
+        var i: usize = 0;
+        while (i < n.value) : (i += 1) {
+            const v = try decodeValue(gpa, raw, &pos);
+            const t = gpa.dupe(u8, schema.name) catch |e| {
+                var m = v;
+                m.deinit(gpa);
+                return e;
+            };
+            const cn = gpa.dupe(u8, schema.cols[i].name) catch |e| {
+                var m = v;
+                m.deinit(gpa);
+                gpa.free(t);
+                return e;
+            };
+            blist.append(gpa, .{ .table = t, .col = cn, .val = v }) catch |e| {
+                var m = v;
+                m.deinit(gpa);
+                gpa.free(t);
+                gpa.free(cn);
+                return e;
+            };
+            blen += 1;
+        }
+        return .{ .bindings = try blist.toOwnedSlice(gpa) };
+    }
+
     /// Scan one table into owned row scopes (values cloned, schema order).
     /// Snapshot-aware: inside a transaction this sees the txn's own writes.
-    fn scanTable(self: *SQL, gpa: std.mem.Allocator, schema: *const TableSchema) !std.ArrayList(Scope) {
+    /// With `use`, seeks the index prefix instead of the full table scan;
+    /// the caller's WHERE still filters afterwards (planner is advisory).
+    fn scanTable(
+        self: *SQL,
+        gpa: std.mem.Allocator,
+        schema: *const TableSchema,
+        use: ?*const IndexUse,
+    ) !std.ArrayList(Scope) {
         var out: std.ArrayList(Scope) = .empty;
         errdefer {
             for (out.items) |*s| s.deinit(gpa);
             out.deinit(gpa);
+        }
+        if (use) |u| {
+            const def = &schema.indexes[u.def_index];
+            const pfx = try indexPrefix(gpa, schema.name, def, u.prefix);
+            defer gpa.free(pfx);
+            const hits = try self.sScan(gpa, pfx);
+            defer txn_mod.freeKVs(gpa, hits);
+            for (hits) |*h| {
+                // Entry values carry full row keys: single source of truth,
+                // snapshot-consistent through the same read path. An entry
+                // without its row means maintenance diverged: loud, never
+                // silently skipped (that would hide index corruption).
+                const row = try self.sGet(gpa, h.value);
+                defer if (row) |x| gpa.free(x);
+                const raw = row orelse return error.Corruption;
+                try out.append(gpa, try decodeScope(gpa, schema, raw));
+            }
+            return out;
         }
         const pfx = try rowPrefix(gpa, schema.name);
         defer gpa.free(pfx);
         const kvs = try self.sScan(gpa, pfx);
         defer txn_mod.freeKVs(gpa, kvs);
         for (kvs) |*kv| {
-            var pos: usize = 0;
-            const n = try util.decodeUvarint(kv.value);
-            pos += n.len;
-            if (n.value != schema.cols.len) return error.Corruption;
-            var blist: std.ArrayList(Binding) = .empty;
-            var blen: usize = 0; // initialized prefix length for errdefer
-            errdefer {
-                var bi: usize = 0;
-                while (bi < blen) : (bi += 1) {
-                    gpa.free(blist.items[bi].table);
-                    gpa.free(blist.items[bi].col);
-                    blist.items[bi].val.deinit(gpa);
-                }
-                blist.deinit(gpa);
-            }
-            var i: usize = 0;
-            while (i < n.value) : (i += 1) {
-                const v = try decodeValue(gpa, kv.value, &pos);
-                const t = gpa.dupe(u8, schema.name) catch |e| {
-                    var m = v;
-                    m.deinit(gpa);
-                    return e;
-                };
-                const cn = gpa.dupe(u8, schema.cols[i].name) catch |e| {
-                    var m = v;
-                    m.deinit(gpa);
-                    gpa.free(t);
-                    return e;
-                };
-                blist.append(gpa, .{ .table = t, .col = cn, .val = v }) catch |e| {
-                    var m = v;
-                    m.deinit(gpa);
-                    gpa.free(t);
-                    gpa.free(cn);
-                    return e;
-                };
-                blen += 1;
-            }
-            try out.append(gpa, .{ .bindings = try blist.toOwnedSlice(gpa) });
+            try out.append(gpa, try decodeScope(gpa, schema, kv.value));
         }
         return out;
     }
@@ -846,7 +1519,7 @@ pub const SQL = struct {
         defer schema.deinit();
         if (self.txn) |*t| try t.noteRowWrite(u.table);
         const alias = u.alias orelse u.table;
-        var rows = try self.scanTable(gpa, &schema);
+        var rows = try self.scanTable(gpa, &schema, null);
         defer {
             for (rows.items) |*s| s.deinit(gpa);
             rows.deinit(gpa);
@@ -885,12 +1558,81 @@ pub const SQL = struct {
             errdefer old_pk.deinit(gpa);
             var new_pk = try new_row[schema.pk_index].clone(gpa);
             errdefer new_pk.deinit(gpa);
-            try ops.append(gpa, .{ .old_pk = old_pk, .new_pk = new_pk, .row = new_row });
+            if (scope.bindings.len != schema.cols.len) return error.Corruption;
+            const old_row = try gpa.alloc(Value, schema.cols.len);
+            var filled_old: usize = 0;
+            errdefer {
+                var ci: usize = 0;
+                while (ci < filled_old) : (ci += 1) old_row[ci].deinit(gpa);
+                gpa.free(old_row);
+            }
+            for (scope.bindings, 0..) |*bd, bi| {
+                old_row[bi] = try bd.val.clone(gpa);
+                filled_old += 1;
+            }
+            try ops.append(gpa, .{ .old_pk = old_pk, .new_pk = new_pk, .row = new_row, .old_row = old_row });
         }
         if (ops.items.len == 0) return 0;
         // PK-move uniqueness against untouched rows and within the batch.
         // PK chains (A->B while B->C in one statement) are rejected loudly:
         // batch order is not our semantic, so we refuse to guess.
+        // Secondary-index delta (+ UNIQUE checks). Built before any sink
+        // write so a violation aborts with zero partial effects.
+        var idx_seen: std.ArrayList([]u8) = .empty;
+        defer {
+            for (idx_seen.items) |s| gpa.free(s);
+            idx_seen.deinit(gpa);
+        }
+        var idx_dels: std.ArrayList(BuiltEntry) = .empty;
+        defer {
+            for (idx_dels.items) |*be| be.deinit(gpa);
+            idx_dels.deinit(gpa);
+        }
+        var idx_sets: std.ArrayList(BuiltEntry) = .empty;
+        defer {
+            for (idx_sets.items) |*be| be.deinit(gpa);
+            idx_sets.deinit(gpa);
+        }
+        for (ops.items) |*o| {
+            for (schema.indexes) |*def| {
+                // Explicit handoff flags: once an entry moves into a list,
+                // its errdefer disarms (later failures must not free it).
+                var obe = try buildIndexEntry(gpa, u.table, &schema, def, o.old_row);
+                var obe_live = obe != null;
+                errdefer if (obe_live) {
+                    if (obe) |*x| x.deinit(gpa);
+                };
+                var nbe = try buildIndexEntry(gpa, u.table, &schema, def, o.row);
+                var nbe_live = nbe != null;
+                errdefer if (nbe_live) {
+                    if (nbe) |*x| x.deinit(gpa);
+                };
+                if (obe != null and nbe != null and std.mem.eql(u8, obe.?.key, nbe.?.key)) {
+                    // Indexed values (and PK) unchanged: nothing to do.
+                    if (obe) |*x| x.deinit(gpa);
+                    if (nbe) |*x| x.deinit(gpa);
+                    obe_live = false;
+                    nbe_live = false;
+                    continue;
+                }
+                if (nbe) |*x| {
+                    if (def.unique) {
+                        // Ignore our own entry being moved away (PK/column
+                        // moves must not self-collide; genuine collisions
+                        // still fire via prefix mates).
+                        const ignore = if (obe) |*ox| ox.key else null;
+                        try checkUnique(self, gpa, x, ignore, &idx_seen);
+                        if (self.txn) |*t| try t.registerUnique(x.key[0..x.pfxlen]);
+                    }
+                    try idx_sets.append(gpa, x.*);
+                    nbe_live = false;
+                }
+                if (obe) |*x| {
+                    try idx_dels.append(gpa, x.*);
+                    obe_live = false;
+                }
+            }
+        }
         var sink = Sink.init(self);
         defer sink.deinit();
         for (ops.items) |*o| {
@@ -920,6 +1662,8 @@ pub const SQL = struct {
             for (o.row) |*v| try encodeValue(&vb, gpa, v);
             try sink.set(new_k, vb.items);
         }
+        for (idx_dels.items) |*be| try sink.delete(be.key);
+        for (idx_sets.items) |*be| try sink.set(be.key, be.rowkey);
         try sink.apply();
         return @intCast(ops.items.len);
     }
@@ -929,7 +1673,7 @@ pub const SQL = struct {
         defer schema.deinit();
         if (self.txn) |*t| try t.noteRowWrite(d.table);
         const alias = d.alias orelse d.table;
-        var rows = try self.scanTable(gpa, &schema);
+        var rows = try self.scanTable(gpa, &schema, null);
         defer {
             for (rows.items) |*s| s.deinit(gpa);
             rows.deinit(gpa);
@@ -947,6 +1691,21 @@ pub const SQL = struct {
             const kk = try rowKey(gpa, d.table, &pk);
             defer gpa.free(kk);
             try sink.delete(kk);
+            // Secondary-index entries for the deleted row.
+            if (schema.indexes.len > 0) {
+                if (scope.bindings.len != schema.cols.len) return error.Corruption;
+                const tmp = try gpa.alloc(Value, schema.cols.len);
+                defer gpa.free(tmp);
+                for (scope.bindings, 0..) |*bd, bi| tmp[bi] = bd.val;
+                for (schema.indexes) |*def| {
+                    // Explicit handoff (append-free paths only below).
+                    if (try buildIndexEntry(gpa, d.table, &schema, def, tmp)) |be| {
+                        var entry = be;
+                        defer entry.deinit(gpa);
+                        try sink.delete(entry.key);
+                    }
+                }
+            }
             n += 1;
         }
         if (n > 0) try sink.apply();
@@ -961,7 +1720,13 @@ pub const SQL = struct {
             for (tables.items) |*t| t.deinit(gpa);
             tables.deinit(gpa);
         }
-        for (sel.from) |*tr| try self.bindTable(gpa, tr, &tables);
+        // v1 planner: single table without joins may seek; anything else
+        // seq-scans (unqualified columns would be ambiguous across tables,
+        // and a wrong-table seek drops rows — so multi-table never seeks).
+        for (sel.from, 0..) |*tr, ti| {
+            const seek_ok = sel.from.len == 1 and ti == 0 and tr.joins.len == 0;
+            try self.bindTable(gpa, tr, &tables, if (seek_ok) sel.where_clause else null);
+        }
         var rows = try self.buildRows(gpa, sel, &tables);
         defer {
             for (rows.items) |*s| s.deinit(gpa);
@@ -974,7 +1739,13 @@ pub const SQL = struct {
         return self.finish(gpa, sel, &out);
     }
 
-    fn bindTable(self: *SQL, gpa: std.mem.Allocator, tr: *parse.TableRef, tables: *std.ArrayList(BoundTable)) !void {
+    fn bindTable(
+        self: *SQL,
+        gpa: std.mem.Allocator,
+        tr: *parse.TableRef,
+        tables: *std.ArrayList(BoundTable),
+        where_clause: ?*parse.Expr,
+    ) !void {
         const new_alias = tr.alias orelse tr.table;
         for (tables.items) |*t| {
             if (std.mem.eql(u8, t.alias, new_alias)) return error.DuplicateAlias;
@@ -989,13 +1760,38 @@ pub const SQL = struct {
             try tables.append(gpa, .{
                 .alias = try gpa.dupe(u8, new_alias),
                 .schema = null,
+                .view_cols = catalog_view_cols,
+                .rows = rows,
+            });
+            return;
+        }
+        if (std.mem.eql(u8, tr.table, "sql_indexes")) {
+            if (tr.joins.len > 0) return error.UnsupportedJoin;
+            // Views never seek (tiny by construction).
+            const rows = try self.indexViewRows(gpa, new_alias);
+            errdefer {
+                for (rows) |*s| s.deinit(gpa);
+                gpa.free(rows);
+            }
+            try tables.append(gpa, .{
+                .alias = try gpa.dupe(u8, new_alias),
+                .schema = null,
+                .view_cols = indexes_view_cols,
                 .rows = rows,
             });
             return;
         }
         var schema = try self.loadSchema(gpa, tr.table);
         errdefer schema.deinit();
-        var rows = try self.scanTable(gpa, &schema);
+        // Planned seek (single-table only; the WHERE filter still runs
+        // afterwards, so planning can only skip rows, never invent them).
+        var use: ?IndexUse = null;
+        defer if (use) |*u| u.deinit(gpa);
+        if (where_clause) |w| {
+            const alias = tr.alias orelse tr.table;
+            use = try planTableUse(gpa, &schema, alias, w);
+        }
+        var rows = try self.scanTable(gpa, &schema, if (use) |*u| u else null);
         errdefer {
             for (rows.items) |*s| s.deinit(gpa);
             rows.deinit(gpa);
@@ -1015,7 +1811,7 @@ pub const SQL = struct {
             if (std.mem.eql(u8, j.table, "sql_catalog")) return error.UnsupportedJoin;
             var jschema = try self.loadSchema(gpa, j.table);
             defer jschema.deinit();
-            var jrows = try self.scanTable(gpa, &jschema);
+            var jrows = try self.scanTable(gpa, &jschema, null);
             defer {
                 for (jrows.items) |*s| s.deinit(gpa);
                 jrows.deinit(gpa);
@@ -1049,8 +1845,32 @@ pub const SQL = struct {
         try tables.append(gpa, .{
             .alias = try gpa.dupe(u8, new_alias),
             .schema = schema,
+            .view_cols = null,
             .rows = try rows.toOwnedSlice(gpa),
         });
+    }
+
+    /// Append one binding with exact cleanup (no errdefer may cross the
+    /// transfer: later failures must not free moved-in parts).
+    fn appendBinding(
+        gpa: std.mem.Allocator,
+        blist: *std.ArrayList(Binding),
+        table: []const u8,
+        col: []const u8,
+        val: Value,
+    ) !void {
+        const t = try gpa.dupe(u8, table);
+        errdefer gpa.free(t);
+        const c = try gpa.dupe(u8, col);
+        errdefer gpa.free(c);
+        // `val` moves in on success; freed here only when append fails.
+        blist.append(gpa, .{ .table = t, .col = c, .val = val }) catch |e| {
+            gpa.free(t);
+            gpa.free(c);
+            var m = val;
+            m.deinit(gpa);
+            return e;
+        };
     }
 
     /// Read-only catalog view rows (name TEXT, sql TEXT), retagged to alias.
@@ -1068,26 +1888,155 @@ pub const SQL = struct {
             const tname = full[catalog_pfx.len..];
             var schema = decodeSchema(gpa, tname, kv.value) catch continue;
             defer schema.deinit();
-            const sql = try renderCreate(gpa, &schema);
-            errdefer gpa.free(sql);
-            const nm = try gpa.dupe(u8, tname);
-            errdefer gpa.free(nm);
-            const ta = try gpa.dupe(u8, alias);
-            errdefer gpa.free(ta);
-            const c1 = try gpa.dupe(u8, "name");
-            errdefer gpa.free(c1);
-            const c2 = try gpa.dupe(u8, "sql");
-            errdefer gpa.free(c2);
-            const ta2 = try gpa.dupe(u8, alias);
-            errdefer gpa.free(ta2);
             var blist: std.ArrayList(Binding) = .empty;
-            errdefer blist.deinit(gpa);
-            // All parts owned exactly once from here (sql/names move in).
-            try blist.append(gpa, .{ .table = ta, .col = c1, .val = .{ .text = nm } });
-            try blist.append(gpa, .{ .table = ta2, .col = c2, .val = .{ .text = sql } });
+            var blen: usize = 0;
+            errdefer {
+                var bi: usize = 0;
+                while (bi < blen) : (bi += 1) {
+                    gpa.free(blist.items[bi].table);
+                    gpa.free(blist.items[bi].col);
+                    blist.items[bi].val.deinit(gpa);
+                }
+                blist.deinit(gpa);
+            }
+            // Values move straight into bindings (no named temporaries with
+            // errdefers that would double-free after the move).
+            try appendBinding(gpa, &blist, alias, "name", .{ .text = try gpa.dupe(u8, tname) });
+            blen += 1;
+            try appendBinding(gpa, &blist, alias, "sql", .{ .text = try renderCreate(gpa, &schema) });
+            blen += 1;
             try out.append(gpa, .{ .bindings = try blist.toOwnedSlice(gpa) });
         }
         return out.toOwnedSlice(gpa);
+    }
+
+    /// Read-only index view rows (name/is_unique/tbl/cols), retagged.
+    fn indexViewRows(self: *SQL, gpa: std.mem.Allocator, alias: []const u8) ![]Scope {
+        var out: std.ArrayList(Scope) = .empty;
+        errdefer {
+            for (out.items) |*s| s.deinit(gpa);
+            out.deinit(gpa);
+        }
+        const kvs = try self.sScan(gpa, catalog_pfx);
+        defer txn_mod.freeKVs(gpa, kvs);
+        for (kvs) |*kv| {
+            const full = kv.key;
+            if (!std.mem.startsWith(u8, full, catalog_pfx)) continue;
+            const tname = full[catalog_pfx.len..];
+            var schema = decodeSchema(gpa, tname, kv.value) catch continue;
+            defer schema.deinit();
+            for (schema.indexes) |*ix| {
+                var colcsv: std.ArrayList(u8) = .empty;
+                errdefer colcsv.deinit(gpa);
+                for (ix.cols, 0..) |c, i| {
+                    if (i > 0) try colcsv.append(gpa, ',');
+                    try colcsv.appendSlice(gpa, c);
+                }
+                var blist: std.ArrayList(Binding) = .empty;
+                var blen: usize = 0;
+                errdefer {
+                    var bi: usize = 0;
+                    while (bi < blen) : (bi += 1) {
+                        gpa.free(blist.items[bi].table);
+                        gpa.free(blist.items[bi].col);
+                        blist.items[bi].val.deinit(gpa);
+                    }
+                    blist.deinit(gpa);
+                }
+                try appendBinding(gpa, &blist, alias, "name", .{ .text = try gpa.dupe(u8, ix.name) });
+                blen += 1;
+                try appendBinding(gpa, &blist, alias, "tbl", .{ .text = try gpa.dupe(u8, tname) });
+                blen += 1;
+                try appendBinding(gpa, &blist, alias, "is_unique", .{ .integer = if (ix.unique) 1 else 0 });
+                blen += 1;
+                // appendBinding takes the value on success and frees it on
+                // failure: no errdefer may cross the move either way.
+                try appendBinding(gpa, &blist, alias, "cols", .{ .text = try colcsv.toOwnedSlice(gpa) });
+                blen += 1;
+                try out.append(gpa, .{ .bindings = try blist.toOwnedSlice(gpa) });
+            }
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// EXPLAIN: one TEXT column ("plan") describing the access path per
+    /// table. Shares the real planner, so the description cannot drift
+    /// from execution.
+    fn execExplain(self: *SQL, gpa: std.mem.Allocator, sel: *parse.Select) !ResultSet {
+        var lines: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (lines.items) |l| gpa.free(l);
+            lines.deinit(gpa);
+        }
+        if (sel.from.len == 0) {
+            try lines.append(gpa, try gpa.dupe(u8, "Result"));
+        }
+        for (sel.from) |*tr| {
+            const alias = tr.alias orelse tr.table;
+            const seek_ok = sel.from.len == 1 and tr.joins.len == 0 and
+                !std.mem.eql(u8, tr.table, "sql_catalog") and
+                !std.mem.eql(u8, tr.table, "sql_indexes");
+            if (seek_ok) {
+                var schema = try self.loadSchema(gpa, tr.table);
+                defer schema.deinit();
+                var use = try planTableUse(gpa, &schema, alias, sel.where_clause);
+                defer if (use) |*u| u.deinit(gpa);
+                if (use) |*u| {
+                    const def = &schema.indexes[u.def_index];
+                    var line: std.ArrayList(u8) = .empty;
+                    errdefer line.deinit(gpa);
+                    try line.appendSlice(gpa, "Index Seek ");
+                    try line.appendSlice(gpa, def.name);
+                    try line.appendSlice(gpa, " ON ");
+                    try line.appendSlice(gpa, alias);
+                    try line.appendSlice(gpa, " (");
+                    var i: usize = 0;
+                    while (i < u.nprefix) : (i += 1) {
+                        if (i > 0) try line.appendSlice(gpa, ", ");
+                        try line.appendSlice(gpa, def.cols[i]);
+                    }
+                    try line.append(gpa, ')');
+                    try lines.append(gpa, try line.toOwnedSlice(gpa));
+                } else {
+                    var buf: std.ArrayList(u8) = .empty;
+                    errdefer buf.deinit(gpa);
+                    try buf.appendSlice(gpa, "Seq Scan on ");
+                    try buf.appendSlice(gpa, alias);
+                    try lines.append(gpa, try buf.toOwnedSlice(gpa));
+                }
+            } else {
+                var buf: std.ArrayList(u8) = .empty;
+                errdefer buf.deinit(gpa);
+                try buf.appendSlice(gpa, "Seq Scan on ");
+                try buf.appendSlice(gpa, alias);
+                try lines.append(gpa, try buf.toOwnedSlice(gpa));
+            }
+            for (tr.joins) |*j| {
+                var buf: std.ArrayList(u8) = .empty;
+                errdefer buf.deinit(gpa);
+                try buf.appendSlice(gpa, "  Nested Loop Join ");
+                try buf.appendSlice(gpa, j.alias orelse j.table);
+                try lines.append(gpa, try buf.toOwnedSlice(gpa));
+            }
+        }
+        var cols = try gpa.alloc(Column, 1);
+        errdefer {
+            for (cols) |*c| c.deinit(gpa);
+            gpa.free(cols);
+        }
+        cols[0] = .{ .name = try gpa.dupe(u8, "plan"), .otype = .text };
+        var rows = try gpa.alloc([]Value, lines.items.len);
+        errdefer {
+            for (rows) |row| freeRow(gpa, row);
+            gpa.free(rows);
+        }
+        for (lines.items, 0..) |l, i| {
+            const row = try gpa.alloc(Value, 1);
+            row[0] = .{ .text = l };
+            rows[i] = row;
+        }
+        lines.deinit(gpa);
+        return .{ .cols = cols, .rows = rows, .allocator = gpa };
     }
 
     /// Cartesian product of bound tables + WHERE (comma joins are cross).
@@ -1534,9 +2483,27 @@ fn resolveCol(gpa: std.mem.Allocator, scope: *const Scope, table: ?[]const u8, n
     return f.val.clone(gpa);
 }
 
+const catalog_view_cols: []const []const u8 = &.{ "name", "sql" };
+const indexes_view_cols: []const []const u8 = &.{ "name", "tbl", "is_unique", "cols" };
+
+/// Planned index seek: equality values for an index's leading columns.
+/// The executor still applies the full WHERE afterwards (belt and
+/// suspenders: even a planner bug cannot change results, only speed).
+pub const IndexUse = struct {
+    def_index: usize, // into TableSchema.indexes
+    nprefix: usize, // leading columns bound (>= 1)
+    prefix: []Value, // owned equality values (non-null)
+
+    pub fn deinit(self: *IndexUse, gpa: std.mem.Allocator) void {
+        freeValues(gpa, self.prefix);
+        self.* = undefined;
+    }
+};
+
 const BoundTable = struct {
     alias: []u8, // owned
-    schema: ?TableSchema, // null for the catalog view
+    schema: ?TableSchema, // null for views
+    view_cols: ?[]const []const u8, // borrowed static cols for views
     rows: []Scope, // owned row scopes
 
     pub fn deinit(self: *BoundTable, gpa: std.mem.Allocator) void {
@@ -2660,8 +3627,8 @@ fn expandStar(
                 any = true;
             }
         } else {
-            // Catalog view columns are fixed.
-            for ([_][]const u8{ "name", "sql" }) |cn| {
+            // View columns are fixed per view.
+            for (t.view_cols orelse catalog_view_cols) |cn| {
                 try exp.append(gpa, .{
                     .e = null,
                     .alias = null,
@@ -2677,6 +3644,95 @@ fn expandStar(
 /// Expression of an expanded item (null for passthrough columns).
 fn expItemSelectExpr(e: *ExpItem) ?*parse.Expr {
     return e.e;
+}
+
+/// Flatten a top-level AND chain into conjuncts (anything else = one).
+fn conjuncts(e: *parse.Expr, out: *std.ArrayList(*parse.Expr), gpa: std.mem.Allocator) !void {
+    if (e.* == .binary and e.binary.op == .and_op) {
+        try conjuncts(e.binary.l, out, gpa);
+        try conjuncts(e.binary.r, out, gpa);
+        return;
+    }
+    try out.append(gpa, e);
+}
+
+/// Plan an index seek for a single table: longest leading run of
+/// `col = <non-null constant>` conjuncts over any index (schema order
+/// breaks ties). Returns null for a full scan. Constants evaluate with an
+/// empty scope, so any failure (column refs, aggregates, type errors)
+/// simply marks the conjunct unusable — never fatal.
+fn planTableUse(
+    gpa: std.mem.Allocator,
+    schema: *const TableSchema,
+    alias: []const u8,
+    where_clause: ?*parse.Expr,
+) !?IndexUse {
+    const w = where_clause orelse return null;
+    if (schema.indexes.len == 0) return null;
+    var list: std.ArrayList(*parse.Expr) = .empty;
+    defer list.deinit(gpa);
+    try conjuncts(w, &list, gpa);
+    var eq: std.StringHashMapUnmanaged(Value) = .empty;
+    defer {
+        var it = eq.iterator();
+        while (it.next()) |kv| {
+            gpa.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(gpa);
+        }
+        eq.deinit(gpa);
+    }
+    const empty_scope = Scope{ .bindings = &.{} };
+    for (list.items) |c| {
+        if (c.* != .binary or c.binary.op != .eq) continue;
+        const sides = [_]*parse.Expr{ c.binary.l, c.binary.r };
+        for (sides, 0..) |s, si| {
+            if (s.* != .column) continue;
+            const cref = &s.column;
+            if (cref.table != null and !std.mem.eql(u8, cref.table.?, alias)) continue;
+            const other = sides[1 - si];
+            const v = evalExpr(gpa, other, &empty_scope) catch continue;
+            if (v == .null) {
+                var m = v;
+                m.deinit(gpa);
+                continue; // NULL never equality-matches: unseekable
+            }
+            if (eq.contains(cref.name)) {
+                var m = v;
+                m.deinit(gpa);
+                continue; // first constant wins; filter decides the rest
+            }
+            const k = try gpa.dupe(u8, cref.name);
+            errdefer gpa.free(k);
+            var vv = v;
+            errdefer vv.deinit(gpa);
+            try eq.put(gpa, k, vv);
+        }
+    }
+    var best_def: ?usize = null;
+    var best_k: usize = 0;
+    for (schema.indexes, 0..) |*def, di| {
+        var k: usize = 0;
+        while (k < def.cols.len) : (k += 1) {
+            if (!eq.contains(def.cols[k])) break;
+        }
+        if (k > best_k) {
+            best_k = k;
+            best_def = di;
+        }
+    }
+    const di = best_def orelse return null;
+    const def = &schema.indexes[di];
+    var prefix: std.ArrayList(Value) = .empty;
+    errdefer {
+        for (prefix.items) |*v| v.deinit(gpa);
+        prefix.deinit(gpa);
+    }
+    var i: usize = 0;
+    while (i < best_k) : (i += 1) {
+        const v = eq.get(def.cols[i]).?;
+        try prefix.append(gpa, try v.clone(gpa));
+    }
+    return .{ .def_index = di, .nprefix = best_k, .prefix = try prefix.toOwnedSlice(gpa) };
 }
 
 /// Resolve ORDER BY items to output indexes or scope expressions.
@@ -2907,11 +3963,13 @@ fn renderCreate(gpa: std.mem.Allocator, schema: *const TableSchema) ![]u8 {
 const UpdateOp = struct {
     old_pk: Value,
     new_pk: Value,
-    row: []Value,
+    row: []Value, // new full row
+    old_row: []Value, // pre-update full row (for index maintenance)
 
     pub fn deinit(self: *UpdateOp, gpa: std.mem.Allocator) void {
         self.old_pk.deinit(gpa);
         self.new_pk.deinit(gpa);
         freeRow(gpa, self.row);
+        freeRow(gpa, self.old_row);
     }
 };

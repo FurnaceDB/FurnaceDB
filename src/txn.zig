@@ -473,9 +473,20 @@ pub const Txn = struct {
         });
     }
 
+    /// Claim a UNIQUE prefix this txn is about to write (fail-fast when
+    /// another live txn pends the same values; first-wins on re-claim).
+    /// Cursor is the current batch length, so savepoint rollback retracts
+    /// exactly what came after.
+    pub fn registerUnique(self: *Txn, prefix: []const u8) !void {
+        try self.checkActive();
+        try self.db.claimUnique(prefix, self.id, self.batch.ops.items.len);
+    }
+
     /// Roll back to a savepoint: truncate the batch tail (dropping its ops)
     /// and restore the mirror clone. The savepoint survives (re-rollable);
-    /// locks and schema notes are kept (fail-safe superset).
+    /// locks and schema notes are kept (fail-safe superset), but pending
+    /// unique prefixes retract to the savepoint cursor (else rolled-back
+    /// values would ghost-block others).
     pub fn rollbackTo(self: *Txn, name: []const u8) !void {
         try self.checkActive();
         const idx = self.findSavepoint(name) orelse return error.NoSuchSavepoint;
@@ -489,6 +500,7 @@ pub const Txn = struct {
             var op = self.batch.ops.pop() orelse break;
             op.deinit(self.batch.allocator);
         }
+        self.db.truncateUniquePending(self.id, sp.batch_len);
         // Swap live mirror out, clone the savepoint back in (keeping the
         // savepoint itself intact for repeated rollbacks).
         var live = self.mirror;

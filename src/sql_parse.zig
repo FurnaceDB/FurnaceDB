@@ -211,6 +211,19 @@ pub const DropTable = struct {
     if_exists: bool,
 };
 
+pub const CreateIndex = struct {
+    unique: bool,
+    name: []u8,
+    table: []u8,
+    cols: [][]u8,
+    if_not_exists: bool,
+};
+
+pub const DropIndex = struct {
+    name: []u8,
+    if_exists: bool,
+};
+
 pub const Stmt = union(enum) {
     create_table: CreateTable,
     drop_table: DropTable,
@@ -220,6 +233,9 @@ pub const Stmt = union(enum) {
     savepoint: []u8,
     rollback_to: []u8,
     release_sp: []u8,
+    create_index: CreateIndex,
+    drop_index: DropIndex,
+    explain: *Select,
     insert: Insert,
     update: Update,
     delete: Delete,
@@ -323,8 +339,25 @@ pub fn parseOne(gpa: std.mem.Allocator, toks: []const lex.Token, pos: *usize) !P
 fn parseStmt(p: *Parser) !Stmt {
     const t = p.peek();
     return switch (t.kind) {
-        .kw_create => .{ .create_table = try parseCreateTable(p) },
-        .kw_drop => .{ .drop_table = try parseDropTable(p) },
+        .kw_create => blk: {
+            // CREATE [UNIQUE] INDEX ... vs CREATE TABLE ...
+            if (p.pos + 1 < p.toks.len and p.toks[p.pos + 1].kind == .kw_unique) {
+                _ = p.next();
+                _ = p.next();
+                break :blk .{ .create_index = try parseCreateIndex(p, true) };
+            }
+            if (p.pos + 1 < p.toks.len and p.toks[p.pos + 1].kind == .kw_index) {
+                _ = p.next();
+                break :blk .{ .create_index = try parseCreateIndex(p, false) };
+            }
+            break :blk .{ .create_table = try parseCreateTable(p) };
+        },
+        .kw_drop => blk: {
+            if (p.pos + 1 < p.toks.len and p.toks[p.pos + 1].kind == .kw_index) {
+                break :blk .{ .drop_index = try parseDropIndex(p) };
+            }
+            break :blk .{ .drop_table = try parseDropTable(p) };
+        },
         .kw_insert => .{ .insert = try parseInsert(p) },
         .kw_update => .{ .update = try parseUpdate(p) },
         .kw_delete => .{ .delete = try parseDelete(p) },
@@ -350,6 +383,13 @@ fn parseStmt(p: *Parser) !Stmt {
         .kw_savepoint => {
             _ = p.next();
             return .{ .savepoint = try p.parseIdent() };
+        },
+        .kw_explain => {
+            _ = p.next();
+            const s = try parseSelect(p);
+            const sp = try p.al.create(Select);
+            sp.* = s;
+            return .{ .explain = sp };
         },
         .kw_release => {
             _ = p.next();
@@ -387,6 +427,64 @@ fn parseLiteral(p: *Parser) !Literal {
 
 fn isLiteralStart(k: lex.Kind) bool {
     return k == .kw_null or k == .integer or k == .real or k == .text or k == .blob;
+}
+
+fn parseCreateIndex(p: *Parser, unique: bool) !CreateIndex {
+    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (cols).
+    // (Dispatcher already consumed CREATE [+ UNIQUE].)
+    _ = try p.expect(.kw_index);
+    var ine = false;
+    if (p.peek().kind == .ident and !p.peek().quoted and std.ascii.eqlIgnoreCase(p.peek().span, "if")) {
+        _ = p.next();
+        _ = try p.expect(.kw_not);
+        const ex = try p.expect(.ident);
+        if (!std.ascii.eqlIgnoreCase(ex.span, "exists")) return ParseError.UnexpectedToken;
+        ine = true;
+    }
+    const name = try p.parseIdent();
+    // ON is a keyword (JOIN ... ON); accept it directly.
+    if (!p.eat(.kw_on)) {
+        const on = try p.expect(.ident);
+        if (!std.ascii.eqlIgnoreCase(on.span, "on")) return ParseError.UnexpectedToken;
+    }
+    const table = try p.parseIdent();
+    _ = try p.expect(.lparen);
+    var cols: std.ArrayList([]u8) = .empty;
+    errdefer cols.deinit(p.al);
+    while (true) {
+        try cols.append(p.al, try p.parseIdent());
+        if (!p.eat(.comma)) break;
+    }
+    _ = try p.expect(.rparen);
+    if (cols.items.len == 0 or cols.items.len > 32) return ParseError.UnexpectedToken;
+    // Duplicate columns rejected (ambiguous prefix semantics).
+    var a: usize = 0;
+    while (a < cols.items.len) : (a += 1) {
+        var b2: usize = a + 1;
+        while (b2 < cols.items.len) : (b2 += 1) {
+            if (std.mem.eql(u8, cols.items[a], cols.items[b2])) return ParseError.UnexpectedToken;
+        }
+    }
+    return .{
+        .unique = unique,
+        .name = name,
+        .table = table,
+        .cols = try cols.toOwnedSlice(p.al),
+        .if_not_exists = ine,
+    };
+}
+
+fn parseDropIndex(p: *Parser) !DropIndex {
+    _ = try p.expect(.kw_drop);
+    _ = try p.expect(.kw_index);
+    var ie = false;
+    if (p.peek().kind == .ident and !p.peek().quoted and std.ascii.eqlIgnoreCase(p.peek().span, "if")) {
+        _ = p.next();
+        const ex = try p.expect(.ident);
+        if (!std.ascii.eqlIgnoreCase(ex.span, "exists")) return ParseError.UnexpectedToken;
+        ie = true;
+    }
+    return .{ .name = try p.parseIdent(), .if_exists = ie };
 }
 
 fn parseCreateTable(p: *Parser) !CreateTable {
@@ -991,6 +1089,30 @@ test "parse transaction statements" {
     var rel = try parse(gpa, "RELEASE SAVEPOINT s1;");
     defer rel.deinit();
     try std.testing.expectEqualStrings("s1", rel.stmt.release_sp);
+}
+
+test "parse index ddl and explain" {
+    const gpa = std.testing.allocator;
+    var c = try parse(gpa, "CREATE UNIQUE INDEX IF NOT EXISTS ux ON t (a, b);");
+    defer c.deinit();
+    try std.testing.expect(c.stmt.create_index.unique);
+    try std.testing.expect(c.stmt.create_index.if_not_exists);
+    try std.testing.expectEqual(@as(usize, 2), c.stmt.create_index.cols.len);
+    var c2 = try parse(gpa, "CREATE INDEX ix ON t (a);");
+    defer c2.deinit();
+    try std.testing.expect(!c2.stmt.create_index.unique);
+    var d = try parse(gpa, "DROP INDEX IF EXISTS ux;");
+    defer d.deinit();
+    try std.testing.expect(d.stmt.drop_index.if_exists);
+    var e = try parse(gpa, "EXPLAIN SELECT a FROM t WHERE a = 1;");
+    defer e.deinit();
+    try std.testing.expect(e.stmt.explain.items.len == 1);
+    // Duplicate index columns rejected at parse time.
+    var bad = parse(gpa, "CREATE INDEX i ON t (a, a);") catch null;
+    if (bad) |*x| {
+        x.deinit();
+        try std.testing.expect(false);
+    }
 }
 
 test "parse errors" {

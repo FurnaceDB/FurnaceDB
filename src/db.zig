@@ -202,6 +202,12 @@ pub const DB = struct {
     /// Row locks: user key -> holder txn id (strict 2PL holding: released
     /// at commit/rollback only; stale holders impossible by construction).
     row_locks: std.StringHashMapUnmanaged(u64),
+    /// Pending unique-index prefixes: colenc prefix bytes -> {owner, cursor}.
+    /// A UNIQUE insert registers its prefix before writing; concurrent
+    /// same-value inserts fail fast (NOWAIT) instead of slipping past each
+    /// other into a commit-time duplicate neither FCW key check can see
+    /// (different PKs => different keys). Released with the owner's locks.
+    pending_unique: std.StringHashMapUnmanaged(PendingUnique),
     /// Last seq consumed by a committed range op batch (0 if none).
     /// A concurrent range write conservatively conflicts with every active
     /// point txn (ranges are not point-indexed).
@@ -277,6 +283,7 @@ pub const DB = struct {
             .active_txns = .empty,
             .next_txn_id = 1,
             .row_locks = .empty,
+            .pending_unique = .empty,
             .last_range_seq = 0,
         };
 
@@ -422,6 +429,9 @@ pub const DB = struct {
         var lit = self.row_locks.iterator();
         while (lit.next()) |kv| self.allocator.free(kv.key_ptr.*);
         self.row_locks.deinit(self.allocator);
+        var pit = self.pending_unique.iterator();
+        while (pit.next()) |kv| self.allocator.free(kv.key_ptr.*);
+        self.pending_unique.deinit(self.allocator);
         self.range_dels.deinit();
         self.range_keys.deinit();
         self.file_cache.deinit();
@@ -1256,6 +1266,12 @@ pub const DB = struct {
         begin_seq: keys.SequenceNum,
     };
 
+    /// One pending UNIQUE prefix registration.
+    pub const PendingUnique = struct {
+        owner: u64, // holder txn id
+        cursor: usize, // holder batch length at registration (rollback cursor)
+    };
+
     /// Allocate a fresh transaction id.
     pub fn nextTxnId(self: *DB) u64 {
         const id = self.next_txn_id;
@@ -1293,6 +1309,7 @@ pub const DB = struct {
             _ = self.row_locks.remove(k);
             self.allocator.free(k);
         }
+        self.removePendsOf(id);
         self.pruneRecentWrites();
     }
 
@@ -1326,6 +1343,65 @@ pub const DB = struct {
         const holder = self.row_locks.get(key) orelse return false;
         if (holder == id) return false;
         return self.txnLive(holder);
+    }
+
+    /// Fail iff a *live other* txn pends the same unique prefix (fail-fast
+    /// NOWAIT; own entries and dead owners pass). Zero means "no txn".
+    pub fn checkUniquePending(self: *const DB, prefix: []const u8, me: u64) !void {
+        if (self.pending_unique.count() == 0) return;
+        const pend = self.pending_unique.get(prefix) orelse return;
+        if (pend.owner == me) return;
+        if (self.txnLive(pend.owner)) return error.LockConflict;
+    }
+
+    /// Claim a unique prefix for `owner`: fail-fast on other live owners,
+    /// first-wins on re-claim (a re-claimed prefix keeps its earliest cursor
+    /// so savepoint truncation cannot strand a still-buffered row
+    /// unprotected). Call only after the prefix passed all other checks.
+    pub fn claimUnique(self: *DB, prefix: []const u8, owner: u64, cursor: usize) !void {
+        try self.checkUniquePending(prefix, owner);
+        if (self.pending_unique.contains(prefix)) return;
+        const kd = try self.allocator.dupe(u8, prefix);
+        errdefer self.allocator.free(kd);
+        try self.pending_unique.put(self.allocator, kd, .{ .owner = owner, .cursor = cursor });
+    }
+
+    /// Drop our pending prefixes registered at/after `cursor` (savepoint
+    /// rollback; cursors compare only within one owner). `>=` because the
+    /// first statement after the savepoint registers exactly at its length
+    /// (checks run before that statement's sink writes). OOM mid-collect
+    /// keeps the leftovers: they over-block (fail-safe) until the owner's
+    /// commit/rollback sweeps them — never under-block.
+    pub fn truncateUniquePending(self: *DB, owner: u64, cursor: usize) void {
+        var drop: std.ArrayList([]const u8) = .empty;
+        defer drop.deinit(self.allocator);
+        var it = self.pending_unique.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.owner == owner and kv.value_ptr.cursor >= cursor) {
+                drop.append(self.allocator, kv.key_ptr.*) catch return;
+            }
+        }
+        for (drop.items) |k| {
+            _ = self.pending_unique.remove(k);
+            self.allocator.free(k);
+        }
+    }
+
+    /// Drop everything owned by `id` (commit/rollback/deinit path; same
+    /// OOM caveat as above — leftovers over-block, never under-block).
+    fn removePendsOf(self: *DB, id: u64) void {
+        var drop: std.ArrayList([]const u8) = .empty;
+        defer drop.deinit(self.allocator);
+        var it = self.pending_unique.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.owner == id) {
+                drop.append(self.allocator, kv.key_ptr.*) catch return;
+            }
+        }
+        for (drop.items) |k| {
+            _ = self.pending_unique.remove(k);
+            self.allocator.free(k);
+        }
     }
 
     /// True iff `key` was point-committed after `begin_seq` (concurrent

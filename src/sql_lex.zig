@@ -60,6 +60,9 @@ pub const Kind = enum {
     kw_for,
     kw_savepoint,
     kw_release,
+    kw_index,
+    kw_unique,
+    kw_explain,
     // symbols
     lparen,
     rparen,
@@ -136,6 +139,9 @@ const keywords: []const Keyword = &.{
     .{ .word = "for", .kind = .kw_for },
     .{ .word = "savepoint", .kind = .kw_savepoint },
     .{ .word = "release", .kind = .kw_release },
+    .{ .word = "index", .kind = .kw_index },
+    .{ .word = "unique", .kind = .kw_unique },
+    .{ .word = "explain", .kind = .kw_explain },
 };
 
 fn lookupKeyword(word: []const u8) ?Kind {
