@@ -9,14 +9,19 @@
 //! Read-your-writes: point reads check the mirror first (merge operands
 //! fold over the snapshot base with the DB's own merger); prefix scans
 //! overlay the mirror onto snapshot rows. Uncommitted data is invisible
-//! to everyone else; concurrent committers use last-writer-wins (no
-//! first-committer-wins check — this is snapshot isolation, NOT
-//! serializable; documented, not hidden).
+//! to everyone else.
 //!
-//! Deliberately absent in v1: range deletions/merges inside a txn
-//! (`error.UnsupportedInTxn` — the mirror folds point ops only), nested
-//! transactions, and read-only-DB writes (buffered fine, COMMIT fails
-//! with the DB's own `error.ReadOnly`).
+//! First-committer-wins: commit checks the txn's write-set against
+//! everything committed after its begin seq (point-precise via the DB
+//! conflict index, plus a conservative range fence). On conflict the txn
+//! auto-rolls-back and commit returns `error.WriteConflict` (Postgres
+//! aborts the same way). Read-only transactions never conflict.
+//!
+//! Range deletions/merges inside a txn are unsupported (the mirror folds
+//! point ops only; range APIs are absent, so misuse is a compile error,
+//! not a runtime surprise). Nested transactions are unsupported.
+//! Read-only-DB writes buffer fine but COMMIT fails with the DB's own
+//! `error.ReadOnly`.
 
 const std = @import("std");
 const db_mod = @import("db.zig");
@@ -65,13 +70,15 @@ pub const Txn = struct {
     mirror: std.StringHashMapUnmanaged(MirrorOp),
     state: State,
 
-    /// Begin: pin the current sequence number. Fails only on OOM/closed DB.
+    /// Begin: pin the current sequence number and register for
+    /// first-committer-wins tracking. Fails only on OOM/closed DB.
     pub fn begin(db: *db_mod.DB, gpa: std.mem.Allocator) !Txn {
         const snap = try db.newSnapshot();
         errdefer {
             var s = snap;
             db.releaseSnapshot(&s);
         }
+        try db.registerTxn(snap.seq);
         return .{
             .db = db,
             .gpa = gpa,
@@ -85,9 +92,7 @@ pub const Txn = struct {
     /// Drop the transaction: an active txn rolls back automatically (never
     /// leak a pinned snapshot because someone forgot `rollback`).
     pub fn deinit(self: *Txn) void {
-        if (self.state == .active) {
-            self.db.releaseSnapshot(&self.snap);
-        }
+        if (self.state == .active) self.abortActive();
         self.batch.deinit();
         var it = self.mirror.iterator();
         while (it.next()) |kv| {
@@ -253,9 +258,40 @@ pub const Txn = struct {
 
     /// Commit: apply the buffered batch atomically, then release the
     /// snapshot. Last-writer-wins against concurrent committers.
+    /// Abort an active txn: unregister, release the snapshot, mark dead.
+    /// Used by rollback paths (explicit, failed-commit, and deinit all
+    /// funnel here so the three cleanup steps cannot drift apart).
+    fn abortActive(self: *Txn) void {
+        std.debug.assert(self.state == .active);
+        self.db.unregisterTxn(self.snap.seq);
+        self.db.releaseSnapshot(&self.snap);
+        self.state = .rolledback;
+    }
+
+    /// Commit with first-committer-wins: every key in the write-set must be
+    /// untouched by concurrent committers (committed after our begin seq),
+    /// and no range op may have committed concurrently (conservative fence).
+    /// On conflict — or on apply failure — the txn auto-rolls-back (like
+    /// Postgres aborting the txn) and the original error is returned.
+    /// Read-only transactions (empty write-set) always commit cleanly.
     pub fn commit(self: *Txn) !void {
         try self.checkActive();
+        errdefer self.abortActive();
+        var it = self.mirror.iterator();
+        var writes: usize = 0;
+        while (it.next()) |kv| {
+            writes += 1;
+            if (self.db.hasConflict(self.snap.seq, kv.key_ptr.*)) {
+                self.db.noteWriteConflict();
+                return error.WriteConflict;
+            }
+        }
+        if (writes > 0 and self.db.rangeConflicted(self.snap.seq)) {
+            self.db.noteWriteConflict();
+            return error.WriteConflict;
+        }
         try self.db.apply(&self.batch);
+        self.db.unregisterTxn(self.snap.seq);
         self.db.releaseSnapshot(&self.snap);
         self.state = .committed;
     }
@@ -263,8 +299,7 @@ pub const Txn = struct {
     /// Roll back: discard the batch, release the snapshot.
     pub fn rollback(self: *Txn) void {
         if (self.state != .active) return;
-        self.db.releaseSnapshot(&self.snap);
-        self.state = .rolledback;
+        self.abortActive();
     }
 };
 
@@ -413,11 +448,11 @@ test "txn merge folds over snapshot base" {
     }
 }
 
-test "txn last writer wins" {
+test "txn write-write conflict aborts the loser" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const dir = std.Io.Dir.cwd();
-    const dirname = "test-txn-lww-001";
+    const dirname = "test-txn-fcw-001";
     dir.deleteTree(io, dirname) catch {};
     try dir.createDirPath(io, dirname);
     defer dir.deleteTree(io, dirname) catch {};
@@ -431,8 +466,68 @@ test "txn last writer wins" {
     try t1.set("k", "from-t1");
     try t2.set("k", "from-t2");
     try t1.commit();
-    try t2.commit(); // no conflict detection: last commit wins, loudly documented
+    // t2 overlapped t1 on "k": first committer wins, loser aborts.
+    try std.testing.expectError(error.WriteConflict, t2.commit());
+    // Aborted txn is closed (its buffered work is gone).
+    try std.testing.expectError(error.TxnClosed, t2.set("k", "late"));
     const v = (try db.get("k")).?;
     defer gpa.free(v);
-    try std.testing.expectEqualStrings("from-t2", v);
+    try std.testing.expectEqualStrings("from-t1", v);
+    try std.testing.expectEqual(@as(u64, 1), db.getMetrics().write_conflicts);
+}
+
+test "txn disjoint writes both commit, readers never conflict" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-fcw-002";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+
+    var t1 = try Txn.begin(db, gpa);
+    defer t1.deinit();
+    var t2 = try Txn.begin(db, gpa);
+    defer t2.deinit();
+    var ro = try Txn.begin(db, gpa);
+    defer ro.deinit();
+    try t1.set("a", "1");
+    try t2.set("b", "2");
+    try t1.commit();
+    try t2.commit(); // disjoint keys: no conflict
+    try ro.commit(); // read-only: never conflicts, even with concurrent writes
+    try std.testing.expectEqual(@as(u64, 0), db.getMetrics().write_conflicts);
+    const va = (try db.get("a")).?;
+    defer gpa.free(va);
+    try std.testing.expectEqualStrings("1", va);
+}
+
+test "txn concurrent range write conflicts conservatively" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-fcw-003";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+    try db.set("k", "v0");
+
+    var tx = try Txn.begin(db, gpa);
+    defer tx.deinit();
+    try tx.set("k", "v1");
+    // A range op commits concurrently over a DISJOINT span (outside any
+    // txn): the conservative fence still aborts the point txn.
+    var rb = db.newBatch();
+    defer rb.deinit();
+    try rb.deleteRange("m", "z");
+    try db.apply(&rb);
+    try std.testing.expectError(error.WriteConflict, tx.commit());
+    // Loser aborted: the point write never landed, the base survives.
+    const v = (try db.get("k")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v0", v);
 }

@@ -366,6 +366,31 @@ test "sql transaction ddl and script" {
     try expectQuery(gpa, &s, "SELECT id FROM u;", &.{"7"});
 }
 
+test "sql transaction write conflict" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-txn-004");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-txn-004") catch {};
+    }
+    var s1 = sql.SQL.init(db);
+    defer s1.deinit();
+    var s2 = sql.SQL.init(db);
+    defer s2.deinit();
+    try expectExec(gpa, &s1, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s1, "INSERT INTO t VALUES (1, 10);", 1);
+    try expectExec(gpa, &s1, "BEGIN;", 0);
+    try expectExec(gpa, &s2, "BEGIN;", 0);
+    try expectExec(gpa, &s1, "UPDATE t SET v = 11 WHERE id = 1;", 1);
+    try expectExec(gpa, &s2, "UPDATE t SET v = 12 WHERE id = 1;", 1);
+    try expectExec(gpa, &s1, "COMMIT;", 0);
+    // First committer wins; the loser gets WriteConflict and rolls back.
+    try std.testing.expectError(error.WriteConflict, s2.exec(gpa, "COMMIT;"));
+    try expectQuery(gpa, &s1, "SELECT v FROM t WHERE id = 1;", &.{"11"});
+    try std.testing.expectEqual(@as(u64, 1), db.getMetrics().write_conflicts);
+}
+
 test "sql persistence across reopen" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

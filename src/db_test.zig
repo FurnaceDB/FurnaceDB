@@ -1413,3 +1413,49 @@ test "db custom merger end to end" {
     defer gpa.free(v3);
     try std.testing.expectEqualStrings("a;b", v3);
 }
+
+test "db snapshot reads survive compaction gc" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-snapgc-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try DB.open(gpa, io, dirname, Options.forTests());
+    defer db.close();
+
+    // Build history, pin, then overwrite + tombstone on top.
+    try db.set("k", "base");
+    try db.merge("k", "m1");
+    try db.set("old", "v1");
+    try db.set("old", "v2");
+    var snap = try db.newSnapshot();
+    defer db.releaseSnapshot(&snap);
+    try db.merge("k", "m2");
+    try db.set("old", "v3");
+    try db.delete("gone");
+    try db.set("gone", "x");
+    try db.delete("gone");
+    try db.flush();
+    try db.compact(null, null);
+    // Snapshot still sees its world exactly (merge chain + tombstone intact).
+    {
+        const v = (try db.getAt("k", snap.seq)).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("base,m1", v);
+    }
+    {
+        const v = (try db.getAt("old", snap.seq)).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v2", v);
+    }
+    // Latest reads see the newest world.
+    {
+        const v = (try db.get("k")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("base,m1,m2", v);
+    }
+    // Metrics expose the pinned snapshot.
+    try std.testing.expectEqual(@as(u64, 1), db.getMetrics().pinned_snapshots);
+}

@@ -113,6 +113,8 @@ pub const Metrics = struct {
     range_dels: u64 = 0,
     range_keys: u64 = 0,
     log_data_bytes: u64 = 0,
+    write_conflicts: u64 = 0,
+    pinned_snapshots: u64 = 0,
 };
 
 /// Pinned read timestamp; release with `DB.releaseSnapshot`.

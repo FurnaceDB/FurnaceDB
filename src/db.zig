@@ -191,6 +191,16 @@ pub const DB = struct {
     /// skip redundant rewrites on read-only workloads.
     dirty: bool,
     metrics: Metrics,
+    /// First-committer-wins index: user key -> last point-commit seq.
+    /// Populated only while transactions are active (zero-cost autocommit
+    /// fast path otherwise); pruned to the oldest active txn begin.
+    recent_writes: std.StringHashMapUnmanaged(keys.SequenceNum),
+    /// Begin seqs of live transactions (multiset; duplicates possible).
+    active_txn_begins: std.ArrayList(keys.SequenceNum),
+    /// Last seq consumed by a committed range op batch (0 if none).
+    /// A concurrent range write conservatively conflicts with every active
+    /// point txn (ranges are not point-indexed).
+    last_range_seq: keys.SequenceNum,
 
     // ---------------------------------------------------------------
     // Open / Close
@@ -258,6 +268,9 @@ pub const DB = struct {
             .closed = false,
             .dirty = false,
             .metrics = .{},
+            .recent_writes = .empty,
+            .active_txn_begins = .empty,
+            .last_range_seq = 0,
         };
 
         // Replay existing WALs (try file nums 1..next_file+4).
@@ -395,6 +408,10 @@ pub const DB = struct {
         self.version.deinit();
         self.log.deinit();
         self.snapshots.deinit(self.allocator);
+        var rit = self.recent_writes.iterator();
+        while (rit.next()) |kv| self.allocator.free(kv.key_ptr.*);
+        self.recent_writes.deinit(self.allocator);
+        self.active_txn_begins.deinit(self.allocator);
         self.range_dels.deinit();
         self.range_keys.deinit();
         self.file_cache.deinit();
@@ -644,6 +661,10 @@ pub const DB = struct {
         }
         self.last_seq += @as(u64, @intCast(b.len()));
         self.metrics.keys_written += @as(u64, @intCast(b.pointLen()));
+        // Conflict-index bookkeeping AFTER durability (records exact seqs;
+        // no-ops entirely when no transaction is active).
+        try self.recordCommit(b, base);
+        self.pruneRecentWrites();
         try self.maybeRotateAndFlush();
     }
 
@@ -1219,6 +1240,79 @@ pub const DB = struct {
         }
     }
 
+    /// Register a transaction begin for first-committer-wins tracking.
+    pub fn registerTxn(self: *DB, begin_seq: keys.SequenceNum) !void {
+        try self.active_txn_begins.append(self.allocator, begin_seq);
+    }
+
+    /// Unregister one transaction begin (removes a single instance).
+    pub fn unregisterTxn(self: *DB, begin_seq: keys.SequenceNum) void {
+        for (self.active_txn_begins.items, 0..) |s, i| {
+            if (s == begin_seq) {
+                _ = self.active_txn_begins.orderedRemove(i);
+                break;
+            }
+        }
+        self.pruneRecentWrites();
+    }
+
+    /// True iff `key` was point-committed after `begin_seq` (concurrent
+    /// with a transaction that began then).
+    pub fn hasConflict(self: *const DB, begin_seq: keys.SequenceNum, key: []const u8) bool {
+        const s = self.recent_writes.get(key) orelse return false;
+        return s > begin_seq;
+    }
+
+    /// True iff any range op committed after `begin_seq` (conservative:
+    /// ranges are not point-indexed, so they conflict with everything).
+    pub fn rangeConflicted(self: *const DB, begin_seq: keys.SequenceNum) bool {
+        return self.last_range_seq > begin_seq;
+    }
+
+    /// Count a write conflict (aborted commit).
+    pub fn noteWriteConflict(self: *DB) void {
+        self.metrics.write_conflicts += 1;
+    }
+
+    /// Drop conflict-index entries no active transaction can observe:
+    /// anything at or below the oldest active begin (with no active txn,
+    /// everything is stale). Keeps the index bounded by concurrent-txn
+    /// write volume, not total history.
+    fn pruneRecentWrites(self: *DB) void {
+        if (self.recent_writes.count() == 0) return;
+        var floor = self.last_seq + 1;
+        for (self.active_txn_begins.items) |s| {
+            if (s < floor) floor = s;
+        }
+        var it = self.recent_writes.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* <= floor) {
+                const k = kv.key_ptr.*;
+                _ = self.recent_writes.remove(k);
+                self.allocator.free(k);
+            }
+        }
+    }
+
+    /// Record a committed batch in the conflict index (point ops with
+    /// their exact seqs; range presence bumps the range fence). Skipped
+    /// entirely when no transaction is active.
+    fn recordCommit(self: *DB, b: *const Batch, base: keys.SequenceNum) !void {
+        if (self.active_txn_begins.items.len == 0) return;
+        var i: usize = 0;
+        while (i < b.ops.items.len) : (i += 1) {
+            const seq = base + @as(u64, @intCast(i));
+            const gop = try self.recent_writes.getOrPut(self.allocator, b.ops.items[i].key);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try self.allocator.dupe(u8, b.ops.items[i].key);
+            }
+            gop.value_ptr.* = seq;
+        }
+        if (b.range_dels.items.len + b.range_keys.items.len > 0) {
+            self.last_range_seq = base + @as(u64, @intCast(b.len())) - 1;
+        }
+    }
+
     // ---------------------------------------------------------------
     // Flush
     // ---------------------------------------------------------------
@@ -1437,6 +1531,28 @@ pub const DB = struct {
     /// terminator and keeps the merges plus the terminator; a DEL terminator
     /// survives alone so it keeps shadowing lower levels and the merges above
     /// it. Merge-only groups keep every operand.
+    /// Snapshot-aware group GC for one user-key version chain [i..j)
+    /// (newest-first). Keeps every version newer than `oldest`, plus the
+    /// visible chain at `oldest` (newest SET/DEL-terminated run at or below
+    /// it, merges included); drops the rest.
+    ///
+    /// Soundness: a dropped version sits below a terminator visible to the
+    /// oldest snapshot, hence invisible to every snapshot >= oldest (chain
+    /// reads always terminate at it first). Merge chains stay intact
+    /// because the whole visible chain is kept; tombstone shadowing matches
+    /// `gcGroupNoSnaps` (merges above a tombstone stay dropped). Rangedel
+    /// records are never terminators (same as the no-snapshot path).
+    fn gcGroupWithSnap(
+        self: *DB,
+        owned: []CompactEntry,
+        kept_idx: *std.ArrayList(usize),
+        i: usize,
+        j: usize,
+        oldest: keys.SequenceNum,
+    ) !void {
+        try gcGroupWithSnapFree(self.allocator, owned, kept_idx, i, j, oldest);
+    }
+
     fn gcGroupNoSnaps(
         self: *DB,
         owned: []CompactEntry,
@@ -1587,7 +1703,10 @@ pub const DB = struct {
                 j += 1;
             }
             if (has_snaps) {
-                for (i..j) |k| try kept_idx.append(self.allocator, k);
+                // Snapshots pinned: keep everything newer than the oldest
+                // snapshot plus its visible chain (oldestSnapshot() finally
+                // has a caller); shadowed history below is reclaimed.
+                try self.gcGroupWithSnap(owned.items, kept_idx, i, j, self.oldestSnapshot());
             } else {
                 // No open snapshots: collapse each user group to what the
                 // latest read observes.
@@ -1987,6 +2106,9 @@ pub const DB = struct {
         var m = self.metrics;
         m.live_sst_files = @intCast(self.version.numFiles());
         m.live_memtable_bytes = @intCast(self.mem.approxSize());
+        // Transaction snapshots pin through the same list (Txn.begin calls
+        // newSnapshot), so this covers both readers and transactions.
+        m.pinned_snapshots = @intCast(self.snapshots.items.len);
         return m;
     }
 
@@ -2308,3 +2430,144 @@ pub const DB = struct {
         return out;
     }
 };
+
+/// Free-function core of `DB.gcGroupWithSnap` (pure over the entry slice;
+/// unit-testable without a database).
+fn gcGroupWithSnapFree(
+    gpa: std.mem.Allocator,
+    owned: []CompactEntry,
+    kept_idx: *std.ArrayList(usize),
+    i: usize,
+    j: usize,
+    oldest: keys.SequenceNum,
+) !void {
+    var k = i;
+    while (k < j) {
+        const d = try keys.InternalKey.decodeBorrowed(owned[k].enc);
+        if (d.seq <= oldest) break;
+        k += 1;
+    }
+    for (i..k) |t| try kept_idx.append(gpa, t);
+    var t = k;
+    while (t < j) {
+        const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
+        switch (dt.kind) {
+            .merge => {
+                t += 1;
+                continue;
+            },
+            .set, .del, .singledel, .deletesized => break,
+            .rangedel, _ => {
+                t += 1;
+                continue;
+            },
+        }
+    }
+    if (t >= j) {
+        for (k..j) |x| try kept_idx.append(gpa, x);
+    } else {
+        const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
+        if (dt.kind == .del or dt.kind == .singledel or dt.kind == .deletesized) {
+            try kept_idx.append(gpa, t);
+        } else {
+            for (k..t + 1) |x| try kept_idx.append(gpa, x);
+        }
+    }
+}
+
+const GcCase = struct {
+    seq: keys.SequenceNum,
+    kind: keys.Kind,
+};
+
+/// Build a newest-first test group (all owned; caller frees via list).
+fn gcTestGroup(gpa: std.mem.Allocator, cases: []const GcCase) !std.ArrayList(CompactEntry) {
+    var out: std.ArrayList(CompactEntry) = .empty;
+    errdefer {
+        for (out.items) |*e| {
+            gpa.free(e.enc);
+            gpa.free(e.val);
+        }
+        out.deinit(gpa);
+    }
+    for (cases) |c| {
+        var enc: std.ArrayList(u8) = .empty;
+        defer enc.deinit(gpa);
+        try enc.appendSlice(gpa, "k");
+        var tr: [8]u8 = undefined;
+        keys.encodeTrailer(&tr, c.seq, c.kind);
+        try enc.appendSlice(gpa, &tr);
+        try out.append(gpa, .{
+            .enc = try enc.toOwnedSlice(gpa),
+            .val = try gpa.dupe(u8, "v"),
+        });
+    }
+    return out;
+}
+
+fn gcKept(gpa: std.mem.Allocator, cases: []const GcCase, oldest: keys.SequenceNum) ![]usize {
+    var owned = try gcTestGroup(gpa, cases);
+    defer {
+        for (owned.items) |*e| {
+            gpa.free(e.enc);
+            gpa.free(e.val);
+        }
+        owned.deinit(gpa);
+    }
+    var kept: std.ArrayList(usize) = .empty;
+    errdefer kept.deinit(gpa);
+    try gcGroupWithSnapFree(gpa, owned.items, &kept, 0, owned.items.len, oldest);
+    return kept.toOwnedSlice(gpa);
+}
+
+test "gc with snap drops shadowed history, keeps visible chain" {
+    const gpa = std.testing.allocator;
+    // SET@12, SET@8, SET@5, oldest 10: keep 12 + visible 8, drop 5.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .set }, .{ .seq = 8, .kind = .set }, .{ .seq = 5, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
+    }
+    // Merge chain intact: MERGE@12, MERGE@8, SET@5 -> all kept.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .merge }, .{ .seq = 8, .kind = .merge }, .{ .seq = 5, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, kept);
+    }
+    // Tombstone terminates: DEL@9, SET@5 -> tombstone only.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 9, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{0}, kept);
+    }
+    // Newer merge + tombstone below: MERGE@12, DEL@9, SET@5 -> [0,1].
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .merge }, .{ .seq = 9, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
+    }
+    // Boundary: SET@10 == oldest is visible, SET@5 drops.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 10, .kind = .set }, .{ .seq = 5, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{0}, kept);
+    }
+    // All newer: nothing drops.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .set }, .{ .seq = 11, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
+    }
+    // Newer tombstone + older base: DEL@12, SET@5 -> both kept.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
+    }
+    // Merge-only history below horizon stays whole.
+    {
+        const kept = try gcKept(gpa, &.{ .{ .seq = 8, .kind = .merge }, .{ .seq = 6, .kind = .merge } }, 10);
+        defer gpa.free(kept);
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
+    }
+}
