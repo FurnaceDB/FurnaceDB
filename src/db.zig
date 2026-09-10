@@ -1284,13 +1284,20 @@ pub const DB = struct {
         for (self.active_txn_begins.items) |s| {
             if (s < floor) floor = s;
         }
+        // Two-phase: hash-map modification invalidates live iterators, so
+        // collect first, remove after (a skipped stale entry would cause a
+        // false WriteConflict later).
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(self.allocator);
         var it = self.recent_writes.iterator();
         while (it.next()) |kv| {
             if (kv.value_ptr.* <= floor) {
-                const k = kv.key_ptr.*;
-                _ = self.recent_writes.remove(k);
-                self.allocator.free(k);
+                stale.append(self.allocator, kv.key_ptr.*) catch return;
             }
+        }
+        for (stale.items) |k| {
+            _ = self.recent_writes.remove(k);
+            self.allocator.free(k);
         }
     }
 
