@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>从零到初级后端：pebble-zig 实战学习指南</title>
+<style>
+  :root {
+    --bg: #f7f5f0; --card: #ffffff; --ink: #2b2620; --muted: #7a7266;
+    --accent: #b3541e; --accent2: #1e6fb5; --ok: #2e7d32; --line: #e6e0d4;
+    --code-bg: #26221c; --code-ink: #f0e9d8; --star: #b3541e;
+    --side-bg: #fbf9f4; --hover: #f0e7d6; --th-bg: #f3eee2; --inline-code: #efe9d9;
+    --warn-bg: #fdf3e3; --check-hover: #faf5e9; --track: #e9e2d2;
+    --tldr-bg: #eef4ea; --tldr-line: #2e7d32; --memory-bg: #fdf6e8; --memory-line: #b3541e;
+    --inline-fg: inherit;
+    --hero-a: #2b2620; --hero-b: #5a3a1e; --hero-ink: #f7f2e7; --hero-sub: #e8dcc4;
+    --shadow: rgba(60, 45, 25, .08);
+  }
+  [data-theme="dark"] {
+    /* Atom One Dark 配色：底 #282c34 / 字 #abb2bf / 灰 #5c6370系 */
+    --bg: #282c34; --card: #21252b; --ink: #abb2bf; --muted: #8b93a3;
+    --accent: #d19a66; --accent2: #61afef; --ok: #98c379; --line: #3e4451;
+    --code-bg: #1e2227; --code-ink: #abb2bf; --star: #d19a66;
+    --side-bg: #21252b; --hover: #2c313a; --th-bg: #2c313a; --inline-code: #2c313a;
+    --inline-fg: #e5c07b;
+    --warn-bg: #2e2718; --check-hover: #2c313a; --track: #3e4451;
+    --tldr-bg: #1e2b22; --tldr-line: #98c379; --memory-bg: #2e2718; --memory-line: #d19a66;
+    --hero-a: #1e2227; --hero-b: #2c313a; --hero-ink: #d7dae0; --hero-sub: #9da5b4;
+    --shadow: rgba(0, 0, 0, .45);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font-family: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.9; font-size: 16px; transition: background .25s, color .25s; }
+  .layout { display: flex; max-width: 1180px; margin: 0 auto; }
+  nav.side { width: 250px; flex-shrink: 0; position: sticky; top: 0; height: 100vh;
+    overflow-y: auto; padding: 24px 16px; border-right: 1px solid var(--line); background: var(--side-bg); }
+  nav.side h3 { font-size: 14px; color: var(--muted); margin: 0 0 8px; }
+  nav.side a { display: block; font-size: 13.5px; color: var(--ink); text-decoration: none;
+    padding: 5px 10px; border-radius: 6px; }
+  nav.side a:hover { background: var(--hover); }
+  nav.side a.active { background: var(--hover); border-left: 3px solid var(--accent); }
+  nav.side .sub { padding-left: 22px; font-size: 12.5px; color: #5a5348; }
+  [data-theme="dark"] nav.side .sub { color: var(--muted); }
+  main { flex: 1; min-width: 0; padding: 32px 36px 60px; max-width: 880px; }
+  header.hero { background: linear-gradient(135deg, var(--hero-a), var(--hero-b)); color: var(--hero-ink);
+    border-radius: 14px; padding: 36px 34px; margin-bottom: 26px; }
+  header.hero h1 { margin: 0 0 10px; font-size: 30px; letter-spacing: 1px; }
+  header.hero p { margin: 6px 0; color: var(--hero-sub); font-size: 15.5px; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+  .meta-row span { background: rgba(128,128,128,.18); padding: 4px 12px; border-radius: 20px; font-size: 13px; }
+  section.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 28px 30px; margin: 24px 0; box-shadow: 0 2px 10px var(--shadow); }
+  section.card h2 { margin-top: 0; font-size: 23px; border-bottom: 2px solid var(--accent);
+    padding-bottom: 8px; letter-spacing: .5px; }
+  section.card h3 { color: var(--accent); margin-top: 28px; font-size: 18px; }
+  section.card h4 { margin-bottom: 6px; }
+  section.card p, section.card li { font-size: 15.5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; margin: 12px 0; display: block; overflow-x: auto; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--th-bg); white-space: nowrap; }
+  tr:nth-child(even) td { background: rgba(128,128,128,.05); }
+  code { background: var(--inline-code); color: var(--inline-fg); padding: 1px 6px; border-radius: 4px; font-size: 13.5px;
+    font-family: "JetBrains Mono", "Noto Sans Mono", Consolas, monospace; }
+  pre { background: var(--code-bg); color: var(--code-ink); padding: 14px 16px; border-radius: 8px;
+    overflow-x: auto; font-size: 13.5px; line-height: 1.7; position: relative; }
+  pre code { background: none; color: inherit; padding: 0; }
+  .copybtn { position: absolute; top: 8px; right: 8px; font-size: 12px; border: 1px solid #6b6252;
+    background: rgba(255,255,255,.08); color: #f0e9d8; border-radius: 6px; padding: 2px 10px; cursor: pointer; }
+  .copybtn:hover { background: rgba(255,255,255,.2); }
+  a { color: var(--accent2); }
+  .tag { display: inline-block; font-size: 12px; border: 1px solid var(--line); border-radius: 12px;
+    padding: 1px 10px; margin: 2px 4px 2px 0; background: rgba(128,128,128,.08); }
+  .tag.interview { border-color: var(--accent); color: var(--accent); font-weight: bold; }
+  .tag.lab { border-color: var(--ok); color: var(--ok); }
+  .time { float: right; font-size: 13px; color: var(--muted); font-weight: normal; }
+  .tldr { background: var(--tldr-bg); border-left: 4px solid var(--tldr-line); padding: 12px 16px;
+    border-radius: 0 8px 8px 0; margin: 14px 0; font-size: 15px; }
+  .tldr b.t { color: var(--tldr-line); }
+  .memory { background: var(--memory-bg); border: 1px dashed var(--memory-line); padding: 12px 16px;
+    border-radius: 8px; margin: 14px 0; font-size: 15px; }
+  .memory b.t { color: var(--memory-line); }
+  .keyline { font-size: 15.5px; }
+  .keyline b { color: var(--accent); }
+  .check { margin: 8px 0; }
+  .check label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer;
+    padding: 7px 10px; border-radius: 6px; font-size: 15px; }
+  .check label:hover { background: var(--check-hover); }
+  .check input { margin-top: 7px; accent-color: var(--ok); width: 16px; height: 16px; flex-shrink: 0; }
+  .check input:checked + span { text-decoration: line-through; color: var(--muted); }
+  .progress { height: 10px; background: var(--track); border-radius: 6px; overflow: hidden; margin: 8px 0 4px; }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--ok), #66a366); width: 0%; transition: width .3s; }
+  .sec-progress { font-size: 13px; color: var(--muted); }
+  #topbtn, #themebtn { position: fixed; right: 22px; width: 42px; height: 42px; border-radius: 50%;
+    border: 1px solid var(--line); background: var(--card); color: var(--ink);
+    cursor: pointer; font-size: 18px; z-index: 50; box-shadow: 0 2px 8px var(--shadow); }
+  #topbtn { bottom: 22px; }
+  #themebtn { bottom: 74px; font-size: 17px; }
+  .warn { background: var(--warn-bg); border-left: 4px solid var(--accent); padding: 10px 14px;
+    border-radius: 0 8px 8px 0; margin: 12px 0; font-size: 15px; }
+  .qa details { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; padding: 8px 14px; }
+  .qa details[open] { border-color: var(--accent); }
+  .qa summary { cursor: pointer; font-weight: bold; font-size: 15px; }
+  .qa summary:hover { color: var(--accent); }
+  .lead { font-size: 16px; }
+  @media (max-width: 900px) { nav.side { display: none; } main { padding: 20px 16px 60px; max-width: none; }
+    header.hero h1 { font-size: 24px; } }
+  @media print { nav.side, #topbtn, #themebtn, .copybtn { display: none; }
+    body { background: #fff; color: #000; font-size: 12px; } section.card { break-inside: avoid; box-shadow: none; } }
+</style>
+<script>
+  // 暗夜模式：优先用上次选择，其次跟随系统。必须在渲染前执行，避免白屏闪烁。
+  (function() {
+    var t = null;
+    try { t = localStorage.getItem("backend-guide-theme"); } catch (e) {}
+    if (!t && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) t = "dark";
+    if (t) document.documentElement.setAttribute("data-theme", t);
+  })();
+</script>
+</head>
+<body>
+<div class="layout">
+<nav class="side">
+  <h3>学习指南导航</h3>
+  <a href="#how">0. 怎么用这份指南</a>
+  <a href="#map">1. 全景地图</a>
+  <a href="#s1">2. 第一阶段：工具与心智</a>
+  <a href="#s2">3. 第二阶段：内存数据结构</a>
+  <a href="#s3">4. 第三阶段：落盘与持久化</a>
+  <a href="#s4">5. 第四阶段：LSM 核心算法</a>
+  <a href="#s5">6. 第五阶段：SQL 与事务</a>
+  <a href="#s6">7. 第六阶段：分布式共识与复制</a>
+  <a href="#s7">8. 第七阶段：工程质量</a>
+  <a href="#chron">附录 A. Commit 编年史（39 个）</a>
+  <a href="#idx-ds">附录 B. 数据结构索引（14）</a>
+  <a href="#idx-al">附录 C. 算法索引（14）</a>
+  <a href="#interview">附录 D. 必会面试题</a>
+  <a href="#graduate">附录 E. 出师标准与下一步</a>
+</nav>
+<main>
+
+<header class="hero">
+  <h1>从零到初级后端：pebble-zig 实战学习指南</h1>
+  <p>以一个真实的 Zig 语言 KV 存储引擎为教材：从跳表到 SSTable，从 SQL 到 Raft，一条路走完后端核心功课。</p>
+  <p>综合仓库全部 39 个提交、14 种数据结构、14 种算法、28 篇 docs 编写，每一步都能在源码里找到对应位置。</p>
+  <p style="font-size:13.5px">右下角 ◐ 可切换暗夜模式（自动跟随系统，也可手动锁定）；代码块右上角可一键复制；勾选框进度自动保存。</p>
+  <div class="meta-row">
+    <span>读者：有任意一门语言基础的初学者</span>
+    <span>总时长：6–8 周（每天 1–2 小时）</span>
+    <span>教材：本仓库 src / docs / .commit / .data-structures / .algorithms</span>
+    <span>终点：能独立讲清 put/get 全路径 + 通过出师自测</span>
+  </div>
+</header>
+
+<section class="card" id="how">
+  <h2>0. 怎么用这份指南</h2>
+  <div class="tldr"><b class="t">本节一句话：</b>别按顺序“看完”，要按“读直觉 → 跑实验 → 对答案”三步“学完”每一节；每天 1–2 小时，先通后精，卡住超过 1 小时就先跳过做标记。</div>
+  <h3>三步学习法（每节通用）</h3>
+  <ol>
+    <li><b>读直觉</b>：先看每节的“生活比喻”和绿色摘要框，建立画面感，不要一上来啃代码。能用自己的话复述比喻，才算读完。</li>
+    <li><b>做实验</b>：跑通“动手实验”里的命令，亲手把现象复现出来。看十遍不如跑一遍；报错信息本身就是教材。</li>
+    <li><b>对答案</b>：做“自测”，再去翻链接里的手册和提交手记验证。比喻和代码冲突时，以代码为准。</li>
+  </ol>
+  <h3>六周节奏建议（每天 1–2 小时）</h3>
+  <table>
+    <tr><th>周</th><th>任务</th><th>产出</th></tr>
+    <tr><td>第 1 周</td><td>阶段一 + 阶段二（工具、跳表、内部键、内存表）</td><td>能跑测试、能画版本链</td></tr>
+    <tr><td>第 2–3 周</td><td>阶段三（WAL、SSTable、布隆、Manifest、迭代器）+ Lab2</td><td>能讲掉电不丢的完整链条</td></tr>
+    <tr><td>第 4 周</td><td>阶段四（压缩、按需读、编码、校验）+ Lab3</td><td>能讲读写放大的控制手段</td></tr>
+    <tr><td>第 5 周</td><td>阶段五（SQL、事务、索引）</td><td>能写 SQL、讲清 SI 冲突</td></tr>
+    <tr><td>第 6 周</td><td>阶段六（Raft、复制、真网络）+ Lab4</td><td>能手推选主复制故障转移</td></tr>
+    <tr><td>第 7 周起</td><td>阶段七（混沌/脏水/崩溃）穿插 + 刷附录 D 面试题 + 出师自测</td><td>达到出师标准</td></tr>
+  </table>
+  <h3>图例</h3>
+  <p><span class="tag interview">★ 面试必会</span> 面试常考，务必能白板讲清
+     <span class="tag lab">动手实验</span> 有可运行命令
+     <span class="tag">源码</span> <code>文件:符号</code> 定位（行号会漂移，以符号名为准）</p>
+  <div class="warn">本页带进度记忆：勾选复选框会自动保存到浏览器（localStorage），每节有自己的进度条。换浏览器会丢失，仅作自我监督用。</div>
+  <div class="progress"><div data-bar="how"></div></div><div class="sec-progress" data-text="how"></div>
+  <div class="check" data-sec="how">
+    <label><input type="checkbox"><span>我已理解三步学习法，并打开了仓库根目录准备跟着做</span></label>
+    <label><input type="checkbox"><span>我能说出本指南 7 个阶段的名字和顺序</span></label>
+  </div>
+</section>
+
+<section class="card" id="map">
+  <h2>1. 全景地图：后端世界一张图</h2>
+  <div class="tldr"><b class="t">本节一句话：</b>后端就是“又快又不丢”——写要快（内存+批量+日志），读要准（索引+缓存+短路），坏了能恢复（前缀重放），多机能一致（多数派）。下面这张 put/get 全路径就是整份指南的总纲，先背下来，后面每一节都是它的展开。</div>
+  <h3>数据的一生（put / get 全路径，先背下来）</h3>
+<pre><code>put(k, v):
+  客户端 → Batch(攒一批,保证原子) → WAL(先记账,掉电可重放)
+         → MemTable/跳表(内存有序,立即可读)
+         → 满了 → flush → SSTable(L0) → compaction → L1..L6
+         → 大值走 Blob(表里只留存根), 索引走 UNIQUE 二级索引
+
+get(k):
+  MemTable → L0(可重叠,逐个查) → L1..L6(每层至多一块)
+  每一步先问布隆过滤器("没有"必真,直接跳过整文件)
+  点查只解命中的块(按需读块),合并多版本按 seq 选可见版</code></pre>
+  <h3>七个阶段与依赖关系</h3>
+<pre><code>阶段一 工具与心智 ─┐
+阶段二 内存数据结构 ─┼→ 阶段三 落盘持久化 → 阶段四 LSM算法 → 阶段五 SQL与事务
+                     └→ 阶段六 分布式 ─→ 阶段七 工程质量(贯穿全程,最后系统学)</code></pre>
+  <div class="memory"><b class="t">记忆钩：</b>默念口诀“<b>工、存、盘、算、务、布、质</b>”（工具→内存→落盘→算法→事务→分布式→质量）。任意时刻迷路，就回到本节这张图，问自己：“我现在在数据的哪一段旅程上？”</div>
+  <table>
+    <tr><th>阶段</th><th>解决的问题</th><th>核心产出（学完能做什么）</th><th>预计</th></tr>
+    <tr><td>一 工具与心智</td><td>用什么语言、怎么读代码、怎么跑实验</td><td>能编译、跑测试、用 CLI 读写数据</td><td>3 天</td></tr>
+    <tr><td>二 内存数据结构</td><td>数据在内存里如何有序存放</td><td>能画跳表、讲清内部键版本链</td><td>1 周</td></tr>
+    <tr><td>三 落盘与持久化</td><td>掉电不丢、文件如何组织</td><td>能讲 WAL 重放、SSTable 格式、布隆过滤</td><td>1–2 周</td></tr>
+    <tr><td>四 LSM 核心算法</td><td>读写放大、空间放大如何控制</td><td>能讲 flush/compaction/按需读/压缩取舍</td><td>1 周</td></tr>
+    <tr><td>五 SQL 与事务</td><td>人用的接口与正确性保证</td><td>能写 SQL、讲清快照隔离与冲突</td><td>1 周</td></tr>
+    <tr><td>六 分布式</td><td>多机如何达成一致</td><td>能讲 Raft 选主复制、选主备还是链式</td><td>1–2 周</td></tr>
+    <tr><td>七 工程质量</td><td>如何证明程序是对的</td><td>能写混沌/脏水测试、读懂 crash 证据</td><td>1 周</td></tr>
+  </table>
+  <div class="progress"><div data-bar="map"></div></div><div class="sec-progress" data-text="map"></div>
+  <div class="check" data-sec="map">
+    <label><input type="checkbox"><span>我能默写 put/get 全路径（不看上图）</span></label>
+    <label><input type="checkbox"><span>我能说出 7 个阶段的依赖顺序</span></label>
+  </div>
+</section>
+
+<section class="card" id="s1">
+  <h2>2. 第一阶段：工具与心智 <span class="time">预计 3 天</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>先学会“看地图”再进山——配好工具链、会用 CLI 摸数据库、会按提交顺序读历史。这阶段不产生后端知识，但决定后面六个阶段的速度。</div>
+  <h3>为什么先学它</h3>
+  <p>后端的九成挫败来自环境：编译不过、测试跑不起来、不知道从哪个文件读起。先把“看地图的能力”练出来，后面每个阶段都是顺水推舟。对应提交 <code>68f5aed</code>（全栈基座一次摆出 28 文件）、<code>7a4bcbe</code>（风格统一）、<code>5be12d7</code>（CI 锁定工具链）。记住教训 <code>5be12d7</code>：nightly 工具链会被清理、fmt 规则会漂移——<b>锁定版本是工程的第一纪律</b>。</p>
+  <h3>核心概念</h3>
+  <table>
+    <tr><th>概念</th><th>一句话</th><th>在哪里看</th></tr>
+    <tr><td>Zig 最小集</td><td>struct/enum/error/allocator 四件套就能读懂八成代码</td><td><a href="docs/00-课程导学-计算机学习者必读.md">docs/00-课程导学</a></td></tr>
+    <tr><td>Commit 即教材</td><td>每个提交都是一堂“为什么这样改”的课，配一篇设计手记</td><td><a href=".commit/README.md">.commit/README</a>、<a href="#chron">附录A编年史</a></td></tr>
+    <tr><td>CLI 动词</td><td>put/get/scan/compact/verify……不用写代码就能摸数据库</td><td><a href="docs/cli-stdout-ipc.md">docs/cli-stdout-ipc</a>、<a href=".commit/4d1545a-cli-verbs.md">.commit/4d1545a</a></td></tr>
+    <tr><td>配置旋钮</td><td>缓存大小、压缩算法都是可调参数，先会用再调优</td><td><a href="docs/10-工具箱-旋钮与质检员.md">docs/10-工具箱</a></td></tr>
+    <tr><td>读代码方法</td><td>先抓 struct 名，再跟两条线：写入线（put→?）和读取线（get→?）</td><td>本节实验 3</td></tr>
+  </table>
+  <div class="memory"><b class="t">记忆钩：</b>读任何后端项目都问四连——“<b>数据存哪（结构）、怎么落盘（持久）、怎么协同（并发/分布）、坏了咋办（恢复）</b>”。本指南七个阶段就是这四个问题的展开版。</div>
+  <h3>Zig 最小集（够读代码的四样）</h3>
+<pre><code>// 1. struct：万物皆结构，方法挂在里面
+const SkipList = struct { len: usize, pub fn put(self: *SkipList) void {} };
+// 2. enum + exhaustive switch：7a4bcbe 要求所有 kind 分支写全，漏一个编译失败
+// 3. error：函数名后的 ! 表示可能失败，调用方必须 try 或 catch
+// 4. allocator(gpa)：内存谁申请谁释放，dupe = 拷贝一份拥有，借用别超期(c8c1320 的教训)</code></pre>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># 1. 编译并跑通测试（第一次跑可能较慢，耐心等）
+zig build
+zig build test
+
+# 2. 用 CLI 第一次读写（把数据库当黑盒先玩起来）
+./zig-out/bin/pebble-zig put /tmp/myfirstdb hello 世界
+./zig-out/bin/pebble-zig get /tmp/myfirstdb hello
+./zig-out/bin/pebble-zig scan /tmp/myfirstdb
+
+# 3. 按时间顺序读提交史（每条只看标题，先混个脸熟）
+git log --reverse --oneline | head -n 40</code></pre>
+  <h3>自测</h3>
+  <div class="qa">
+    <details><summary>1. zig build test 和 zig test src/xxx.zig 有什么区别？</summary><p>前者跑全量回归（200+ 用例），后者只跑单个文件。调自己的模块用后者，又快又准；合代码前用前者兜底。</p></details>
+    <details><summary>2. 为什么仓库要求“一次提交一篇 .commit 手记”？</summary><p>diff 只记录“改了什么”，手记记录“为什么这样改、毙掉了什么备选”。三个月后回来查账，靠的就是手记。见 <a href=".commit/f66dee1-meta-convention.md">.commit/f66dee1</a>。</p></details>
+  </div>
+  <h3>常见误区</h3>
+  <div class="warn">误区：“先把 Zig 学完再看项目”。纠正：带着问题现学现查，struct/error/allocator 三个语法点够你读完前两阶段。</div>
+  <div class="progress"><div data-bar="s1"></div></div><div class="sec-progress" data-text="s1"></div>
+  <div class="check" data-sec="s1">
+    <label><input type="checkbox"><span>跑通 zig build + zig build test</span></label>
+    <label><input type="checkbox"><span>用 CLI 完成 put/get/scan</span></label>
+    <label><input type="checkbox"><span>读完 docs/00-课程导学 + docs/16-概念地基</span></label>
+    <label><input type="checkbox"><span>通读 git log 标题，能说出前后因果（如先有 Raft 才有混沌测试）</span></label>
+  </div>
+</section>
+
+<section class="card" id="s2">
+  <h2>3. 第二阶段：内存数据结构 <span class="time">预计 1 周</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>写请求先落内存：内部键给每个版本盖时间邮戳，跳表让内存有序且可范围扫，Batch 保证一批要么全进要么全不进。记住排序铁律“<b>user 升序、同 key 按 seq 降序</b>”——后面 MVCC、迭代器、事务全是它的延伸。</div>
+  <h3>为什么先学它</h3>
+  <p>所有写请求先落内存：内存结构决定了写入有多快、读有多及时。跳表是全仓库最适合“第一口”的数据结构——300 行、无依赖、期望 O(log n)，啃下来信心大增。对应 <a href=".data-structures/skiplist.md">跳表</a>、<a href=".data-structures/internal-key.md">内部键</a>、<a href=".data-structures/memtable.md">内存表</a>、<a href=".data-structures/batch.md">写批</a>。</p>
+  <h3>核心概念 <span class="tag interview">★ 内部键与跳表是面试必会</span></h3>
+  <table>
+    <tr><th>结构</th><th>比喻</th><th>复杂度</th><th>源码 / 手册</th></tr>
+    <tr><td>内部键 InternalKey</td><td>用户键 + 8 字节时间邮戳（seq+kind）</td><td>比较 O(key)</td><td><code>src/keys.zig: InternalKey</code> / <a href=".data-structures/internal-key.md">手册</a> / <a href="docs/01-内部键-时间邮戳.md">docs/01</a></td></tr>
+    <tr><td>跳表 Skiplist</td><td>给链表修的高速公路（12 层）</td><td>期望 O(log n)</td><td><code>src/skiplist.zig: SkipList</code> / <a href=".data-structures/skiplist.md">手册</a> / <a href="docs/02-跳表与内存表-小黑板.md">docs/02</a></td></tr>
+    <tr><td>内存表 MemTable</td><td>只记最新的小黑板，版本链折叠</td><td>写 O(log n)</td><td><code>src/memtable.zig: MemTable</code> / <a href=".data-structures/memtable.md">手册</a></td></tr>
+    <tr><td>写批 Batch</td><td>要么全上桌的拼单小票（原子性）</td><td>O(ops log n)</td><td><code>src/batch.zig: Batch</code> / <a href=".data-structures/batch.md">手册</a> / <a href="docs/06-Batch与Iterator-打包员与导游.md">docs/06</a></td></tr>
+  </table>
+  <h3>关键理解：同一 key 的多版本怎么排？</h3>
+  <p>排序规则是 <b>user 升序、同 user 按 seq 降序</b>。点查时从最新版往旧找，第一个 <code>seq ≤ 快照</code> 的版本即可见——这就是 MVCC 的雏形，后面事务、迭代器全是这个规则的延伸。</p>
+  <div class="memory"><b class="t">记忆钩：</b>想象快递柜每格贴着“取件码 + 到达时间”，找你的包裹只看“到达时间 ≤ 你进门时间”的最新一件。seq 就是到达时间，快照就是你进门的时间点。</div>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># 读跳表核心（只看这 4 个符号就够了）
+# src/skiplist.zig: max_height / Node / SkipList / randHeight
+
+# 跑跳表与内存表测试
+zig test src/root.zig --test-filter "skiplist"
+
+# CLI 验证有序性（乱序写入，有序读出）
+./zig-out/bin/pebble-zig put /tmp/ds b 2
+./zig-out/bin/pebble-zig put /tmp/ds a 1
+./zig-out/bin/pebble-zig put /tmp/ds c 3
+./zig-out/bin/pebble-zig scan /tmp/ds   # 预期 a,b,c 有序</code></pre>
+  <h3>自测</h3>
+  <div class="qa">
+    <details><summary>1. 为什么不用红黑树而用跳表？哈希表为什么不行？</summary><p>红黑树旋转调色难一次写对；哈希表丢了“有序”和范围扫描，而 LSM 靠有序才能 flush 成 SSTable、做归并。</p></details>
+    <details><summary>2. 跳表的 len 计数的是用户 key 吗？</summary><p>不是，是版本号总数（含旧版和墓碑）。每次新 internal key 都 +1，等键替换 value 才不加。</p></details>
+    <details><summary>3. Batch 的原子性是谁保证的？</summary><p>apply 时连续分配 seq、要么整体落 WAL+内存表，要么都不落。见 <a href=".commit/e4c6e03-delete-sized-caches.md">.commit/e4c6e03</a>。</p></details>
+  </div>
+  <div class="progress"><div data-bar="s2"></div></div><div class="sec-progress" data-text="s2"></div>
+  <div class="check" data-sec="s2">
+    <label><input type="checkbox"><span>读完 .data-structures/skiplist + internal-key + memtable + batch</span></label>
+    <label><input type="checkbox"><span>能默写“user 升序、seq 降序”并解释可见性规则</span></label>
+    <label><input type="checkbox"><span>读完 docs/01 + docs/02 + docs/06</span></label>
+    <label><input type="checkbox"><span>完成 docs/17 的 Lab1（含思考题）</span></label>
+  </div>
+</section>
+
+<section class="card" id="s3">
+  <h2>4. 第三阶段：落盘与持久化 <span class="time">预计 1–2 周</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>内存掉电就丢，所以“先记账再干活”（WAL），账本定期装订成“只读的书”（SSTable），书多了建“楼层目录”（Manifest），找书先看“试纸”（布隆）跳过整本，热门书放“书架”（缓存）。全程一条铁律：<b>宁可大声报错，绝不吐脏数据</b>。</div>
+  <h3>为什么学它</h3>
+  <p>内存掉电就丢。后端真正的尊严在这一阶段：先记账再干活（WAL）、有序归档（SSTable）、宁可报错不吐脏数据（CRC）。对应提交 <code>e4c6e03</code>、<code>f74f507</code>、<code>c64527f</code>、<code>5e1dbca</code>。</p>
+  <h3>核心概念 <span class="tag interview">★ WAL、SSTable、布隆是面试必会</span></h3>
+  <table>
+    <tr><th>结构</th><th>比喻</th><th>要点</th><th>源码 / 手册</th></tr>
+    <tr><td>WAL 预写日志</td><td>飞机黑匣子：32KB 页 + 7B 头，先记账再干活</td><td>坏尾即停、只认前缀</td><td><code>src/wal.zig: WalWriter</code> / <a href=".data-structures/wal.md">手册</a> / <a href="docs/03-WAL-黑匣子.md">docs/03</a> / <a href=".algorithms/wal-recovery.md">恢复算法</a></td></tr>
+    <tr><td>SSTable</td><td>只读压缩饼干书：4KB 块 + 每 16 个 restart + 40B footer</td><td>不可原地改，全表有序</td><td><code>src/sstable.zig: TableBuilder/TableReader</code> / <a href=".data-structures/sstable.md">手册</a> / <a href="docs/04-SSTable-压缩饼干.md">docs/04</a></td></tr>
+    <tr><td>布隆过滤器</td><td>试纸：“没有”必真，“有”待查</td><td>1024B + 7 探针，零漏报、有误判</td><td><code>src/sstable.zig: mayContain</code> / <a href=".data-structures/bloom-filter.md">手册</a></td></tr>
+    <tr><td>块/文件缓存</td><td>热门书架：命中 O(1)</td><td>草稿（scratch）不入缓存</td><td><code>src/filecache.zig: FileCache</code> / <a href=".data-structures/block-cache.md">手册</a> / <a href="docs/11-边角关键-印章耳朵与缓存.md">docs/11</a></td></tr>
+    <tr><td>Manifest 版本集</td><td>7 层楼分布图：L0 可重叠、L1+ 有序，原子换图</td><td>CURRENT 原子翻转</td><td><code>src/manifest.zig: Version</code> / <a href=".data-structures/manifest.md">手册</a> / <a href="docs/05-Manifest-楼层管理员.md">docs/05</a></td></tr>
+    <tr><td>合并迭代器</td><td>拍照式多路归并导游：快照过滤 + 墓碑跳过</td><td>借来内存要 dupe（UAF 教训）</td><td><code>src/iterator.zig: DBIterator</code> / <a href=".data-structures/merging-iterator.md">手册</a> / <a href=".commit/c8c1320-iterator-use-after-free.md">.commit/c8c1320</a></td></tr>
+    <tr><td>Blob 大值分离</td><td>行李托运：表里只留 44B 存根</td><td>读 fail-open、删 fail-closed</td><td><code>src/blob.zig</code> / <a href=".data-structures/blob.md">手册</a> / <a href="docs/08-压缩与Blob-行李托运.md">docs/08</a></td></tr>
+  </table>
+  <div class="memory"><b class="t">记忆钩：</b>背四字诀“<b>账、书、录、纸、架、游、仓</b>”——账（WAL 先记）、书（SSTable 装订）、录（Manifest 目录）、纸（布隆试纸）、架（缓存书架）、游（迭代器导游）、仓（Blob 托运仓）。get 请求就是按这个顺序过五关。</div>
+  <h3>读路径五关（对照上表走一遍）</h3>
+<pre><code>get(k):
+  关1 MemTable ── 内存里有？直接按版本链判可见性
+  关2 布隆试纸 ── 文件说"没有"?整文件跳过(零 I/O)
+  关3 缓存书架 ── 块在缓存？命中 O(1) 直接拿
+  关4 SSTable ── 块索引二分 → 只解命中的块(按需读)
+  关5 版本仲裁 ── 跨层多版本归并,取 seq≤快照的最新版,墓碑=删</code></pre>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># 布隆未命中时点查零解码（c64527f 的断言实验思想）
+./zig-out/bin/pebble-zig put /tmp/disk a 1
+./zig-out/bin/pebble-zig get /tmp/disk zzz-no-such-key   # 走布隆直接判否
+
+# 杀进程验证 WAL 重放（先写入，再强制杀，再读）
+./zig-out/bin/pebble-zig put /tmp/crash k1 v1
+./zig-out/bin/pebble-zig get /tmp/crash k1               # 重启后仍在
+
+# 跑 SSTable 与 hostile 单测
+zig test src/sstable.zig
+zig test src/hostile_test.zig</code></pre>
+  <h3>自测</h3>
+  <div class="qa">
+    <details><summary>1. WAL 为什么“坏尾即停”，而不是跳过坏段继续？</summary><p>尾部坏tap说明崩溃撕裂了写入，之后的数据顺序已不可信；只认崩溃前的最长前缀，这是 crash 安全的基本盘。见 <a href=".algorithms/wal-recovery.md">wal-recovery</a>。</p></details>
+    <details><summary>2. 布隆说“有”就一定有吗？</summary><p>不一定（误判）。但说“没有”一定没有——所以它只能用来跳过文件，不能用来确认存在。</p></details>
+    <details><summary>3. c8c1320 修的 use-after-free 根因是什么？一句话。</summary><p>迭代器借用了会被缓存驱逐的内存；修法是组装快照时立即 dupe，断掉悬垂引用。</p></details>
+  </div>
+  <div class="progress"><div data-bar="s3"></div></div><div class="sec-progress" data-text="s3"></div>
+  <div class="check" data-sec="s3">
+    <label><input type="checkbox"><span>读完 .data-structures/wal + sstable + bloom-filter + block-cache + manifest + merging-iterator + blob</span></label>
+    <label><input type="checkbox"><span>能讲清“布隆未命中→整文件跳过”的点查短路</span></label>
+    <label><input type="checkbox"><span>读完 docs/03 + docs/04 + docs/05 + docs/11</span></label>
+    <label><input type="checkbox"><span>完成 docs/17 的 Lab2</span></label>
+  </div>
+</section>
+
+<section class="card" id="s4">
+  <h2>5. 第四阶段：LSM 核心算法 <span class="time">预计 1 周</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>LSM 用“写放大”换“写吞吐”，再用 compaction 把欠的债还上，用布隆/缓存/按需读把“读放大”压回去，用编码压缩把“空间放大”压回去。三笔账（写/读/空间）此消彼长，调优就是在三者之间搬砝码。</div>
+  <h3>为什么学它</h3>
+  <p>前面是零件，这一阶段是发动机：数据如何在层与层之间流动、空间如何回收、读如何不被大表拖死。对应 <a href=".algorithms/lsm-path.md">读写路径</a>、<a href=".algorithms/compaction.md">压缩</a>、<a href=".algorithms/ondemand-read.md">按需读块</a>、<a href=".algorithms/prefix-coding.md">前缀编码</a>、<a href=".algorithms/compression.md">压缩</a>、<a href=".algorithms/crc.md">校验</a>。</p>
+  <h3>核心算法 <span class="tag interview">★ compaction、前缀编码、CRC 是面试必会</span></h3>
+  <table>
+    <tr><th>算法</th><th>输入→输出</th><th>代价/要点</th><th>手册 / 提交</th></tr>
+    <tr><td>flush + compaction</td><td>乱层→有序层；支持区间小手术 + 并行子压缩有序发表</td><td>归并 O(n log n)；CPU chunk 进 Io.Group</td><td><a href=".algorithms/compaction.md">手册</a> / <a href=".commit/723bf33-parallel-subcompaction.md">.commit/723bf33</a> / <a href="docs/parallel-subcompaction.md">手记</a></td></tr>
+    <tr><td>按需读块</td><td>key→块内二分；扫描走 ensure 快道</td><td>点查内存 O(2块)；bloom 未中零解码</td><td><a href=".algorithms/ondemand-read.md">手册</a> / <a href=".commit/c64527f-ondemand-block-reads.md">.commit/c64527f</a></td></tr>
+    <tr><td>前缀压缩 + varint</td><td>有序 key→shared 前缀 + 变长整数</td><td>restart=16；十字节延续按 panic 修过</td><td><a href=".algorithms/prefix-coding.md">手册</a> / <a href=".commit/104d6f2-hostile-battery.md">.commit/104d6f2</a></td></tr>
+    <tr><td>Snappy/LZ4/Zstd</td><td>块→更小块；zstd 走运行时 dlopen</td><td>恶意长度 1GB 封顶防 OOM</td><td><a href=".algorithms/compression.md">手册</a> / <a href=".commit/5e1dbca-zstd-via-dlopen.md">.commit/5e1dbca</a> / <a href="docs/12-压缩双子星-内脏.md">docs/12</a></td></tr>
+    <tr><td>CRC 腐败判定三铁律</td><td>未知版本/tag/枚举即腐败；尾多一字节即腐败</td><td>O(n) 可忽略；截断永不发生、丢包是日常</td><td><a href=".algorithms/crc.md">手册</a> / <a href=".commit/f74f507-security-hardening.md">.commit/f74f507</a></td></tr>
+    <tr><td>可插拔 Merger</td><td>读时装配 vtable，compaction 只搬原文</td><td>五处私刑收归一部法典</td><td><a href=".commit/014ab8d-pluggable-merger.md">.commit/014ab8d</a> / <a href="docs/pluggable-merger.md">手记</a></td></tr>
+  </table>
+  <div class="memory"><b class="t">记忆钩：</b>三笔账口诀——“<b>写欠债（WAL+分层）、读还魂（布隆+缓存+按需）、空间减肥（编码+压缩+GC）</b>”。面试被问“LSM 缺点是什么”，就答这三笔账分别怎么还。</div>
+  <h3>三笔放大是什么意思？（面试高频，先弄懂）</h3>
+  <table>
+    <tr><th>放大</th><th>含义</th><th>本仓库的还法</th></tr>
+    <tr><td>写放大</td><td>写 1 份数据，底层实际写多份（WAL 1 次 + flush 1 次 + 每层 compaction 各 1 次）</td><td>批量 Batch 摊薄、并行子压缩加速还债</td></tr>
+    <tr><td>读放大</td><td>读 1 个 key，要翻多层多文件</td><td>布隆跳过 + 缓存 + 按需只解命中块 + 文件剪枝</td></tr>
+    <tr><td>空间放大</td><td>旧版本和墓碑占着地方</td><td>compaction 去重、前缀压缩、块压缩、Blob GC</td></tr>
+  </table>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># 触发一次 compaction 并观察层变化
+./zig-out/bin/pebble-zig compact /tmp/ds
+
+# 校验全表（含 CRC 与层自检 checkLevels）
+./zig-out/bin/pebble-zig verify /tmp/ds
+
+# 只跑压缩与脏水相关测试
+zig test src/compression.zig
+zig test src/zstd.zig -lc   # -lc 是关键，否则走 SKIP</code></pre>
+  <div class="progress"><div data-bar="s4"></div></div><div class="sec-progress" data-text="s4"></div>
+  <div class="check" data-sec="s4">
+    <label><input type="checkbox"><span>读完 .algorithms/lsm-path + compaction + ondemand-read + prefix-coding + compression + crc</span></label>
+    <label><input type="checkbox"><span>能讲清 flush 与 compaction 的区别，以及“有序发表”防什么</span></label>
+    <label><input type="checkbox"><span>能解释 zstd 为什么用 dlopen 而不是 vendor 源码（三条被毙路线）</span></label>
+    <label><input type="checkbox"><span>完成 docs/17 的 Lab3</span></label>
+  </div>
+</section>
+
+<section class="card" id="s5">
+  <h2>6. 第五阶段：SQL 与事务 <span class="time">预计 1 周</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>SQL 把“人话”翻译成“行”，事务给并发加规则——读自己开工那一刻的快照，写冲突时先提交者胜、后者重来。记住 SI 的边界：<b>它防脏读防丢失更新，但不保证可串行化（写倾斜照样发生）</b>。</div>
+  <h3>为什么学它</h3>
+  <p>KV 是里子，SQL 是面子；事务是“正确性”的代名词。本阶段一次集齐词法→语法→执行三段式，和快照隔离四件套。对应 <code>496680d</code>（SQL 层 4580 行）、<code>ab7f6f0</code>、<code>a355461</code>、<code>8b69c1e</code>、<code>9308f35</code>。</p>
+  <h3>核心概念 <span class="tag interview">★ 快照隔离是面试必会</span></h3>
+  <table>
+    <tr><th>概念</th><th>一句话</th><th>手册 / 提交</th></tr>
+    <tr><td>SQL 三段式</td><td>词法 → 语法 → 执行；DDL/DML/JOIN/GROUP BY，无子查询</td><td><a href=".algorithms/sql.md">手册</a> / <a href="docs/21-SQL-迷你数据库.md">docs/21</a> / <a href=".commit/496680d-sql-layer.md">.commit/496680d</a></td></tr>
+    <tr><td>快照隔离 SI</td><td>BEGIN 拍照 + 草稿 + 先交卷者胜（first-committer-wins）</td><td><a href=".algorithms/txn-si.md">手册</a> / <a href="docs/22-事务-快照隔离.md">docs/22</a> / <a href=".commit/a355461-first-committer-wins.md">.commit/a355461</a></td></tr>
+    <tr><td>版本 GC</td><td>oldest-snapshot 之前的旧版才可回收；savepoint/行锁收官补齐</td><td><a href=".commit/8b69c1e-mvcc-complete.md">.commit/8b69c1e</a> / <a href=".data-structures/mvcc-txn.md">结构手册</a></td></tr>
+    <tr><td>UNIQUE 二级索引</td><td>索引即契约：DDL/维护/前缀 planner/EXPLAIN/pending 声明</td><td><a href=".commit/9308f35-unique-index.md">.commit/9308f35</a></td></tr>
+  </table>
+  <div class="memory"><b class="t">记忆钩：</b>事务四步舞——“<b>拍照（BEGIN 快照）、打草稿（读写进私有集）、交卷（COMMIT 冲突检查）、判分（胜者落盘/败者 abort）</b>”。冲突检查只看写集是否 ener 他人已提交的写——读再多也不打架，这就是 SI 又快又有代价的原因。</div>
+  <h3>SI 时间线图解（T1 和 T2 并发写同一 key）</h3>
+<pre><code>时间 ─────────────────────────────────────────→
+T1: BEGIN(snap=10) ── 写 k=1 ───── COMMIT ✓ (先交卷,胜)
+T2: BEGIN(snap=10) ─────── 写 k=2 ───── COMMIT ✗ (k 在 snap=10 之后被改过,abort 重来)
+规则:提交时检查写集里每个 key,是否有 seq &gt; 我的快照 的已提交版本 → 有则输</code></pre>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># SQL CLI：建表、写入、JOIN、事务各跑一遍
+./zig-out/bin/pebble-zig sql /tmp/sqldb "CREATE TABLE t(a INT, b TEXT)"
+./zig-out/bin/pebble-zig sql /tmp/sqldb "BEGIN; INSERT INTO t VALUES (1,'x'); COMMIT"
+./zig-out/bin/pebble-zig sql /tmp/sqldb "SELECT * FROM t"
+
+# 双句柄隔离实验（开两个 CLI，一个 BEGIN 不提交，另一个读写观察）
+# 跑 SQL 与事务单测
+zig test src/sql_test.zig</code></pre>
+  <h3>自测</h3>
+  <div class="qa">
+    <details><summary>1. first-committer-wins 解决了什么？代价是什么？</summary><p>解决并发写冲突：后提交者 abort 重试。代价是写倾斜（write skew）仍可能发生——SI 不保证可串行化，手册第 6 节“不保证”清单必读。</p></details>
+    <details><summary>2. SELECT FOR UPDATE 是干什么的？</summary><p>读的时候先加行锁（NOWAIT 拿不到就走），把“读后写”变成可冲突操作，是 <code>8b69c1e</code> 收官补的形状之一。</p></details>
+  </div>
+  <div class="progress"><div data-bar="s5"></div></div><div class="sec-progress" data-text="s5"></div>
+  <div class="check" data-sec="s5">
+    <label><input type="checkbox"><span>读完 .algorithms/sql + txn-si 与 docs/21 + docs/22</span></label>
+    <label><input type="checkbox"><span>亲手跑通建表/插入/JOIN/GROUP BY/事务回滚</span></label>
+    <label><input type="checkbox"><span>能讲清 SI 的四件套与三项“不保证”</span></label>
+  </div>
+</section>
+
+<section class="card" id="s6">
+  <h2>7. 第六阶段：分布式共识与复制 <span class="time">预计 1–2 周</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>单机怕掉电，分布式怕“各说各话”——Raft 用任期 + 多数派让多机对同一份日志达成一致，复制协议决定这份一致卖什么价（延迟/吞吐/可用性），真网络证明沙盘里的正确在现实也成立。学习顺序：<b>先沙盘（确定性）→ 再协议（选型）→ 最后真网（现实）</b>。</div>
+  <h3>为什么学它</h3>
+  <p>单机是“正确的程序”，分布式是“在不可靠世界里还正确的程序”。本阶段从确定性沙盘起步，先证明逻辑对，再上真网络证明现实也对。对应 <code>6dddbe5</code>、<code>dcdba66</code>、<code>680e19e</code>、<code>998307f</code>、<code>1caac21</code>。</p>
+  <h3>核心概念 <span class="tag interview">★ Raft、复制选型是面试必会</span></h3>
+  <table>
+    <tr><th>概念</th><th>比喻</th><th>手册 / 提交</th></tr>
+    <tr><td>Raft 选主与复制</td><td>三个图书馆选馆长抄书：多数派投票、心跳续约、过半才提交</td><td><a href=".algorithms/raft.md">手册</a> / <a href="docs/09-Raft-选馆长抄书.md">docs/09</a> / <a href="docs/13-Raft深水区-日志与沙盘.md">docs/13</a> / <a href=".commit/6dddbe5-raft-consensus.md">.commit/6dddbe5</a></td></tr>
+    <tr><td>Raft 加固三件</td><td>回信只认经手人（exact-once）、防误退位、快照重启覆盖</td><td><a href=".commit/dcdba66-raft-harden.md">.commit/dcdba66</a> / quorum 修 <a href=".commit/f74f507-security-hardening.md">.commit/f74f507</a></td></tr>
+    <tr><td>主从复制</td><td>一主多从：现查角色防脑裂、分级读、lag、failover 保已确认写</td><td><a href=".data-structures/replication.md">手册</a> / <a href="docs/18-主从复制-一主多从.md">docs/18</a> / <a href=".commit/680e19e-primary-backup.md">.commit/680e19e</a></td></tr>
+    <tr><td>多协议选型</td><td>链式糖葫芦 vs 主备：共享 journal + 先验活再记账</td><td><a href=".algorithms/replication-protocols.md">手册</a> / <a href="docs/19-多种复制算法-怎么选.md">docs/19</a> / <a href=".commit/998307f-multi-protocols.md">.commit/998307f</a></td></tr>
+    <tr><td>真网络 TCP</td><td>Raft 包坐上 TCP：u32 长度帧、64MB 封顶、自拨号唤醒 accept</td><td><a href=".algorithms/tcp-codec.md">手册</a> / <a href="docs/23-真网络-TCP传输.md">docs/23</a> / <a href=".commit/1caac21-raft-tcp-transport.md">.commit/1caac21</a></td></tr>
+  </table>
+  <div class="warn">关键判断（必背）：传输层不做可靠性 ACK——Raft 的活性本来就建在不可靠网络假设上，心跳/复制周期重试兜底。想要加 ACK 的人没想明白这一层。见 <a href=".commit/1caac21-raft-tcp-transport.md">.commit/1caac21 第 2 节</a>。</div>
+  <div class="memory"><b class="t">记忆钩：</b>Raft 三句半——“<b>超时就竞选（election）、过半才提交（commit）、心跳续租约（heartbeat）、落后补快照（snapshot）</b>”。任何 Raft 考题，先把这四句摆出来，再往里填细节，稳拿基础分。</div>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># 沙盘选主与混沌收敛（确定性，可重放）
+zig test src/raft_cluster.zig
+zig test src/raft_node.zig
+
+# 回环三节点真网络（选举+复制+kill 主重选）
+zig test src/raft_net.zig
+
+# 多种子矩阵（ chaos 的精髓：换种子重跑）
+TEST_SEED=1 zig test src/raft_cluster.zig
+TEST_SEED=2 zig test src/raft_cluster.zig</code></pre>
+  <h3>自测</h3>
+  <div class="qa">
+    <details><summary>1. 为什么必须是多数派？3 节点 quorum 是几？</summary><p>两多数派必交叠，保证“已提交”不被后任推翻。3 节点 quorum=2。</p></details>
+    <details><summary>2. leader 挂了，已提交的写会丢吗？没过半的呢？</summary><p>已提交（过半复制）不丢；没过半的可能丢，客户端按 reply id 去重重试。</p></details>
+    <details><summary>3. 链式复制和主从复制各适合什么场景？</summary><p>链式吞吐随链长线性但尾延迟高，适合流水线写；主备读可分流但要处理 lag 与脑裂。fail-stop 假设下选，网络分区另议。见 docs/19 双铁律。</p></details>
+  </div>
+  <div class="progress"><div data-bar="s6"></div></div><div class="sec-progress" data-text="s6"></div>
+  <div class="check" data-sec="s6">
+    <label><input type="checkbox"><span>读完 .algorithms/raft + replication-protocols + tcp-codec</span></label>
+    <label><input type="checkbox"><span>能手推一次选举 + 一次写入复制 + 一次 failover</span></label>
+    <label><input type="checkbox"><span>跑通沙盘/混沌/真网络三套测试，换过 TEST_SEED</span></label>
+    <label><input type="checkbox"><span>完成 docs/17 的 Lab4</span></label>
+  </div>
+</section>
+
+<section class="card" id="s7">
+  <h2>8. 第七阶段：工程质量（测试与稳定性） <span class="time">预计 1 周，贯穿全程</span></h2>
+  <div class="tldr"><b class="t">本节一句话：</b>“我觉得对了”不算数，四层证据才算数——单测保功能、混沌保动荡收敛、脏水保恶意输入不崩、kill-9 保掉电可恢复。记住脏水的铁律：<b>任何输入只能报 Corruption，绝不能 panic，更不能 OOM</b>。</div>
+  <h3>为什么学它</h3>
+  <p>初级和“能用”的分水岭：你写的程序，拿什么证明它是对的？本仓库的答案是四层证据——单测、混沌、脏水、崩溃实测，外加 metamorphic 参考模型。对应 <code>104d6f2</code>、<code>d5c22dd</code>、<code>aab5739</code>、<code>4db914b</code>、<code>b7ec730</code>、<code>9130462</code>。</p>
+  <table>
+    <tr><th>手段</th><th>查什么</th><th>代表战果</th><th>手册 / 提交</th></tr>
+    <tr><td>混沌测试 chaos</td><td>kill/重启/分区后能否收敛 + metrics 断言</td><td>seeded 三阶段混沌</td><td><a href=".algorithms/chaos.md">手册</a> / <a href="docs/20-种子与恶意输入.md">docs/20</a> / <a href=".commit/d5c22dd-raft-chaos.md">.commit/d5c22dd</a></td></tr>
+    <tr><td>脏水 hostile fuzzing</td><td>脏输入只能报 Corruption，不能 panic/OOM</td><td>sstable open 泄漏、varint 溢出两个真 bug</td><td><a href=".algorithms/hostile.md">手册</a> / <a href=".commit/104d6f2-hostile-battery.md">.commit/104d6f2</a></td></tr>
+    <tr><td>崩溃证据 crash-loop</td><td>kill -9 后前缀恢复、WAL 全偏移 sweep、blob GC 重跑</td><td>scripts/crash-loop.sh</td><td><a href=".commit/4db914b-crash-evidence.md">.commit/4db914b</a></td></tr>
+    <tr><td>只读守卫 + 自检</td><td>只读模式零副作用；checkLevels 自查；prune 两阶段防 stale</td><td>readonly guards、audit prune fix</td><td><a href=".commit/b7ec730-readonly-guards.md">.commit/b7ec730</a> / <a href=".commit/9130462-audit-prune-fix.md">.commit/9130462</a></td></tr>
+  </table>
+  <div class="memory"><b class="t">记忆钩：</b>质量四件套按“脾气从好到坏”记——“<b>乖（单测正常输入）、闹（混沌杀进程分区）、脏（fuzz 恶意字节）、死（kill-9 断电）</b>”。面试被问“怎么保证质量”，照这个顺序答，层次感直接拉满。</div>
+  <h3><span class="tag lab">动手实验</span></h3>
+<pre><code># 脏水电池（看“全偏移截断/尾赃/坏版本”怎么测）
+zig test src/hostile_test.zig
+
+# 崩溃循环（多跑几轮，看前缀断言）
+bash scripts/crash-loop.sh 3
+
+# 种子矩阵（1..6 全跑一遍，体会“换种子换命运”）
+for s in 1 2 3 4 5 6; do TEST_SEED=$s zig test src/raft_cluster.zig; done</code></pre>
+  <div class="progress"><div data-bar="s7"></div></div><div class="sec-progress" data-text="s7"></div>
+  <div class="check" data-sec="s7">
+    <label><input type="checkbox"><span>读完 .algorithms/chaos + hostile</span></label>
+    <label><input type="checkbox"><span>能讲清两个真 bug 的现象→根因→修法</span></label>
+    <label><input type="checkbox"><span>跑过 crash-loop.sh，理解“前缀恢复”是什么</span></label>
+  </div>
+</section>
+
+<section class="card" id="chron">
+  <h2>附录 A. Commit 编年史：39 个提交一句话</h2>
+  <p>按时间从旧到新。每个 hash 链接到它的设计手记（“为什么这样改”），先看标题混脸熟，学到对应阶段再精读。</p>
+  <table>
+    <tr><th>#</th><th>提交</th><th>一句话学什么</th><th>所属阶段</th></tr>
+    <tr><td>1</td><td><a href=".commit/68f5aed-lsm-foundation.md">68f5aed</a></td><td>first commit：28 文件 LSM 全栈一次摆齐，先有再优</td><td>一</td></tr>
+    <tr><td>2</td><td><a href=".commit/e4c6e03-delete-sized-caches.md">e4c6e03</a></td><td>补 DeleteSized/范围压缩/迭代器/WAL/只读选项，接通双缓存</td><td>二三</td></tr>
+    <tr><td>3</td><td><a href=".commit/b7ec730-readonly-guards.md">b7ec730</a></td><td>只读零副作用、checkLevels 自检、第三变异种子</td><td>七</td></tr>
+    <tr><td>4</td><td><a href=".commit/7a4bcbe-zig016-style.md">7a4bcbe</a></td><td>风格统一：穷举 switch、收窄错误、全员文档，零行为变更</td><td>一</td></tr>
+    <tr><td>5</td><td><a href=".commit/870ba01-perf-caches-pruning.md">870ba01</a></td><td>六处省钱优化：堆表、缓存 stats、剪枝、增量 WAL</td><td>四</td></tr>
+    <tr><td>6</td><td><a href=".commit/538d059-modularize-options.md">538d059</a></td><td>模块化：配置单飞无环叶子、千行测试搬家</td><td>一</td></tr>
+    <tr><td>7</td><td><a href=".commit/ab92fea-consistency-pass.md">ab92fea</a></td><td>一致性收口：paranoid 检查、wal-created 事件、删死代码</td><td>三七</td></tr>
+    <tr><td>8</td><td><a href=".commit/6dddbe5-raft-consensus.md">6dddbe5</a></td><td>Raft 地基：复制日志 + 状态机 + 确定性沙盘</td><td>六</td></tr>
+    <tr><td>9</td><td><a href=".commit/dcdba66-raft-harden.md">dcdba66</a></td><td>Raft 加固：exact-once、防误退位、快照重启</td><td>六</td></tr>
+    <tr><td>10</td><td><a href=".commit/f74f507-security-hardening.md">f74f507</a></td><td>安全加固：quorum 修、rangeDel 重放、原子 manifest</td><td>六七</td></tr>
+    <tr><td>11</td><td><a href=".commit/c8c1320-iterator-use-after-free.md">c8c1320</a></td><td>修迭代器悬垂：快照组装即 dupe</td><td>三</td></tr>
+    <tr><td>12</td><td><a href=".commit/4d1545a-cli-verbs.md">4d1545a</a></td><td>CLI 六动词 + 可测试 run()，拆 stdout 死锁雷</td><td>一</td></tr>
+    <tr><td>13</td><td><a href=".commit/014ab8d-pluggable-merger.md">014ab8d</a></td><td>可插拔 Merger：读时装配，压缩只搬原文</td><td>四</td></tr>
+    <tr><td>14</td><td><a href=".commit/723bf33-parallel-subcompaction.md">723bf33</a></td><td>并行子压缩有序发表 + Raft metrics</td><td>四</td></tr>
+    <tr><td>15</td><td><a href=".commit/557cf3a-learner-handbook.md">557cf3a</a></td><td>学习者手册：课程表 + 实验 + 故事助记</td><td>一</td></tr>
+    <tr><td>16</td><td><a href=".commit/d5c22dd-raft-chaos.md">d5c22dd</a></td><td>Raft 混沌：seeded 杀/重启/分区 + 收敛断言</td><td>六七</td></tr>
+    <tr><td>17</td><td><a href=".commit/680e19e-primary-backup.md">680e19e</a></td><td>主从复制：角色/分级读/lag/故障转移</td><td>六</td></tr>
+    <tr><td>18</td><td><a href=".commit/aab5739-replication-chaos.md">aab5739</a></td><td>复制混沌：回执穿越故障、角色/lag 诚实</td><td>六七</td></tr>
+    <tr><td>19</td><td><a href=".commit/998307f-multi-protocols.md">998307f</a></td><td>多协议：链式 + 同步主备共享 journal</td><td>六</td></tr>
+    <tr><td>20</td><td><a href=".commit/104d6f2-hostile-battery.md">104d6f2</a></td><td>脏水电池：抓到 open 泄漏 + varint 溢出两真 bug</td><td>七</td></tr>
+    <tr><td>21</td><td><a href=".commit/496680d-sql-layer.md">496680d</a></td><td>SQL 层：词法/语法/执行三段式 4580 行</td><td>五</td></tr>
+    <tr><td>22</td><td><a href=".commit/ab7f6f0-snapshot-txn.md">ab7f6f0</a></td><td>快照隔离事务 + SQL BEGIN/COMMIT</td><td>五</td></tr>
+    <tr><td>23</td><td><a href=".commit/a355461-first-committer-wins.md">a355461</a></td><td>P0 事务：先交卷者胜 + 版本 GC</td><td>五</td></tr>
+    <tr><td>24</td><td><a href=".commit/5be12d7-pin-zig016.md">5be12d7</a></td><td>CI 锁定 Zig 0.16.0，别追夜车</td><td>一七</td></tr>
+    <tr><td>25</td><td><a href=".commit/9130462-audit-prune-fix.md">9130462</a></td><td>审计：prune 两阶段防 stale + const 修正</td><td>三七</td></tr>
+    <tr><td>26</td><td><a href=".commit/8b69c1e-mvcc-complete.md">8b69c1e</a></td><td>MVCC 收官：schema 冲突/行锁/savepoint</td><td>五</td></tr>
+    <tr><td>27</td><td><a href=".commit/4db914b-crash-evidence.md">4db914b</a></td><td>崩溃证据：kill-9/WAL sweep/GC 重跑</td><td>七</td></tr>
+    <tr><td>28</td><td><a href=".commit/9308f35-unique-index.md">9308f35</a></td><td>UNIQUE 二级索引：DDL/维护/planner/EXPLAIN</td><td>五</td></tr>
+    <tr><td>29</td><td><a href=".commit/5e1dbca-zstd-via-dlopen.md">5e1dbca</a></td><td>zstd 运行时 dlopen，五函数直调</td><td>四</td></tr>
+    <tr><td>30</td><td><a href=".commit/f66dee1-meta-convention.md">f66dee1</a></td><td>立规矩：一次提交一篇手记 + 范文</td><td>一</td></tr>
+    <tr><td>31</td><td><a href=".commit/c64527f-ondemand-block-reads.md">c64527f</a></td><td>按需读块：点查不再为整表买单</td><td>四</td></tr>
+    <tr><td>32</td><td><a href=".commit/c5cc59a-meta-ondemand-note.md">c5cc59a</a></td><td>补卡：给按需读块补设计手记</td><td>一</td></tr>
+    <tr><td>33</td><td><a href=".commit/1caac21-raft-tcp-transport.md">1caac21</a></td><td>真网络：Raft 包坐上 TCP + 三个实测 bug</td><td>六</td></tr>
+    <tr><td>34</td><td><a href=".commit/a1a2f20-meta-fill-hash.md">a1a2f20</a></td><td>一字补丁：填上文档里的提交 hash</td><td>一</td></tr>
+    <tr><td>35</td><td><a href=".commit/fd1e46e-meta-relocate-note.md">fd1e46e</a></td><td>归位：设计进 .commit，用户文档留 docs</td><td>一</td></tr>
+    <tr><td>36</td><td><a href=".commit/c641ba8-backfill-32-notes.md">c641ba8</a></td><td>回填：32 篇历史手记一次补齐</td><td>一</td></tr>
+    <tr><td>37</td><td><a href=".commit/ae13e16-data-structures.md">ae13e16</a></td><td>数据结构手册：14 种结构一房一卡</td><td>二三</td></tr>
+    <tr><td>38</td><td><a href=".commit/90abf60-algorithms.md">90abf60</a></td><td>算法手册：14 种机制一法一卡</td><td>四五六七</td></tr>
+    <tr><td>39</td><td>4b285d6</td><td>手记的手记：给上面三个提交补卡（暂无单独成篇，见本表）</td><td>一</td></tr>
+  </table>
+</section>
+
+<section class="card" id="idx-ds">
+  <h2>附录 B. 数据结构索引（14 种）</h2>
+  <table>
+    <tr><th>#</th><th>结构</th><th>解决什么</th><th>复杂度</th><th>阶段</th></tr>
+    <tr><td>1</td><td><a href=".data-structures/skiplist.md">跳表</a></td><td>内存有序 + 多版本 + 范围扫</td><td>期望 O(log n)</td><td>二</td></tr>
+    <tr><td>2</td><td><a href=".data-structures/internal-key.md">内部键</a></td><td>全序 + MVCC 可见性</td><td>O(key) 比较</td><td>二</td></tr>
+    <tr><td>3</td><td><a href=".data-structures/memtable.md">内存表</a></td><td>攒写 + 版本链折叠</td><td>写 O(log n)</td><td>二</td></tr>
+    <tr><td>4</td><td><a href=".data-structures/sstable.md">SSTable</a></td><td>有序持久 + 压缩 + 目录</td><td>点查 O(log 块)</td><td>三</td></tr>
+    <tr><td>5</td><td><a href=".data-structures/bloom-filter.md">布隆过滤器</a></td><td>跳过整文件</td><td>O(探针数)</td><td>三</td></tr>
+    <tr><td>6</td><td><a href=".data-structures/block-cache.md">块/文件缓存</a></td><td>拿空间换 I/O</td><td>命中 O(1)</td><td>三</td></tr>
+    <tr><td>7</td><td><a href=".data-structures/wal.md">WAL</a></td><td>掉电重放</td><td>写 O(payload)</td><td>三</td></tr>
+    <tr><td>8</td><td><a href=".data-structures/manifest.md">Manifest</a></td><td>7 层版本集 + 原子换图</td><td>定位 O(文件数)</td><td>三</td></tr>
+    <tr><td>9</td><td><a href=".data-structures/merging-iterator.md">合并迭代器</a></td><td>多路归并 + 快照 + 合并算子</td><td>构造 O(n log n)</td><td>三</td></tr>
+    <tr><td>10</td><td><a href=".data-structures/batch.md">写批</a></td><td>原子提交组</td><td>O(ops log n)</td><td>二</td></tr>
+    <tr><td>11</td><td><a href=".data-structures/blob.md">Blob</a></td><td>大值分离 + GC</td><td>读写 O(val)</td><td>三</td></tr>
+    <tr><td>12</td><td><a href=".data-structures/raft-log.md">Raft 日志</a></td><td>选主复制提交</td><td>消息 O(n)</td><td>六</td></tr>
+    <tr><td>13</td><td><a href=".data-structures/replication.md">复制状态</a></td><td>角色回执延迟故障转移</td><td>写 O(n) 消息</td><td>六</td></tr>
+    <tr><td>14</td><td><a href=".data-structures/mvcc-txn.md">MVCC 事务</a></td><td>快照隔离 + UNIQUE 索引</td><td>提交 O(写集 log n)</td><td>五</td></tr>
+  </table>
+  <p>地图与路线见 <a href=".data-structures/README.md">.data-structures/README</a>（应试速通 / 数据库进阶 / 分布式扩展三条路线）。</p>
+</section>
+
+<section class="card" id="idx-al">
+  <h2>附录 C. 算法索引（14 种）</h2>
+  <table>
+    <tr><th>#</th><th>算法</th><th>输入→输出</th><th>阶段</th></tr>
+    <tr><td>1</td><td><a href=".algorithms/lsm-path.md">LSM 读写全路径</a></td><td>put/get → 持久有序 KV；crash → 前缀恢复</td><td>四</td></tr>
+    <tr><td>2</td><td><a href=".algorithms/compaction.md">压缩</a></td><td>乱层 → 有序层；区间 → 小手术</td><td>四</td></tr>
+    <tr><td>3</td><td><a href=".algorithms/wal-recovery.md">WAL 恢复</a></td><td>操作 → 帧 + CRC；kill-9 → 前缀重放</td><td>三四</td></tr>
+    <tr><td>4</td><td><a href=".algorithms/ondemand-read.md">按需读块</a></td><td>key → 块内二分；扫描 → ensure 快道</td><td>四</td></tr>
+    <tr><td>5</td><td><a href=".algorithms/prefix-coding.md">前缀编码</a></td><td>有序 key → shared/varint</td><td>四</td></tr>
+    <tr><td>6</td><td><a href=".algorithms/compression.md">块压缩</a></td><td>块 → 更小块（Snappy/LZ4/Zstd）</td><td>四</td></tr>
+    <tr><td>7</td><td><a href=".algorithms/crc.md">CRC 校验</a></td><td>数据 → 火漆印；脏 → Corruption</td><td>三</td></tr>
+    <tr><td>8</td><td><a href=".algorithms/raft.md">Raft</a></td><td>命令 → 多数复制提交</td><td>六</td></tr>
+    <tr><td>9</td><td><a href=".algorithms/chaos.md">混沌方法论</a></td><td>seed + 故障 → 收敛 + metrics</td><td>七</td></tr>
+    <tr><td>10</td><td><a href=".algorithms/hostile.md">脏水 fuzzing</a></td><td>脏输入 → Corruption（不 panic）</td><td>七</td></tr>
+    <tr><td>11</td><td><a href=".algorithms/replication-protocols.md">复制协议选型</a></td><td>写 → Receipt；读分级</td><td>六</td></tr>
+    <tr><td>12</td><td><a href=".algorithms/tcp-codec.md">TCP 编解码</a></td><td>Envelope → u32 长度 + 载荷</td><td>六</td></tr>
+    <tr><td>13</td><td><a href=".algorithms/txn-si.md">快照隔离事务</a></td><td>读写集 → 原子提交 / abort</td><td>五</td></tr>
+    <tr><td>14</td><td><a href=".algorithms/sql.md">SQL 执行</a></td><td>SQL 串 → 行</td><td>五</td></tr>
+  </table>
+  <p>地图与路线见 <a href=".algorithms/README.md">.algorithms/README</a>（单机引擎 / 分布式 / 测试质量三条路线）。</p>
+</section>
+
+<section class="card" id="interview">
+  <h2>附录 D. 必会面试题（8 + 4 扩展）</h2>
+  <p>以下 8 道是本仓库能完整回答的经典题，每道都标了“去哪里找答案”。先自己讲 5 分钟，再对照链接查漏。</p>
+  <div class="qa">
+    <details><summary>★ 1. 讲讲 LSM-Tree 的写入和读取全路径</summary><p>写：Batch → WAL → MemTable → flush → L0 → compaction → L1..L6。读：MemTable → L0 → L1..L6，布隆短路 + 按需读块 + 版本可见性。答案：<a href=".algorithms/lsm-path.md">lsm-path</a>、<a href="docs/00-总览-七层图书馆.md">docs/00</a>。</p></details>
+    <details><summary>★ 2. flush 和 compaction 有什么区别？</summary><p>flush 是内存→L0（追加，无归并）；compaction 是层间归并去重，回收空间。答案：<a href=".algorithms/compaction.md">compaction</a>。</p></details>
+    <details><summary>★ 3. 布隆过滤器有什么用？有什么代价？</summary><p>跳过整文件点查，零漏报、有误判（误判只多读一次文件）。答案：<a href=".data-structures/bloom-filter.md">bloom-filter</a>。</p></details>
+    <details><summary>★ 4. WAL 如何保证崩溃安全？</summary><p>先记账再干活；帧化 + CRC；恢复只认最长合法前缀，坏尾即停。答案：<a href=".algorithms/wal-recovery.md">wal-recovery</a>。</p></details>
+    <details><summary>★ 5. Raft 如何选主？写操作如何提交？</summary><p>超时→拉票→多数派当选；写经 leader 复制给多数派才提交，再各自 apply。答案：<a href=".algorithms/raft.md">raft</a>、<a href="docs/09-Raft-选馆长抄书.md">docs/09</a>。</p></details>
+    <details><summary>★ 6. 什么是快照隔离？first-committer-wins 解决什么？</summary><p>事务读开始时刻的快照；并发写同一 key 时先提交者胜、后者 abort。SI 不保证可串行化（写倾斜）。答案：<a href=".algorithms/txn-si.md">txn-si</a>、<a href="docs/22-事务-快照隔离.md">docs/22</a>。</p></details>
+    <details><summary>★ 7. 前缀压缩（restart）是什么思想？</summary><p>有序 key 存与上一个的共享前缀长度，利用有序性省空间；每 16 个存全 key 做重启点，保证二分。答案：<a href=".algorithms/prefix-coding.md">prefix-coding</a>。</p></details>
+    <details><summary>★ 8. 你们怎么做测试保证正确性？（开放题加分项）</summary><p>四层：单测 → 确定性混沌（seeded 故障 + 收敛断言）→ 脏水 fuzzing（只能 Corruption 不 panic）→ kill-9 崩溃实测。并举两个真 bug。答案：<a href=".algorithms/chaos.md">chaos</a>、<a href=".algorithms/hostile.md">hostile</a>、<a href=".commit/4db914b-crash-evidence.md">.commit/4db914b</a>。</p></details>
+    <details><summary>＋ 9. 主从复制和链式复制怎么选？</summary><p>看读写比与延迟要求：主备读可分流、写单点；链式写流水线、尾延迟高。failover 都保已确认写。答案：<a href="docs/19-多种复制算法-怎么选.md">docs/19</a>。</p></details>
+    <details><summary>＋ 10. UNIQUE 索引在 LSM 里难在哪？</summary><p>写入是追加的，冲突检查要读；用 pending claims 占位 + 前缀 planner 加速。答案：<a href=".commit/9308f35-unique-index.md">.commit/9308f35</a>。</p></details>
+    <details><summary>＋ 11. 跳表和红黑树怎么选？</summary><p>都要 O(log n) 有序；跳表无旋转、并发友好、实现短；本仓库用确定性种子保证测试可重现。答案：<a href=".data-structures/skiplist.md">skiplist</a>。</p></details>
+    <details><summary>＋ 12. 传输层为什么不做 ACK 重传？</summary><p>Raft 活性本就建在不可靠网络假设上，心跳/复制重试兜底；加 ACK 只加延迟和 bug。答案：<a href=".commit/1caac21-raft-tcp-transport.md">.commit/1caac21</a>。</p></details>
+  </div>
+</section>
+
+<section class="card" id="graduate">
+  <h2>附录 E. 出师标准与下一步</h2>
+  <h3>出师自测（全勾选即可出师）</h3>
+  <div class="progress"><div data-bar="graduate"></div></div><div class="sec-progress" data-text="graduate"></div>
+  <div class="check" data-sec="graduate">
+    <label><input type="checkbox"><span>白板默写 put/get 全路径， covering WAL/布隆/按需读/版本可见性</span></label>
+    <label><input type="checkbox"><span>讲清 flush vs compaction，以及 L0 为什么可重叠</span></label>
+    <label><input type="checkbox"><span>手推一次 Raft 选举 + 写入提交 + leader 挂掉重选</span></label>
+    <label><input type="checkbox"><span>解释 SI、first-committer-wins，并说出至少一项“不保证”</span></label>
+    <label><input type="checkbox"><span>说出混沌/脏水/崩溃实测各查什么，并复述一个真 bug</span></label>
+    <label><input type="checkbox"><span>独立完成 docs/17 的 Lab1–Lab4（含思考题）</span></label>
+    <label><input type="checkbox"><span>12 道面试题每道能讲 5 分钟</span></label>
+  </div>
+  <h3>下一步（按兴趣三选一）</h3>
+  <table>
+    <tr><th>方向</th><th>做什么</th><th>从哪里开始</th></tr>
+    <tr><td>存储更深</td><td>给 BlockCache 加解码块缓存（c64527f 留的债）、调压缩比</td><td><a href=".commit/c64527f-ondemand-block-reads.md">诚实声明</a>、<a href="docs/14-急诊手册-排查与调优.md">docs/14</a></td></tr>
+    <tr><td>分布式更真</td><td>快照分片（64MB 上限）、成员变更、指数退避</td><td><a href=".commit/1caac21-raft-tcp-transport.md">诚实声明</a></td></tr>
+    <tr><td>接口更全</td><td>子查询、外连接、二级索引更多类型</td><td><a href=".commit/9308f35-unique-index.md">9308f35 pending 项</a>、<a href="docs/21-SQL-迷你数据库.md">docs/21</a></td></tr>
+  </table>
+  <p>术语速查：<a href="docs/15-术语表与FAQ.md">docs/15-术语表与FAQ</a>；排查手册：<a href="docs/14-急诊手册-排查与调优.md">docs/14</a>；实验手册：<a href="docs/17-实验手册-四个Lab.md">docs/17</a>。</p>
+</section>
+
+</main>
+</div>
+
+<button id="themebtn" onclick="toggleTheme()" title="切换日间 / 暗夜模式">◐</button>
+<button id="topbtn" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
+
+<script>
+(function() {
+  var KEY = "backend-guide-progress-v1";
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('.check input'));
+  var saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || "{}"); } catch (e) { saved = {}; }
+  boxes.forEach(function(b, i) {
+    b.dataset.idx = i;
+    if (saved[i]) b.checked = true;
+    b.addEventListener("change", function() {
+      saved[b.dataset.idx] = b.checked ? 1 : 0;
+      try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {}
+      update();
+    });
+  });
+  function update() {
+    var secs = {};
+    boxes.forEach(function(b) {
+      var sec = b.closest(".check").dataset.sec;
+      secs[sec] = secs[sec] || {all: 0, done: 0};
+      secs[sec].all++;
+      if (b.checked) secs[sec].done++;
+    });
+    Object.keys(secs).forEach(function(s) {
+      var pct = Math.round(secs[s].done / secs[s].all * 100);
+      var bar = document.querySelector('[data-bar="' + s + '"]');
+      var txt = document.querySelector('[data-text="' + s + '"]');
+      if (bar) bar.style.width = pct + "%";
+      if (txt) txt.textContent = "本节进度：" + secs[s].done + "/" + secs[s].all + "（" + pct + "%）";
+    });
+  }
+  // 暗夜切换：手动选择优先于系统，记忆到 localStorage
+  window.toggleTheme = function() {
+    var cur = document.documentElement.getAttribute("data-theme") === "dark" ? null : "dark";
+    if (cur) document.documentElement.setAttribute("data-theme", cur);
+    else document.documentElement.removeAttribute("data-theme");
+    try {
+      if (cur) localStorage.setItem("backend-guide-theme", cur);
+      else localStorage.removeItem("backend-guide-theme");
+    } catch (e) {}
+  };
+  // 代码块一键复制
+  Array.prototype.forEach.call(document.querySelectorAll("pre"), function(pre) {
+    var btn = document.createElement("button");
+    btn.className = "copybtn";
+    btn.textContent = "复制";
+    btn.onclick = function() {
+      var clone = pre.cloneNode(true);
+      var b = clone.querySelector(".copybtn");
+      if (b) b.remove();
+      var txt = clone.innerText;
+      function done() { btn.textContent = "已复制"; setTimeout(function(){ btn.textContent = "复制"; }, 1200); }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done, done);
+      } else {
+        var ta = document.createElement("textarea");
+        ta.value = txt; document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); } catch (e) {}
+        document.body.removeChild(ta); done();
+      }
+    };
+    pre.appendChild(btn);
+  });
+  // 侧边栏当前章节高亮
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll("nav.side a"));
+  var secIds = navLinks.map(function(a) { return a.getAttribute("href"); });
+  function spy() {
+    var cur = secIds[0];
+    for (var i = 0; i < secIds.length; i++) {
+      var el = document.querySelector(secIds[i]);
+      if (el && el.getBoundingClientRect().top < 140) cur = secIds[i];
+    }
+    navLinks.forEach(function(a) {
+      if (a.getAttribute("href") === cur) a.classList.add("active");
+      else a.classList.remove("active");
+    });
+  }
+  window.addEventListener("scroll", spy, {passive: true});
+  spy();
+  update();
+})();
+</script>
+</body>
+</html>
