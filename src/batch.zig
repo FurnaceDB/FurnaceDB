@@ -592,7 +592,7 @@ test "batch apply to memtable" {
     try b.set("a", "1");
     try b.set("b", "2");
     try b.delete("a");
-    var m = try memtable.MemTable.init(gpa, 1);
+    var m = try memtable.MemTable.init(gpa, 1, .skiplist);
     defer m.deinit();
     _ = try b.applyToMemtable(&m, 10);
     try std.testing.expect(m.isShadowed("a", 99));

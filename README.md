@@ -11,7 +11,8 @@ CI uses the same stable release — nightlies get purged, don't track them).
 
 ## Feature map
 
-- **KV core**: internal keys (`user ++ trailer` with seq+kind), skiplist memtable,
+- **KV core**: internal keys (`user ++ trailer` with seq+kind), memtable
+  (skiplist default, red-black tree via `Options.memtable_backend`),
   32KB-block CRC-framed WAL, SSTables (prefix compression, bloom filter, CRC),
   7-level versioned manifest, atomic batches, merging iterators + snapshots,
   flush/compaction (levelled/range/universal/FIFO, parallel subcompactions).
@@ -35,7 +36,9 @@ CI uses the same stable release — nightlies get purged, don't track them).
 LSM core:
 
 - `src/keys.zig` — internal keys, sequence numbers, comparators
-- `src/skiplist.zig`, `src/memtable.zig` — mutable in-memory store
+- `src/skiplist.zig`, `src/rbtree.zig`, `src/memtable.zig` — mutable in-memory
+  store with a pluggable ordered index (`Options.memtable_backend`: skiplist
+  default, red-black tree alternative; identical contract, invariant-checked)
 - `src/wal.zig` — write-ahead log (32KB blocked, CRC-framed records)
 - `src/sstable.zig` — sorted string tables (prefix compression, bloom filter, CRC,
   on-demand block reads with scratch ring)

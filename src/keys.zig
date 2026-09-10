@@ -159,6 +159,16 @@ pub const Chain = struct {
     }
 };
 
+/// Borrowed point-lookup hit shared by the memtable index backends
+/// (`skiplist.SkipList.get`, `rbtree.RBTree.get`). Slices borrow from the
+/// index; the named type keeps the two backends switch-compatible.
+pub const VersionHit = struct {
+    enc_key: []const u8,
+    value: []const u8,
+    seq: SequenceNum,
+    kind: Kind,
+};
+
 test "trailer pack/unpack roundtrip" {
     const t = packTrailer(12345, .set);
     const u = unpackTrailer(t);

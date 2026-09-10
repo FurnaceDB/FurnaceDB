@@ -1,24 +1,79 @@
-//! MemTable: mutable in-memory sorted store (skiplist-backed).
-//! Analogue of Pebble's memtable + skiplist + arena.
+//! MemTable: mutable in-memory sorted store (pluggable backend).
+//! Analogue of Pebble's memtable + skiplist + arena. The ordered index is
+//! selected by `Options.memtable_backend`: skiplist (default) or red-black
+//! tree. Both backends share one contract (see rbtree.RBTree docs), so every
+//! method below dispatches on the union and behaves identically.
 
 const std = @import("std");
 const keys = @import("keys.zig");
 const skiplist = @import("skiplist.zig");
+const rbtree = @import("rbtree.zig");
+const options_mod = @import("options.zig");
 const util = @import("util.zig");
 
 pub const MemTable = struct {
     allocator: std.mem.Allocator,
-    list: skiplist.SkipList,
+    store: Store,
     log_num: u64,
     min_seq: keys.SequenceNum,
     max_seq: keys.SequenceNum,
     entry_count: usize,
 
+    /// The ordered index holding encoded internal keys. Variants are
+    /// behavior-identical; only time/space constants differ.
+    pub const Store = union(enum) {
+        skiplist: skiplist.SkipList,
+        rbtree: rbtree.RBTree,
+    };
+
+    /// Forward cursor over internal-key order (unified over both backends).
+    pub const Iterator = struct {
+        inner: union(enum) {
+            skiplist: skiplist.SkipList.Iterator,
+            rbtree: rbtree.RBTree.Iterator,
+        },
+
+        /// False once the cursor steps past the last entry.
+        pub fn valid(self: *const Iterator) bool {
+            return switch (self.inner) {
+                .skiplist => |*it| it.valid(),
+                .rbtree => |*it| it.valid(),
+            };
+        }
+
+        /// Advance one entry.
+        pub fn next(self: *Iterator) void {
+            switch (self.inner) {
+                .skiplist => |*it| it.next(),
+                .rbtree => |*it| it.next(),
+            }
+        }
+
+        /// Borrowed encoded key at the cursor.
+        pub fn key(self: *const Iterator) []const u8 {
+            return switch (self.inner) {
+                .skiplist => |*it| it.key(),
+                .rbtree => |*it| it.key(),
+            };
+        }
+
+        /// Borrowed value at the cursor.
+        pub fn value(self: *const Iterator) []const u8 {
+            return switch (self.inner) {
+                .skiplist => |*it| it.value(),
+                .rbtree => |*it| it.value(),
+            };
+        }
+    };
+
     /// Empty table backed by `log_num` (its WAL identity).
-    pub fn init(allocator: std.mem.Allocator, log_num: u64) !MemTable {
+    pub fn init(allocator: std.mem.Allocator, log_num: u64, backend: options_mod.MemtableBackend) !MemTable {
         return .{
             .allocator = allocator,
-            .list = try skiplist.SkipList.init(allocator),
+            .store = switch (backend) {
+                .skiplist => .{ .skiplist = try skiplist.SkipList.init(allocator) },
+                .rbtree => .{ .rbtree = try rbtree.RBTree.init(allocator) },
+            },
             .log_num = log_num,
             .min_seq = keys.kMaxSequenceNum,
             .max_seq = 0,
@@ -26,25 +81,34 @@ pub const MemTable = struct {
         };
     }
 
-    /// Free all versions and the skiplist.
+    /// Free all versions and the backing index.
     pub fn deinit(self: *MemTable) void {
-        self.list.deinit();
+        switch (self.store) {
+            .skiplist => |*s| s.deinit(),
+            .rbtree => |*t| t.deinit(),
+        }
         self.* = undefined;
     }
 
     /// True when no versions are stored.
     pub fn isEmpty(self: *const MemTable) bool {
-        return self.list.len == 0;
+        return self.count() == 0;
     }
 
     /// Stored version count (all keys, all seqnums).
     pub fn count(self: *const MemTable) usize {
-        return self.list.len;
+        return switch (self.store) {
+            .skiplist => |*s| s.len,
+            .rbtree => |*t| t.len,
+        };
     }
 
     /// Approximate memory footprint driving flush decisions.
     pub fn approxSize(self: *const MemTable) usize {
-        return self.list.approx_size;
+        return switch (self.store) {
+            .skiplist => |*s| s.approx_size,
+            .rbtree => |*t| t.approx_size,
+        };
     }
 
     fn trackSeq(self: *MemTable, seq: keys.SequenceNum) void {
@@ -74,7 +138,10 @@ pub const MemTable = struct {
             .del, .singledel, .rangedel, .deletesized => &.{},
             .set, .merge, _ => value,
         };
-        try self.list.put(enc, v);
+        try switch (self.store) {
+            .skiplist => |*s| s.put(enc, v),
+            .rbtree => |*t| t.put(enc, v),
+        };
         self.trackSeq(seq);
         self.entry_count += 1;
     }
@@ -103,7 +170,10 @@ pub const MemTable = struct {
         var cur_seq = snapshot;
         var guard: usize = 0;
         outer: while (guard < 1024 * 1024) : (guard += 1) {
-            const e = self.list.get(key, cur_seq) orelse break;
+            const e = switch (self.store) {
+                .skiplist => |*s| s.get(key, cur_seq),
+                .rbtree => |*t| t.get(key, cur_seq),
+            } orelse break;
             switch (e.kind) {
                 .set => {
                     chain.base = e.value;
@@ -147,18 +217,24 @@ pub const MemTable = struct {
     /// Chain-aware tombstone shadowing: true iff the visible version chain
     /// terminates in a DEL/SINGLEDEL (merge operands above it don't resurrect).
     pub fn isShadowed(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum) bool {
-        return self.list.isShadowed(key, snapshot);
+        return switch (self.store) {
+            .skiplist => |*s| s.isShadowed(key, snapshot),
+            .rbtree => |*t| t.isShadowed(key, snapshot),
+        };
     }
 
     /// Raw internal-order iterator over all versions (including tombstones).
-    pub fn iterator(self: *MemTable) skiplist.SkipList.Iterator {
-        return self.list.iterator();
+    pub fn iterator(self: *MemTable) Iterator {
+        return .{ .inner = switch (self.store) {
+            .skiplist => |*s| .{ .skiplist = s.iterator() },
+            .rbtree => |*t| .{ .rbtree = t.iterator() },
+        } };
     }
 };
 
 test "memtable set/get/delete" {
     const gpa = std.testing.allocator;
-    var m = try MemTable.init(gpa, 1);
+    var m = try MemTable.init(gpa, 1, .skiplist);
     defer m.deinit();
     try m.set(1, "a", "1");
     try m.set(2, "b", "2");
@@ -178,7 +254,7 @@ test "memtable set/get/delete" {
 
 test "memtable merge" {
     const gpa = std.testing.allocator;
-    var m = try MemTable.init(gpa, 1);
+    var m = try MemTable.init(gpa, 1, .skiplist);
     defer m.deinit();
     try m.set(1, "k", "base");
     try m.merge(2, "k", "m1");
@@ -191,7 +267,7 @@ test "memtable merge" {
 
 test "memtable merge above tombstone stays shadowed" {
     const gpa = std.testing.allocator;
-    var m = try MemTable.init(gpa, 1);
+    var m = try MemTable.init(gpa, 1, .skiplist);
     defer m.deinit();
     try m.set(1, "k", "base");
     try m.delete(2, "k");
@@ -208,7 +284,7 @@ test "memtable merge above tombstone stays shadowed" {
 
 test "memtable seq tracking" {
     const gpa = std.testing.allocator;
-    var m = try MemTable.init(gpa, 7);
+    var m = try MemTable.init(gpa, 7, .skiplist);
     defer m.deinit();
     try std.testing.expect(m.isEmpty());
     try m.set(10, "x", "y");
@@ -216,4 +292,91 @@ test "memtable seq tracking" {
     try std.testing.expectEqual(@as(keys.SequenceNum, 10), m.min_seq);
     try std.testing.expectEqual(@as(keys.SequenceNum, 20), m.max_seq);
     try std.testing.expectEqual(@as(usize, 2), m.count());
+}
+
+const DumpEnt = struct { enc: []u8, val: []u8 };
+
+fn dumpTable(gpa: std.mem.Allocator, m: *MemTable, out: *std.ArrayList(DumpEnt)) !void {
+    var it = m.iterator();
+    while (it.valid()) : (it.next()) {
+        const e = try gpa.dupe(u8, it.key());
+        errdefer gpa.free(e);
+        const v = try gpa.dupe(u8, it.value());
+        errdefer gpa.free(v);
+        try out.append(gpa, .{ .enc = e, .val = v });
+    }
+}
+
+fn freeDump(gpa: std.mem.Allocator, out: *std.ArrayList(DumpEnt)) void {
+    for (out.items) |e| {
+        gpa.free(e.enc);
+        gpa.free(e.val);
+    }
+    out.deinit(gpa);
+}
+
+// Same op script into both backends: counts, full dumps, point reads and
+// shadow checks must agree exactly (approx_size excluded: node layouts differ).
+test "memtable backends agree (skiplist vs rbtree)" {
+    const gpa = std.testing.allocator;
+    var a = try MemTable.init(gpa, 1, .skiplist);
+    defer a.deinit();
+    var b = try MemTable.init(gpa, 1, .rbtree);
+    defer b.deinit();
+
+    var seq: keys.SequenceNum = 0;
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        seq += 1;
+        var kbuf: [8]u8 = undefined;
+        const k = std.fmt.bufPrint(&kbuf, "k{d:0>2}", .{i % 12}) catch unreachable;
+        var vbuf: [16]u8 = undefined;
+        const v = std.fmt.bufPrint(&vbuf, "v{d}", .{seq}) catch unreachable;
+        switch (i % 4) {
+            0, 1 => {
+                try a.set(seq, k, v);
+                try b.set(seq, k, v);
+            },
+            2 => {
+                try a.merge(seq, k, v);
+                try b.merge(seq, k, v);
+            },
+            else => {
+                try a.delete(seq, k);
+                try b.delete(seq, k);
+            },
+        }
+    }
+    try std.testing.expectEqual(a.count(), b.count());
+
+    var da: std.ArrayList(DumpEnt) = .empty;
+    defer freeDump(gpa, &da);
+    var db: std.ArrayList(DumpEnt) = .empty;
+    defer freeDump(gpa, &db);
+    try dumpTable(gpa, &a, &da);
+    try dumpTable(gpa, &b, &db);
+    try std.testing.expectEqual(da.items.len, db.items.len);
+    for (da.items, db.items) |x, y| {
+        try std.testing.expectEqualStrings(x.enc, y.enc);
+        try std.testing.expectEqualStrings(x.val, y.val);
+    }
+
+    const snaps = [_]keys.SequenceNum{ 0, 1, 50, 200, 399, 400, keys.kMaxSequenceNum };
+    for (0..12) |k| {
+        var kbuf: [8]u8 = undefined;
+        const key = std.fmt.bufPrint(&kbuf, "k{d:0>2}", .{k}) catch unreachable;
+        for (snaps) |snap| {
+            const va = try a.get(key, snap, gpa);
+            defer if (va) |x| gpa.free(x);
+            const vb = try b.get(key, snap, gpa);
+            defer if (vb) |x| gpa.free(x);
+            if (va == null) {
+                try std.testing.expect(vb == null);
+            } else {
+                try std.testing.expect(vb != null);
+                try std.testing.expectEqualStrings(va.?, vb.?);
+            }
+            try std.testing.expectEqual(a.isShadowed(key, snap), b.isShadowed(key, snap));
+        }
+    }
 }

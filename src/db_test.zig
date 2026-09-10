@@ -44,6 +44,54 @@ test "db basic put/get/delete" {
     try std.testing.expectEqualStrings("bar", v2);
 }
 
+test "db rbtree memtable backend" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-rbtree-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var opts = Options.forTests();
+    opts.memtable_backend = .rbtree;
+    var db = try DB.open(gpa, io, dirname, opts);
+    defer db.close();
+    try db.set("a", "1");
+    try db.set("b", "2");
+    try db.set("c", "3");
+    try db.delete("b");
+    try db.flush();
+    try db.set("d", "4");
+    try db.compact(null, null);
+    const v1 = (try db.get("a")).?;
+    defer gpa.free(v1);
+    try std.testing.expectEqualStrings("1", v1);
+    try std.testing.expect((try db.get("b")) == null);
+    if (try db.get("b")) |x| gpa.free(x);
+    var it = try db.newIter(.{});
+    defer it.deinit();
+    it.seekToFirst();
+    var seen_a = false;
+    var seen_c = false;
+    var seen_d = false;
+    var n: usize = 0;
+    while (it.valid()) : (it.next()) {
+        n += 1;
+        if (std.mem.eql(u8, it.key(), "a")) {
+            seen_a = true;
+            try std.testing.expectEqualStrings("1", it.value());
+        } else if (std.mem.eql(u8, it.key(), "c")) {
+            seen_c = true;
+        } else if (std.mem.eql(u8, it.key(), "d")) {
+            seen_d = true;
+        } else {
+            try std.testing.expect(false);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expect(seen_a and seen_c and seen_d);
+}
+
 test "db batch atomic" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

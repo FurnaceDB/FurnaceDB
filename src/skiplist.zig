@@ -160,7 +160,7 @@ pub const SkipList = struct {
 
     /// Find newest entry for user_key with seq <= snapshot.
     /// Returns borrowed key/value (do not free).
-    pub fn get(self: *SkipList, user_key: []const u8, snapshot: keys.SequenceNum) ?struct { enc_key: []const u8, value: []const u8, seq: keys.SequenceNum, kind: keys.Kind } {
+    pub fn get(self: *SkipList, user_key: []const u8, snapshot: keys.SequenceNum) ?keys.VersionHit {
         // Seek to (user_key, maxSeq) which sorts before all versions of user_key.
         // Then scan forward while user matches and pick first visible.
         var buf: [1024]u8 = undefined;

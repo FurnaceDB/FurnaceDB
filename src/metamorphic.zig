@@ -477,3 +477,12 @@ test "metamorphic seed 777 (parallel subcompactions)" {
     opts.subcompaction_concurrency = 4;
     try runSeed(gpa, std.testing.io, "test-meta-777-001", 777, opts, 600);
 }
+
+test "metamorphic seed 4242 (rbtree memtable)" {
+    const gpa = std.testing.allocator;
+    var opts = db_mod.Options.forTests();
+    opts.memtable_size_bytes = 4096;
+    opts.target_file_size = 4096;
+    opts.memtable_backend = .rbtree;
+    try runSeed(gpa, std.testing.io, "test-meta-4242-001", 4242, opts, 600);
+}

@@ -28,6 +28,15 @@ pub const CompactionStyle = enum {
     fifo,
 };
 
+/// In-memory index backing MemTables. Both backends share the exact same
+/// contract (encoded internal-key order, owned copies, snapshot reads);
+/// skiplist is the default, rbtree is the stricter-space alternative
+/// (no per-node tower-pointer array, no PRNG state).
+pub const MemtableBackend = enum {
+    skiplist,
+    rbtree,
+};
+
 /// Database configuration. `default()` suits production-ish use,
 /// `forTests()` shrinks thresholds for fast deterministic tests.
 pub const Options = struct {
@@ -47,6 +56,8 @@ pub const Options = struct {
     compression: compression_mod.Compression = .none,
     listener: events_mod.EventListener = .noop,
     compaction_style: CompactionStyle = .leveled,
+    /// Which ordered index backs MemTables (see MemtableBackend).
+    memtable_backend: MemtableBackend = .skiplist,
     fifo_max_files: usize = 8,
     fifo_max_bytes: u64 = 64 * 1024 * 1024,
     /// Skip WAL writes entirely (memtable still updated). Crash recovery of

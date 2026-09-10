@@ -7,6 +7,7 @@ const std = @import("std");
 pub const keys = @import("keys.zig");
 pub const util = @import("util.zig");
 pub const skiplist = @import("skiplist.zig");
+pub const rbtree = @import("rbtree.zig");
 pub const memtable = @import("memtable.zig");
 pub const wal = @import("wal.zig");
 pub const sstable = @import("sstable.zig");
@@ -73,6 +74,7 @@ test {
     _ = @import("keys.zig");
     _ = @import("util.zig");
     _ = @import("skiplist.zig");
+    _ = @import("rbtree.zig");
     _ = @import("memtable.zig");
     _ = @import("wal.zig");
     _ = @import("sstable.zig");

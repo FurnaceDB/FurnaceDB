@@ -303,7 +303,7 @@ pub const DB = struct {
         var n: u64 = 1;
         const upper: u64 = if (next_file < 4) 8 else next_file + 4;
         // Temporary memtable to replay into (single).
-        var replay_mem = try memtable.MemTable.init(allocator, 0);
+        var replay_mem = try memtable.MemTable.init(allocator, 0, opts.memtable_backend);
         var adopted = false;
         defer {
             if (!adopted) replay_mem.deinit();
@@ -404,7 +404,7 @@ pub const DB = struct {
                 if (m_init) m.deinit();
                 allocator.destroy(m);
             }
-            m.* = try memtable.MemTable.init(allocator, self.next_file);
+            m.* = try memtable.MemTable.init(allocator, self.next_file, self.opts.memtable_backend);
             m_init = true;
             self.mem = m;
             self.wal_num = self.next_file;
@@ -861,7 +861,7 @@ pub const DB = struct {
         const m = try self.allocator.create(memtable.MemTable);
         errdefer self.allocator.destroy(m);
         const new_log = self.allocFileNum();
-        m.* = try memtable.MemTable.init(self.allocator, new_log);
+        m.* = try memtable.MemTable.init(self.allocator, new_log, self.opts.memtable_backend);
         try self.immutables.append(self.allocator, self.mem);
         self.mem = m;
         self.log.reset();
