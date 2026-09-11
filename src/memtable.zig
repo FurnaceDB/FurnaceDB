@@ -170,10 +170,10 @@ pub const MemTable = struct {
         var cur_seq = snapshot;
         var guard: usize = 0;
         outer: while (guard < 1024 * 1024) : (guard += 1) {
-            const e = switch (self.store) {
-                .skiplist => |*s| s.get(key, cur_seq),
-                .rbtree => |*t| t.get(key, cur_seq),
-            } orelse break;
+            const e = (switch (self.store) {
+                .skiplist => |*s| try s.get(key, cur_seq),
+                .rbtree => |*t| try t.get(key, cur_seq),
+            }) orelse break;
             switch (e.kind) {
                 .set => {
                     chain.base = e.value;
@@ -216,10 +216,10 @@ pub const MemTable = struct {
 
     /// Chain-aware tombstone shadowing: true iff the visible version chain
     /// terminates in a DEL/SINGLEDEL (merge operands above it don't resurrect).
-    pub fn isShadowed(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum) bool {
+    pub fn isShadowed(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum) !bool {
         return switch (self.store) {
-            .skiplist => |*s| s.isShadowed(key, snapshot),
-            .rbtree => |*t| t.isShadowed(key, snapshot),
+            .skiplist => |*s| try s.isShadowed(key, snapshot),
+            .rbtree => |*t| try t.isShadowed(key, snapshot),
         };
     }
 
@@ -248,8 +248,8 @@ test "memtable set/get/delete" {
     const bv = try m.get("b", 99, gpa);
     defer if (bv) |v| gpa.free(v);
     try std.testing.expectEqualStrings("2", bv.?);
-    try std.testing.expect(m.isShadowed("a", 99));
-    try std.testing.expect(!m.isShadowed("b", 99));
+    try std.testing.expect((try m.isShadowed("a", 99)));
+    try std.testing.expect(!(try m.isShadowed("b", 99)));
 }
 
 test "memtable merge" {
@@ -262,7 +262,7 @@ test "memtable merge" {
     const v = try m.get("k", 99, gpa);
     defer if (v) |x| gpa.free(x);
     try std.testing.expectEqualStrings("base,m1,m2", v.?);
-    try std.testing.expect(!m.isShadowed("k", 99));
+    try std.testing.expect(!(try m.isShadowed("k", 99)));
 }
 
 test "memtable merge above tombstone stays shadowed" {
@@ -274,12 +274,12 @@ test "memtable merge above tombstone stays shadowed" {
     try m.merge(3, "k", "m1");
     try std.testing.expect(try m.get("k", 99, gpa) == null);
     if (try m.get("k", 99, gpa)) |x| gpa.free(x);
-    try std.testing.expect(m.isShadowed("k", 99));
+    try std.testing.expect((try m.isShadowed("k", 99)));
     // Snapshot before the tombstone still sees the base value.
     const old = try m.get("k", 1, gpa);
     defer if (old) |x| gpa.free(x);
     try std.testing.expectEqualStrings("base", old.?);
-    try std.testing.expect(!m.isShadowed("k", 1));
+    try std.testing.expect(!(try m.isShadowed("k", 1)));
 }
 
 test "memtable seq tracking" {
@@ -376,7 +376,7 @@ test "memtable backends agree (skiplist vs rbtree)" {
                 try std.testing.expect(vb != null);
                 try std.testing.expectEqualStrings(va.?, vb.?);
             }
-            try std.testing.expectEqual(a.isShadowed(key, snap), b.isShadowed(key, snap));
+            try std.testing.expectEqual((try a.isShadowed(key, snap)), (try b.isShadowed(key, snap)));
         }
     }
 }

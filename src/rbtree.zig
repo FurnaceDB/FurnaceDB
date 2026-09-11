@@ -220,13 +220,13 @@ pub const RBTree = struct {
     };
 
     /// Seek encoding for (user_key, maxSeq): sorts before all versions of user_key.
-    fn userSeekKey(self: *RBTree, user_key: []const u8, stack_buf: []u8) UserSeek {
+    fn userSeekKey(self: *RBTree, user_key: []const u8, stack_buf: []u8) !UserSeek {
         if (user_key.len + 8 <= stack_buf.len) {
             @memcpy(stack_buf[0..user_key.len], user_key);
             keys.encodeTrailer(stack_buf[user_key.len..][0..8], keys.kMaxSequenceNum, .set);
             return .{ .enc = stack_buf[0 .. user_key.len + 8], .owned = null };
         }
-        const b = self.allocator.alloc(u8, user_key.len + 8) catch return .{ .enc = &.{}, .owned = null };
+        const b = try self.allocator.alloc(u8, user_key.len + 8);
         @memcpy(b[0..user_key.len], user_key);
         keys.encodeTrailer(b[user_key.len..][0..8], keys.kMaxSequenceNum, .set);
         return .{ .enc = b, .owned = b };
@@ -234,9 +234,12 @@ pub const RBTree = struct {
 
     /// Find newest entry for user_key with seq <= snapshot.
     /// Returns borrowed key/value (do not free).
-    pub fn get(self: *RBTree, user_key: []const u8, snapshot: keys.SequenceNum) ?keys.VersionHit {
+    /// Find newest entry for user_key with seq <= snapshot.
+    /// Returns borrowed key/value (do not free). Long-key heap fallback
+    /// propagates OOM loudly instead of answering "not found".
+    pub fn get(self: *RBTree, user_key: []const u8, snapshot: keys.SequenceNum) !?keys.VersionHit {
         var buf: [1024]u8 = undefined;
-        var seek = self.userSeekKey(user_key, &buf);
+        var seek = try self.userSeekKey(user_key, &buf);
         defer seek.deinit(self.allocator);
         var cur = self.findGreaterOrEqual(seek.enc);
         while (cur) |n| {
@@ -252,9 +255,9 @@ pub const RBTree = struct {
 
     /// Chain-aware tombstone shadowing: walks visible versions newest-first,
     /// through merge operands, until a SET (false) or DEL/SINGLEDEL (true).
-    pub fn isShadowed(self: *RBTree, user_key: []const u8, snapshot: keys.SequenceNum) bool {
+    pub fn isShadowed(self: *RBTree, user_key: []const u8, snapshot: keys.SequenceNum) !bool {
         var buf: [1024]u8 = undefined;
-        var seek = self.userSeekKey(user_key, &buf);
+        var seek = try self.userSeekKey(user_key, &buf);
         defer seek.deinit(self.allocator);
         var cur = self.findGreaterOrEqual(seek.enc);
         while (cur) |n| {
@@ -388,12 +391,12 @@ test "rbtree put/get ordering" {
     }
     try std.testing.expectEqual(@as(usize, 3), tr.len);
     try tr.checkInvariants();
-    const g1 = tr.get("foo", keys.kMaxSequenceNum).?;
+    const g1 = (try tr.get("foo", keys.kMaxSequenceNum)).?;
     try std.testing.expectEqualStrings("v2", g1.value);
-    const g2 = tr.get("foo", 1).?;
+    const g2 = (try tr.get("foo", 1)).?;
     try std.testing.expectEqualStrings("v1", g2.value);
-    try std.testing.expect(tr.get("foo", 0) == null);
-    try std.testing.expectEqualStrings("bar-v", tr.get("bar", 99).?.value);
+    try std.testing.expect((try tr.get("foo", 0)) == null);
+    try std.testing.expectEqualStrings("bar-v", (try tr.get("bar", 99)).?.value);
 
     // iterator is globally sorted
     var it = tr.iterator();
@@ -420,7 +423,7 @@ test "rbtree replace" {
     try tr.put(enc[0..9], "b");
     try std.testing.expectEqual(@as(usize, 1), tr.len);
     try tr.checkInvariants();
-    try std.testing.expectEqualStrings("b", tr.get("k", 99).?.value);
+    try std.testing.expectEqualStrings("b", (try tr.get("k", 99)).?.value);
 }
 
 test "rbtree seek positions at lower bound" {
@@ -556,7 +559,7 @@ test "rbtree fuzz vs sorted model with invariant checks" {
                 const qlen = std.fmt.bufPrint(&qbuf, "k{d}", .{rng.next() % n_keys}) catch unreachable;
                 const snap: keys.SequenceNum = rng.next() % (seq + 1);
                 const want = modelGet(&model, qlen, snap);
-                const got = tr.get(qlen, snap);
+                const got = try tr.get(qlen, snap);
                 if (want == null) {
                     try std.testing.expect(got == null);
                 } else {

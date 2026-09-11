@@ -765,7 +765,7 @@ test "net three nodes elect, replicate and read" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const base = "test-raft-n1-001";
-    var c = try openNetCluster(gpa, io, base, 3, 24801);
+    var c = try openNetCluster(gpa, io, base, 3, test_port_base + 1);
     defer {
         c.close();
         Io.Dir.cwd().deleteTree(io, base) catch {};
@@ -795,7 +795,7 @@ test "net leader kill fails over without losing committed writes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const base = "test-raft-n2-001";
-    var c = try openNetCluster(gpa, io, base, 3, 24901);
+    var c = try openNetCluster(gpa, io, base, 3, test_port_base + 101);
     defer {
         c.close();
         Io.Dir.cwd().deleteTree(io, base) catch {};
@@ -830,7 +830,7 @@ test "net node lifecycle starts pumps stops cleanly" {
     defer dir.deleteTree(io, base) catch {};
     var addrs = std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress){};
     defer addrs.deinit(gpa);
-    var n = try NetNode.open(gpa, io, 1, "test-raft-ndebug-001/n1", 24991, &addrs, net_test_config, 777);
+    var n = try NetNode.open(gpa, io, 1, "test-raft-ndebug-001/n1", test_port_base + 191, &addrs, net_test_config, 777);
     defer n.close();
     try n.start();
     var i: usize = 0;

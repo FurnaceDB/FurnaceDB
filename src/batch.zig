@@ -595,7 +595,7 @@ test "batch apply to memtable" {
     var m = try memtable.MemTable.init(gpa, 1, .skiplist);
     defer m.deinit();
     _ = try b.applyToMemtable(&m, 10);
-    try std.testing.expect(m.isShadowed("a", 99));
+    try std.testing.expect((try m.isShadowed("a", 99)));
     const bv = try m.get("b", 99, gpa);
     defer if (bv) |v| gpa.free(v);
     try std.testing.expectEqualStrings("2", bv.?);

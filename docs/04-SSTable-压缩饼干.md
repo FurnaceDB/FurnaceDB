@@ -44,7 +44,8 @@ magic   = 0x5a47454c42424550 ("PPEBLEGZ"-ish, sstable.zig:21, 自创格式!)
 > 注意：`Reader` 是**懒汉式**（lazy decode）—— 打开只解析 footer/filter/index
 > （给点查留路），点查（`getChain`）经块索引二分、最多解两块进两槽 scratch，
 > 全量扫描才走 `ensureEntries` 一次解完。只被 bloom 拒掉的表约等于没花钱。
-> `BlockCache` 缓的仍是整表原始字节（解码块缓存是下一步，不在这轮）。
+> `BlockCache` 与 SST 数据块无关——它只装 blob 文件镜像（`blob-<num>` 键，
+> 见 `db.zig` 解析路径）；解码块缓存是下一步，不在这轮。
 
 ## 写书：TableBuilder
 
