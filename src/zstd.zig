@@ -103,6 +103,11 @@ pub fn isSupportedTarget() bool {
 
 /// Compress with zstd level 3 (owned). Framing: varint len ++ raw frame.
 pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    return encodeLevel(allocator, input, 3);
+}
+
+/// Level-explicit compress; level clamps to [1, 22] (mirrors the C library).
+pub fn encodeLevel(allocator: std.mem.Allocator, input: []const u8, level: i32) ![]u8 {
     if (!isSupportedTarget() or !resolve()) return error.UnsupportedCompression;
     const fns = state.fns.?;
     var out: std.ArrayList(u8) = .empty;
@@ -118,7 +123,8 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     const bound = fns.compressBound(input.len);
     const buf = try allocator.alloc(u8, bound);
     errdefer allocator.free(buf);
-    const n = fns.compress(buf.ptr, bound, input.ptr, input.len, 3);
+    const lvl: c_int = @intCast(@min(@max(level, 1), 22));
+    const n = fns.compress(buf.ptr, bound, input.ptr, input.len, lvl);
     if (fns.isError(n) != 0) return error.CompressionFailed;
     const shrunk = allocator.realloc(buf, n) catch {
         allocator.free(buf);

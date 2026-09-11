@@ -55,13 +55,19 @@ pub const BlockHandle = struct {
 };
 
 fn writeBlockWithTrailer(file: *std.ArrayList(u8), gpa: std.mem.Allocator, block_data: []const u8) !BlockHandle {
-    return writeBlockWithTrailerCompressed(file, gpa, block_data, .none);
+    return writeBlockWithTrailerCompressed(file, gpa, block_data, .none, 3);
 }
 
-fn writeBlockWithTrailerCompressed(file: *std.ArrayList(u8), gpa: std.mem.Allocator, block_data: []const u8, comp: compression_mod.Compression) !BlockHandle {
+fn writeBlockWithTrailerCompressed(
+    file: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    block_data: []const u8,
+    comp: compression_mod.Compression,
+    zstd_level: i32,
+) !BlockHandle {
     const off: u64 = @intCast(file.items.len);
     const ctype: u8 = comp.toU8();
-    const payload = try compression_mod.compress(gpa, comp, block_data);
+    const payload = try compression_mod.compressLevel(gpa, comp, block_data, zstd_level);
     defer gpa.free(payload);
     try file.appendSlice(gpa, payload);
     try file.append(gpa, ctype);
@@ -167,6 +173,8 @@ pub const TableBuilder = struct {
     allocator: std.mem.Allocator,
     block_size: usize,
     compression: compression_mod.Compression = .none,
+    /// zstd level for block compression (clamped to [1, 22] at encode).
+    zstd_level: i32 = 3,
     file: std.ArrayList(u8),
     block_buf: std.ArrayList(u8),
     restarts: std.ArrayList(u32),
@@ -188,14 +196,20 @@ pub const TableBuilder = struct {
         return initWithCompression(allocator, block_size, .none);
     }
 
-    /// Builder compressing every block with `comp`.
+    /// Builder compressing every block with `comp` (zstd level 3).
     pub fn initWithCompression(allocator: std.mem.Allocator, block_size: usize, comp: compression_mod.Compression) !TableBuilder {
+        return initWithCompressionLevel(allocator, block_size, comp, 3);
+    }
+
+    /// Builder with explicit zstd level (other codecs ignore it).
+    pub fn initWithCompressionLevel(allocator: std.mem.Allocator, block_size: usize, comp: compression_mod.Compression, zstd_level: i32) !TableBuilder {
         const fb = try allocator.alloc(u8, filter_bytes);
         @memset(fb, 0);
         return .{
             .allocator = allocator,
             .block_size = if (block_size == 0) default_block_size else block_size,
             .compression = comp,
+            .zstd_level = zstd_level,
             .file = .empty,
             .block_buf = .empty,
             .restarts = .empty,
@@ -313,7 +327,7 @@ pub const TableBuilder = struct {
         var nb: [4]u8 = undefined;
         std.mem.writeInt(u32, &nb, @intCast(self.restarts.items.len), .little);
         try self.block_buf.appendSlice(self.allocator, &nb);
-        const h = try writeBlockWithTrailerCompressed(&self.file, self.allocator, self.block_buf.items, self.compression);
+        const h = try writeBlockWithTrailerCompressed(&self.file, self.allocator, self.block_buf.items, self.compression, self.zstd_level);
         // index entry: last key of block -> handle
         const lk = self.block_last_key.?;
         var hb: std.ArrayList(u8) = .empty;
@@ -345,7 +359,7 @@ pub const TableBuilder = struct {
         try fbuf.appendSlice(gpa, &lb);
         try fbuf.appendSlice(gpa, self.filter_bits);
         try fbuf.append(gpa, filter_probes);
-        const fhandle = try writeBlockWithTrailerCompressed(&self.file, gpa, fbuf.items, self.compression);
+        const fhandle = try writeBlockWithTrailerCompressed(&self.file, gpa, fbuf.items, self.compression, self.zstd_level);
         // index block
         var ibuf: std.ArrayList(u8) = .empty;
         defer ibuf.deinit(gpa);
@@ -382,7 +396,7 @@ pub const TableBuilder = struct {
         var nib: [4]u8 = undefined;
         std.mem.writeInt(u32, &nib, @intCast(irestarts.items.len), .little);
         try ibuf.appendSlice(gpa, &nib);
-        const ihandle = try writeBlockWithTrailerCompressed(&self.file, gpa, ibuf.items, self.compression);
+        const ihandle = try writeBlockWithTrailerCompressed(&self.file, gpa, ibuf.items, self.compression, self.zstd_level);
         // footer
         var footer: [footer_len]u8 = undefined;
         std.mem.writeInt(u64, footer[0..8], ihandle.offset, .little);

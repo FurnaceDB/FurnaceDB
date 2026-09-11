@@ -21,7 +21,7 @@
 | `none` | 裸奔 | `dupe` 直接拷贝 | 最快，最大 |
 | `snappy` | 真空压缩袋 | 自研 block 格式，golang/snappy 兼容 | 快，压缩比中 |
 | `lz4` | 卷卷卷 | 自研 raw-block（varint len + raw 块， framing 自有） | 更快，压缩比略低 |
-| `zstd` | 物流外包 | `dlopen` 系统库（level 3），缺库则 `UnsupportedCompression`，零构建依赖 |
+| `zstd` | 物流外包 | `dlopen` 系统库（默认 level 3），缺库则 `UnsupportedCompression`，零构建依赖 |
 
 ```zig
 // compression.zig:51-68, 分配器永远第一参 (std惯例)
@@ -35,6 +35,8 @@ defer gpa.free(dec);
 不认识直接报错，别信 `fromU8` 的 fail-open 默认（注释写明了为什么）。
 
 选型口诀：**热数据 lz4/snappy（CPU 换 I/O），冷数据 zstd（压得最狠，解稍慢），本来就不读的用 none**。
+
+级别旋钮：`Options.zstd_level`（默认 3，同时管 SST 块和 blob 值），编码时钳到 [1, 22]；非 Linux（`isSupportedTarget` 目前只认 linux）或缺库都报 `UnsupportedCompression`，绝不静默回退。
 
 ## Blob：超大行李去托运
 

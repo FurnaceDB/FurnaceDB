@@ -61,6 +61,7 @@ pub fn appendRecord(
     seq: u64,
     value: []const u8,
     comp: compression_mod.Compression,
+    zstd_level: i32,
 ) !u64 {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);
@@ -68,7 +69,7 @@ pub fn appendRecord(
     // read-modify-write cycle per record.
     var rec: std.ArrayList(u8) = .empty;
     defer rec.deinit(gpa);
-    try encodeRecord(&rec, gpa, key, seq, value, comp);
+    try encodeRecord(&rec, gpa, key, seq, value, comp, zstd_level);
     var f = dir.openFile(io, path, .{ .mode = .write_only }) catch |err| switch (err) {
         error.FileNotFound => try dir.createFile(io, path, .{}),
         else => |e| return e,
@@ -81,7 +82,7 @@ pub fn appendRecord(
     return st.size;
 }
 
-fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8, seq: u64, value: []const u8, comp: compression_mod.Compression) !void {
+fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8, seq: u64, value: []const u8, comp: compression_mod.Compression, zstd_level: i32) !void {
     const start = buf.items.len;
     try util.encodeUvarint(buf, gpa, key.len);
     try buf.appendSlice(gpa, key);
@@ -89,7 +90,7 @@ fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8
     std.mem.writeInt(u64, &b8, seq, .little);
     try buf.appendSlice(gpa, &b8);
     try buf.append(gpa, comp.toU8());
-    const stored = try compression_mod.compress(gpa, comp, value);
+    const stored = try compression_mod.compressLevel(gpa, comp, value, zstd_level);
     defer gpa.free(stored);
     try util.encodeUvarint(buf, gpa, stored.len);
     try buf.appendSlice(gpa, stored);
@@ -185,7 +186,7 @@ test "blob append/read roundtrip" {
         else => |e| return e,
     };
     defer dir.deleteTree(io, dirname) catch {};
-    const off = try appendRecord(gpa, io, dir, dirname, 1, "k", 42, "large-value-here", .none);
+    const off = try appendRecord(gpa, io, dir, dirname, 1, "k", 42, "large-value-here", .none, 3);
     const rec = try readRecord(gpa, io, dir, dirname, 1, off);
     defer gpa.free(rec.key);
     defer gpa.free(rec.value);
@@ -206,7 +207,7 @@ test "blob snappy record roundtrip" {
     defer dir.deleteTree(io, dirname) catch {};
     var big: [512]u8 = undefined;
     @memset(&big, 'q');
-    const off = try appendRecord(gpa, io, dir, dirname, 1, "big", 7, &big, .snappy);
+    const off = try appendRecord(gpa, io, dir, dirname, 1, "big", 7, &big, .snappy, 3);
     const rec = try readRecord(gpa, io, dir, dirname, 1, off);
     defer gpa.free(rec.key);
     defer gpa.free(rec.value);

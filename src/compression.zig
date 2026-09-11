@@ -54,12 +54,18 @@ pub const Compression = enum(u8) {
 
 /// Compress a block with the given codec (owned output).
 /// Allocator-first, per std convention (`allocPrint`, `dupe`, ...).
+/// zstd uses level 3; pass an explicit level via `compressLevel`.
 pub fn compress(allocator: std.mem.Allocator, c: Compression, input: []const u8) ![]u8 {
+    return compressLevel(allocator, c, input, 3);
+}
+
+/// Level-aware compress (level only affects zstd, clamped to [1, 22]).
+pub fn compressLevel(allocator: std.mem.Allocator, c: Compression, input: []const u8, zstd_level: i32) ![]u8 {
     switch (c) {
         .none => return allocator.dupe(u8, input),
         .snappy => return snappy.encode(allocator, input),
         .lz4 => return lz4.encode(allocator, input),
-        .zstd => return zstd.encode(allocator, input),
+        .zstd => return zstd.encodeLevel(allocator, input, zstd_level),
         _ => return error.UnsupportedCompression,
     }
 }
@@ -112,6 +118,18 @@ test "zstd roundtrips via facade when available" {
     const dec = try decompress(gpa, .zstd, enc);
     defer gpa.free(dec);
     try std.testing.expectEqualStrings("hello zstd world hello zstd", dec);
+}
+
+test "zstd levels roundtrip and clamp" {
+    const gpa = std.testing.allocator;
+    if (!zstd.available()) return error.SkipZigTest;
+    for ([_]i32{ 1, 3, 19, 100, -5 }) |lvl| {
+        const enc = try compressLevel(gpa, .zstd, "hello zstd world hello zstd", lvl);
+        defer gpa.free(enc);
+        const dec = try decompress(gpa, .zstd, enc);
+        defer gpa.free(dec);
+        try std.testing.expectEqualStrings("hello zstd world hello zstd", dec);
+    }
 }
 
 test "codecs report names and support" {

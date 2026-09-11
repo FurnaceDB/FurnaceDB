@@ -56,6 +56,7 @@ fn buildChunkFiles(
     alloc: std.mem.Allocator,
     block_size: usize,
     compression: compression_mod.Compression,
+    zstd_level: i32,
     target_file_size: usize,
     owned: []CompactEntry,
     kept: []const usize,
@@ -67,7 +68,7 @@ fn buildChunkFiles(
         for (out.items[start..]) |*f| f.deinit(alloc);
         out.items.len = start;
     }
-    var builder = try sstable.TableBuilder.initWithCompression(alloc, block_size, compression);
+    var builder = try sstable.TableBuilder.initWithCompressionLevel(alloc, block_size, compression, zstd_level);
     var builder_live = true;
     defer if (builder_live) builder.deinit();
     var cur_size: usize = 0;
@@ -106,7 +107,7 @@ fn buildChunkFiles(
             });
             file_small = null;
             file_large = null;
-            builder = try sstable.TableBuilder.initWithCompression(alloc, block_size, compression);
+            builder = try sstable.TableBuilder.initWithCompressionLevel(alloc, block_size, compression, zstd_level);
             builder_live = true;
             cur_size = 0;
             first_in_file = true;
@@ -1511,7 +1512,7 @@ pub const DB = struct {
             }
             const file_num = self.allocFileNum();
             // Build SST from memtable contents in order
-            var builder = try sstable.TableBuilder.initWithCompression(self.allocator, self.opts.block_size, self.opts.compression);
+            var builder = try sstable.TableBuilder.initWithCompressionLevel(self.allocator, self.opts.block_size, self.opts.compression, self.opts.zstd_level);
             defer builder.deinit();
             var it = m.iterator();
             var smallest: ?[]const u8 = null;
@@ -1538,7 +1539,7 @@ pub const DB = struct {
                         break :blk n;
                     };
                     const d2 = try keys.InternalKey.decodeBorrowed(it.key());
-                    const off = try blob_mod.appendRecord(self.allocator, self.io, std.Io.Dir.cwd(), self.dirname, bf, d2.user_key, d2.seq, v, self.opts.blob_compression);
+                    const off = try blob_mod.appendRecord(self.allocator, self.io, std.Io.Dir.cwd(), self.dirname, bf, d2.user_key, d2.seq, v, self.opts.blob_compression, self.opts.zstd_level);
                     const h = blob_mod.BlobHandle{ .file_num = bf, .offset = off, .len = v.len };
                     const hb = try self.allocator.alloc(u8, blob_mod.handle_len);
                     h.encode(hb[0..blob_mod.handle_len]);
@@ -1948,6 +1949,7 @@ pub const DB = struct {
             self.allocator,
             self.opts.block_size,
             self.opts.compression,
+            self.opts.zstd_level,
             self.opts.target_file_size,
             owned,
             kept,
@@ -1964,6 +1966,7 @@ pub const DB = struct {
         arena: std.heap.ArenaAllocator,
         block_size: usize,
         compression: compression_mod.Compression,
+        zstd_level: i32,
         target_file_size: usize,
         owned: []CompactEntry,
         kept: []const usize,
@@ -1980,6 +1983,7 @@ pub const DB = struct {
             slot.arena.allocator(),
             slot.block_size,
             slot.compression,
+            slot.zstd_level,
             slot.target_file_size,
             slot.owned,
             slot.kept,
@@ -2034,6 +2038,7 @@ pub const DB = struct {
                 .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
                 .block_size = self.opts.block_size,
                 .compression = self.opts.compression,
+                .zstd_level = self.opts.zstd_level,
                 .target_file_size = self.opts.target_file_size,
                 .owned = owned,
                 .kept = chunk,

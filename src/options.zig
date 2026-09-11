@@ -74,6 +74,8 @@ pub const Options = struct {
     subcompaction_concurrency: usize = 1,
     blob_threshold_bytes: usize = 0, // 0 = disabled; else values >= threshold go to blob files
     blob_compression: compression_mod.Compression = .none,
+    /// zstd level for SST blocks + blob values (clamped to [1, 22] at encode).
+    zstd_level: i32 = 3,
 
     /// Production-ish defaults.
     pub fn default() Options {
