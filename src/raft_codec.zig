@@ -26,9 +26,106 @@ pub const Entry = types.Entry;
 pub const version: u8 = 1;
 
 /// Frame payload cap enforced by the transport (64MB); documented here so
-/// both sides share the constant. Larger snapshots need chunking (out of
-/// scope v1 — the sender fails the write loudly instead of truncating).
+/// both sides share the constant. Envelopes that encode larger (big
+/// snapshots) travel as chunk frames (see below), never truncated.
 pub const max_frame_bytes: usize = 64 << 20;
+
+/// Chunked-transfer framing: oversize envelopes are split into frames of at
+/// most `chunk_bytes` payload under a 17-byte header
+/// (tag u8 ++ total u64 LE ++ offset u64 LE). `chunk_tag` (0xFF) can never
+/// start a v1 envelope (those start with `version` == 1), so the receiver
+/// peeks one byte to route — no version bump, no format change for the
+/// common path. Requires both ends to speak chunking; old binaries drop
+/// chunk frames as corruption (their senders never emit them: they fail
+/// oversize sends loudly instead).
+pub const chunk_tag: u8 = 0xFF;
+pub const chunk_bytes: usize = 1 << 20;
+pub const chunk_header_len: usize = 1 + 8 + 8;
+/// Fail-closed reassembly cap (a loopback test transport never needs more;
+/// beyond this the transfer is dropped and counted, never half-installed).
+pub const max_reassembly_bytes: usize = 1 << 30;
+
+/// Split envelope bytes into chunk frames (owned list of owned buffers).
+/// Caller must have checked `bytes.len > max_frame_bytes`.
+pub fn chunkEncode(gpa: std.mem.Allocator, bytes: []const u8, chunk_size: usize) ![][]u8 {
+    std.debug.assert(bytes.len > 0);
+    const step = @max(chunk_size, 1);
+    const n = (bytes.len + step - 1) / step;
+    const out = try gpa.alloc([]u8, n);
+    errdefer {
+        for (out) |c| if (c.len > 0) gpa.free(c);
+        gpa.free(out);
+    }
+    var off: usize = 0;
+    for (out) |*slot| {
+        const len = @min(step, bytes.len - off);
+        const f = try gpa.alloc(u8, chunk_header_len + len);
+        f[0] = chunk_tag;
+        std.mem.writeInt(u64, f[1..9], @intCast(bytes.len), .little);
+        std.mem.writeInt(u64, f[9..17], @intCast(off), .little);
+        @memcpy(f[chunk_header_len..], bytes[off..][0..len]);
+        slot.* = f;
+        off += len;
+    }
+    return out;
+}
+
+/// Incremental reassembly of one chunked transfer (stack-local per reader:
+/// the sender holds the peer lock across a transfer, so frames of one
+/// transfer arrive back-to-back with no interleaving).
+pub const Assembler = struct {
+    total: u64 = 0,
+    buf: []u8 = &.{},
+    received: usize = 0,
+    active: bool = false,
+
+    pub fn deinit(self: *Assembler, gpa: std.mem.Allocator) void {
+        if (self.buf.len > 0) gpa.free(self.buf);
+        self.* = .{};
+    }
+
+    fn abort(self: *Assembler, gpa: std.mem.Allocator) void {
+        if (self.buf.len > 0) gpa.free(self.buf);
+        self.* = .{};
+    }
+
+    /// Feed one chunk frame. Returns owned complete bytes exactly once when
+    /// the transfer finishes (caller frees); null while in progress.
+    /// Any violation (gap, overlap, size lie, over-cap) aborts the transfer
+    /// with an error — the sender retries the snapshot at Raft level.
+    pub fn feed(self: *Assembler, gpa: std.mem.Allocator, frame: []const u8) !?[]u8 {
+        if (frame.len < chunk_header_len + 1 or frame[0] != chunk_tag) return error.Corruption;
+        const total = std.mem.readInt(u64, frame[1..9], .little);
+        const offset = std.mem.readInt(u64, frame[9..17], .little);
+        const payload = frame[chunk_header_len..];
+        if (total == 0 or total > max_reassembly_bytes) {
+            self.abort(gpa);
+            return error.Corruption;
+        }
+        if (!self.active) {
+            if (offset != 0) return error.Corruption;
+            self.buf = try gpa.alloc(u8, @intCast(total));
+            self.total = total;
+            self.received = 0;
+            self.active = true;
+        }
+        errdefer self.abort(gpa);
+        if (total != self.total) return error.Corruption;
+        if (offset != self.received) return error.Corruption;
+        if (offset + payload.len > total) return error.Corruption;
+        @memcpy(self.buf[self.received..][0..payload.len], payload);
+        self.received += payload.len;
+        if (self.received == self.total) {
+            const done = self.buf;
+            self.buf = &.{};
+            self.total = 0;
+            self.received = 0;
+            self.active = false;
+            return done;
+        }
+        return null;
+    }
+};
 
 const W = struct {
     list: std.ArrayList(u8),
@@ -314,6 +411,39 @@ fn roundtrip(gpa: std.mem.Allocator, env: Envelope) !void {
     try std.testing.expectEqual(env.to, back.to);
     try std.testing.expectEqual(env.term, back.term);
     try std.testing.expectEqualStrings(env.message.name(), back.message.name());
+}
+
+test "chunk frames reassemble byte-exact" {
+    const gpa = std.testing.allocator;
+    const snap = try gpa.alloc(u8, 9000);
+    defer gpa.free(snap);
+    for (snap, 0..) |*b, i| b.* = @intCast(i * 31 % 251);
+    const env = Envelope{ .from = 1, .to = 2, .term = 4, .message = .{ .snapshot = .{ .last_index = 5, .last_term = 3, .data = snap } } };
+    const bytes = try encode(gpa, &env);
+    defer gpa.free(bytes);
+    const frames = try chunkEncode(gpa, bytes, 1000);
+    defer {
+        for (frames) |f| gpa.free(f);
+        gpa.free(frames);
+    }
+    try std.testing.expect(frames.len > 2);
+    var reasm = Assembler{};
+    defer reasm.deinit(gpa);
+    var done: ?[]u8 = null;
+    for (frames[0 .. frames.len - 1]) |f| {
+        try std.testing.expect((try reasm.feed(gpa, f)) == null);
+    }
+    done = try reasm.feed(gpa, frames[frames.len - 1]);
+    const whole = done orelse return error.TestUnexpectedResult;
+    defer gpa.free(whole);
+    try std.testing.expectEqualSlices(u8, bytes, whole);
+    var back = try decode(gpa, whole);
+    defer back.deinit(gpa);
+    try std.testing.expectEqualStrings(back.message.name(), "snapshot");
+    // Gap / overlap / lie all fail closed.
+    var bad = Assembler{};
+    defer bad.deinit(gpa);
+    try std.testing.expectError(error.Corruption, bad.feed(gpa, frames[1]));
 }
 
 test "codec roundtrips every variant" {

@@ -12,7 +12,7 @@
 //! the node directly — thread-safety by construction, not by auditing.
 //!
 //! Out of scope v1 (documented, not hidden): TLS, dynamic membership,
-//! snapshot chunking (frames cap at 64MB; oversize sends fail loudly),
+//! snapshot chunking (oversize envelopes travel as 0xFF chunk frames),
 //! backpressure (bounded per-peer queues drop oldest... no: sends are
 //! synchronous from pump; a slow peer stalls its own sends only).
 
@@ -148,6 +148,8 @@ pub const NetNode = struct {
     conns: std.ArrayList(Net.Stream),
     readers: std.ArrayList(std.Thread),
     next_req_id: u64 = 1,
+    /// Chunked transfers aborted fail-closed on receive (counted; sender retries).
+    rx_chunk_drops: std.atomic.Value(u64),
 
     pub fn open(
         gpa: std.mem.Allocator,
@@ -175,6 +177,7 @@ pub const NetNode = struct {
             .running = std.atomic.Value(bool).init(false),
             .conns = .empty,
             .readers = .empty,
+            .rx_chunk_drops = std.atomic.Value(u64).init(0),
         };
         errdefer {
             gpa.free(self.dirname);
@@ -417,9 +420,26 @@ pub const NetNode = struct {
     fn readLoop(self: *NetNode, conn: Net.Stream) void {
         var c = conn;
         defer if (self.untrackConn(&c)) c.close(self.io);
+        var reasm = codec.Assembler{};
+        defer reasm.deinit(self.allocator);
         while (self.running.load(.acquire)) {
             const frame = readFrame(self.allocator, self.io, &c) catch break;
             defer self.allocator.free(frame);
+            if (frame.len > 0 and frame[0] == codec.chunk_tag) {
+                const done = reasm.feed(self.allocator, frame) catch {
+                    _ = self.rx_chunk_drops.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                const whole = done orelse continue;
+                defer self.allocator.free(whole);
+                var env = codec.decode(self.allocator, whole) catch continue;
+                if (env.to != self.id) {
+                    env.deinit(self.allocator);
+                    continue;
+                }
+                self.inbox.push(self.allocator, env);
+                continue;
+            }
             var env = codec.decode(self.allocator, frame) catch continue;
             if (env.to != self.id) {
                 env.deinit(self.allocator);
@@ -463,16 +483,45 @@ pub const NetNode = struct {
             return;
         };
         defer gpa.free(bytes);
-        if (bytes.len > max_frame_bytes) {
-            // Oversize (huge snapshot): loud drop, counted. Chunking is the
-            // documented follow-up; truncation would corrupt the receiver.
-            var m = env.*;
-            m.deinit(gpa);
-            p.dropped += 1;
-            return;
-        }
         while (!p.mu.tryLock()) std.atomic.spinLoopHint();
         defer p.mu.unlock();
+        if (bytes.len > max_frame_bytes) {
+            // Oversize (big snapshot): chunk frames back-to-back under one
+            // lock hold, so no other frame can interleave mid-transfer and
+            // the receiver reassembles with per-reader stack state only.
+            // Cost: heartbeats to this peer wait out the transfer (loopback
+            // only; Raft timeouts tolerate it, and loss would too).
+            const chunks = codec.chunkEncode(gpa, bytes, codec.chunk_bytes) catch {
+                var m = env.*;
+                m.deinit(gpa);
+                p.dropped += 1;
+                return;
+            };
+            defer {
+                for (chunks) |ch| gpa.free(ch);
+                gpa.free(chunks);
+            }
+            const s = p.stream orelse {
+                var m = env.*;
+                m.deinit(gpa);
+                p.dropped += 1;
+                return;
+            };
+            for (chunks) |ch| {
+                writeFrame(self.io, &s, ch) catch {
+                    s.close(self.io);
+                    p.stream = null;
+                    var m = env.*;
+                    m.deinit(gpa);
+                    p.dropped += 1;
+                    return;
+                };
+            }
+            var m = env.*;
+            m.deinit(gpa);
+            p.sent += 1;
+            return;
+        }
         const s = p.stream orelse {
             // No connection yet (dialer working on it): drop, will retry
             // at the Raft level (heartbeats/appends are periodic).
