@@ -281,3 +281,122 @@ test "metric parse roundtrip" {
     try std.testing.expectEqual(Metric.ip, Metric.parse("inner_product").?);
     try std.testing.expect(Metric.parse("manhattan") == null);
 }
+
+/// Scalar quantization mode (centroid images; row storage stays f32).
+/// `none` is bit-exact; `sq8` stores one byte per dim (4x smaller images)
+/// with bounded error (half a bin per component). New modes extend this
+/// enum; unknown tags decode to Corruption, never silent misread.
+pub const Quant = enum(u8) {
+    none = 0,
+    sq8 = 1,
+
+    pub fn parse(s: []const u8) ?Quant {
+        if (std.ascii.eqlIgnoreCase(s, "none")) return .none;
+        if (std.ascii.eqlIgnoreCase(s, "sq8") or std.ascii.eqlIgnoreCase(s, "scalar8")) return .sq8;
+        return null;
+    }
+
+    pub fn name(self: Quant) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .sq8 => "sq8",
+        };
+    }
+};
+
+/// Encode floats with scalar quantization: dims u16 LE ++ min f32 LE ++
+/// scale f32 LE ++ dims x u8. `scale == 0` means a constant vector (all
+/// bytes must then be 0). Same strictness as `encode` (finite-only,
+/// dims-checked).
+pub fn sq8Encode(gpa: std.mem.Allocator, data: []const f32) ![]u8 {
+    const dims = try checkDims(data.len);
+    for (data) |x| {
+        if (!std.math.isFinite(x)) return error.NonFinite;
+    }
+    var lo = data[0];
+    var hi = data[0];
+    for (data[1..]) |x| {
+        lo = @min(lo, x);
+        hi = @max(hi, x);
+    }
+    const out = try gpa.alloc(u8, 2 + 4 + 4 + dims);
+    std.mem.writeInt(u16, out[0..2], dims, .little);
+    std.mem.writeInt(u32, out[2..6], @as(u32, @bitCast(lo)), .little);
+    const span = hi - lo;
+    std.mem.writeInt(u32, out[6..10], @as(u32, @bitCast(span)), .little);
+    if (span == 0) {
+        @memset(out[10..], 0);
+    } else {
+        for (data, 0..) |x, i| {
+            const q = @round((x - lo) / span * 255);
+            out[10 + i] = @intFromFloat(@min(@max(q, 0), 255));
+        }
+    }
+    return out;
+}
+
+/// Decoded SQ8 view (borrows the input; `at()` dequantizes on the fly).
+pub const Sq8Decoded = struct {
+    dims: u16,
+    lo: f32,
+    span: f32,
+    codes: []const u8,
+
+    pub fn at(self: *const Sq8Decoded, i: usize) f32 {
+        std.debug.assert(i < self.dims);
+        if (self.span == 0) return self.lo;
+        return self.lo + @as(f32, @floatFromInt(self.codes[i])) / 255.0 * self.span;
+    }
+};
+
+/// Decode an SQ8 image with full validation (borrowed view).
+pub fn sq8Decode(buf: []const u8) !Sq8Decoded {
+    if (buf.len < 10) return error.Corruption;
+    const dims = std.mem.readInt(u16, buf[0..2], .little);
+    if (dims == 0 or dims > max_dims) return error.Corruption;
+    if (buf.len != 10 + dims) return error.Corruption;
+    const lo: f32 = @bitCast(std.mem.readInt(u32, buf[2..6], .little));
+    const span: f32 = @bitCast(std.mem.readInt(u32, buf[6..10], .little));
+    if (!std.math.isFinite(lo) or !std.math.isFinite(span) or span < 0) return error.Corruption;
+    return .{ .dims = dims, .lo = lo, .span = span, .codes = buf[10..] };
+}
+
+test "sq8 roundtrips within half a bin" {
+    const gpa = std.testing.allocator;
+    const data = [_]f32{ -3.5, 0, 2.25, 10 };
+    const enc = try sq8Encode(gpa, &data);
+    defer gpa.free(enc);
+    try std.testing.expectEqual(@as(usize, 14), enc.len);
+    const d = try sq8Decode(enc);
+    try std.testing.expectEqual(@as(u16, 4), d.dims);
+    const bin: f32 = (10.0 - (-3.5)) / 255.0;
+    for (data, 0..) |x, i| {
+        try std.testing.expectApproxEqAbs(x, d.at(i), bin / 2 + 1e-6);
+    }
+    // Constant vector: exact, scale zero.
+    const same = try sq8Encode(gpa, &[_]f32{ 7, 7, 7 });
+    defer gpa.free(same);
+    const ds = try sq8Decode(same);
+    try std.testing.expectEqual(@as(f32, 7), ds.at(0));
+    try std.testing.expectEqual(@as(f32, 7), ds.at(2));
+}
+
+test "sq8 rejects garbage and non-finite" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.BadVector, sq8Encode(gpa, &.{}));
+    try std.testing.expectError(error.NonFinite, sq8Encode(gpa, &[_]f32{std.math.nan(f32)}));
+    for ([_][]const u8{ &.{}, &.{ 2, 0, 0 }, &.{ 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }) |c| {
+        try std.testing.expectError(error.Corruption, sq8Decode(c));
+    }
+    // NaN header floats are corruption, not silent poison.
+    var bad = try sq8Encode(gpa, &[_]f32{ 1, 2 });
+    defer gpa.free(bad);
+    std.mem.writeInt(u32, bad[2..6], @as(u32, @bitCast(std.math.nan(f32))), .little);
+    try std.testing.expectError(error.Corruption, sq8Decode(bad));
+}
+
+test "quant parse roundtrip" {
+    try std.testing.expectEqual(Quant.none, Quant.parse("none").?);
+    try std.testing.expectEqual(Quant.sq8, Quant.parse("SQ8").?);
+    try std.testing.expect(Quant.parse("pq") == null);
+}

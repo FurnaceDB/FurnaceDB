@@ -5,6 +5,7 @@ const std = @import("std");
 const db_mod = @import("../kv/db.zig");
 const sql = @import("sql_exec.zig");
 const value_mod = @import("sql_value.zig");
+const vec_index = @import("../vec/vec_index.zig");
 
 fn openDb(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*db_mod.DB {
     const d = std.Io.Dir.cwd();
@@ -1052,4 +1053,72 @@ test "topk heap matches full sort on tie-free data" {
     for (off.rows, 0..) |o, k| {
         try std.testing.expectEqual(full.rows[k + 2][0].integer, o[0].integer);
     }
+}
+
+test "vector reindex rebuilds over drifted data" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-reindex-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-reindex-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    // Index the EMPTY table (pseudo-centroids), then bulk-load two clusters.
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2 NPROBE 1;", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (0, '[0, 0]'), (1, '[1, 0]'), (2, '[2, 0]'), (3, '[3, 0]'), (4, '[4, 0]'), (5, '[100, 0]'), (6, '[101, 0]'), (7, '[102, 0]'), (8, '[103, 0]'), (9, '[104, 0]');", 10);
+    const pre = try s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[2.4, 0]') LIMIT 3;");
+    defer {
+        var p = pre;
+        p.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 3), pre.rows.len);
+    try expectExec(gpa, &s, "REINDEX INDEX iv;", 0);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[2.4, 0]') LIMIT 3;", &.{ "2", "3", "1" });
+    // REINDEX genuinely re-trained (not a no-op): the centroids image over
+    // the bulk-loaded clusters differs from the empty-table pseudo-image.
+    // Read it straight off the store (white-box, deterministic).
+    {
+        const fam = try vec_index.centroidsKey(gpa, "docs", "iv");
+        defer gpa.free(fam);
+        const got = try db.get(fam);
+        defer if (got) |x| gpa.free(x);
+        const img = got orelse return error.TestUnexpectedResult;
+        const cents = try vec_index.decodeCentroids(gpa, img, 2, 2, .none);
+        defer vec_index.freeCentroids(gpa, cents);
+        // Fitted centroids separate the clusters (one x<50, one x>50);
+        // pseudo-centroids from training seed draw both in [-1, 1].
+        const lo = @min(cents[0][0], cents[1][0]);
+        const hi = @max(cents[0][0], cents[1][0]);
+        try std.testing.expect(lo < 50 and hi > 50);
+    }
+    // Errors: missing index, plain index, and txn rollback restores.
+    try std.testing.expectError(error.NoSuchIndex, s.exec(gpa, "REINDEX INDEX nope;"));
+    try expectExec(gpa, &s, "CREATE TABLE p (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    try expectExec(gpa, &s, "CREATE INDEX pi ON p (v);", 0);
+    try std.testing.expectError(error.NotAVectorIndex, s.exec(gpa, "REINDEX INDEX pi;"));
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try expectExec(gpa, &s, "REINDEX INDEX iv;", 0);
+    try expectExec(gpa, &s, "ROLLBACK;", 0);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[2.4, 0]') LIMIT 3;", &.{ "2", "3", "1" });
+}
+
+test "vector quantize sq8 end to end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-quant-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-quant-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]'), (3, '[0, 4]'), (4, '[30, 40]');", 4);
+    try std.testing.expectError(error.BadLiteral, s.exec(gpa, "CREATE VECTOR INDEX bad ON docs (emb) QUANTIZE pq;"));
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX ivq ON docs (emb) LISTS 2 QUANTIZE sq8;", 0);
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;", &.{"Vector IVF ivq ON docs (emb, metric l2, nprobe 2/2, quant sq8)"});
+    // Quantized centroids still route correctly on separated data.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[30, 40]') LIMIT 1;", &.{"4"});
 }

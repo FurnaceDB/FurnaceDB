@@ -445,57 +445,13 @@ pub const SQL = struct {
         // today, but catalog invariants must not trust a single layer).
         if (ci.lists == 0 or ci.lists > vec_index.max_lists) return error.BadVectorIndex;
         if (ci.nprobe == 0 or ci.nprobe > ci.lists) return error.BadVectorIndex;
-        const vd = VectorDef{ .lists = ci.lists, .nprobe = ci.nprobe, .metric = ci.metric };
-        // Collect existing vectors (NULLs skipped, like plain indexes).
-        var rows = try self.scanTable(gpa, &schema, null, null);
+        const vd = VectorDef{ .lists = ci.lists, .nprobe = ci.nprobe, .metric = ci.metric, .quant = ci.quant };
+        // Shared train + backfill (also used by REINDEX).
+        var built = try self.trainVectorIndex(gpa, &schema, ci.name, ci.col, vd);
         defer {
-            for (rows.items) |*s| s.deinit(gpa);
-            rows.deinit(gpa);
-        }
-        var vecs: std.ArrayList([]u8) = .empty;
-        defer {
-            for (vecs.items) |v| gpa.free(v);
-            vecs.deinit(gpa);
-        }
-        for (rows.items) |*scope| {
-            const row = try scopeRow(gpa, schema.cols.len, scope);
-            defer freeRow(gpa, row);
-            const v = row[ti];
-            if (v == .null) continue;
-            if (v != .vec) return error.Corruption;
-            const d = try vec_codec.decode(v.vec);
-            if (d.dims != cs.vec_dims) return error.Corruption;
-            // Owned copy: `row` dies at iteration end, train runs later.
-            try vecs.append(gpa, try gpa.dupe(u8, v.vec));
-        }
-        // train borrows vecs (alive through the call below).
-        const vconst: []const []const u8 = vecs.items;
-        const cents = try vec_index.train(gpa, vd.metric, cs.vec_dims, vconst, vd.lists);
-        defer vec_index.freeCentroids(gpa, cents);
-        const cc: []const []const f32 = cents; // Backfill postings (deterministic keys, same builder as DML).
-        // One shared def (built once with explicit cleanup, reused rows).
-        const tmpname = try gpa.dupe(u8, ci.name);
-        defer gpa.free(tmpname);
-        var tmpcols = try gpa.alloc([]u8, 1);
-        defer {
-            gpa.free(tmpcols[0]);
-            gpa.free(tmpcols);
-        }
-        tmpcols[0] = try gpa.dupe(u8, ci.col);
-        var def_tmp = IndexDef{ .name = tmpname, .cols = tmpcols, .unique = false, .vector = vd };
-        var postings: std.ArrayList(VectorPosting) = .empty;
-        defer {
-            for (postings.items) |*vp| vp.deinit(gpa);
-            postings.deinit(gpa);
-        }
-        for (rows.items) |*scope| {
-            const row = try scopeRow(gpa, schema.cols.len, scope);
-            defer freeRow(gpa, row);
-            if (try buildVectorPosting(gpa, &schema, &def_tmp, cc, row)) |vp| {
-                var live = vp;
-                errdefer live.deinit(gpa);
-                try postings.append(gpa, live);
-            }
+            gpa.free(built.image);
+            for (built.postings.items) |*vp| vp.deinit(gpa);
+            built.postings.deinit(gpa);
         }
         // Rewrite the schema with the new def (ownership-flag pattern from
         // execCreateIndex: transfers disarm errdefers one by one).
@@ -541,13 +497,127 @@ pub const SQL = struct {
         defer gpa.free(enc);
         const ckc = try vec_index.centroidsKey(gpa, schema.name, ci.name);
         defer gpa.free(ckc);
-        const cimg = try vec_index.encodeCentroids(gpa, cs.vec_dims, cc);
-        defer gpa.free(cimg);
         var sink = Sink.init(self);
         defer sink.deinit();
         try sink.set(ck, enc);
-        try sink.set(ckc, cimg);
-        for (postings.items) |*vp| try sink.set(vp.key, vp.rowkey);
+        try sink.set(ckc, built.image);
+        for (built.postings.items) |*vp| try sink.set(vp.key, vp.rowkey);
+        try sink.apply();
+        return 0;
+    }
+
+    /// Shared train + backfill for one vector index over current rows.
+    /// Used by CREATE (fresh def) and REINDEX (existing def, same params).
+    /// Returns owned centroids image + posting list; the caller sinks them
+    /// (atomically, with whatever else the statement needs). NULL vectors
+    /// are skipped, like plain index entries.
+    fn trainVectorIndex(
+        self: *SQL,
+        gpa: std.mem.Allocator,
+        schema: *const TableSchema,
+        name: []const u8, // index name (borrowed)
+        col: []const u8, // vector column (borrowed)
+        vd: VectorDef, // plain data, by value
+    ) !struct { image: []u8, postings: std.ArrayList(VectorPosting) } {
+        const ti = schema.colIndex(col) orelse return error.NoSuchColumn;
+        const cs = &schema.cols[ti];
+        if (cs.ctype != .vector) return error.TypeMismatch;
+        var rows = try self.scanTable(gpa, schema, null, null);
+        defer {
+            for (rows.items) |*s| s.deinit(gpa);
+            rows.deinit(gpa);
+        }
+        var vecs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (vecs.items) |v| gpa.free(v);
+            vecs.deinit(gpa);
+        }
+        for (rows.items) |*scope| {
+            const row = try scopeRow(gpa, schema.cols.len, scope);
+            defer freeRow(gpa, row);
+            const v = row[ti];
+            if (v == .null) continue;
+            if (v != .vec) return error.Corruption;
+            const d = try vec_codec.decode(v.vec);
+            if (d.dims != cs.vec_dims) return error.Corruption;
+            // Owned copy: `row` dies at iteration end, train runs later.
+            try vecs.append(gpa, try gpa.dupe(u8, v.vec));
+        }
+        // train borrows vecs (alive through the call below).
+        const vconst: []const []const u8 = vecs.items;
+        const cents = try vec_index.train(gpa, vd.metric, cs.vec_dims, vconst, vd.lists);
+        defer vec_index.freeCentroids(gpa, cents);
+        const cc: []const []const f32 = cents;
+        // One shared def (built once with explicit cleanup, reused rows).
+        const tmpname = try gpa.dupe(u8, name);
+        defer gpa.free(tmpname);
+        var tmpcols = try gpa.alloc([]u8, 1);
+        defer {
+            gpa.free(tmpcols[0]);
+            gpa.free(tmpcols);
+        }
+        tmpcols[0] = try gpa.dupe(u8, col);
+        var def_tmp = IndexDef{ .name = tmpname, .cols = tmpcols, .unique = false, .vector = vd };
+        var postings: std.ArrayList(VectorPosting) = .empty;
+        errdefer {
+            for (postings.items) |*vp| vp.deinit(gpa);
+            postings.deinit(gpa);
+        }
+        for (rows.items) |*scope| {
+            const row = try scopeRow(gpa, schema.cols.len, scope);
+            defer freeRow(gpa, row);
+            if (try buildVectorPosting(gpa, schema, &def_tmp, cc, row)) |vp| {
+                var live = vp;
+                errdefer live.deinit(gpa);
+                try postings.append(gpa, live);
+            }
+        }
+        const image = try vec_index.encodeCentroids(gpa, cs.vec_dims, cc, vd.quant);
+        errdefer gpa.free(image);
+        return .{ .image = image, .postings = postings };
+    }
+
+    /// REINDEX INDEX name: re-train one vector index's centroids over
+    /// current rows and rebuild its postings, atomically (old postings
+    /// deleted + new image + new postings in one Sink). Params come from
+    /// the catalog def (REINDEX keeps them; change params via DROP +
+    /// CREATE). Plain indexes track writes exactly and need no rebuild:
+    /// rejected loudly.
+    fn execReindex(self: *SQL, gpa: std.mem.Allocator, name: []const u8) !u64 {
+        const owner = try self.findIndexTable(gpa, name);
+        defer if (owner) |t| gpa.free(t);
+        const tname = owner orelse return error.NoSuchIndex;
+        var schema = try self.loadSchema(gpa, tname);
+        defer schema.deinit();
+        var vd: ?VectorDef = null;
+        var col: ?[]const u8 = null;
+        for (schema.indexes) |*def| {
+            if (!std.mem.eql(u8, def.name, name)) continue;
+            const v = def.vector orelse return error.NotAVectorIndex;
+            vd = v;
+            col = def.cols[0];
+        }
+        const vdef = vd orelse return error.NoSuchIndex;
+        const vcol = col orelse return error.Corruption;
+        var built = try self.trainVectorIndex(gpa, &schema, name, vcol, vdef);
+        defer {
+            gpa.free(built.image);
+            for (built.postings.items) |*vp| vp.deinit(gpa);
+            built.postings.deinit(gpa);
+        }
+        var sink = Sink.init(self);
+        defer sink.deinit();
+        // Delete the whole old posting family first (same-name keys would
+        // otherwise linger when the new training assigns differently).
+        const vfam = try vec_index.postingFamily(gpa, tname, name);
+        defer gpa.free(vfam);
+        const stale = try self.sScan(gpa, vfam);
+        defer txn_mod.freeKVs(gpa, stale);
+        for (stale) |*kv| try sink.delete(kv.key);
+        const ckc = try vec_index.centroidsKey(gpa, tname, name);
+        defer gpa.free(ckc);
+        try sink.set(ckc, built.image);
+        for (built.postings.items) |*vp| try sink.set(vp.key, vp.rowkey);
         try sink.apply();
         return 0;
     }
@@ -725,6 +795,7 @@ pub const SQL = struct {
             },
             .create_index => |*ci| return self.execCreateIndex(gpa, ci),
             .create_vector_index => |*ci| return self.execCreateVectorIndex(gpa, ci),
+            .reindex => |*ri| return self.execReindex(gpa, ri.name),
             .drop_index => |*di| return self.execDropIndex(gpa, di.name, di.if_exists),
             .select => error.IsQuery,
             .explain => error.IsQuery,
@@ -750,7 +821,7 @@ pub const SQL = struct {
         const raw = try self.sGet(gpa, ck);
         defer if (raw) |x| gpa.free(x);
         const img = raw orelse return error.Corruption;
-        return vec_index.decodeCentroids(gpa, img, dims, vd.lists);
+        return vec_index.decodeCentroids(gpa, img, dims, vd.lists, vd.quant);
     }
 
     /// Load a table schema (error.TableNotFound when absent; the
@@ -1784,9 +1855,15 @@ pub const SQL = struct {
                     try line.appendSlice(gpa, def.name);
                     try line.appendSlice(gpa, " ON ");
                     try line.appendSlice(gpa, alias);
-                    try line.print(gpa, " ({s}, metric {s}, nprobe {d}/{d})", .{
+                    try line.print(gpa, " ({s}, metric {s}, nprobe {d}/{d}", .{
                         def.cols[0], vd.metric.name(), vd.nprobe, vd.lists,
                     });
+                    // Quant shown only when active (keeps the common plan
+                    // line stable for existing tests and eyes).
+                    if (vd.quant != .none) {
+                        try line.print(gpa, ", quant {s}", .{vd.quant.name()});
+                    }
+                    try line.append(gpa, ')');
                     try lines.append(gpa, try line.toOwnedSlice(gpa));
                 } else {
                     var buf: std.ArrayList(u8) = .empty;

@@ -207,6 +207,7 @@ pub const VectorDef = struct {
     lists: u32,
     nprobe: u32,
     metric: vec_codec.Metric,
+    quant: vec_codec.Quant = .none,
 
     /// Metric tag byte for the catalog image.
     pub fn metricTag(self: VectorDef) u8 {
@@ -224,6 +225,15 @@ pub const VectorDef = struct {
             3 => .ip,
             else => error.Corruption,
         };
+    }
+
+    /// Quant tag byte for the catalog image.
+    pub fn quantTag(self: VectorDef) u8 {
+        return @intFromEnum(self.quant);
+    }
+
+    pub fn quantFromTag(tag: u8) !vec_codec.Quant {
+        return std.enums.fromInt(vec_codec.Quant, tag) orelse return error.Corruption;
     }
 };
 
@@ -606,6 +616,11 @@ pub fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
             try util.encodeUvarint(&out, gpa, vd.lists);
             try util.encodeUvarint(&out, gpa, vd.nprobe);
             try out.append(gpa, vd.metricTag());
+            // Quant tag is mandatory (not trailing-optional: an optional
+            // tail byte would be ambiguous with the next entry's uvarint).
+            // The vector catalog has never been released without it, so no
+            // backward-tolerance path is needed.
+            try out.append(gpa, vd.quantTag());
         }
     }
     return out.toOwnedSlice(gpa);
@@ -744,6 +759,10 @@ pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) 
                 if (pos + 1 > buf.len) return error.Corruption;
                 const metric = try VectorDef.metricFromTag(buf[pos]);
                 pos += 1;
+                // Quant tag is mandatory (see encodeSchema).
+                if (pos + 1 > buf.len) return error.Corruption;
+                const quant = try VectorDef.quantFromTag(buf[pos]);
+                pos += 1;
                 if (vl.value == 0 or vl.value > vec_index.max_lists) return error.Corruption;
                 if (vn.value == 0 or vn.value > vl.value) return error.Corruption;
                 // Exactly one match by name (unknown/duplicate = corruption).
@@ -756,6 +775,7 @@ pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) 
                         .lists = @intCast(vl.value),
                         .nprobe = @intCast(vn.value),
                         .metric = metric,
+                        .quant = quant,
                     };
                     matched = true;
                 }

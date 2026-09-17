@@ -441,7 +441,7 @@ test "hostile vectors: garbage bytes never panic or leak" {
     while (i < 100) : (i += 1) {
         const g = try m.garbage(gpa, 64);
         defer gpa.free(g);
-        if (vec_index.decodeCentroids(gpa, g, 2, 2)) |c| {
+        if (vec_index.decodeCentroids(gpa, g, 2, 2, .none)) |c| {
             vec_index.freeCentroids(gpa, c);
         } else |e| {
             try std.testing.expect(e == error.Corruption);

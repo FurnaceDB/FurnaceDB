@@ -237,6 +237,7 @@ pub const CreateVectorIndex = struct {
     lists: u32,
     nprobe: u32,
     metric: vec_codec.Metric,
+    quant: vec_codec.Quant,
     if_not_exists: bool,
 };
 
@@ -252,6 +253,7 @@ pub const Stmt = union(enum) {
     create_index: CreateIndex,
     drop_index: DropIndex,
     create_vector_index: CreateVectorIndex,
+    reindex: Reindex,
     explain: *Select,
     insert: Insert,
     update: Update,
@@ -423,6 +425,12 @@ fn parseStmt(p: *Parser) !Stmt {
             return .{ .release_sp = try p.parseIdent() };
         },
         .kw_select, .lparen => .{ .select = try parseSelect(p) },
+        // REINDEX is a contextual keyword (plain ident): `REINDEX INDEX name`.
+        .ident => blk: {
+            if (!std.ascii.eqlIgnoreCase(t.span, "reindex")) break :blk ParseError.UnexpectedToken;
+            _ = p.next();
+            break :blk .{ .reindex = try parseReindex(p) };
+        },
         else => ParseError.UnexpectedToken,
     };
 }
@@ -550,9 +558,11 @@ fn parseCreateVectorIndex(p: *Parser) !CreateVectorIndex {
     var lists: u32 = 8;
     var nprobe: ?u32 = null;
     var metric: vec_codec.Metric = .l2;
+    var quant: vec_codec.Quant = .none;
     var seen_lists = false;
     var seen_metric = false;
     var seen_nprobe = false;
+    var seen_quant = false;
     while (true) {
         if (eatWord(p, "lists")) {
             if (seen_lists) return ParseError.UnexpectedToken;
@@ -571,6 +581,11 @@ fn parseCreateVectorIndex(p: *Parser) !CreateVectorIndex {
             seen_nprobe = true;
             const t = try p.expect(.integer);
             nprobe = std.fmt.parseInt(u32, t.span, 10) catch return ParseError.BadLiteral;
+        } else if (eatWord(p, "quantize")) {
+            if (seen_quant) return ParseError.UnexpectedToken;
+            seen_quant = true;
+            const t = try p.expect(.ident);
+            quant = vec_codec.Quant.parse(t.span) orelse return ParseError.BadLiteral;
         } else break;
     }
     const np = nprobe orelse @min(lists, 4);
@@ -582,8 +597,22 @@ fn parseCreateVectorIndex(p: *Parser) !CreateVectorIndex {
         .lists = lists,
         .nprobe = np,
         .metric = metric,
+        .quant = quant,
         .if_not_exists = ine,
     };
+}
+
+/// REINDEX target: rebuild one vector index's centroids + postings over
+/// current rows (same params, fresh training). Plain indexes need no
+/// rebuild (they track writes exactly), so only vector names qualify.
+pub const Reindex = struct {
+    name: []u8,
+};
+
+fn parseReindex(p: *Parser) !Reindex {
+    // REINDEX INDEX name (INDEX is the real keyword here).
+    _ = try p.expect(.kw_index);
+    return .{ .name = try p.parseIdent() };
 }
 
 fn parseDropIndex(p: *Parser) !DropIndex {
@@ -1268,4 +1297,33 @@ test "parse errors" {
     }
     // Empty.
     try std.testing.expectError(error.EmptyStatement, parse(gpa, "  ;  "));
+}
+
+test "parse vector index options and reindex" {
+    const gpa = std.testing.allocator;
+    var ps = try parse(gpa, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 4 METRIC cosine NPROBE 2 QUANTIZE sq8;");
+    defer ps.deinit();
+    const ci = ps.stmt.create_vector_index;
+    try std.testing.expectEqualStrings("iv", ci.name);
+    try std.testing.expectEqual(@as(u32, 4), ci.lists);
+    try std.testing.expectEqual(@as(u32, 2), ci.nprobe);
+    try std.testing.expectEqual(vec_codec.Metric.cosine, ci.metric);
+    try std.testing.expectEqual(vec_codec.Quant.sq8, ci.quant);
+    var ps2 = try parse(gpa, "REINDEX INDEX iv;");
+    defer ps2.deinit();
+    try std.testing.expectEqualStrings("iv", ps2.stmt.reindex.name);
+    // Duplicates, unknown options and bad shapes fail loudly.
+    const bad = [_][]const u8{
+        "CREATE VECTOR INDEX i ON d (e) LISTS 4 LISTS 4;",
+        "CREATE VECTOR INDEX i ON d (e) QUANTIZE pq;",
+        "CREATE VECTOR INDEX i ON d (e) METRIC manhattan;",
+        "CREATE VECTOR INDEX i ON d (e) NPROBE 9 LISTS 4;",
+        "REINDEX TABLE t;",
+        "REINDEX;",
+    };
+    for (bad) |stmt| {
+        var pb = parse(gpa, stmt) catch continue;
+        pb.deinit();
+        return error.TestUnexpectedResult;
+    }
 }

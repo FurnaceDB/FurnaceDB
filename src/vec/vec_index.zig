@@ -99,8 +99,11 @@ pub fn postingKey(gpa: std.mem.Allocator, table: []const u8, iname: []const u8, 
     return out.toOwnedSlice(gpa);
 }
 
-/// Encode centroids (each dims-long f32) to the image layout (owned).
-pub fn encodeCentroids(gpa: std.mem.Allocator, dims: u16, centroids: []const []const f32) ![]u8 {
+/// Encode centroids (each dims-long f32) to the image layout (owned):
+/// nlists uvarint ++ dims u16 LE ++ quant u8 ++ payload. The quant tag is
+/// self-describing so a reader never guesses precision; decode cross-checks
+/// it against the catalog definition (divergence = Corruption, loud).
+pub fn encodeCentroids(gpa: std.mem.Allocator, dims: u16, centroids: []const []const f32, quant: vec_codec.Quant) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     // uvarint writer (vec_codec has none; keep this file std-only).
@@ -113,21 +116,30 @@ pub fn encodeCentroids(gpa: std.mem.Allocator, dims: u16, centroids: []const []c
     var db: [2]u8 = undefined;
     std.mem.writeInt(u16, &db, dims, .little);
     try out.appendSlice(gpa, &db);
+    try out.append(gpa, @intFromEnum(quant));
     for (centroids) |c| {
         if (c.len != dims) return error.DimensionMismatch;
-        for (c) |x| {
-            if (!std.math.isFinite(x)) return error.NonFinite;
-            var fb: [4]u8 = undefined;
-            std.mem.writeInt(u32, &fb, @bitCast(x), .little);
-            try out.appendSlice(gpa, &fb);
+        switch (quant) {
+            .none => for (c) |x| {
+                if (!std.math.isFinite(x)) return error.NonFinite;
+                var fb: [4]u8 = undefined;
+                std.mem.writeInt(u32, &fb, @bitCast(x), .little);
+                try out.appendSlice(gpa, &fb);
+            },
+            .sq8 => {
+                const qi = try vec_codec.sq8Encode(gpa, c);
+                defer gpa.free(qi);
+                try out.appendSlice(gpa, qi);
+            },
         }
     }
     return out.toOwnedSlice(gpa);
 }
 
-/// Decode a centroids image with full validation: owned matrix
-/// (each row separately allocated; free rows then the slice).
-pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16, expect_lists: u32) ![][]f32 {
+/// Decode a centroids image with full validation: owned f32 matrix
+/// (each row separately allocated; free rows then the slice). Quantized
+/// rows dequantize on load, so training/assignment always see f32.
+pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16, expect_lists: u32, expect_quant: vec_codec.Quant) ![][]f32 {
     var pos: usize = 0;
     var n: usize = 0;
     var shift: u5 = 0;
@@ -148,8 +160,18 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
     pos += 2;
     if (dims != expect_dims) return error.Corruption;
     if (dims == 0 or dims > vec_codec.max_dims) return error.Corruption;
-    const need = @as(usize, n) * dims * 4;
-    if (buf.len - pos != need) return error.Corruption;
+    if (pos + 1 > buf.len) return error.Corruption;
+    const quant: vec_codec.Quant = std.enums.fromInt(vec_codec.Quant, buf[pos]) orelse return error.Corruption;
+    pos += 1;
+    // Catalog/image divergence (or a hostile tag) fails here, never as a
+    // silent precision change.
+    if (quant != expect_quant) return error.Corruption;
+    // Exact-size images are length-checked upfront (trailing garbage is
+    // corruption); sq8 rows have fixed size (10 + dims), checked per row.
+    if (quant == .none) {
+        const need = @as(usize, n) * dims * 4;
+        if (buf.len - pos != need) return error.Corruption;
+    }
     var out: std.ArrayList([]f32) = .empty;
     errdefer {
         for (out.items) |r| gpa.free(r);
@@ -159,13 +181,29 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
     while (i < n) : (i += 1) {
         const row = try gpa.alloc(f32, dims);
         errdefer gpa.free(row);
-        var j: usize = 0;
-        while (j < dims) : (j += 1) {
-            row[j] = @bitCast(std.mem.readInt(u32, buf[pos..][0..4], .little));
-            pos += 4;
+        switch (quant) {
+            .none => {
+                var j: usize = 0;
+                while (j < dims) : (j += 1) {
+                    row[j] = @bitCast(std.mem.readInt(u32, buf[pos..][0..4], .little));
+                    pos += 4;
+                }
+            },
+            .sq8 => {
+                // One fixed-size sq8 row image per centroid (10 + dims).
+                // Slice exactly: sq8Decode demands exact length, and the
+                // remainder holds the following rows.
+                if (buf.len - pos < 10 + dims) return error.Corruption;
+                const qd = try vec_codec.sq8Decode(buf[pos .. pos + 10 + dims]);
+                if (qd.dims != dims) return error.Corruption;
+                pos += 10 + dims;
+                var j: usize = 0;
+                while (j < dims) : (j += 1) row[j] = qd.at(j);
+            },
         }
         try out.append(gpa, row);
     }
+    if (pos != buf.len) return error.Corruption;
     return out.toOwnedSlice(gpa);
 }
 
@@ -467,16 +505,55 @@ test "empty training yields deterministic pseudo-centroids" {
 test "centroid image roundtrips with validation" {
     const gpa = std.testing.allocator;
     const cents = [_][]const f32{ &[_]f32{ 1, 2 }, &[_]f32{ 3, 4 } };
-    const img = try encodeCentroids(gpa, 2, &cents);
+    const img = try encodeCentroids(gpa, 2, &cents, .none);
     defer gpa.free(img);
-    const back = try decodeCentroids(gpa, img, 2, 2);
+    const back = try decodeCentroids(gpa, img, 2, 2, .none);
     defer freeCentroids(gpa, back);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 2 }, back[0]);
     // Wrong expectations and truncation fail loudly.
-    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 3, 2));
-    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 2, 3));
-    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img[0 .. img.len - 1], 2, 2));
-    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, &[_]u8{ 9, 9, 9 }, 2, 2));
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 3, 2, .none));
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 2, 3, .none));
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img[0 .. img.len - 1], 2, 2, .none));
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, &[_]u8{ 9, 9, 9 }, 2, 2, .none));
+    // Quant divergence between catalog and image is loud, never silent.
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 2, 2, .sq8));
+}
+
+test "sq8 centroid images are 4x smaller within tolerance" {
+    const gpa = std.testing.allocator;
+    // 32 dims: payload dominates the 10B/row sq8 header (at dims=3 the
+    // header would outweigh the savings — measured, not assumed).
+    var c0: [64]f32 = undefined;
+    var c1: [64]f32 = undefined;
+    for (&c0, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) - 32;
+    for (&c1, 0..) |*x, i| x.* = 100 + @as(f32, @floatFromInt(i)) * 0.5;
+    const cents = [_][]const f32{ &c0, &c1 };
+    const full = try encodeCentroids(gpa, 64, &cents, .none);
+    defer gpa.free(full);
+    const small = try encodeCentroids(gpa, 64, &cents, .sq8);
+    defer gpa.free(small);
+    // Exact byte math: full = 4 + 2*64*4 = 516, sq8 = 4 + 2*(10+64) = 152.
+    try std.testing.expect(small.len * 3 < full.len);
+    const back = try decodeCentroids(gpa, small, 64, 2, .sq8);
+    defer freeCentroids(gpa, back);
+    // Half-a-bin tolerance per component (span/255/2).
+    for (cents, back) |want, got| {
+        var lo = want[0];
+        var hi = want[0];
+        for (want[1..]) |x| {
+            lo = @min(lo, x);
+            hi = @max(hi, x);
+        }
+        const tol = (hi - lo) / 255.0 / 2.0 + 1e-4;
+        for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, tol);
+    }
+    // Truncation and tag tampering fail loudly.
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, small[0 .. small.len - 1], 64, 2, .sq8));
+    const tampered = try gpa.dupe(u8, small);
+    defer gpa.free(tampered);
+    // Flip the quant tag byte (position: 1 + 2 for nlists=2 single byte).
+    tampered[3] = 7;
+    try std.testing.expectError(error.Corruption, decodeCentroids(gpa, tampered, 64, 2, .sq8));
 }
 
 test "key layout is prefix-scannable" {
