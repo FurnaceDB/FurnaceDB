@@ -90,6 +90,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             defer db.close();
             try db.set(args[3], args[4]);
             try out.writeAll("ok\n");
+            try db.syncAll();
         },
         .get => {
             if (args.len != 4) return error.Usage;
@@ -102,6 +103,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             } else {
                 return error.KeyNotFound;
             }
+            try db.syncAll();
         },
         .delete => {
             if (args.len != 4) return error.Usage;
@@ -109,6 +111,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             defer db.close();
             try db.delete(args[3]);
             try out.writeAll("ok\n");
+            try db.syncAll();
         },
         .scan => {
             if (args.len > 4) return error.Usage;
@@ -124,6 +127,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 n += 1;
             }
             std.log.info("scanned {d} keys", .{n});
+            try db.syncAll();
         },
         .compact => {
             if (args.len != 3 and args.len != 5) return error.Usage;
@@ -133,6 +137,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             defer db.close();
             try db.compact(start, end);
             try out.writeAll("ok\n");
+            try db.syncAll();
         },
         .checkpoint => {
             if (args.len != 4) return error.Usage;
@@ -140,6 +145,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             defer db.close();
             try db.checkpoint(args[3]);
             try out.writeAll("ok\n");
+            try db.syncAll();
         },
         .ingest => {
             if (args.len < 4) return error.Usage;
@@ -147,6 +153,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             defer db.close();
             try db.ingest(args[3..]);
             try out.writeAll("ok\n");
+            try db.syncAll();
         },
         .verify => {
             if (args.len != 3) return error.Usage;
@@ -154,6 +161,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             defer db.close();
             const st = try db.checkLevels();
             try out.print("ok: {d} levels, {d} files, {d} entries\n", .{ st.levels_checked, st.files_checked, st.entries_checked });
+            try db.syncAll();
         },
         .dump => {
             if (args.len != 3) return error.Usage;
@@ -169,6 +177,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                     s.level, s.file_num, s.num_entries, s.size_bytes, s.smallest_user, s.largest_user,
                 });
             }
+            try db.syncAll();
         },
         .bench => {
             const n: usize = if (args.len >= 4) try std.fmt.parseInt(usize, args[3], 10) else 10000;
@@ -194,6 +203,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 n, write_ns, @divTrunc(write_ns, nn),
                 n, read_ns,  @divTrunc(read_ns, nn),
             });
+            try db.syncAll();
         },
         .check => {
             if (args.len != 3) return error.Usage;
@@ -208,6 +218,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             try out.print("keys: {d}\nsst_files: {d}\nflushes: {d}\ncompactions: {d}\nformat: {s}\n", .{
                 n, m.live_sst_files, m.flushes, m.compactions, db.formatMajorVersion().name(),
             });
+            try db.syncAll();
         },
         .sql => {
             if (args.len < 4) return error.Usage;
@@ -258,6 +269,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                     try out.writeAll("\n");
                 }
             }
+            try db.syncAll();
         },
     }
 }

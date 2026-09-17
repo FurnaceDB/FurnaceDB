@@ -302,17 +302,53 @@ pub const DB = struct {
     }
 
     /// Flush WAL state, persist metadata and free everything including `self`.
+    /// Best-effort durability: persist failures are swallowed (logged
+    /// nowhere — there is no logger here). Use only on paths where the
+    /// caller cannot propagate an error (plain `defer`); anywhere
+    /// durability matters, call `closeWithError` instead.
     pub fn close(self: *DB) void {
+        self.closeWithError() catch {};
+    }
+
+    /// Fallible close: persists dirty state and REPORTS failures instead of
+    /// swallowing them (full disk, vanished directory, permission loss —
+    /// all loud). Resources are freed on every path: a persist failure
+    /// returns the error AND still releases everything (the error is about
+    /// data, never about leaks). Ownership note: like `close`, this call
+    /// CONSUMES the handle (`self` is destroyed) — never touch `db` again
+    /// afterwards, on success or on failure. The recommended caller pattern
+    /// is `defer db.close()` as the safety net plus a trailing
+    /// `try db.syncAll()` on the success path (the deferred close then
+    /// finds nothing dirty and just frees; on early error returns the net
+    /// still frees best-effort).
+    pub fn closeWithError(self: *DB) !void {
         if (self.closed) return;
         self.closed = true;
-        // Persist only when state actually diverged (plus never on read-only
-        // opens, which cannot mutate). Fresh databases already wrote their
-        // manifest during open, so skipping here loses nothing.
+        // Persist first so a failure still frees everything below.
         if (!self.opts.read_only and self.dirty) {
-            self.syncWal() catch {};
-            self.persistManifest() catch {};
-            self.persistKeyspans() catch {};
+            errdefer self.freeResources();
+            try self.syncWal();
+            try self.persistManifest();
+            try self.persistKeyspans();
         }
+        self.freeResources();
+    }
+
+    /// Persist all dirty state WITHOUT closing (the fallible half of close).
+    /// On success `dirty` clears, so a later `close()` only frees. Lets a
+    /// caller report durability failures loudly while keeping the plain
+    /// `defer db.close()` safety net (which alone cannot propagate errors).
+    pub fn syncAll(self: *DB) !void {
+        if (self.closed) return;
+        if (self.opts.read_only or !self.dirty) return;
+        try self.syncWal();
+        try self.persistManifest();
+        try self.persistKeyspans();
+        self.dirty = false;
+    }
+
+    /// Release all owned state and destroy `self` (infallible half of close).
+    fn freeResources(self: *DB) void {
         self.mem.deinit();
         self.allocator.destroy(self.mem);
         for (self.immutables.items) |m| {

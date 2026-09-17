@@ -1582,3 +1582,72 @@ test "db blob gc rerun converges, live data intact" {
     defer gpa.free(v);
     try std.testing.expectEqualSlices(u8, &big, v);
 }
+
+test "closeWithError persists, reports failure, frees exactly once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-db-close-err-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    // Happy path: loud close persists like the quiet one.
+    {
+        var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+        try db.set("k", "v");
+        try db.closeWithError();
+    }
+    {
+        // Disarmable handle: closeWithError consumes (destroys) the DB, so
+        // a plain `defer db.close()` would use-after-free afterwards. The
+        // optional is nulled right after consuming; the deferred close then
+        // skips. Early `try` failures still close via the defer.
+        var dbo: ?*db_mod.DB = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+        defer if (dbo) |d| d.close();
+        const v = (try dbo.?.get("k")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("v", v);
+        // Failure path: dirty THIS handle (a clean close persists nothing
+        // and would succeed vacuously), yank the directory, then close
+        // loudly. Any error is accepted (platform/file-state dependent);
+        // what matters is (a) it errors instead of claiming success,
+        // (b) no leak (testing allocator enforces), (c) no crash.
+        try dbo.?.set("doomed", "1");
+        try dir.deleteTree(io, dirname);
+        const close_result = dbo.?.closeWithError();
+        dbo = null; // consumed on all paths — never touch again
+        if (close_result) {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    // syncAll: loud persist without closing; a later close() only frees.
+    // (The failure path above deleted the directory; rebuild it.)
+    try dir.createDirPath(io, dirname);
+    {
+        var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+        defer db.close();
+        try db.set("s", "1");
+        try db.syncAll();
+        try db.syncAll(); // second call: nothing dirty, still success
+        try db.set("s", "2");
+        try db.syncAll();
+    }
+    {
+        var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+        defer db.close();
+        const v = (try db.get("s")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqualStrings("2", v);
+    }
+    // Read-only close has nothing to persist: always succeeds.
+    // (The failure path above deleted the directory; rebuild it.)
+    try dir.createDirPath(io, dirname);
+    {
+        var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+        try db.set("k2", "v2");
+        try db.closeWithError();
+        var ro = try db_mod.DB.open(gpa, io, dirname, .{ .create_if_missing = false, .read_only = true });
+        // No defer: closeWithError consumes the handle on all paths.
+        try ro.closeWithError();
+    }
+}
