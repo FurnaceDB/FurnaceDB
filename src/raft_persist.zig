@@ -11,7 +11,9 @@
 
 const std = @import("std");
 const types = @import("raft_types.zig");
-const db_mod = @import("db.zig");
+const kv_mod = @import("kv.zig");
+
+const KvStore = kv_mod.KvStore;
 
 pub const Term = types.Term;
 pub const Index = types.Index;
@@ -67,8 +69,7 @@ fn parseLogIndex(key: []const u8) ?Index {
 }
 
 /// Persist term + vote (always synced, mirroring toydb's unconditional flush).
-pub fn saveHardState(db: *db_mod.DB, term: Term, voted_for: ?types.NodeID) !void {
-    const gpa = db.allocator;
+pub fn saveHardState(store: KvStore, gpa: std.mem.Allocator, term: Term, voted_for: ?types.NodeID) !void {
     const k = try metaKey(gpa, "hs");
     defer gpa.free(k);
     var v: [17]u8 = undefined;
@@ -80,15 +81,14 @@ pub fn saveHardState(db: *db_mod.DB, term: Term, voted_for: ?types.NodeID) !void
         v[8] = 0;
         std.mem.writeInt(u64, v[9..17], 0, .little);
     }
-    try db.set(k, &v);
+    try store.put(k, &v);
 }
 
 /// Load hard state; absent keys read as a fresh `{0, null}`.
-pub fn loadHardState(db: *db_mod.DB) !HardState {
-    const gpa = db.allocator;
+pub fn loadHardState(store: KvStore, gpa: std.mem.Allocator) !HardState {
     const k = try metaKey(gpa, "hs");
     defer gpa.free(k);
-    const v = (try db.get(k)) orelse return .{};
+    const v = (try store.get(gpa, k)) orelse return .{};
     defer gpa.free(v);
     if (v.len != 17) return error.Corruption;
     const voted = v[8] == 1;
@@ -99,8 +99,7 @@ pub fn loadHardState(db: *db_mod.DB) !HardState {
 }
 
 /// Persist one log entry (term + command; empty command = noop).
-pub fn writeLogEntry(db: *db_mod.DB, entry: *const Entry) !void {
-    const gpa = db.allocator;
+pub fn writeLogEntry(store: KvStore, gpa: std.mem.Allocator, entry: *const Entry) !void {
     const k = try logKey(gpa, entry.index);
     defer gpa.free(k);
     var buf: std.ArrayList(u8) = .empty;
@@ -109,53 +108,62 @@ pub fn writeLogEntry(db: *db_mod.DB, entry: *const Entry) !void {
     std.mem.writeInt(u64, &tb, entry.term, .little);
     try buf.appendSlice(gpa, &tb);
     if (entry.command) |c| try buf.appendSlice(gpa, c);
-    try db.set(k, buf.items);
+    try store.put(k, buf.items);
 }
 
 /// Atomically persist a contiguous entry range.
-pub fn writeLogEntries(db: *db_mod.DB, entries: []const Entry) !void {
+pub fn writeLogEntries(store: KvStore, gpa: std.mem.Allocator, entries: []const Entry) !void {
     if (entries.len == 0) return;
-    var b = db.newBatch();
-    defer b.deinit();
+    // Borrowed slices: keys/bufs are owned temps freed after the atomic apply.
+    var writes: std.ArrayList(kv_mod.Write) = .empty;
+    defer writes.deinit(gpa);
+    var keys: std.ArrayList([]u8) = .empty;
+    defer {
+        for (keys.items) |k| gpa.free(k);
+        keys.deinit(gpa);
+    }
+    var vals: std.ArrayList([]u8) = .empty;
+    defer {
+        for (vals.items) |buf| gpa.free(buf);
+        vals.deinit(gpa);
+    }
     for (entries) |*e| {
-        const k = try logKey(db.allocator, e.index);
-        defer db.allocator.free(k);
+        const k = try logKey(gpa, e.index);
+        errdefer gpa.free(k);
+        try keys.append(gpa, k);
         var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(db.allocator);
+        errdefer buf.deinit(gpa);
         var tb: [8]u8 = undefined;
         std.mem.writeInt(u64, &tb, e.term, .little);
-        try buf.appendSlice(db.allocator, &tb);
-        if (e.command) |c| try buf.appendSlice(db.allocator, c);
-        try b.set(k, buf.items);
+        try buf.appendSlice(gpa, &tb);
+        if (e.command) |c| try buf.appendSlice(gpa, c);
+        try vals.append(gpa, try buf.toOwnedSlice(gpa));
+        try writes.append(gpa, .{ .key = k, .value = vals.items[vals.items.len - 1] });
     }
-    try db.apply(&b);
+    try store.apply(writes.items);
 }
 
 /// Delete persisted log entries in [from_incl, to_incl] (no-op if empty).
-pub fn deleteLogRange(db: *db_mod.DB, from_incl: Index, to_incl: Index) !void {
+pub fn deleteLogRange(store: KvStore, gpa: std.mem.Allocator, from_incl: Index, to_incl: Index) !void {
     if (to_incl < from_incl) return;
-    const gpa = db.allocator;
     const log_prefix = try metaKey(gpa, "log/");
     defer gpa.free(log_prefix);
-    var it = try db.newIter(.{ .prefix = log_prefix });
-    defer it.deinit();
-    var b = db.newBatch();
-    defer b.deinit();
-    var any = false;
-    it.seekToFirst();
-    while (it.valid()) : (it.next()) {
-        if (parseLogIndex(it.key())) |idx| {
-            if (idx >= from_incl and idx <= to_incl) {
-                try b.delete(it.key());
-                any = true;
-            }
+    const kvs = try store.scan(gpa, log_prefix);
+    defer kv_mod.freeKVs(gpa, kvs);
+    var writes: std.ArrayList(kv_mod.Write) = .empty;
+    defer writes.deinit(gpa);
+    for (kvs) |*kv| {
+        const idx = parseLogIndex(kv.key) orelse continue;
+        if (idx >= from_incl and idx <= to_incl) {
+            try writes.append(gpa, .{ .key = kv.key, .value = null });
         }
     }
-    if (any) try db.apply(&b);
+    if (writes.items.len > 0) try store.apply(writes.items);
 }
 
-/// Load persisted entries with index >= `from`, in ascending order.
-pub fn loadLogEntries(db: *db_mod.DB, allocator: std.mem.Allocator, from: Index) !std.ArrayList(Entry) {
+/// Load persisted entries with index >= `from`, in ascending order
+/// (`scan` already returns ascending order).
+pub fn loadLogEntries(store: KvStore, allocator: std.mem.Allocator, from: Index) !std.ArrayList(Entry) {
     var out: std.ArrayList(Entry) = .empty;
     errdefer {
         for (out.items) |*e| e.deinit(allocator);
@@ -163,13 +171,12 @@ pub fn loadLogEntries(db: *db_mod.DB, allocator: std.mem.Allocator, from: Index)
     }
     const log_prefix = try metaKey(allocator, "log/");
     defer allocator.free(log_prefix);
-    var it = try db.newIter(.{ .prefix = log_prefix });
-    defer it.deinit();
-    it.seekToFirst();
-    while (it.valid()) : (it.next()) {
-        const idx = parseLogIndex(it.key()) orelse continue;
+    const kvs = try store.scan(allocator, log_prefix);
+    defer kv_mod.freeKVs(allocator, kvs);
+    for (kvs) |*kv| {
+        const idx = parseLogIndex(kv.key) orelse continue;
         if (idx < from) continue;
-        const raw = it.value();
+        const raw = kv.value;
         if (raw.len < 8) return error.Corruption;
         const term = std.mem.readInt(u64, raw[0..8], .little);
         const cmd = if (raw.len > 8) try allocator.dupe(u8, raw[8..]) else null;
@@ -180,34 +187,34 @@ pub fn loadLogEntries(db: *db_mod.DB, allocator: std.mem.Allocator, from: Index)
 }
 
 /// Highest persisted log index (0 when the log is empty).
-pub fn loadLastIndex(db: *db_mod.DB) !Index {
-    const gpa = db.allocator;
+/// Linear scan over the log prefix: Raft metadata is small (bounded log +
+/// snapshots truncate it), so this stays cheap; the DB adapter could
+/// seekToLast in O(log n), but the interface keeps one ascending-scan
+/// primitive so fakes stay trivially correct.
+pub fn loadLastIndex(store: KvStore, gpa: std.mem.Allocator) !Index {
     const log_prefix = try metaKey(gpa, "log/");
     defer gpa.free(log_prefix);
-    var it = try db.newIter(.{ .prefix = log_prefix });
-    defer it.deinit();
-    it.seekToLast();
-    if (!it.valid()) return 0;
-    return parseLogIndex(it.key()) orelse 0;
+    const kvs = try store.scan(gpa, log_prefix);
+    defer kv_mod.freeKVs(gpa, kvs);
+    if (kvs.len == 0) return 0;
+    return parseLogIndex(kvs[kvs.len - 1].key) orelse 0;
 }
 
 /// Persist the commit index + term (best-effort durable; recoverable via quorum).
-pub fn saveCommit(db: *db_mod.DB, index: Index, term: Term) !void {
-    const gpa = db.allocator;
+pub fn saveCommit(store: KvStore, gpa: std.mem.Allocator, index: Index, term: Term) !void {
     const k = try metaKey(gpa, "commit");
     defer gpa.free(k);
     var v: [16]u8 = undefined;
     std.mem.writeInt(u64, v[0..8], index, .little);
     std.mem.writeInt(u64, v[8..16], term, .little);
-    try db.set(k, &v);
+    try store.put(k, &v);
 }
 
 /// Load the commit point; absent reads as zero.
-pub fn loadCommit(db: *db_mod.DB) !struct { index: Index, term: Term } {
-    const gpa = db.allocator;
+pub fn loadCommit(store: KvStore, gpa: std.mem.Allocator) !struct { index: Index, term: Term } {
     const k = try metaKey(gpa, "commit");
     defer gpa.free(k);
-    const v = (try db.get(k)) orelse return .{ .index = 0, .term = 0 };
+    const v = (try store.get(gpa, k)) orelse return .{ .index = 0, .term = 0 };
     defer gpa.free(v);
     if (v.len != 16) return error.Corruption;
     return .{
@@ -217,8 +224,7 @@ pub fn loadCommit(db: *db_mod.DB) !struct { index: Index, term: Term } {
 }
 
 /// Persist a snapshot (overwrites any previous one).
-pub fn saveSnapshot(db: *db_mod.DB, snap: *const Snapshot) !void {
-    const gpa = db.allocator;
+pub fn saveSnapshot(store: KvStore, gpa: std.mem.Allocator, snap: *const Snapshot) !void {
     const k = try metaKey(gpa, "snap");
     defer gpa.free(k);
     var buf: std.ArrayList(u8) = .empty;
@@ -229,15 +235,15 @@ pub fn saveSnapshot(db: *db_mod.DB, snap: *const Snapshot) !void {
     std.mem.writeInt(u64, hb[16..24], @as(u64, snap.data.len), .little);
     try buf.appendSlice(gpa, &hb);
     try buf.appendSlice(gpa, snap.data);
-    try db.set(k, buf.items);
+    try store.put(k, buf.items);
 }
 
 /// Load the snapshot, or null when none was taken.
-pub fn loadSnapshot(db: *db_mod.DB, allocator: std.mem.Allocator) !?Snapshot {
+pub fn loadSnapshot(store: KvStore, allocator: std.mem.Allocator) !?Snapshot {
     const gpa = allocator;
     const k = try metaKey(gpa, "snap");
     defer gpa.free(k);
-    const v = (try db.get(k)) orelse return null;
+    const v = (try store.get(gpa, k)) orelse return null;
     defer gpa.free(v);
     if (v.len < 24) return error.Corruption;
     const len: usize = @intCast(std.mem.readInt(u64, v[16..24], .little));
@@ -250,41 +256,33 @@ pub fn loadSnapshot(db: *db_mod.DB, allocator: std.mem.Allocator) !?Snapshot {
 }
 
 test "hard state roundtrip" {
+    // Memory fake: persistence logic needs no disk (the DB adapter path is
+    // covered in kv.zig; cluster tests cover the integrated stack).
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-raft-persist-hs-001";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer database.close();
-    try std.testing.expectEqualDeep(HardState{}, try loadHardState(database));
-    try saveHardState(database, 7, 3);
-    try std.testing.expectEqualDeep(HardState{ .term = 7, .voted_for = 3 }, try loadHardState(database));
-    try saveHardState(database, 8, null);
-    try std.testing.expectEqualDeep(HardState{ .term = 8, .voted_for = null }, try loadHardState(database));
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
+    try std.testing.expectEqualDeep(HardState{}, try loadHardState(store, gpa));
+    try saveHardState(store, gpa, 7, 3);
+    try std.testing.expectEqualDeep(HardState{ .term = 7, .voted_for = 3 }, try loadHardState(store, gpa));
+    try saveHardState(store, gpa, 8, null);
+    try std.testing.expectEqualDeep(HardState{ .term = 8, .voted_for = null }, try loadHardState(store, gpa));
 }
 
 test "log entries roundtrip with truncation" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-raft-persist-log-001";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer database.close();
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
     var e1 = Entry{ .index = 1, .term = 1, .command = try gpa.dupe(u8, "a") };
     defer e1.deinit(gpa);
     var e2 = Entry{ .index = 2, .term = 1, .command = null };
     defer e2.deinit(gpa);
     var e3 = Entry{ .index = 3, .term = 2, .command = try gpa.dupe(u8, "b") };
     defer e3.deinit(gpa);
-    try writeLogEntries(database, &[_]Entry{ e1, e2, e3 });
-    try std.testing.expectEqual(@as(Index, 3), try loadLastIndex(database));
-    var loaded = try loadLogEntries(database, gpa, 2);
+    try writeLogEntries(store, gpa, &[_]Entry{ e1, e2, e3 });
+    try std.testing.expectEqual(@as(Index, 3), try loadLastIndex(store, gpa));
+    var loaded = try loadLogEntries(store, gpa, 2);
     defer {
         for (loaded.items) |*e| e.deinit(gpa);
         loaded.deinit(gpa);
@@ -292,15 +290,15 @@ test "log entries roundtrip with truncation" {
     try std.testing.expectEqual(@as(usize, 2), loaded.items.len);
     try std.testing.expect(loaded.items[0].command == null);
     try std.testing.expectEqualStrings("b", loaded.items[1].command.?);
-    try deleteLogRange(database, 3, 3);
-    try std.testing.expectEqual(@as(Index, 2), try loadLastIndex(database));
-    try saveCommit(database, 2, 1);
-    const c = try loadCommit(database);
+    try deleteLogRange(store, gpa, 3, 3);
+    try std.testing.expectEqual(@as(Index, 2), try loadLastIndex(store, gpa));
+    try saveCommit(store, gpa, 2, 1);
+    const c = try loadCommit(store, gpa);
     try std.testing.expectEqual(@as(Index, 2), c.index);
     var snap = Snapshot{ .last_index = 2, .last_term = 1, .data = try gpa.dupe(u8, "snapdata") };
     defer snap.deinit(gpa);
-    try saveSnapshot(database, &snap);
-    var loaded_snap = (try loadSnapshot(database, gpa)).?;
+    try saveSnapshot(store, gpa, &snap);
+    var loaded_snap = (try loadSnapshot(store, gpa)).?;
     defer loaded_snap.deinit(gpa);
     try std.testing.expectEqualStrings("snapdata", loaded_snap.data);
 }

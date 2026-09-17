@@ -23,7 +23,7 @@ const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
 const rlog = @import("raft_log.zig");
 const persist = @import("raft_persist.zig");
-const db_mod = @import("db.zig");
+const kv_mod = @import("kv.zig");
 const util = @import("util.zig");
 
 pub const NodeID = types.NodeID;
@@ -153,19 +153,20 @@ pub const Node = struct {
     outbox: std.ArrayList(Envelope),
     responses: std.ArrayList(ClientResponse),
     sm: StateMachine,
-    db: *db_mod.DB, // borrowed persistence handle; owner closes it
+    store: kv_mod.KvStore, // borrowed persistence handle; owner closes the backend
     metrics: RaftMetrics,
 
     /// Open a node, recovering durable state (term/vote/log/commit/snapshot).
-    /// `peers` must exclude `id`. The DB and state machine stay owned by the
-    /// caller; `close` frees only node-internal state.
+    /// `peers` must exclude `id`. The backend and state machine stay owned by
+    /// the caller; `close` frees only node-internal state. Production passes
+    /// `kv.fromDb(db)`; tests can pass a memory store.
     pub fn open(
         allocator: std.mem.Allocator,
         id: NodeID,
         peers: []const NodeID,
         config: Config,
         sm: StateMachine,
-        db: *db_mod.DB,
+        store: kv_mod.KvStore,
         seed: u64,
     ) !*Node {
         std.debug.assert(config.election_timeout_max > config.election_timeout_min);
@@ -192,14 +193,14 @@ pub const Node = struct {
             .outbox = .empty,
             .responses = .empty,
             .sm = sm,
-            .db = db,
+            .store = store,
             .metrics = .{},
         };
         // Recover durable state.
-        const hs = try persist.loadHardState(db);
+        const hs = try persist.loadHardState(store, allocator);
         self.term = hs.term;
         self.voted_for = hs.voted_for;
-        if (try persist.loadSnapshot(db, allocator)) |snap| {
+        if (try persist.loadSnapshot(store, allocator)) |snap| {
             defer {
                 var s = snap;
                 s.deinit(allocator);
@@ -207,7 +208,7 @@ pub const Node = struct {
             self.log.base_index = snap.last_index;
             self.log.base_term = snap.last_term;
         }
-        var loaded = try persist.loadLogEntries(db, allocator, self.log.base_index + 1);
+        var loaded = try persist.loadLogEntries(store, allocator, self.log.base_index + 1);
         defer {
             for (loaded.items) |*e| if (e.command) |c| allocator.free(c);
             loaded.deinit(allocator);
@@ -218,7 +219,7 @@ pub const Node = struct {
             errdefer if (cmd) |c| allocator.free(c);
             try self.log.entries.append(allocator, .{ .index = e.index, .term = e.term, .command = cmd });
         }
-        const commit = try persist.loadCommit(db);
+        const commit = try persist.loadCommit(store, allocator);
         const last = self.log.lastIndex();
         std.debug.assert(commit.index <= @max(last, self.log.base_index));
         self.commit_index = @min(commit.index, last);
@@ -403,7 +404,7 @@ pub const Node = struct {
         std.debug.assert(term >= self.term);
         self.term = term;
         self.voted_for = null;
-        try persist.saveHardState(self.db, term, null);
+        try persist.saveHardState(self.store, self.allocator, term, null);
         try self.abortPending();
         self.deinitRole();
         self.role = .{
@@ -459,7 +460,7 @@ pub const Node = struct {
         self.metrics.elections_started += 1;
         self.term += 1;
         self.voted_for = self.id;
-        try persist.saveHardState(self.db, self.term, self.id);
+        try persist.saveHardState(self.store, self.allocator, self.term, self.id);
         self.deinitRole();
         self.role = .{
             .candidate = .{ .votes = .empty, .elapsed = 0, .timeout = 0 },
@@ -514,7 +515,7 @@ pub const Node = struct {
         std.debug.assert(self.role == .leader);
         const idx = try self.log.append(self.term, command);
         const stored = self.log.get(idx).?;
-        try persist.writeLogEntry(self.db, stored);
+        try persist.writeLogEntry(self.store, self.allocator, stored);
         for (self.peers) |p| try self.replicateTo(p);
         // Single-node clusters (and already-quorate appends) commit here;
         // otherwise the acks drive advancement.
@@ -577,7 +578,7 @@ pub const Node = struct {
         if (caught_up) return;
         if (prog.next_index <= self.log.base_index) {
             if (l.snapshot_inflight.contains(peer)) return;
-            var snap = (try persist.loadSnapshot(self.db, self.allocator)) orelse return error.Corruption;
+            var snap = (try persist.loadSnapshot(self.store, self.allocator)) orelse return error.Corruption;
             defer snap.deinit(self.allocator);
             try l.snapshot_inflight.put(self.allocator, peer, snap.last_index);
             const data = try self.allocator.dupe(u8, snap.data);
@@ -632,7 +633,7 @@ pub const Node = struct {
             const e = self.log.get(median) orelse return;
             if (e.term != self.term) return; // §5.4.2: only current-term entries
             self.log.commit(median);
-            try persist.saveCommit(self.db, median, self.term);
+            try persist.saveCommit(self.store, self.allocator, median, self.term);
         }
         try self.applyCommitted();
     }
@@ -728,10 +729,10 @@ pub const Node = struct {
         else
             return; // compacted concurrently; retry later
         var snap = persist.Snapshot{ .last_index = self.applied_index, .last_term = term_at, .data = data };
-        try persist.saveSnapshot(self.db, &snap);
+        try persist.saveSnapshot(self.store, self.allocator, &snap);
         const old_base = self.log.base_index;
         self.log.compact(self.applied_index, term_at);
-        try persist.deleteLogRange(self.db, old_base + 1, self.applied_index);
+        try persist.deleteLogRange(self.store, self.allocator, old_base + 1, self.applied_index);
     }
 
     // -- role dispatch -----------------------------------------------------
@@ -745,7 +746,7 @@ pub const Node = struct {
                         (c.last_term == self.log.lastTerm() and c.last_index >= self.log.lastIndex()));
                 if (grant) {
                     self.voted_for = env.from;
-                    try persist.saveHardState(self.db, self.term, env.from);
+                    try persist.saveHardState(self.store, self.allocator, self.term, env.from);
                     self.resetElectionTimer();
                     try self.send(env.from, .{ .campaign_response = .{ .vote = true } });
                 } else {
@@ -767,7 +768,7 @@ pub const Node = struct {
                 const commit_to = @min(h.commit_index, h.last_index);
                 if (commit_to > self.log.commit_index) {
                     self.log.commit(commit_to);
-                    try persist.saveCommit(self.db, commit_to, self.term);
+                    try persist.saveCommit(self.store, self.allocator, commit_to, self.term);
                 }
                 try self.applyCommitted();
                 try self.send(env.from, .{ .heartbeat_response = .{ .match_index = h.last_index, .read_seq = h.read_seq } });
@@ -787,10 +788,10 @@ pub const Node = struct {
                 const old_last = self.log.lastIndex();
                 try self.log.splice(a.base_index + 1, a.entries);
                 if (self.log.lastIndex() > old_last) {
-                    try persist.writeLogEntries(self.db, self.log.entries.items[old_last - self.log.base_index ..]);
+                    try persist.writeLogEntries(self.store, self.allocator, self.log.entries.items[old_last - self.log.base_index ..]);
                 }
                 if (self.log.lastIndex() < old_last) {
-                    try persist.deleteLogRange(self.db, self.log.lastIndex() + 1, old_last);
+                    try persist.deleteLogRange(self.store, self.allocator, self.log.lastIndex() + 1, old_last);
                 }
                 try self.send(env.from, .{ .append_response = .{ .match_index = self.log.lastIndex(), .reject_index = 0 } });
             },
@@ -812,7 +813,7 @@ pub const Node = struct {
                     return;
                 }
                 var snap = persist.Snapshot{ .last_index = s.last_index, .last_term = s.last_term, .data = s.data };
-                try persist.saveSnapshot(self.db, &snap);
+                try persist.saveSnapshot(self.store, self.allocator, &snap);
                 const old_base = self.log.base_index;
                 // Reset the in-memory log around the snapshot base.
                 for (self.log.entries.items) |*e| e.deinit(self.allocator);
@@ -821,9 +822,9 @@ pub const Node = struct {
                 self.log.base_term = s.last_term;
                 if (self.log.commit_index < s.last_index) {
                     self.log.commit_index = s.last_index;
-                    try persist.saveCommit(self.db, s.last_index, s.last_term);
+                    try persist.saveCommit(self.store, self.allocator, s.last_index, s.last_term);
                 }
-                try persist.deleteLogRange(self.db, old_base + 1, s.last_index);
+                try persist.deleteLogRange(self.store, self.allocator, old_base + 1, s.last_index);
                 try self.sm.installSnapshot(self.sm.ctx, s.data);
                 self.applied_index = s.last_index;
                 self.metrics.snapshots_installed += 1;

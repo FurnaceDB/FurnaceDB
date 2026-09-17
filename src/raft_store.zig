@@ -13,7 +13,7 @@ const std = @import("std");
 const types = @import("raft_types.zig");
 const node_mod = @import("raft_node.zig");
 const persist = @import("raft_persist.zig");
-const db_mod = @import("db.zig");
+const kv_mod = @import("kv.zig");
 const util = @import("util.zig");
 
 pub const Index = types.Index;
@@ -93,21 +93,23 @@ fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// State machine applying replicated ops to a borrowed furnace DB.
-/// All handles borrow; the cluster owns the DB and the store.
+/// State machine applying replicated ops to a borrowed key-value store.
+/// Takes the `KvStore` interface (not `*db.DB`): production passes
+/// `kv.fromDb(db)`, unit tests pass a `MemStore`.
+/// All handles borrow; the cluster owns the backend and the store.
 pub const FurnaceStateMachine = struct {
     allocator: std.mem.Allocator,
-    db: *db_mod.DB,
+    store: kv_mod.KvStore,
     applied_index: Index,
 
-    /// Open against an existing DB, recovering the applied index.
-    pub fn open(allocator: std.mem.Allocator, db: *db_mod.DB) !*FurnaceStateMachine {
+    /// Open against an existing store, recovering the applied index.
+    pub fn open(allocator: std.mem.Allocator, store: kv_mod.KvStore) !*FurnaceStateMachine {
         const self = try allocator.create(FurnaceStateMachine);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .db = db, .applied_index = 0 };
+        self.* = .{ .allocator = allocator, .store = store, .applied_index = 0 };
         const k = try appliedKey(allocator);
         defer allocator.free(k);
-        if (try db.get(k)) |v| {
+        if (try store.get(allocator, k)) |v| {
             defer allocator.free(v);
             if (v.len != 8) return error.Corruption;
             self.applied_index = std.mem.readInt(u64, v[0..8], .little);
@@ -167,21 +169,17 @@ pub const FurnaceStateMachine = struct {
         // Raft's own reserved keys are never valid user data: a replicated
         // write targeting them would corrupt hard state, log or snapshots.
         if (std.mem.startsWith(u8, op.key, persist.prefix)) return error.Corruption;
-        var b = self.db.newBatch();
-        defer b.deinit();
-        switch (op.kind) {
-            .set => try b.set(op.key, op.value),
-            .del => try b.delete(op.key),
-            .get => return error.Corruption, // reads must never replicate
-            _ => return error.Corruption,
-        }
         // Atomic with the op: crash replay re-applies idempotently.
         const ak = try appliedKey(self.allocator);
         defer self.allocator.free(ak);
         var ab: [8]u8 = undefined;
         std.mem.writeInt(u64, &ab, entry.index, .little);
-        try b.set(ak, &ab);
-        try self.db.apply(&b);
+        switch (op.kind) {
+            .set => try self.store.apply(&.{ .{ .key = op.key, .value = op.value }, .{ .key = ak, .value = &ab } }),
+            .del => try self.store.apply(&.{ .{ .key = op.key, .value = null }, .{ .key = ak, .value = &ab } }),
+            .get => return error.Corruption, // reads must never replicate
+            _ => return error.Corruption,
+        }
         self.applied_index = entry.index;
         var out: [8]u8 = undefined;
         std.mem.writeInt(u64, &out, entry.index, .little);
@@ -193,7 +191,7 @@ pub const FurnaceStateMachine = struct {
         defer self.allocator.free(ak);
         var ab: [8]u8 = undefined;
         std.mem.writeInt(u64, &ab, index, .little);
-        try self.db.set(ak, &ab);
+        try self.store.put(ak, &ab);
         self.applied_index = index;
     }
 
@@ -205,7 +203,7 @@ pub const FurnaceStateMachine = struct {
             var out: [1]u8 = .{0};
             return try self.allocator.dupe(u8, &out);
         }
-        const v = try self.db.get(op.key);
+        const v = try self.store.get(self.allocator, op.key);
         defer if (v) |x| self.allocator.free(x);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
@@ -222,35 +220,25 @@ pub const FurnaceStateMachine = struct {
     /// Snapshot image: applied u64LE + count u32LE + klen/key/vlen/value records.
     /// Only non-raft-prefixed user keys are included.
     fn takeSnapshot(self: *FurnaceStateMachine, gpa: std.mem.Allocator) ![]u8 {
-        var kvs: std.ArrayList(struct { k: []u8, v: []u8 }) = .empty;
-        defer {
-            for (kvs.items) |*kv| {
-                gpa.free(kv.k);
-                gpa.free(kv.v);
-            }
-            kvs.deinit(gpa);
-        }
-        var it = try self.db.newIter(.{});
-        defer it.deinit();
-        it.seekToFirst();
-        while (it.valid()) : (it.next()) {
-            if (std.mem.startsWith(u8, it.key(), persist.prefix)) continue;
-            try kvs.append(gpa, .{
-                .k = try gpa.dupe(u8, it.key()),
-                .v = try gpa.dupe(u8, it.value()),
-            });
-        }
+        const kvs = try self.store.scan(gpa, "");
+        defer kv_mod.freeKVs(gpa, kvs);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         var hb: [12]u8 = undefined;
         std.mem.writeInt(u64, hb[0..8], self.applied_index, .little);
-        std.mem.writeInt(u32, hb[8..12], @intCast(kvs.items.len), .little);
+        // Count first: reserved keys are filtered out of the image.
+        var n: u32 = 0;
+        for (kvs) |*kv| {
+            if (!std.mem.startsWith(u8, kv.key, persist.prefix)) n += 1;
+        }
+        std.mem.writeInt(u32, hb[8..12], n, .little);
         try out.appendSlice(gpa, &hb);
-        for (kvs.items) |*kv| {
-            try util.encodeUvarint(&out, gpa, kv.k.len);
-            try out.appendSlice(gpa, kv.k);
-            try util.encodeUvarint(&out, gpa, kv.v.len);
-            try out.appendSlice(gpa, kv.v);
+        for (kvs) |*kv| {
+            if (std.mem.startsWith(u8, kv.key, persist.prefix)) continue;
+            try util.encodeUvarint(&out, gpa, kv.key.len);
+            try out.appendSlice(gpa, kv.key);
+            try util.encodeUvarint(&out, gpa, kv.value.len);
+            try out.appendSlice(gpa, kv.value);
         }
         return out.toOwnedSlice(gpa);
     }
@@ -259,19 +247,36 @@ pub const FurnaceStateMachine = struct {
         if (data.len < 12) return error.Corruption;
         const applied = std.mem.readInt(u64, data[0..8], .little);
         const n = std.mem.readInt(u32, data[8..12], .little);
+        // Validate the image BEFORE touching storage: corrupt input must fail
+        // before any scan/apply work starts, not midway (same atomicity the
+        // old batch path had, but with errors surfacing in parse order).
         var pos: usize = 12;
-        var b = self.db.newBatch();
-        defer b.deinit();
-        // Delete all current user keys first.
-        var it = try self.db.newIter(.{});
-        defer it.deinit();
-        it.seekToFirst();
-        while (it.valid()) : (it.next()) {
-            if (!std.mem.startsWith(u8, it.key(), persist.prefix)) {
-                try b.delete(it.key());
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const kl = try util.decodeUvarint(data[pos..]);
+            pos += kl.len;
+            _ = try util.checkedSlice(data, pos, kl.value);
+            pos += kl.value;
+            const vl = try util.decodeUvarint(data[pos..]);
+            pos += vl.len;
+            _ = try util.checkedSlice(data, pos, vl.value);
+            pos += vl.value;
+        }
+        if (pos != data.len) return error.Corruption;
+        // Delete all current user keys first, then install the image,
+        // atomically with the applied index.
+        const gpa = self.allocator;
+        const cur = try self.store.scan(gpa, "");
+        defer kv_mod.freeKVs(gpa, cur);
+        var writes: std.ArrayList(kv_mod.Write) = .empty;
+        defer writes.deinit(gpa);
+        for (cur) |*kv| {
+            if (!std.mem.startsWith(u8, kv.key, persist.prefix)) {
+                try writes.append(gpa, .{ .key = kv.key, .value = null });
             }
         }
-        var i: u32 = 0;
+        pos = 12;
+        i = 0;
         while (i < n) : (i += 1) {
             const kl = try util.decodeUvarint(data[pos..]);
             pos += kl.len;
@@ -281,30 +286,25 @@ pub const FurnaceStateMachine = struct {
             pos += vl.len;
             const v = try util.checkedSlice(data, pos, vl.value);
             pos += v.len;
-            try b.set(k, v);
+            try writes.append(gpa, .{ .key = k, .value = v });
         }
-        if (pos != data.len) return error.Corruption;
-        const ak = try appliedKey(self.allocator);
-        defer self.allocator.free(ak);
+        const ak = try appliedKey(gpa);
+        defer gpa.free(ak);
         var ab: [8]u8 = undefined;
         std.mem.writeInt(u64, &ab, applied, .little);
-        try b.set(ak, &ab);
-        try self.db.apply(&b);
+        try writes.append(gpa, .{ .key = ak, .value = &ab });
+        try self.store.apply(writes.items);
         self.applied_index = applied;
     }
 };
 
 test "store apply/read roundtrip" {
+    // Memory fake: state-machine logic needs no disk (adapter parity is
+    // covered in kv.zig; cluster tests cover the integrated stack).
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-raft-store-001";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer database.close();
-    var store = try FurnaceStateMachine.open(gpa, database);
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    var store = try FurnaceStateMachine.open(gpa, mem.store());
     defer store.close();
     var sm = store.stateMachine();
     try std.testing.expectEqual(@as(Index, 0), sm.getAppliedIndex(sm.ctx));
@@ -326,15 +326,9 @@ test "store apply/read roundtrip" {
 
 test "store snapshot install roundtrip" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-raft-store-002";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer database.close();
-    var store = try FurnaceStateMachine.open(gpa, database);
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    var store = try FurnaceStateMachine.open(gpa, mem.store());
     defer store.close();
     var sm = store.stateMachine();
     const op1 = try encodeSet(gpa, "a", "1");
@@ -360,15 +354,10 @@ test "store snapshot install roundtrip" {
 
 test "store rejects reserved prefix writes" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-raft-store-003";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer database.close();
-    var store = try FurnaceStateMachine.open(gpa, database);
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const kvstore = mem.store();
+    var store = try FurnaceStateMachine.open(gpa, kvstore);
     defer store.close();
     var sm = store.stateMachine();
     const evil = try encodeSet(gpa, "\x00__raft__/hs", "evil");
@@ -376,11 +365,46 @@ test "store rejects reserved prefix writes" {
     try std.testing.expectError(error.Corruption, sm.apply(sm.ctx, &.{ .index = 1, .term = 1, .command = evil }));
     try std.testing.expectEqual(@as(Index, 0), sm.getAppliedIndex(sm.ctx));
     // Hard state untouched.
-    try std.testing.expectEqualDeep(persist.HardState{}, try persist.loadHardState(database));
+    try std.testing.expectEqualDeep(persist.HardState{}, try persist.loadHardState(kvstore, gpa));
     // Reserved keys are invisible to client reads.
     const q = try encodeGet(gpa, "\x00__raft__/hs");
     defer gpa.free(q);
     const got = try sm.read(sm.ctx, q);
     defer gpa.free(got);
     try std.testing.expect(got[0] == 0);
+}
+
+test "store rejects corrupt snapshot images without mutating data" {
+    const gpa = std.testing.allocator;
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    var store = try FurnaceStateMachine.open(gpa, mem.store());
+    defer store.close();
+    var sm = store.stateMachine();
+    const op1 = try encodeSet(gpa, "a", "1");
+    defer gpa.free(op1);
+    _ = gpa.free(try sm.apply(sm.ctx, &.{ .index = 1, .term = 1, .command = op1 }));
+    // Truncated image (header claims 1 record, body empty) fails...
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(gpa);
+    var hb: [12]u8 = undefined;
+    std.mem.writeInt(u64, hb[0..8], 1, .little);
+    std.mem.writeInt(u32, hb[8..12], 1, .little);
+    try bad.appendSlice(gpa, &hb);
+    try std.testing.expectError(error.Truncated, sm.installSnapshot(sm.ctx, bad.items));
+    // ...trailing garbage fails too...
+    const snap = try sm.takeSnapshot(sm.ctx, gpa);
+    defer gpa.free(snap);
+    var evil: std.ArrayList(u8) = .empty;
+    defer evil.deinit(gpa);
+    try evil.appendSlice(gpa, snap);
+    try evil.append(gpa, 0xFF);
+    try std.testing.expectError(error.Corruption, sm.installSnapshot(sm.ctx, evil.items));
+    // ...and the good data is still there in both cases.
+    const q = try encodeGet(gpa, "a");
+    defer gpa.free(q);
+    const got = try sm.read(sm.ctx, q);
+    defer gpa.free(got);
+    try std.testing.expect(got[0] == 1);
+    try std.testing.expectEqual(@as(Index, 1), sm.getAppliedIndex(sm.ctx));
 }

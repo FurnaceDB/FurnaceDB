@@ -11,6 +11,7 @@ const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
 const node_mod = @import("raft_node.zig");
 const store_mod = @import("raft_store.zig");
+const kv_mod = @import("kv.zig");
 const db_mod = @import("db.zig");
 const util = @import("util.zig");
 
@@ -111,13 +112,13 @@ pub const Cluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const store = try store_mod.FurnaceStateMachine.open(gpa, db);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, kv_mod.fromDb(db));
         errdefer store.close();
         try self.stores.put(gpa, id, store);
         errdefer _ = self.stores.fetchRemove(id);
         const peers = try self.peerList(id);
         defer gpa.free(peers);
-        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), db, self.seed + id);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
     }
@@ -351,13 +352,13 @@ pub const Cluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const store = try store_mod.FurnaceStateMachine.open(gpa, db);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, kv_mod.fromDb(db));
         errdefer store.close();
         try self.stores.put(gpa, id, store);
         errdefer _ = self.stores.fetchRemove(id);
         const peers = try self.peerList(id);
         defer gpa.free(peers);
-        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), db, self.seed + id);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
     }

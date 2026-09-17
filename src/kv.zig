@@ -23,12 +23,33 @@ pub const Write = struct {
     value: ?[]const u8,
 };
 
+/// One scanned entry. Both slices are owned by the `gpa` passed to `scan`.
+pub const KV = struct {
+    key: []u8,
+    value: []u8,
+};
+
+/// Free a `scan` result.
+pub fn freeKVs(gpa: std.mem.Allocator, kvs: []KV) void {
+    for (kvs) |*kv| {
+        gpa.free(kv.key);
+        gpa.free(kv.value);
+    }
+    gpa.free(kvs);
+}
+
 pub const VTable = struct {
-    /// Owned value (caller frees with `gpa`) or null. Reserved-key policy,
-    /// if any, is the caller's business.
+    /// Owned value (or null). Uniform ownership rule: the result is always
+    /// allocated by the `gpa` you pass in — free it with the same `gpa`.
+    /// (The DB adapter pays one extra copy to honor this; allocator-mismatch
+    /// frees are heap corruption, a copy is cheap.)
     get: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, key: []const u8) anyerror!?[]u8,
     /// Apply all writes atomically (all-or-nothing as observed by readers).
     apply: *const fn (ptr: *anyopaque, writes: []const Write) anyerror!void,
+    /// Prefix scan in ascending key order (owned slice, free with `freeKVs`).
+    /// Backends without native iteration may materialize the whole match set;
+    /// callers needing bounded reads should narrow the prefix.
+    scan: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror![]KV,
 };
 
 /// Type-erased handle to any key-value backend. Copyable (two words);
@@ -54,6 +75,11 @@ pub const KvStore = struct {
     pub fn del(self: KvStore, key: []const u8) !void {
         return self.apply(&.{.{ .key = key, .value = null }});
     }
+
+    /// Ascending prefix scan (owned, free with `freeKVs`).
+    pub fn scan(self: KvStore, gpa: std.mem.Allocator, prefix: []const u8) ![]KV {
+        return self.vtable.scan(self.ptr, gpa, prefix);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -61,9 +87,12 @@ pub const KvStore = struct {
 // ---------------------------------------------------------------------------
 
 fn dbGet(ptr: *anyopaque, gpa: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
-    _ = gpa; // DB allocates reads with its own allocator (as before).
     const db: *db_mod.DB = @ptrCast(@alignCast(ptr));
-    return db.get(key);
+    // Uniform ownership: re-own under the caller's gpa even when it happens
+    // to equal the DB allocator. One memcpy; never an allocator-mismatch free.
+    const v = try db.get(key) orelse return null;
+    defer db.allocator.free(v);
+    return try gpa.dupe(u8, v);
 }
 
 fn dbApply(ptr: *anyopaque, writes: []const Write) anyerror!void {
@@ -76,7 +105,29 @@ fn dbApply(ptr: *anyopaque, writes: []const Write) anyerror!void {
     try db.apply(&b);
 }
 
-const db_vtable: VTable = .{ .get = dbGet, .apply = dbApply };
+const db_vtable: VTable = .{ .get = dbGet, .apply = dbApply, .scan = dbScan };
+
+fn dbScan(ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror![]KV {
+    const db: *db_mod.DB = @ptrCast(@alignCast(ptr));
+    var out: std.ArrayList(KV) = .empty;
+    errdefer {
+        for (out.items) |*kv| {
+            gpa.free(kv.key);
+            gpa.free(kv.value);
+        }
+        out.deinit(gpa);
+    }
+    var it = try db.newIter(.{ .prefix = prefix });
+    defer it.deinit();
+    it.seekToFirst();
+    while (it.valid()) : (it.next()) {
+        try out.append(gpa, .{
+            .key = try gpa.dupe(u8, it.key()),
+            .value = try gpa.dupe(u8, it.value()),
+        });
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 /// Wrap a borrowed `*db.DB` as a `KvStore`. Zero allocation.
 pub fn fromDb(db: *db_mod.DB) KvStore {
@@ -145,7 +196,34 @@ pub const MemStore = struct {
         }
     }
 
-    const mem_vtable: VTable = .{ .get = memGet, .apply = memApply };
+    const mem_vtable: VTable = .{ .get = memGet, .apply = memApply, .scan = memScan };
+
+    fn memScan(ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror![]KV {
+        const self: *MemStore = @ptrCast(@alignCast(ptr));
+        var out: std.ArrayList(KV) = .empty;
+        errdefer {
+            for (out.items) |*kv| {
+                gpa.free(kv.key);
+                gpa.free(kv.value);
+            }
+            out.deinit(gpa);
+        }
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            if (!std.mem.startsWith(u8, kv.key_ptr.*, prefix)) continue;
+            try out.append(gpa, .{
+                .key = try gpa.dupe(u8, kv.key_ptr.*),
+                .value = try gpa.dupe(u8, kv.value_ptr.*),
+            });
+        }
+        // Match DB iterator order: ascending by key bytes.
+        std.mem.sort(KV, out.items, {}, struct {
+            fn lt(_: void, a: KV, b: KV) bool {
+                return std.mem.order(u8, a.key, b.key) == .lt;
+            }
+        }.lt);
+        return out.toOwnedSlice(gpa);
+    }
 };
 
 test "memstore put/get/del roundtrip" {
@@ -176,6 +254,25 @@ test "memstore apply is multi-write atomic in effect" {
     try std.testing.expectEqualStrings("2", b);
 }
 
+test "memstore scan filters by prefix in ascending order" {
+    const gpa = std.testing.allocator;
+    var m = MemStore.init(gpa);
+    defer m.deinit();
+    const s = m.store();
+    try s.put("b/2", "v2");
+    try s.put("a/1", "v1");
+    try s.put("b/1", "v0");
+    try s.put("other", "x");
+    const kvs = try s.scan(gpa, "b/");
+    defer freeKVs(gpa, kvs);
+    try std.testing.expectEqual(@as(usize, 2), kvs.len);
+    try std.testing.expectEqualStrings("b/1", kvs[0].key);
+    try std.testing.expectEqualStrings("b/2", kvs[1].key);
+    const all = try s.scan(gpa, "");
+    defer freeKVs(gpa, all);
+    try std.testing.expectEqual(@as(usize, 4), all.len);
+}
+
 test "db adapter mirrors memstore behavior" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -191,6 +288,12 @@ test "db adapter mirrors memstore behavior" {
     const v = (try s.get(gpa, "k")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("v", v);
+    try s.put("k2", "v2");
+    const scanned = try s.scan(gpa, "");
+    defer freeKVs(gpa, scanned);
+    try std.testing.expectEqual(@as(usize, 2), scanned.len);
+    try std.testing.expectEqualStrings("k", scanned[0].key);
     try s.del("k");
+    try s.del("k2");
     try std.testing.expect(try s.get(gpa, "k") == null);
 }

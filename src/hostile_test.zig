@@ -15,6 +15,7 @@ const wal = @import("wal.zig");
 const sstable = @import("sstable.zig");
 const db_mod = @import("db.zig");
 const store_mod = @import("raft_store.zig");
+const kv_mod = @import("kv.zig");
 const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
 const zstd = @import("zstd.zig");
@@ -208,7 +209,7 @@ test "hostile op decode: must-fail inputs error cleanly, index untouched" {
     defer dir.deleteTree(io, dirname) catch {};
     var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
     defer database.close();
-    var store = try store_mod.FurnaceStateMachine.open(gpa, database);
+    var store = try store_mod.FurnaceStateMachine.open(gpa, kv_mod.fromDb(database));
     defer store.close();
     var sm = store.stateMachine();
 

@@ -21,6 +21,7 @@ const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
 const node_mod = @import("raft_node.zig");
 const store_mod = @import("raft_store.zig");
+const kv_mod = @import("kv.zig");
 const db_mod = @import("db.zig");
 const util = @import("util.zig");
 const codec = @import("raft_codec.zig");
@@ -191,7 +192,7 @@ pub const NetNode = struct {
         const db = try db_mod.DB.open(gpa, io, self.dirname, db_mod.Options.forTests());
         errdefer db.close();
         self.db = db;
-        const store = try store_mod.FurnaceStateMachine.open(gpa, db);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, kv_mod.fromDb(db));
         errdefer store.close();
         self.store = store;
         var pit = peer_addrs.iterator();
@@ -212,7 +213,7 @@ pub const NetNode = struct {
         var it2 = self.peers.iterator();
         while (it2.next()) |kv| try peer_ids.append(gpa, kv.key_ptr.*);
         // Node.open dupes the peer list internally (same as the simulator).
-        const node = try Node.open(gpa, id, peer_ids.items, config, store.stateMachine(), db, seed);
+        const node = try Node.open(gpa, id, peer_ids.items, config, store.stateMachine(), kv_mod.fromDb(db), seed);
         errdefer node.close();
         self.node = node;
         return self;
