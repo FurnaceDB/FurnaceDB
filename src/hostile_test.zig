@@ -20,6 +20,8 @@ const snappy = @import("kv/snappy.zig");
 const lz4 = @import("kv/lz4.zig");
 const zstd = @import("kv/zstd.zig");
 const sql_exec = @import("sql/sql_exec.zig");
+const vec_codec = @import("vec/vec_codec.zig");
+const vec_index = @import("vec/vec_index.zig");
 
 /// Deterministic xorshift64* stream (same family as the skiplist heights).
 const Mut = struct {
@@ -388,6 +390,112 @@ test "hostile internal key decode: short inputs rejected" {
             try std.testing.expect(@intFromPtr(d.user_key.ptr) >= @intFromPtr(g.ptr));
         } else |e| {
             try std.testing.expect(e == error.InvalidKey);
+        }
+    }
+}
+
+test "hostile vectors: garbage bytes never panic or leak" {
+    const gpa = std.testing.allocator;
+    var m = Mut{ .s = mutSeed(std.testing.io) };
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        // Byte level: accepted iff structurally intact (exact length for
+        // the declared dims); every float readable without panic.
+        const g = try m.garbage(gpa, 40);
+        defer gpa.free(g);
+        if (vec_codec.decode(g)) |d| {
+            try std.testing.expectEqual(vec_codec.encodedLen(d.dims), g.len);
+            var j: usize = 0;
+            while (j < d.dims) : (j += 1) {
+                try std.testing.expect(std.math.isFinite(d.at(j)) or !std.math.isFinite(d.at(j)));
+            }
+        } else |e| {
+            try std.testing.expect(e == error.Corruption);
+        }
+        // Text level: random bytes either parse (they happened to form a
+        // bracketed float list) or fail with BadVector — nothing else.
+        if (vec_codec.parseText(gpa, g, null)) |v| {
+            gpa.free(v);
+        } else |e| {
+            try std.testing.expect(e == error.BadVector);
+        }
+    }
+    // Pair level: two hostile buffers feed every metric; only the
+    // documented error subset may surface (plus valid finite results).
+    i = 0;
+    while (i < 200) : (i += 1) {
+        const a = try m.garbage(gpa, 32);
+        defer gpa.free(a);
+        const b = try m.garbage(gpa, 32);
+        defer gpa.free(b);
+        for ([_]vec_codec.Metric{ .l2, .cosine, .ip }) |metric| {
+            if (metric.distance(a, b)) |d| {
+                try std.testing.expect(std.math.isFinite(d));
+            } else |e| {
+                try std.testing.expect(e == error.Corruption or e == error.DimensionMismatch or e == error.ZeroNorm);
+            }
+        }
+    }
+    // Centroid images: garbage decodes or Corruption, never panic/leak.
+    i = 0;
+    while (i < 100) : (i += 1) {
+        const g = try m.garbage(gpa, 64);
+        defer gpa.free(g);
+        if (vec_index.decodeCentroids(gpa, g, 2, 2)) |c| {
+            vec_index.freeCentroids(gpa, c);
+        } else |e| {
+            try std.testing.expect(e == error.Corruption);
+        }
+    }
+}
+
+test "hostile vector sql: garbage statements error cleanly, never panic/leak" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-hostile-vecsql-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer database.close();
+    var s = sql_exec.SQL.init(database);
+    _ = try s.execScript(gpa,
+        \\CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));
+        \\INSERT INTO docs VALUES (1, '[1, 0]'), (2, '[0, 1]');
+        \\CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;
+    );
+
+    const frags = [_][]const u8{
+        "SELECT id FROM docs ORDER BY ", "l2_distance(",  "cosine_distance(", "inner_product(", "emb, ",                                 "'[1, 0]')",
+        " LIMIT 1",                      " DESC",         "VECTOR(2)",        "VECTOR(",        "VECTOR",                                "[",
+        "]",                             "1.5",           "-inf",             "nan",            "CREATE VECTOR INDEX iv2 ON docs (emb)", "LISTS ",
+        "NPROBE ",                       "METRIC ",       "cosine",           "l2",             "manhattan",                             "INSERT INTO docs VALUES (3, '",
+        "')",                            "DROP INDEX iv", "REINDEX",          "NULL",           "99999999999999999999999999",            "(",
+        ")",                             ",",             "'",                ";",              " OR 1=1",
+    };
+    var m = Mut{ .s = mutSeed(std.testing.io) };
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var stmt: std.ArrayList(u8) = .empty;
+        defer stmt.deinit(gpa);
+        const n = 1 + m.below(5);
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            if (m.below(4) == 0) {
+                const g = try m.garbage(gpa, 12);
+                defer gpa.free(g);
+                try stmt.appendSlice(gpa, g);
+            } else {
+                try stmt.appendSlice(gpa, frags[m.below(frags.len)]);
+            }
+        }
+        // Any outcome is fine except panic and leak. Both paths consumed.
+        if (s.query(gpa, stmt.items)) |rs| {
+            var r = rs;
+            r.deinit();
+        } else |_| {
+            _ = s.exec(gpa, stmt.items) catch {};
         }
     }
 }
