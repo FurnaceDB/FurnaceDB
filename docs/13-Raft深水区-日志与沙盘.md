@@ -65,13 +65,13 @@ base_index/base_term ｜ entries[0].index == base_index+1 ... lastIndex
 
 ## 4. 保险柜：persist（`raft_persist.zig`）
 
-`term/vote/log` 存进 **pebble 自家的保留前缀**（普通 key 碰不到）。
+`term/vote/log` 存进 **furnace 自家的保留前缀**（普通 key 碰不到）。
 崩溃重启三步：读保留前缀 → 重建 term/vote/log → 重放未 apply 的。
-保留前缀 + pebble 自身 WAL = 双保险：Raft 的 durability 继承 pebble 的 fsync。
+保留前缀 + furnace 自身 WAL = 双保险：Raft 的 durability 继承 furnace 的 fsync。
 
 ## 5. 书架：store（`raft_store.zig`）
 
-KV 状态机：`apply(Entry)` → `pebble put/del`（`command` 是编码后的 batch），
+KV 状态机：`apply(Entry)` → `furnace put/del`（`command` 是编码后的 batch），
 `read(cmd)` 供 ReadIndex 查询，`takeSnapshot` 整柜复印（owned 字节），
 `installSnapshot` 整柜替换。apply 必须**确定性** —— 同 log 同书架，否则分叉。
 

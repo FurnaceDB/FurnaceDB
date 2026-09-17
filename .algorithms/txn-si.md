@@ -72,9 +72,9 @@ zig test src/txn.zig -- --test-filter savepoint
 3. SQL 事务：
 ```sh
 zig build
-./zig-out/bin/pebble-zig sql /tmp/tx "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
-./zig-out/bin/pebble-zig sql /tmp/tx "BEGIN; INSERT INTO t VALUES (1,7); ROLLBACK;"
-./zig-out/bin/pebble-zig sql /tmp/tx "SELECT * FROM t;"
+./zig-out/bin/furnacedb sql /tmp/tx "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
+./zig-out/bin/furnacedb sql /tmp/tx "BEGIN; INSERT INTO t VALUES (1,7); ROLLBACK;"
+./zig-out/bin/furnacedb sql /tmp/tx "SELECT * FROM t;"
 ```
 
 ## 7 自测 3 问（含答案）

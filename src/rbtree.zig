@@ -450,7 +450,7 @@ test "rbtree seek positions at lower bound" {
     try std.testing.expect(!it.valid());
 }
 
-/// Deterministic PRNG for tests (splitmix64; fixed default, PEBBLE_SEED override).
+/// Deterministic PRNG for tests (splitmix64; fixed default, FURNACE_SEED override).
 const TestRng = struct {
     s: u64,
     fn next(self: *TestRng) u64 {

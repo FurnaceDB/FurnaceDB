@@ -1,10 +1,17 @@
-# pebble-zig
+# FurnaceDB (`furnacedb`)
 
-A Zig port of [cockroachdb/pebble](https://github.com/cockroachdb/pebble),
-a LevelDB/RocksDB-inspired LSM key-value store — grown into a small database:
-SQL, snapshot-isolated transactions, Raft consensus, and three replication
-protocols on top of the KV core. Written in zig-modern style (explicit
+A Zig LSM key-value store with SQL, snapshot-isolated transactions, Raft
+consensus, and three replication protocols on top of the KV core — forked
+from `pebble-zig` (a Zig port of [cockroachdb/pebble](https://github.com/cockroachdb/pebble)),
+a LevelDB/RocksDB-inspired design. Written in zig-modern style (explicit
 allocators, unmanaged collections, `std.Io`).
+
+> Rename note (thorough-rename policy): the project, module (`furnace`),
+> CLI (`furnacedb`), env seed (`FURNACE_SEED`), default merger
+> (`furnace.DefaultAppend`) and blob magic (`__furnace_blob1`) were all
+> renamed from their `pebble-*` predecessors. Databases written by
+> pebble-zig are **not** forward-compatible (blob handles and merger names
+> changed); SST numeric magic is unchanged.
 
 Requires **Zig 0.16.0** (pinned; `minimum_zig_version = "0.16.0"`,
 CI uses the same stable release — nightlies get purged, don't track them).
@@ -61,7 +68,7 @@ Distribution (`src/raft_*.zig`, toydb-inspired):
 - `src/raft_node.zig` — node state machine (election/replication/commit/ReadIndex,
   exact-once reply routing, no-spurious-abdication voting)
 - `src/raft_cluster.zig` — deterministic in-process harness (kill/restart/partition scripts)
-- `src/raft_store.zig`, `src/raft_persist.zig` — pebble-backed state machine + persistence
+- `src/raft_store.zig`, `src/raft_persist.zig` — furnace-backed state machine + persistence
 - `src/raft_codec.zig`, `src/raft_net.zig` — wire format v1 + loopback TCP mesh
   (length-prefixed frames, 64MB cap, reconnect; loss-tolerant by Raft design)
 
@@ -81,11 +88,11 @@ Infra, options, tests:
 - `src/options.zig` — configuration leaf types (no DB imports)
 - `src/comparer.zig`, `src/events.zig`, `src/vfs.zig` — comparer, listeners, VFS (disk + mem)
 - `src/blockprop.zig`, `src/filecache.zig`, `src/filenames.zig` — properties, handle cache, names
-- `src/util.zig` — varint, CRC32C, bloom filter, seeded RNG (`PEBBLE_SEED`)
+- `src/util.zig` — varint, CRC32C, bloom filter, seeded RNG (`FURNACE_SEED`)
 - `src/db_test.zig`, `src/sql_test.zig` — integration tests (public API only)
 - `src/metamorphic.zig` — deterministic seeded conformance vs a reference model
 - `src/hostile_test.zig` — hostile-input battery (truncation/garbage/overflow → `Corruption`, never panic/OOM)
-- `src/main.zig` — the `pebble-zig` CLI (12 verbs, testable `run()`)
+- `src/main.zig` — the `furnacedb` CLI (12 verbs, testable `run()`)
 - `src/root.zig` — library root
 
 ## Build & test
@@ -96,7 +103,7 @@ zig build test     # unit tests (leak-checked, 200+ cases)
 zig build check    # typecheck only
 zig build run      # run the CLI
 zig fmt --check src/ build.zig   # CI enforces this
-PEBBLE_SEED=3 zig build test     # deterministic seed override (CI sweeps 1..6)
+FURNACE_SEED=3 zig build test     # deterministic seed override (CI sweeps 1..6)
 ./scripts/crash-loop.sh 10       # kill -9 loop, batch-prefix assertions
 python3 scripts/serve-docs.py    # docs site at http://127.0.0.1:8000/
 ```
@@ -107,28 +114,28 @@ Zig 0.16.0; `crash-loop.sh 10`; seed matrix 1–6.
 ## CLI (12 verbs)
 
 ```sh
-./zig-out/bin/pebble-zig put /tmp/demo hello world
-./zig-out/bin/pebble-zig get /tmp/demo hello
-./zig-out/bin/pebble-zig delete /tmp/demo hello
-./zig-out/bin/pebble-zig scan /tmp/demo [prefix]
-./zig-out/bin/pebble-zig compact /tmp/demo [start] [end]
-./zig-out/bin/pebble-zig checkpoint /tmp/demo <dst>
-./zig-out/bin/pebble-zig ingest /tmp/demo <file> [file...]
-./zig-out/bin/pebble-zig verify /tmp/demo
-./zig-out/bin/pebble-zig dump /tmp/demo
-./zig-out/bin/pebble-zig bench /tmp/demo [n]
-./zig-out/bin/pebble-zig check /tmp/demo
-./zig-out/bin/pebble-zig sql /tmp/demo "SELECT * FROM t;"
+./zig-out/bin/furnacedb put /tmp/demo hello world
+./zig-out/bin/furnacedb get /tmp/demo hello
+./zig-out/bin/furnacedb delete /tmp/demo hello
+./zig-out/bin/furnacedb scan /tmp/demo [prefix]
+./zig-out/bin/furnacedb compact /tmp/demo [start] [end]
+./zig-out/bin/furnacedb checkpoint /tmp/demo <dst>
+./zig-out/bin/furnacedb ingest /tmp/demo <file> [file...]
+./zig-out/bin/furnacedb verify /tmp/demo
+./zig-out/bin/furnacedb dump /tmp/demo
+./zig-out/bin/furnacedb bench /tmp/demo [n]
+./zig-out/bin/furnacedb check /tmp/demo
+./zig-out/bin/furnacedb sql /tmp/demo "SELECT * FROM t;"
 ```
 
 ## SQL quickstart
 
 ```sh
-./zig-out/bin/pebble-zig sql /tmp/sqldb "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
-./zig-out/bin/pebble-zig sql /tmp/sqldb "INSERT INTO t VALUES (1, 7), (2, 14);"
-./zig-out/bin/pebble-zig sql /tmp/sqldb "SELECT * FROM t WHERE v > 10 ORDER BY id;"
-./zig-out/bin/pebble-zig sql /tmp/sqldb "BEGIN; UPDATE t SET v = 21 WHERE id = 1; COMMIT;"
-./zig-out/bin/pebble-zig sql /tmp/sqldb "EXPLAIN SELECT * FROM t;"
+./zig-out/bin/furnacedb sql /tmp/sqldb "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
+./zig-out/bin/furnacedb sql /tmp/sqldb "INSERT INTO t VALUES (1, 7), (2, 14);"
+./zig-out/bin/furnacedb sql /tmp/sqldb "SELECT * FROM t WHERE v > 10 ORDER BY id;"
+./zig-out/bin/furnacedb sql /tmp/sqldb "BEGIN; UPDATE t SET v = 21 WHERE id = 1; COMMIT;"
+./zig-out/bin/furnacedb sql /tmp/sqldb "EXPLAIN SELECT * FROM t;"
 ```
 
 Supports `JOIN … ON`, `GROUP BY`, `UNIQUE` indexes, savepoints,

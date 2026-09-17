@@ -82,9 +82,9 @@ value_blocks=12, flushable_ingest=13, virtual_sstables=16, columnar_blocks=19
 ## 动手查楼
 
 ```sh
-pebble-zig dump /tmp/demo
+furnacedb dump /tmp/demo
 # L0 #12 entries=120 bytes=16384 [a..m]
-pebble-zig verify /tmp/demo
+furnacedb verify /tmp/demo
 # ok: 7 levels, 5 files, 1024 entries
 ```
 

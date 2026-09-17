@@ -1,5 +1,5 @@
-//! Pebble-backed Raft state machine (toydb `raft/state.rs` KV test machine,
-//! production-grade here): applies replicated KV ops to a pebble DB.
+//! Furnace-backed Raft state machine (toydb `raft/state.rs` KV test machine,
+//! production-grade here): applies replicated KV ops to a furnace DB.
 //!
 //! Op encoding (always >= 1 byte, so empty command bytes unambiguously mean
 //! the leader-election noop):
@@ -93,16 +93,16 @@ fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// State machine applying replicated ops to a borrowed pebble DB.
+/// State machine applying replicated ops to a borrowed furnace DB.
 /// All handles borrow; the cluster owns the DB and the store.
-pub const PebbleStateMachine = struct {
+pub const FurnaceStateMachine = struct {
     allocator: std.mem.Allocator,
     db: *db_mod.DB,
     applied_index: Index,
 
     /// Open against an existing DB, recovering the applied index.
-    pub fn open(allocator: std.mem.Allocator, db: *db_mod.DB) !*PebbleStateMachine {
-        const self = try allocator.create(PebbleStateMachine);
+    pub fn open(allocator: std.mem.Allocator, db: *db_mod.DB) !*FurnaceStateMachine {
+        const self = try allocator.create(FurnaceStateMachine);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .db = db, .applied_index = 0 };
         const k = try appliedKey(allocator);
@@ -115,49 +115,49 @@ pub const PebbleStateMachine = struct {
         return self;
     }
 
-    pub fn close(self: *PebbleStateMachine) void {
+    pub fn close(self: *FurnaceStateMachine) void {
         const alloc = self.allocator;
         self.* = undefined;
         alloc.destroy(self);
     }
 
-    pub fn stateMachine(self: *PebbleStateMachine) node_mod.StateMachine {
+    pub fn stateMachine(self: *FurnaceStateMachine) node_mod.StateMachine {
         return .{
             .ctx = self,
             .getAppliedIndex = struct {
                 fn f(ctx: ?*anyopaque) Index {
-                    const s: *PebbleStateMachine = @ptrCast(@alignCast(ctx.?));
+                    const s: *FurnaceStateMachine = @ptrCast(@alignCast(ctx.?));
                     return s.applied_index;
                 }
             }.f,
             .apply = struct {
                 fn f(ctx: ?*anyopaque, entry: *const types.Entry) anyerror![]u8 {
-                    const s: *PebbleStateMachine = @ptrCast(@alignCast(ctx.?));
+                    const s: *FurnaceStateMachine = @ptrCast(@alignCast(ctx.?));
                     return s.applyEntry(entry);
                 }
             }.f,
             .read = struct {
                 fn f(ctx: ?*anyopaque, command: []const u8) anyerror![]u8 {
-                    const s: *PebbleStateMachine = @ptrCast(@alignCast(ctx.?));
+                    const s: *FurnaceStateMachine = @ptrCast(@alignCast(ctx.?));
                     return s.readCommand(command);
                 }
             }.f,
             .takeSnapshot = struct {
                 fn f(ctx: ?*anyopaque, gpa: std.mem.Allocator) anyerror![]u8 {
-                    const s: *PebbleStateMachine = @ptrCast(@alignCast(ctx.?));
+                    const s: *FurnaceStateMachine = @ptrCast(@alignCast(ctx.?));
                     return s.takeSnapshot(gpa);
                 }
             }.f,
             .installSnapshot = struct {
                 fn f(ctx: ?*anyopaque, data: []const u8) anyerror!void {
-                    const s: *PebbleStateMachine = @ptrCast(@alignCast(ctx.?));
+                    const s: *FurnaceStateMachine = @ptrCast(@alignCast(ctx.?));
                     return s.installSnapshot(data);
                 }
             }.f,
         };
     }
 
-    fn applyEntry(self: *PebbleStateMachine, entry: *const types.Entry) ![]u8 {
+    fn applyEntry(self: *FurnaceStateMachine, entry: *const types.Entry) ![]u8 {
         // Noop (leader-election marker): just advance.
         if (entry.command == null) {
             try self.setApplied(entry.index);
@@ -188,7 +188,7 @@ pub const PebbleStateMachine = struct {
         return try self.allocator.dupe(u8, &out);
     }
 
-    fn setApplied(self: *PebbleStateMachine, index: Index) !void {
+    fn setApplied(self: *FurnaceStateMachine, index: Index) !void {
         const ak = try appliedKey(self.allocator);
         defer self.allocator.free(ak);
         var ab: [8]u8 = undefined;
@@ -197,7 +197,7 @@ pub const PebbleStateMachine = struct {
         self.applied_index = index;
     }
 
-    fn readCommand(self: *PebbleStateMachine, command: []const u8) ![]u8 {
+    fn readCommand(self: *FurnaceStateMachine, command: []const u8) ![]u8 {
         const op = try decodeOp(command);
         if (op.kind != .get) return error.Corruption;
         // Reserved keys are invisible to client reads (see applyEntry).
@@ -221,7 +221,7 @@ pub const PebbleStateMachine = struct {
 
     /// Snapshot image: applied u64LE + count u32LE + klen/key/vlen/value records.
     /// Only non-raft-prefixed user keys are included.
-    fn takeSnapshot(self: *PebbleStateMachine, gpa: std.mem.Allocator) ![]u8 {
+    fn takeSnapshot(self: *FurnaceStateMachine, gpa: std.mem.Allocator) ![]u8 {
         var kvs: std.ArrayList(struct { k: []u8, v: []u8 }) = .empty;
         defer {
             for (kvs.items) |*kv| {
@@ -255,7 +255,7 @@ pub const PebbleStateMachine = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    fn installSnapshot(self: *PebbleStateMachine, data: []const u8) !void {
+    fn installSnapshot(self: *FurnaceStateMachine, data: []const u8) !void {
         if (data.len < 12) return error.Corruption;
         const applied = std.mem.readInt(u64, data[0..8], .little);
         const n = std.mem.readInt(u32, data[8..12], .little);
@@ -304,7 +304,7 @@ test "store apply/read roundtrip" {
     defer dir.deleteTree(io, dirname) catch {};
     var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
     defer database.close();
-    var store = try PebbleStateMachine.open(gpa, database);
+    var store = try FurnaceStateMachine.open(gpa, database);
     defer store.close();
     var sm = store.stateMachine();
     try std.testing.expectEqual(@as(Index, 0), sm.getAppliedIndex(sm.ctx));
@@ -334,7 +334,7 @@ test "store snapshot install roundtrip" {
     defer dir.deleteTree(io, dirname) catch {};
     var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
     defer database.close();
-    var store = try PebbleStateMachine.open(gpa, database);
+    var store = try FurnaceStateMachine.open(gpa, database);
     defer store.close();
     var sm = store.stateMachine();
     const op1 = try encodeSet(gpa, "a", "1");
@@ -368,7 +368,7 @@ test "store rejects reserved prefix writes" {
     defer dir.deleteTree(io, dirname) catch {};
     var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
     defer database.close();
-    var store = try PebbleStateMachine.open(gpa, database);
+    var store = try FurnaceStateMachine.open(gpa, database);
     defer store.close();
     var sm = store.stateMachine();
     const evil = try encodeSet(gpa, "\x00__raft__/hs", "evil");

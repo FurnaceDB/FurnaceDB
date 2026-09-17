@@ -71,7 +71,7 @@ for s in 1 2 3 4 5 6; do TEST_SEED=$s zig test src/raft_cluster.zig || echo "see
 3. 真故障：
 ```sh
 zig build
-BIN=./zig-out/bin/pebble-zig DIR=/tmp/crashdb ./scripts/crash-loop.sh 2
+BIN=./zig-out/bin/furnacedb DIR=/tmp/crashdb ./scripts/crash-loop.sh 2
 ```
 
 ## 7 自测 3 问（含答案）

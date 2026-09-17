@@ -52,7 +52,7 @@ pub const Options = struct {
     file_cache_capacity: usize = 32,
     format_major_version: manifest.FormatMajorVersion = .flushable_ingest,
     comparer_name: []const u8 = "leveldb.BytewiseComparator",
-    merger_name: []const u8 = "pebble.DefaultAppend",
+    merger_name: []const u8 = "furnace.DefaultAppend",
     compression: compression_mod.Compression = .none,
     listener: events_mod.EventListener = .noop,
     compaction_style: CompactionStyle = .leveled,
@@ -178,11 +178,11 @@ test "options defaults are sane" {
 
 test "options merger selection" {
     var o = Options.default();
-    try std.testing.expectEqualStrings("pebble.DefaultAppend", o.merger().name);
+    try std.testing.expectEqualStrings("furnace.DefaultAppend", o.merger().name);
     o.merger_name = "test.SemicolonAppend";
     try std.testing.expectEqualStrings("test.SemicolonAppend", o.merger().name);
     o.merger_name = "bogus.Unknown";
-    try std.testing.expectEqualStrings("pebble.DefaultAppend", o.merger().name);
+    try std.testing.expectEqualStrings("furnace.DefaultAppend", o.merger().name);
 }
 
 test "options comparer selection" {

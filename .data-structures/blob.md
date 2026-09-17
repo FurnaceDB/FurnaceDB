@@ -14,7 +14,7 @@
 
 ```
 SST 内：value(>=阈值) → 44B handle
-handle：magic 16B("\x00__pebble_blob_v1") + file 8 + off 8 + len 8 + crc4
+handle：magic 16B("\x00__furnace_blob1") + file 8 + off 8 + len 8 + crc4
 blob 记录：key_len + key + seq u64 + codec u8 + val_len + stored(压缩后) + crc4
 阈值：Options value-separation threshold（小值 inline，大值托运）
 ```
@@ -28,7 +28,7 @@ blob 记录：key_len + key + seq u64 + codec u8 + val_len + stored(压缩后) +
 
 ## 4 源码实现
 
-- `src/blob.zig: magic/handle_len`：`magic="\x00__pebble_blob_v1"`，`handle_len=16+8+8+8+4=44`。
+- `src/blob.zig: magic/handle_len`：`magic="\x00__furnace_blob1"`，`handle_len=16+8+8+8+4=44`。
 - `src/blob.zig: BlobHandle`：`encode(out *[44]u8)` / `decode(value) ?BlobHandle`（长度+magic+CRC 三检，不过返 null→fail-open inline）。
 - `src/blob.zig: blobPath/appendRecord/encodeRecord`：`BLOB-{d}.blob` 命名；`appendRecord` 先编码再 `stat.size` 处 positional 尾写 + `f.sync`（注释：blob 背 SST handle 的 manifest，必须 durable）；`encodeRecord` 记 key/seq/codec，stored 按 comp 压缩，handle 记**未压缩长**。
 - 读侧（`db.zig`，以符号名为准）：SST value 先试 `BlobHandle.decode`，命中则读 blob 并解压；失败回 inline（老数据/碰撞不炸）。
@@ -50,8 +50,8 @@ blob 记录：key_len + key + seq u64 + codec u8 + val_len + stored(压缩后) +
 
 ```sh
 zig test src/root.zig --test-filter "blob"
-./zig-out/bin/pebble-zig put /tmp/ds-blob big <(head -c 200000 /dev/urandom | base64)
-./zig-out/bin/pebble-zig dump /tmp/ds-blob  # 看 SST bytes 瘦、blob 文件胖
+./zig-out/bin/furnacedb put /tmp/ds-blob big <(head -c 200000 /dev/urandom | base64)
+./zig-out/bin/furnacedb dump /tmp/ds-blob  # 看 SST bytes 瘦、blob 文件胖
 ```
 
 实验 2——CRC 回退：手改 SST 内 handle 一字节，重读该 key，看是否回退 inline 而非炸（fail-open 语义）。

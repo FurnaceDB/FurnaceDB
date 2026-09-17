@@ -72,7 +72,7 @@ zig test src/hostile_test.zig
 2. 真 kill-9 loop（10 轮默认）：
 ```sh
 zig build
-BIN=./zig-out/bin/pebble-zig DIR=/tmp/crashdb ./scripts/crash-loop.sh 3
+BIN=./zig-out/bin/furnacedb DIR=/tmp/crashdb ./scripts/crash-loop.sh 3
 # 看“前缀性”：partial batch 即 FAIL
 ```
 

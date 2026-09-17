@@ -1,6 +1,6 @@
 # 脏水立功：质检员一次抓出两个真 bug
 
-> 提交：`104d6f2` —— 新增 `src/hostile_test.zig`（310 行）、`.github/workflows/ci.yml`（混沌矩阵）、`docs/20-种子与恶意输入.md`；修 `src/sstable.zig`、`src/util.zig`；三处 chaos 测试接 `PEBBLE_SEED`。
+> 提交：`104d6f2` —— 新增 `src/hostile_test.zig`（310 行）、`.github/workflows/ci.yml`（混沌矩阵）、`docs/20-种子与恶意输入.md`；修 `src/sstable.zig`、`src/util.zig`；三处 chaos 测试接 `FURNACE_SEED`。
 > 对应需求：多种子扫描＋恶意输入电池，附带 2 个真实 bug 修复。
 
 ## 为什么做
@@ -10,13 +10,13 @@
 ## 方案是怎么选出来的
 
 1. **libfuzzer 外挂 harness（毙）**——要另起 fuzz 基础设施、语料库、崩溃去重，投入大；确定性 seeded 变异跑在 `zig build test` 里，零新增依赖，CI 直接复用。
-2. **纯随机变异（毙）**——红了无法复现等于没测；变异流是 xorshift64* 确定性序列（与 skiplist 同族），`mutSeed` 默认 `0x4057113`，`PEBBLE_SEED` 非零才换流，默认路径位一致。
+2. **纯随机变异（毙）**——红了无法复现等于没测；变异流是 xorshift64* 确定性序列（与 skiplist 同族），`mutSeed` 默认 `0x4057113`，`FURNACE_SEED` 非零才换流，默认路径位一致。
 3. **`std.process` 读环境变量（毙）**——该工具链下 `getEnvVarOwned` 已消失、新 `Environ` API 还在 churn；`testSeed`（`src/util.zig:468`）走 Linux `/proc/self/environ` 解析，失败一律回 0（种子 override 永不炸测试）。
 4. **脏水只断言不崩不漏（采用）**——电池不证明有效输入的逻辑正确（那是 conformance/chaos 的活），只证明恶意字节只能换来干净 error；testing allocator 同时 enforcement：panic 即红、泄漏即红。
 
 ## 关键机制
 
-- **两种武器即矩阵**：路考换路线（CI 矩阵扫 seed 1..6，`PEBBLE_SEED=N zig build test`）＋泼脏水（7 组电池：WAL×300、SST×200、op 解码 256 单字节＋全前缀＋尾赃＋溢出尾、varint 垃圾×300、codec×300、内部键×200，见 `src/hostile_test.zig:64–377`）。
+- **两种武器即矩阵**：路考换路线（CI 矩阵扫 seed 1..6，`FURNACE_SEED=N zig build test`）＋泼脏水（7 组电池：WAL×300、SST×200、op 解码 256 单字节＋全前缀＋尾赃＋溢出尾、varint 垃圾×300、codec×300、内部键×200，见 `src/hostile_test.zig:64–377`）。
 - **sstable 泄漏修复**（`src/sstable.zig:476,490`）：`TableReader::open` 的 errdefer 只放了 entries 壳，切片与 filter 在腐败输入路径上泄漏；修法是失败时释放全部部分解码态，同时把 ownership 契约写进注释（成功 reader 全拿、`data` 归调用方见 `db.zig:1533` 前例）。
 - **varint 上溢修复**（`src/util.zig:47`）：10 字节延续把移位 `s += 7` 冲破 u6 直接 panic；修法是第 10 字节延续即 `Overflow`、末字节超 u64 即 `Overflow`，fail-closed 不静默截断；顺带审计 snappy/lz4 preamble 守卫齐全（脏水封口，非改代码）。
 

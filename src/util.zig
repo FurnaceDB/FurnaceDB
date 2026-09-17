@@ -454,9 +454,9 @@ pub fn assembleMergeChain(
     return merger.default_merger.assemble(allocator, base, merges_newest_first);
 }
 
-/// Chaos seed override for tests, from `PEBBLE_SEED=N`; 0 (unset,
+/// Chaos seed override for tests, from `FURNACE_SEED=N`; 0 (unset,
 /// unreadable or unparsable) means "run the baked-in default scenario".
-/// Lets CI sweep many seeds (`PEBBLE_SEED=1..N zig build test`) without
+/// Lets CI sweep many seeds (`FURNACE_SEED=1..N zig build test`) without
 /// slowing the default suite. Callers map 0 to their hardcoded constants
 /// so the default path stays bit-identical.
 ///
@@ -476,7 +476,7 @@ pub fn testSeed(io: std.Io, gpa: std.mem.Allocator) u64 {
     _ = fr.interface.streamRemaining(&aw.writer) catch return 0;
     const data = aw.toOwnedSlice() catch return 0;
     defer gpa.free(data);
-    const prefix = "PEBBLE_SEED=";
+    const prefix = "FURNACE_SEED=";
     var it = std.mem.splitScalar(u8, data, 0);
     while (it.next()) |e| {
         if (std.mem.startsWith(u8, e, prefix)) {

@@ -1,6 +1,6 @@
 .{
-    .name = .pebble_zig,
-    .fingerprint = 0xed532745fc50524,
+    .name = .furnace_db,
+    .fingerprint = 0x64b42a8774b62ef0,
     .version = "0.1.0",
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},

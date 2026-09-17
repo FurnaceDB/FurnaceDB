@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pebble-zig 学习文档服务器（零依赖，仅标准库）.
+"""furnacedb 学习文档服务器（零依赖，仅标准库）.
 
 把仓库里的 .md 文件渲染成优雅的 HTML，方便在浏览器里学习。
 
@@ -411,7 +411,7 @@ class Handler(BaseHTTPRequestHandler):
             f'<a class="acard" href="/{rel}"><b>{html.escape(name)}</b>'
             f"<p>{html.escape(desc)}</p><p class='meta'>{count} 篇 md</p></a>"
             for name, rel, desc, count in lib_stats(self.root))
-        body = (f"<h1>pebble-zig 学习文档站</h1>"
+        body = (f"<h1>furnacedb 学习文档站</h1>"
                 f"<p>从跳表/红黑树到 SSTable，从 SQL 到 Raft：所有 <code>.md</code> 都已渲染为网页，直接点进去学。</p>"
                 f'<div class="cards"><a class="acard" href="/junior-backend-guide.html">'
                 f"<b>初级后端学习指南</b><p>7 阶段路线 + 自测 + 面试题，从这里出发</p></a>{cards}</div>"
@@ -419,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
                 f"<li>代码块右上角可复制；右上角 ◐ 切日夜模式（Atom One Dark 暗夜）</li>"
                 f"<li>目录页顶部有搜索框，可按标题过滤</li>"
                 f"<li>任何 <code>.md</code> 加 <code>?raw=1</code> 看原文；<code>.zig</code> 直接看源码</li></ul>")
-        self._send(page("pebble-zig 学习文档站", body, crumb="首页"))
+        self._send(page("furnacedb 学习文档站", body, crumb="首页"))
 
     def _directory(self, url_path, full):
         if url_path == "/":
@@ -500,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="pebble-zig 学习文档服务器")
+    ap = argparse.ArgumentParser(description="furnacedb 学习文档服务器")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--dir", default=".")
     ap.add_argument("--host", default="127.0.0.1")

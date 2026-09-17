@@ -66,10 +66,10 @@ zig test src/root.zig --test-filter "sstable"
 实验 2——dump 看楼层与书：
 
 ```sh
-./zig-out/bin/pebble-zig put /tmp/ds-sst a 1
-./zig-out/bin/pebble-zig put /tmp/ds-sst b 2
-./zig-out/bin/pebble-zig dump /tmp/ds-sst
-./zig-out/bin/pebble-zig verify /tmp/ds-sst
+./zig-out/bin/furnacedb put /tmp/ds-sst a 1
+./zig-out/bin/furnacedb put /tmp/ds-sst b 2
+./zig-out/bin/furnacedb dump /tmp/ds-sst
+./zig-out/bin/furnacedb verify /tmp/ds-sst
 # 看 L0 文件与 [smallest..largest]、bytes 列
 ```
 

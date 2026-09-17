@@ -52,9 +52,9 @@ Version{ levels[7]: ArrayList(FileMeta) }
 实验 1——画楼层图：
 
 ```sh
-./zig-out/bin/pebble-zig put /tmp/ds-mani a 1
-./zig-out/bin/pebble-zig dump /tmp/ds-mani
-./zig-out/bin/pebble-zig verify /tmp/ds-mani
+./zig-out/bin/furnacedb put /tmp/ds-mani a 1
+./zig-out/bin/furnacedb dump /tmp/ds-mani
+./zig-out/bin/furnacedb verify /tmp/ds-mani
 # 看 levels/files/entries 与每书范围
 ```
 

@@ -80,9 +80,9 @@ get(k) → MemTable.getChain
 1. 全路径冒烟：
 ```sh
 zig build
-./zig-out/bin/pebble-zig put /tmp/demo hello world
-./zig-out/bin/pebble-zig get /tmp/demo hello
-./zig-out/bin/pebble-zig scan /tmp/demo
+./zig-out/bin/furnacedb put /tmp/demo hello world
+./zig-out/bin/furnacedb get /tmp/demo hello
+./zig-out/bin/furnacedb scan /tmp/demo
 ```
 预期：get 回 `world`。
 
@@ -90,13 +90,13 @@ zig build
 ```sh
 zig test src/db_test.zig
 # 或在单测里调 DB.flush() 后调 DB.checkLevels()，看 CheckLevelsStats
-./zig-out/bin/pebble-zig verify /tmp/demo
+./zig-out/bin/furnacedb verify /tmp/demo
 ```
 预期：verify 退出 0，层级无重叠报错。
 
 3. kill-9 恢复前缀断言（见 wal-recovery 篇）：
 ```sh
-BIN=./zig-out/bin/pebble-zig DIR=/tmp/crashdb ./scripts/crash-loop.sh 3
+BIN=./zig-out/bin/furnacedb DIR=/tmp/crashdb ./scripts/crash-loop.sh 3
 ```
 预期：每次 reopen 干净，无 partial batch。
 

@@ -35,12 +35,12 @@ const v2 = try m.get("k", 2, gpa);   // → "base,m1"? 还是 "base"? 为什么?
 **目标**：证明掉电不丢已确认的写，理解截断语义。
 
 ```sh
-./zig-out/bin/pebble-zig put /tmp/lab2 a 1
-./zig-out/bin/pebble-zig put /tmp/lab2 b 2
+./zig-out/bin/furnacedb put /tmp/lab2 a 1
+./zig-out/bin/furnacedb put /tmp/lab2 b 2
 # 模拟撕裂：往最后一个 .log 尾部追加半截字节（echo -n "xx" >>）
-pebble-zig get /tmp/lab2 a   # 仍应为 1（坏尾被截断）
-pebble-zig verify /tmp/lab2  # ok: levels/files/entries
-pebble-zig dump /tmp/lab2    # 看 L0 文件与 [smallest..largest]
+furnacedb get /tmp/lab2 a   # 仍应为 1（坏尾被截断）
+furnacedb verify /tmp/lab2  # ok: levels/files/entries
+furnacedb dump /tmp/lab2    # 看 L0 文件与 [smallest..largest]
 ```
 
 **预期**：半截尾不影响已提交数据（WAL 读到坏 CRC 即停，`wal.zig:166-168`）。
@@ -53,8 +53,8 @@ pebble-zig dump /tmp/lab2    # 看 L0 文件与 [smallest..largest]
 **目标**：亲手量出写放大与压缩比，学会看 Metrics。
 
 ```sh
-pebble-zig bench /tmp/lab3 10000            # 基线 ns/op
-pebble-zig check /tmp/lab3                  # keys/sst/flushes/compactions
+furnacedb bench /tmp/lab3 10000            # 基线 ns/op
+furnacedb check /tmp/lab3                  # keys/sst/flushes/compactions
 # 改 Options.compaction_style = .universal 再 bench，对比 writes ns/op 与 sst 个数
 # 改 compression = .snappy/.lz4/.none 三遍，对比 dump 的 bytes 列
 ```

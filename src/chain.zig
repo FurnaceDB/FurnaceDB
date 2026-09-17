@@ -1,4 +1,4 @@
-//! Chain Replication (van Renesse & Schneider, OSDI '04) over pebble DBs.
+//! Chain Replication (van Renesse & Schneider, OSDI '04) over furnace DBs.
 //!
 //! Topology: an ordered chain head -> ... -> tail. Writes enter at the head
 //! and propagate in order; a write is acked only after the TAIL applied it.
@@ -30,7 +30,7 @@ pub const Receipt = struct {
     tail: NodeID,
 };
 
-/// Chain of pebble-backed replicas. Owns DBs, dirs and the journal.
+/// Chain of furnace-backed replicas. Owns DBs, dirs and the journal.
 pub const ChainCluster = struct {
     allocator: std.mem.Allocator,
     io: std.Io,

@@ -77,7 +77,7 @@ zig test src/zstd.zig
 2. 有无 zstd 对比：
 ```sh
 zig build
-./zig-out/bin/pebble-zig bench /tmp/z1 2>&1 | head -n 30
+./zig-out/bin/furnacedb bench /tmp/z1 2>&1 | head -n 30
 # 看 available() 在本机 true/false；false 时 SST 不选 zstd
 ```
 

@@ -49,11 +49,11 @@ WalWriter{ buf, block_offset, synced_len }：内存攒帧，sync 落盘
 实验 1——撕裂尾（`docs/17 Lab2` 原题）：
 
 ```sh
-./zig-out/bin/pebble-zig put /tmp/ds-wal a 1
-./zig-out/bin/pebble-zig put /tmp/ds-wal b 2
+./zig-out/bin/furnacedb put /tmp/ds-wal a 1
+./zig-out/bin/furnacedb put /tmp/ds-wal b 2
 echo -n "xx" >> /tmp/ds-wal/*.log   # 模拟半截尾
-./zig-out/bin/pebble-zig get /tmp/ds-wal a   # 仍应为 1
-./zig-out/bin/pebble-zig verify /tmp/ds-wal
+./zig-out/bin/furnacedb get /tmp/ds-wal a   # 仍应为 1
+./zig-out/bin/furnacedb verify /tmp/ds-wal
 ```
 
 实验 2——关 WAL 的代价：`Options{ .disable_wal = true }` 重来一次，kill -9 后 `a` 还在吗？为什么 SST 数据不受影响？

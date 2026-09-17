@@ -67,7 +67,7 @@ fn appendComma(
 
 /// Default comma-append operator (`base,m1,m2`, operands oldest-first).
 pub const default_merger: Merger = .{
-    .name = "pebble.DefaultAppend",
+    .name = "furnace.DefaultAppend",
     .assemble = appendComma,
 };
 

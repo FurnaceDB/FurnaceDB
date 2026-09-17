@@ -18,7 +18,7 @@
 
 - **糖葫芦隐喻即链式**：head→…→tail 串成糖葫芦，单子从头传到尾（`write` 走完全链，`src/chain.zig:160`）才算数，尾店报价一定最新（`read` 读尾，`src/chain.zig:176`）；不变量是沿链 `applied` 非增、尾 `applied == journal` 尾。断一节即整串停业（`NodeDown`），`reconfigure`（`src/chain.zig:199`）摘除、`rejoin`（`src/chain.zig:212`）挂回尾部补尾，需静默期（单线程 harness 天然满足）。
 - **双总店即主备**：主做菜、备同步抄；`livePrimary`（`src/primary_backup.zig:136`）为空即无主；`failover`（`src/primary_backup.zig:240`）必提拔 applied 最大者；`rejoin`（`src/primary_backup.zig:262`）按序补 suffix。
-- **顺序即正确**：`applyOp` 严格 `seq == cur+1`（`src/repl_core.zig:136`），否则 `OutOfOrder` 大声报错；applied 序号与操作同 batch 原子落盘（沿用 `PebbleStateMachine.applyEntry` 模式）；`Protocol::parse`（`src/repl_core.zig:185`）字符串选型、未知名字回落 Raft，与 merger/comparer 选择同风。
+- **顺序即正确**：`applyOp` 严格 `seq == cur+1`（`src/repl_core.zig:136`），否则 `OutOfOrder` 大声报错；applied 序号与操作同 batch 原子落盘（沿用 `FurnaceStateMachine.applyEntry` 模式）；`Protocol::parse`（`src/repl_core.zig:185`）字符串选型、未知名字回落 Raft，与 merger/comparer 选择同风。
 
 ## 过程中抓到的 bug
 

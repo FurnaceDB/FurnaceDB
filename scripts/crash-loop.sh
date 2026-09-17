@@ -9,7 +9,7 @@
 #     batches (K..N] fully absent. A partial batch = torn commit = FAIL.
 #  3. Every present row satisfies v == id*7 (no torn values).
 #
-# Usage: BIN=./zig-out/bin/pebble-zig DIR=/tmp/crashdb ./scripts/crash-loop.sh [iters]
+# Usage: BIN=./zig-out/bin/furnacedb DIR=/tmp/crashdb ./scripts/crash-loop.sh [iters]
 
 set -u
 # Job control on: each background subshell gets its OWN process group
@@ -19,7 +19,7 @@ set -u
 # name (one rename consumes the other's temp file -> FileNotFound) and leaks
 # writers across iterations. Kill the group, never just the parent.
 set -m
-BIN="${BIN:-./zig-out/bin/pebble-zig}"
+BIN="${BIN:-./zig-out/bin/furnacedb}"
 DIR="${DIR:-/tmp/crashdb}"
 ITERS="${1:-10}"
 BATCH=50

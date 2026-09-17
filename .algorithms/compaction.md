@@ -69,9 +69,9 @@ publishBuiltFiles(target, built); // 原子换图
 1. 手动区间压缩：
 ```sh
 zig build
-./zig-out/bin/pebble-zig put /tmp/c1 a 1
-./zig-out/bin/pebble-zig compact /tmp/c1
-./zig-out/bin/pebble-zig verify /tmp/c1
+./zig-out/bin/furnacedb put /tmp/c1 a 1
+./zig-out/bin/furnacedb compact /tmp/c1
+./zig-out/bin/furnacedb verify /tmp/c1
 ```
 
 2. 并行子压缩单测：

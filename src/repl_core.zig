@@ -129,7 +129,7 @@ pub fn readApplied(db: *db_mod.DB, gpa: std.mem.Allocator) !Seq {
 
 /// Apply one op to `db` iff it is exactly the next expected seq, bumping
 /// the persisted applied index atomically in the same batch (the same
-/// pattern `PebbleStateMachine.applyEntry` uses). Out-of-order apply is a
+/// pattern `FurnaceStateMachine.applyEntry` uses). Out-of-order apply is a
 /// protocol bug: rejected loudly, never silently reordered.
 pub fn applyOp(db: *db_mod.DB, op: *const Op, gpa: std.mem.Allocator) !void {
     const cur = try readApplied(db, gpa);

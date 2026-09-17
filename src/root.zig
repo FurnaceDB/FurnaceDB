@@ -1,4 +1,4 @@
-//! pebble-zig: complete Pebble LSM key-value store port (zig-modern).
+//! furnacedb: FurnaceDB LSM key-value store (zig-modern).
 //! Public API re-exports. Run `zig test src/root.zig` or `zig build test`.
 
 const std = @import("std");
@@ -34,7 +34,7 @@ pub const filecache = @import("filecache.zig");
 pub const blob = @import("blob.zig");
 pub const metamorphic = @import("metamorphic.zig");
 // Raft consensus (toydb-inspired): replicated log, node state machine,
-// pebble-backed persistence + state machine, deterministic cluster harness.
+// furnace-backed persistence + state machine, deterministic cluster harness.
 pub const raft_types = @import("raft_types.zig");
 pub const raft_message = @import("raft_message.zig");
 pub const raft_log = @import("raft_log.zig");

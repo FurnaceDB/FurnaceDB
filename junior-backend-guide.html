@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>从零到初级后端：pebble-zig 实战学习指南</title>
+<title>从零到初级后端：furnacedb 实战学习指南</title>
 <style>
   :root {
     --bg: #f7f5f0; --card: #ffffff; --ink: #2b2620; --muted: #7a7266;
@@ -141,7 +141,7 @@
 <main>
 
 <header class="hero">
-  <h1>从零到初级后端：pebble-zig 实战学习指南</h1>
+  <h1>从零到初级后端：furnacedb 实战学习指南</h1>
   <p>以一个真实的 Zig 语言 KV 存储引擎为教材：从跳表/红黑树到 SSTable，从 SQL 到 Raft，一条路走完后端核心功课。</p>
   <p>综合仓库全部 39 个提交、15 种数据结构、14 种算法、28 篇 docs 编写，每一步都能在源码里找到对应位置。</p>
   <p style="font-size:13.5px">右下角 ◐ 可切换暗夜模式（自动跟随系统，也可手动锁定）；代码块右上角可一键复制；勾选框进度自动保存。</p>
@@ -247,9 +247,9 @@ zig build
 zig build test
 
 # 2. 用 CLI 第一次读写（把数据库当黑盒先玩起来）
-./zig-out/bin/pebble-zig put /tmp/myfirstdb hello 世界
-./zig-out/bin/pebble-zig get /tmp/myfirstdb hello
-./zig-out/bin/pebble-zig scan /tmp/myfirstdb
+./zig-out/bin/furnacedb put /tmp/myfirstdb hello 世界
+./zig-out/bin/furnacedb get /tmp/myfirstdb hello
+./zig-out/bin/furnacedb scan /tmp/myfirstdb
 
 # 3. 按时间顺序读提交史（每条只看标题，先混个脸熟）
 git log --reverse --oneline | head -n 40</code></pre>
@@ -296,10 +296,10 @@ zig test src/root.zig --test-filter "skiplist"
 zig test src/root.zig --test-filter "rbtree"
 
 # CLI 验证有序性（乱序写入，有序读出）
-./zig-out/bin/pebble-zig put /tmp/ds b 2
-./zig-out/bin/pebble-zig put /tmp/ds a 1
-./zig-out/bin/pebble-zig put /tmp/ds c 3
-./zig-out/bin/pebble-zig scan /tmp/ds   # 预期 a,b,c 有序</code></pre>
+./zig-out/bin/furnacedb put /tmp/ds b 2
+./zig-out/bin/furnacedb put /tmp/ds a 1
+./zig-out/bin/furnacedb put /tmp/ds c 3
+./zig-out/bin/furnacedb scan /tmp/ds   # 预期 a,b,c 有序</code></pre>
   <h3>自测</h3>
   <div class="qa">
     <details><summary>1. 默认为什么是跳表？什么时候选红黑树？</summary><p>默认跳表：实现短、并发友好、期望 O(log n)。红黑树最坏 O(log n)、省塔指针、无 PRNG，经 <code>Options.memtable_backend</code> 切换；两者共享同一契约，有“backends agree”一致性测试兜底。（哈希表因丢了“有序”和范围扫描，做不了 LSM 底座。）</p></details>
@@ -342,12 +342,12 @@ zig test src/root.zig --test-filter "rbtree"
   关5 版本仲裁 ── 跨层多版本归并,取 seq≤快照的最新版,墓碑=删</code></pre>
   <h3><span class="tag lab">动手实验</span></h3>
 <pre><code># 布隆未命中时点查零解码（c64527f 的断言实验思想）
-./zig-out/bin/pebble-zig put /tmp/disk a 1
-./zig-out/bin/pebble-zig get /tmp/disk zzz-no-such-key   # 走布隆直接判否
+./zig-out/bin/furnacedb put /tmp/disk a 1
+./zig-out/bin/furnacedb get /tmp/disk zzz-no-such-key   # 走布隆直接判否
 
 # 杀进程验证 WAL 重放（先写入，再强制杀，再读）
-./zig-out/bin/pebble-zig put /tmp/crash k1 v1
-./zig-out/bin/pebble-zig get /tmp/crash k1               # 重启后仍在
+./zig-out/bin/furnacedb put /tmp/crash k1 v1
+./zig-out/bin/furnacedb get /tmp/crash k1               # 重启后仍在
 
 # 跑 SSTable 与 hostile 单测
 zig test src/sstable.zig
@@ -392,10 +392,10 @@ zig test src/hostile_test.zig</code></pre>
   </table>
   <h3><span class="tag lab">动手实验</span></h3>
 <pre><code># 触发一次 compaction 并观察层变化
-./zig-out/bin/pebble-zig compact /tmp/ds
+./zig-out/bin/furnacedb compact /tmp/ds
 
 # 校验全表（含 CRC 与层自检 checkLevels）
-./zig-out/bin/pebble-zig verify /tmp/ds
+./zig-out/bin/furnacedb verify /tmp/ds
 
 # 只跑压缩与脏水相关测试
 zig test src/compression.zig
@@ -430,9 +430,9 @@ T2: BEGIN(snap=10) ─────── 写 k=2 ───── COMMIT ✗ (k �
 规则:提交时检查写集里每个 key,是否有 seq &gt; 我的快照 的已提交版本 → 有则输</code></pre>
   <h3><span class="tag lab">动手实验</span></h3>
 <pre><code># SQL CLI：建表、写入、JOIN、事务各跑一遍
-./zig-out/bin/pebble-zig sql /tmp/sqldb "CREATE TABLE t(a INT, b TEXT)"
-./zig-out/bin/pebble-zig sql /tmp/sqldb "BEGIN; INSERT INTO t VALUES (1,'x'); COMMIT"
-./zig-out/bin/pebble-zig sql /tmp/sqldb "SELECT * FROM t"
+./zig-out/bin/furnacedb sql /tmp/sqldb "CREATE TABLE t(a INT, b TEXT)"
+./zig-out/bin/furnacedb sql /tmp/sqldb "BEGIN; INSERT INTO t VALUES (1,'x'); COMMIT"
+./zig-out/bin/furnacedb sql /tmp/sqldb "SELECT * FROM t"
 
 # 双句柄隔离实验（开两个 CLI，一个 BEGIN 不提交，另一个读写观察）
 # 跑 SQL 与事务单测
@@ -475,8 +475,8 @@ zig test src/raft_node.zig
 zig test src/raft_net.zig
 
 # 多种子矩阵（ chaos 的精髓：换种子重跑）
-PEBBLE_SEED=1 zig test src/raft_cluster.zig
-PEBBLE_SEED=2 zig test src/raft_cluster.zig</code></pre>
+FURNACE_SEED=1 zig test src/raft_cluster.zig
+FURNACE_SEED=2 zig test src/raft_cluster.zig</code></pre>
   <h3>自测</h3>
   <div class="qa">
     <details><summary>1. 为什么必须是多数派？3 节点 quorum 是几？</summary><p>两多数派必交叠，保证“已提交”不被后任推翻。3 节点 quorum=2。</p></details>
@@ -487,7 +487,7 @@ PEBBLE_SEED=2 zig test src/raft_cluster.zig</code></pre>
   <div class="check" data-sec="s6">
     <label><input type="checkbox"><span>读完 .algorithms/raft + replication-protocols + tcp-codec</span></label>
     <label><input type="checkbox"><span>能手推一次选举 + 一次写入复制 + 一次 failover</span></label>
-    <label><input type="checkbox"><span>跑通沙盘/混沌/真网络三套测试，换过 PEBBLE_SEED</span></label>
+    <label><input type="checkbox"><span>跑通沙盘/混沌/真网络三套测试，换过 FURNACE_SEED</span></label>
     <label><input type="checkbox"><span>完成 docs/17 的 Lab4</span></label>
   </div>
 </section>
@@ -513,7 +513,7 @@ zig test src/hostile_test.zig
 bash scripts/crash-loop.sh 3
 
 # 种子矩阵（1..6 全跑一遍，体会“换种子换命运”）
-for s in 1 2 3 4 5 6; do PEBBLE_SEED=$s zig test src/raft_cluster.zig; done</code></pre>
+for s in 1 2 3 4 5 6; do FURNACE_SEED=$s zig test src/raft_cluster.zig; done</code></pre>
   <div class="progress"><div data-bar="s7"></div></div><div class="sec-progress" data-text="s7"></div>
   <div class="check" data-sec="s7">
     <label><input type="checkbox"><span>读完 .algorithms/chaos + hostile</span></label>

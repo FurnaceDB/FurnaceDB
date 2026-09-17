@@ -44,7 +44,7 @@ defer gpa.free(dec);
 反复搬大件 —— 分离出去：SST 只留 44 字节**提取牌**，真身放 `BLOB-<num>.blob`。
 
 ```
-SST内: key → BlobHandle(44B) = magic(16B "__pebble_blob_v1") ++ file_num u64
+SST内: key → BlobHandle(44B) = magic(16B "\x00__furnace_blob1") ++ file_num u64
                                     ++ offset u64 ++ len u64 ++ crc32c(4B)
 BLOB文件: key_len ++ key ++ seq u64 ++ codec u8 ++ val_len ++ stored(压缩后) ++ crc
 ```

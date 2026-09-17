@@ -26,7 +26,7 @@
    全是水土不服，一句话：买不来，只能造。
 4. **toydb-inspired 自研（采用）**——toydb 的 Raft 是已验证的最小闭环
    （选举/复制/ReadIndex/转交），且天然 tick 驱动；抄它的状态机骨架，
-   存储换成 pebble 自身，传输换成确定性进程内投递，测试可复现。
+   存储换成 furnace 自身，传输换成确定性进程内投递，测试可复现。
 
 ## 关键机制
 
@@ -42,7 +42,7 @@ Term/Index/Entry`，`0` 预留 local client）；线内消息
 `compact:119` 快照裁前缀，commit 永不回退 `commit:73`）；节点状态机
 `src/raft_node.zig`（`startElection:457`、`becomeLeader:483`、
 `advanceCommit:619`、`respond:351`）；持久化 `src/raft_persist.zig:21`
-（保留前缀 `\x00__raft__/`，hard state/日志条目/快照全存 pebble 自家）；
+（保留前缀 `\x00__raft__/`，hard state/日志条目/快照全存 furnace 自家）；
 KV 状态机 `src/raft_store.zig`（encodeSet/Get 编解码+快照装配）；
 确定性集群 `src/raft_cluster.zig`（`tick:156`、`kill:334`、
 `restart:345`、`isolate:366`）。

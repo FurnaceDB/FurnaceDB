@@ -64,15 +64,15 @@ SQL串 → lex(tokens) → parse(AST: Stmt/Create/Insert/Select/Join/GroupBy)
 1. CLI 一条龙：
 ```sh
 zig build
-./zig-out/bin/pebble-zig sql /tmp/s1 "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
-./zig-out/bin/pebble-zig sql /tmp/s1 "INSERT INTO t VALUES (1,7),(2,14);"
-./zig-out/bin/pebble-zig sql /tmp/s1 "SELECT * FROM t ORDER BY id;"
+./zig-out/bin/furnacedb sql /tmp/s1 "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
+./zig-out/bin/furnacedb sql /tmp/s1 "INSERT INTO t VALUES (1,7),(2,14);"
+./zig-out/bin/furnacedb sql /tmp/s1 "SELECT * FROM t ORDER BY id;"
 ```
 
 2. JOIN/GROUP BY + EXPLAIN：
 ```sh
-./zig-out/bin/pebble-zig sql /tmp/s1 "SELECT a.id, b.v FROM t a JOIN t b ON a.id=b.id ORDER BY a.id;"
-./zig-out/bin/pebble-zig sql /tmp/s1 "EXPLAIN SELECT * FROM t WHERE id=1;"
+./zig-out/bin/furnacedb sql /tmp/s1 "SELECT a.id, b.v FROM t a JOIN t b ON a.id=b.id ORDER BY a.id;"
+./zig-out/bin/furnacedb sql /tmp/s1 "EXPLAIN SELECT * FROM t WHERE id=1;"
 ```
 
 3. 脏 SQL 不 panic：

@@ -35,7 +35,7 @@ Config：election 10..20 tick，heartbeat 4 tick，max_append 100，snapshot_thr
 - `src/raft_log.zig: RaftLog`：`init/deinit/lastIndex/lastTerm/has/get/append/commit/splice/compact`；文件头注释四不变量（contiguous、term 非减、不超当前 term、已提交不截不换）；`splice` 三断言（touch log、不回退 base、不换已提交）。
 - `src/raft_node.zig: Node/Config/StateMachine`：`Config` 默认值即上表；`StateMachine` vtable（`apply/read/takeSnapshot/installSnapshot`，apply 错也计 applied + 回 abort，确定性要求）；`propose(command, reply_to, id)` 客户端入口；角色结构体 `Follower/Candidate/Progress`。
 - `src/raft_node.zig` 头注释 delta（必读）：同 term leader claim 让位不 panic、同 term 拉票 fast-deny、`reply_to` 直接路由、快照三件套。
-- 持久化 `src/raft_persist.zig` + 落盘 `src/raft_store.zig`（pebble 存 log），沙盘 `src/raft_cluster.zig`（`propose/waitCommitted/waitApplied/kill/restart`）。
+- 持久化 `src/raft_persist.zig` + 落盘 `src/raft_store.zig`（furnace 存 log），沙盘 `src/raft_cluster.zig`（`propose/waitCommitted/waitApplied/kill/restart`）。
 - 以符号名为准：搜 `RaftLog.splice`、`Node.propose`、`StateMachine.apply` 即到。
 
 ## 5 在本仓库的演进

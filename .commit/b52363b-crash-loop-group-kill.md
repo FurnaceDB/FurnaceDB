@@ -27,7 +27,7 @@ MANIFEST` 报 FileNotFound，且代码里没有任何地方删除 tmp）恰恰�
 ## 关键机制
 
 - **孤儿的形成**：`kill -9 $WPID` 只杀 subshell，孙进程被 init 收养继续跑；
-  本地实证 subshell 死后 `pebble-zig put` 进程仍在（`pgrep` 确认）。
+  本地实证 subshell 死后 `furnacedb put` 进程仍在（`pgrep` 确认）。
 - **相撞的形成**：存活者与前台 `verify`/SELECT/下一轮 setup 都以读写模式 open，
   每次 open 都 `persistManifest`，固定临时名下 A 的 rename 吃掉 B 的 tmp → B 报
   FileNotFound；下一轮 `rm -rf` 砸在活 writer 头上同理。
@@ -37,7 +37,7 @@ MANIFEST` 报 FileNotFound，且代码里没有任何地方删除 tmp）恰恰�
 
 ## 过程中抓到的 bug（修 Fix 时的插曲）
 
-1. **`pgrep -f` 自匹配假阳性**：验证组杀效果时 `pgrep -f "pebble-zig put …"` 把
+1. **`pgrep -f` 自匹配假阳性**：验证组杀效果时 `pgrep -f "furnacedb put …"` 把
    pgrep 自身（含参数串的命令行）也算进去，误报 ORPHAN-SURVIVED。修法：模式写成
    `gk[d]b` 让正则匹配目标但字面避开自身命令行。
 2. **`pkill -f` 自杀前科**：`pkill -f <pattern>` 会匹配执行命令的 shell 自身

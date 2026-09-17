@@ -130,7 +130,7 @@ pub const NetNode = struct {
     io: Io,
     port: u16,
     node: *Node,
-    store: *store_mod.PebbleStateMachine,
+    store: *store_mod.FurnaceStateMachine,
     db: *db_mod.DB,
     dirname: []u8,
     peers: std.AutoHashMapUnmanaged(NodeID, *Peer),
@@ -191,7 +191,7 @@ pub const NetNode = struct {
         const db = try db_mod.DB.open(gpa, io, self.dirname, db_mod.Options.forTests());
         errdefer db.close();
         self.db = db;
-        const store = try store_mod.PebbleStateMachine.open(gpa, db);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, db);
         errdefer store.close();
         self.store = store;
         var pit = peer_addrs.iterator();

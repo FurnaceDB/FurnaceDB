@@ -71,7 +71,7 @@ zig test src/sstable.zig -- --test-filter corrupt
 ```sh
 # 用 python 截 SST/WAL 文件中间某处，重开 verify，应 Corruption/截断而非 panic
 zig build
-./zig-out/bin/pebble-zig verify /tmp/demo; echo $?
+./zig-out/bin/furnacedb verify /tmp/demo; echo $?
 ```
 
 3. 看两真 bug 修复：

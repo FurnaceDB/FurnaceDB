@@ -75,8 +75,8 @@ try m.delete(3, "k");
 实验 3——黑板满了：
 
 ```sh
-./zig-out/bin/pebble-zig bench /tmp/ds-mem 5000
-./zig-out/bin/pebble-zig check /tmp/ds-mem  # 看 flushes/sst
+./zig-out/bin/furnacedb bench /tmp/ds-mem 5000
+./zig-out/bin/furnacedb check /tmp/ds-mem  # 看 flushes/sst
 ```
 
 改 `Options.memtable_size_bytes` 再 bench，看 flush 次数变化。

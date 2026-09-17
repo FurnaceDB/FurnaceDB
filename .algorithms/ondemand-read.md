@@ -72,8 +72,8 @@ zig test src/hostile_test.zig
 2. 点查 vs 扫描耗时对比（bench 动词）：
 ```sh
 zig build
-./zig-out/bin/pebble-zig bench /tmp/b1 --help 2>&1 | head -n 20
-./zig-out/bin/pebble-zig verify /tmp/b1
+./zig-out/bin/furnacedb bench /tmp/b1 --help 2>&1 | head -n 20
+./zig-out/bin/furnacedb verify /tmp/b1
 ```
 
 3. 看 scratch 复用：

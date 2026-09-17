@@ -3,7 +3,7 @@
 > 对应改动：`src/main.zig`（`run()` 全走注入 writer＋6 个新动词＋3 个单测）、
 > `build.zig`（exe 单测并入 `test` 步骤）、`src/db.zig`（`compactLevelRange`
 > 公开、`sstables` 复用）。验证：`zig build test` 退出 0，
-> `zig-out/bin/pebble-zig put/get/verify/dump` 真机通过。
+> `zig-out/bin/furnacedb put/get/verify/dump` 真机通过。
 
 ## 设计者视角：测试替身画错了边界
 

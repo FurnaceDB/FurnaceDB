@@ -40,4 +40,4 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: "0.16.0"
-      - run: PEBBLE_SEED=${{ matrix.seed }} zig build test
+      - run: FURNACE_SEED=${{ matrix.seed }} zig build test

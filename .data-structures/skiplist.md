@@ -89,10 +89,10 @@ try m.set(1, "k", "base2"); // 同 seq 同 key 会发生什么？
 
 ```sh
 zig build
-./zig-out/bin/pebble-zig put /tmp/ds-skiplist b 2
-./zig-out/bin/pebble-zig put /tmp/ds-skiplist a 1
-./zig-out/bin/pebble-zig put /tmp/ds-skiplist c 3
-./zig-out/bin/pebble-zig scan /tmp/ds-skiplist
+./zig-out/bin/furnacedb put /tmp/ds-skiplist b 2
+./zig-out/bin/furnacedb put /tmp/ds-skiplist a 1
+./zig-out/bin/furnacedb put /tmp/ds-skiplist c 3
+./zig-out/bin/furnacedb scan /tmp/ds-skiplist
 # 预期：a,b,c 有序输出——有序性正是跳表给的
 ```
 

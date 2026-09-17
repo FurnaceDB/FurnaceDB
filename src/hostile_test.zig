@@ -2,7 +2,7 @@
 //! SST / op-decoder inputs. Every case must end in a clean error or a valid
 //! result — never a panic, never a leak (the testing allocator enforces
 //! both). This is the deterministic half of fuzzing: no libfuzzer harness
-//! needed, runs inside `zig build test`; sweep `PEBBLE_SEED` for variety.
+//! needed, runs inside `zig build test`; sweep `FURNACE_SEED` for variety.
 //!
 //! What it does NOT prove: absence of logic bugs on valid inputs (that is
 //! what the conformance/chaos suites are for). What it proves: hostile
@@ -208,7 +208,7 @@ test "hostile op decode: must-fail inputs error cleanly, index untouched" {
     defer dir.deleteTree(io, dirname) catch {};
     var database = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
     defer database.close();
-    var store = try store_mod.PebbleStateMachine.open(gpa, database);
+    var store = try store_mod.FurnaceStateMachine.open(gpa, database);
     defer store.close();
     var sm = store.stateMachine();
 

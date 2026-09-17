@@ -1,4 +1,4 @@
-//! pebble-zig CLI: subset of `pebble tool db`.
+//! furnacedb CLI: subset of `pebble tool db`.
 //! The command implementations live in `run()`, which writes exclusively
 //! through the injected `out` writer: under `zig build test` the test
 //! runner owns stdout as its IPC channel, so tests must never touch it
@@ -6,20 +6,20 @@
 //! zig-modern Juicy Main (std.process.Init).
 //!
 //! Usage:
-//!   pebble-zig put <dir> <key> <value>
-//!   pebble-zig get <dir> <key>
-//!   pebble-zig delete <dir> <key>
-//!   pebble-zig scan <dir> [prefix]
-//!   pebble-zig compact <dir> [start] [end]
-//!   pebble-zig checkpoint <dir> <dst>
-//!   pebble-zig ingest <dir> <file> [file...]
-//!   pebble-zig verify <dir>
-//!   pebble-zig dump <dir>
-//!   pebble-zig bench <dir> [n]
-//!   pebble-zig check <dir>
+//!   furnacedb put <dir> <key> <value>
+//!   furnacedb get <dir> <key>
+//!   furnacedb delete <dir> <key>
+//!   furnacedb scan <dir> [prefix]
+//!   furnacedb compact <dir> [start] [end]
+//!   furnacedb checkpoint <dir> <dst>
+//!   furnacedb ingest <dir> <file> [file...]
+//!   furnacedb verify <dir>
+//!   furnacedb dump <dir>
+//!   furnacedb bench <dir> [n]
+//!   furnacedb check <dir>
 
 const std = @import("std");
-const pebble = @import("pebble");
+const furnace = @import("furnace");
 
 const Command = enum {
     put,
@@ -43,18 +43,18 @@ fn parseCommand(s: []const u8) ?Command {
 fn usageAndExit(io: std.Io) noreturn {
     std.Io.File.stderr().writeStreamingAll(io,
         \\usage:
-        \\  pebble-zig put <dir> <key> <value>
-        \\  pebble-zig get <dir> <key>
-        \\  pebble-zig delete <dir> <key>
-        \\  pebble-zig scan <dir> [prefix]
-        \\  pebble-zig compact <dir> [start] [end]
-        \\  pebble-zig checkpoint <dir> <dst>
-        \\  pebble-zig ingest <dir> <file> [file...]
-        \\  pebble-zig verify <dir>
-        \\  pebble-zig dump <dir>
-        \\  pebble-zig bench <dir> [n]
-        \\  pebble-zig check <dir>
-        \\  pebble-zig sql <dir> <statement...>
+        \\  furnacedb put <dir> <key> <value>
+        \\  furnacedb get <dir> <key>
+        \\  furnacedb delete <dir> <key>
+        \\  furnacedb scan <dir> [prefix]
+        \\  furnacedb compact <dir> [start] [end]
+        \\  furnacedb checkpoint <dir> <dst>
+        \\  furnacedb ingest <dir> <file> [file...]
+        \\  furnacedb verify <dir>
+        \\  furnacedb dump <dir>
+        \\  furnacedb bench <dir> [n]
+        \\  furnacedb check <dir>
+        \\  furnacedb sql <dir> <statement...>
         \\
     ) catch {};
     std.process.exit(2);
@@ -86,14 +86,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
     switch (cmd) {
         .put => {
             if (args.len != 5) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             try db.set(args[3], args[4]);
             try out.writeAll("ok\n");
         },
         .get => {
             if (args.len != 4) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             if (try db.get(args[3])) |v| {
                 defer gpa.free(v);
@@ -105,7 +105,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         },
         .delete => {
             if (args.len != 4) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             try db.delete(args[3]);
             try out.writeAll("ok\n");
@@ -113,7 +113,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         .scan => {
             if (args.len > 4) return error.Usage;
             const prefix: ?[]const u8 = if (args.len >= 4) args[3] else null;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             var it = try db.newIter(.{ .prefix = prefix });
             defer it.deinit();
@@ -129,35 +129,35 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             if (args.len != 3 and args.len != 5) return error.Usage;
             const start: ?[]const u8 = if (args.len == 5) args[3] else null;
             const end: ?[]const u8 = if (args.len == 5) args[4] else null;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             try db.compact(start, end);
             try out.writeAll("ok\n");
         },
         .checkpoint => {
             if (args.len != 4) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             try db.checkpoint(args[3]);
             try out.writeAll("ok\n");
         },
         .ingest => {
             if (args.len < 4) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             try db.ingest(args[3..]);
             try out.writeAll("ok\n");
         },
         .verify => {
             if (args.len != 3) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             const st = try db.checkLevels();
             try out.print("ok: {d} levels, {d} files, {d} entries\n", .{ st.levels_checked, st.files_checked, st.entries_checked });
         },
         .dump => {
             if (args.len != 3) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             var infos = try db.sstables(gpa);
             defer {
@@ -172,7 +172,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         },
         .bench => {
             const n: usize = if (args.len >= 4) try std.fmt.parseInt(usize, args[3], 10) else 10000;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             const t0 = std.Io.Clock.awake.now(io).nanoseconds;
             for (0..n) |i| {
@@ -197,7 +197,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         },
         .check => {
             if (args.len != 3) return error.Usage;
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             const m = db.getMetrics();
             var it = try db.newIter(.{});
@@ -217,12 +217,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 if (i > 0) try stmt.append(gpa, ' ');
                 try stmt.appendSlice(gpa, a);
             }
-            var db = try pebble.DB.open(gpa, io, dir, pebble.Options.default());
+            var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
-            var sqldb = pebble.sql_exec.SQL.init(db);
+            var sqldb = furnace.sql_exec.SQL.init(db);
             // Single SELECT prints a header + v|v rows; anything else runs
             // as an autocommit script printing the affected total.
-            var rs: ?pebble.sql_exec.ResultSet = sqldb.query(gpa, stmt.items) catch |err| ret: {
+            var rs: ?furnace.sql_exec.ResultSet = sqldb.query(gpa, stmt.items) catch |err| ret: {
                 if (err == error.NotAQuery) {
                     const n2 = try sqldb.execScript(gpa, stmt.items);
                     try out.print("ok: {d}\n", .{n2});
@@ -272,20 +272,20 @@ test "cli put/get/delete roundtrip" {
     const dirname = "test-cli-001";
     dir.deleteTree(io, dirname) catch {};
     defer dir.deleteTree(io, dirname) catch {};
-    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "hello", "world" });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "foo", "bar" });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "delete", dirname, "foo" });
-    try std.testing.expectError(error.KeyNotFound, runQuiet(gpa, io, &.{ "pebble-zig", "get", dirname, "foo" }));
+    try runQuiet(gpa, io, &.{ "furnacedb", "put", dirname, "hello", "world" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "put", dirname, "foo", "bar" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "delete", dirname, "foo" });
+    try std.testing.expectError(error.KeyNotFound, runQuiet(gpa, io, &.{ "furnacedb", "get", dirname, "foo" }));
     // State asserted directly (stdout chatter is not captured).
-    var db = try pebble.DB.open(gpa, io, dirname, pebble.Options.default());
+    var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
     defer db.close();
     const v = (try db.get("hello")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("world", v);
-    try runQuiet(gpa, io, &.{ "pebble-zig", "scan", dirname });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "check", dirname });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "verify", dirname });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "dump", dirname });
+    try runQuiet(gpa, io, &.{ "furnacedb", "scan", dirname });
+    try runQuiet(gpa, io, &.{ "furnacedb", "check", dirname });
+    try runQuiet(gpa, io, &.{ "furnacedb", "verify", dirname });
+    try runQuiet(gpa, io, &.{ "furnacedb", "dump", dirname });
 }
 
 test "cli sql verb" {
@@ -295,26 +295,26 @@ test "cli sql verb" {
     const dirname = "test-cli-sql-001";
     dir.deleteTree(io, dirname) catch {};
     defer dir.deleteTree(io, dirname) catch {};
-    try runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);" });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname, "INSERT INTO t VALUES (1, 'a'), (2, 'b');" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "sql", dirname, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "sql", dirname, "INSERT INTO t VALUES (1, 'a'), (2, 'b');" });
     // State asserted directly (stdout chatter is not captured).
-    var db = try pebble.DB.open(gpa, io, dirname, pebble.Options.default());
+    var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
     defer db.close();
-    var sqldb = pebble.sql_exec.SQL.init(db);
+    var sqldb = furnace.sql_exec.SQL.init(db);
     var rs = try sqldb.query(gpa, "SELECT COUNT(*) FROM t");
     defer rs.deinit();
     try std.testing.expectEqual(@as(usize, 1), rs.rows.len);
-    try runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname, "SELECT v FROM t WHERE id = 2;" });
-    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "sql", dirname }));
+    try runQuiet(gpa, io, &.{ "furnacedb", "sql", dirname, "SELECT v FROM t WHERE id = 2;" });
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "furnacedb", "sql", dirname }));
 }
 
 test "cli usage errors" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{"pebble-zig"}));
-    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "bogus", "d" }));
-    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "put", "d" }));
-    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "pebble-zig", "ingest", "test-cli-002" }));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{"furnacedb"}));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "furnacedb", "bogus", "d" }));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "furnacedb", "put", "d" }));
+    try std.testing.expectError(error.Usage, runQuiet(gpa, io, &.{ "furnacedb", "ingest", "test-cli-002" }));
 }
 
 test "cli compact/checkpoint/ingest flow" {
@@ -327,26 +327,26 @@ test "cli compact/checkpoint/ingest flow" {
     dir.deleteTree(io, dst) catch {};
     defer dir.deleteTree(io, dirname) catch {};
     defer dir.deleteTree(io, dst) catch {};
-    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "a", "1" });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "put", dirname, "b", "2" });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "compact", dirname });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "compact", dirname, "a", "z" });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "checkpoint", dirname, dst });
+    try runQuiet(gpa, io, &.{ "furnacedb", "put", dirname, "a", "1" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "put", dirname, "b", "2" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "compact", dirname });
+    try runQuiet(gpa, io, &.{ "furnacedb", "compact", dirname, "a", "z" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "checkpoint", dirname, dst });
     // Checkpoint carries the data.
-    try runQuiet(gpa, io, &.{ "pebble-zig", "get", dst, "a" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "get", dst, "a" });
     // Build an external SST and ingest it through the CLI.
     {
-        var db = try pebble.DB.open(gpa, io, dirname, pebble.Options.default());
+        var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
         defer db.close();
         try db.flush();
     }
-    var b = try pebble.sstable.TableBuilder.init(gpa, 256);
+    var b = try furnace.sstable.TableBuilder.init(gpa, 256);
     defer b.deinit();
     var ek: std.ArrayList(u8) = .empty;
     defer ek.deinit(gpa);
     try ek.appendSlice(gpa, "ext");
     var tr: [8]u8 = undefined;
-    pebble.keys.encodeTrailer(&tr, 1, .set);
+    furnace.keys.encodeTrailer(&tr, 1, .set);
     try ek.appendSlice(gpa, &tr);
     try b.add(ek.items, "ernal");
     const bytes = try b.finish();
@@ -354,6 +354,6 @@ test "cli compact/checkpoint/ingest flow" {
     const ext_path = try std.fmt.allocPrint(gpa, "{s}/external.sst", .{dirname});
     defer gpa.free(ext_path);
     try dir.writeFile(io, .{ .sub_path = ext_path, .data = bytes });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "ingest", dirname, ext_path });
-    try runQuiet(gpa, io, &.{ "pebble-zig", "get", dirname, "ext" });
+    try runQuiet(gpa, io, &.{ "furnacedb", "ingest", dirname, ext_path });
+    try runQuiet(gpa, io, &.{ "furnacedb", "get", dirname, "ext" });
 }

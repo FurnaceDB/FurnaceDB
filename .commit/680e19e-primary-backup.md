@@ -12,7 +12,7 @@ Raft 层只会投递日志条目，不会回答用户真正问的问题：“现
 1. **角色缓存＋本地认主（毙）**——节点缓存“我曾是主”继续服务写，是脑裂写的第一凶手；`role()`/`primary()`（`src/replication.zig:58,64`）每次现查 live leader，多花一次查询买断整个 bug 类。
 2. **单级读（全走主）（毙）**——正确但浪费：看板、缓存类读本可容忍落后；分两档（`read` 线性经主 ReadIndex，`readStale` 单节点本地读，见 `src/replication.zig:109,121`）让调用方按需付费，代价是必须配 `lag()` 标尺。
 3. **failover 语义模糊处理（毙）**——“尽力转移不断言”是耍流氓；本提交把保证写死：凡拿过 `Receipt`（提交＋全员应用，`src/replication.zig:80` 的 `write` 返回条件）的写，failover 后新主全可读；没回执的提案允许丢（Raft commit rule 的直接推论，共识的规矩不是 bug）。
-4. **借用把手＋有界等待（采用）**——`Replication.init` 只借 `*Cluster`（如 `PebbleStateMachine` 借 DB）；所有 wait 带 round 上限，只报 `Timeout` 不卡死。
+4. **借用把手＋有界等待（采用）**——`Replication.init` 只借 `*Cluster`（如 `FurnaceStateMachine` 借 DB）；所有 wait 带 round 上限，只报 `Timeout` 不卡死。
 
 ## 关键机制
 

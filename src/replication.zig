@@ -13,7 +13,7 @@
 //! * `write` returns a `Receipt` only after the entry is committed AND
 //!   applied on every reachable node. Conversely `error.Timeout` does NOT
 //!   mean "not committed" — the entry may commit later (see `write`).
-//! * This type borrows the cluster (like `PebbleStateMachine` borrows the
+//! * This type borrows the cluster (like `FurnaceStateMachine` borrows the
 //!   DB): the caller owns the `*Cluster` and must keep it alive.
 //!
 //! Ownership: `key`/`value` slices are borrowed; returned values are owned

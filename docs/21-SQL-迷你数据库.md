@@ -6,7 +6,7 @@
 
 ## 开场：KV 上的翻译官
 
-> pebble 是房管所，只认门牌号（key）取房本（value）。SQL 是翻译官：
+> furnace 是房管所，只认门牌号（key）取房本（value）。SQL 是翻译官：
 > 你说“要 18 岁以上姓 A 的名字”，它翻成“扫 B 栋、比年龄、拼名字”。
 > 翻译分三步：切词（lexer）→ 搭积木（parser，Arena 一次释放）→ 跑腿
 > （executor，catalog 查房型、表达式逐行算、写操作打包一个 Batch 原子落盘）。
@@ -22,7 +22,7 @@
 - 内省：只读视图 `sql_catalog(name, sql)`、`sql_indexes(name, tbl, is_unique, cols)`、`EXPLAIN SELECT`
 - 索引：`CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a, b)`、`DROP INDEX`（见下节）
 - 事务：`BEGIN [TRANSACTION]/COMMIT/ROLLBACK`、`SAVEPOINT/ROLLBACK TO/RELEASE`、`SELECT..FOR UPDATE`（单表，见 22 号文档）
-- 工具：`execScript` 分号脚本、`pebble-zig sql <dir> <语句...>`（SELECT 打表，其余报 affected）
+- 工具：`execScript` 分号脚本、`furnacedb sql <dir> <语句...>`（SELECT 打表，其余报 affected）
 
 **明确不做**：外键/TRIGGER/ALTER、LEFT/RIGHT JOIN、子查询/CASE/UNION、预编译参数、非等值索引扫描（范围查询走全表扫+过滤，保证对）。
 

@@ -1,4 +1,4 @@
-//! Raft durable state on top of pebble-zig (toydb `raft/log.rs` storage half).
+//! Raft durable state on top of furnacedb (toydb `raft/log.rs` storage half).
 //!
 //! Layout under the reserved `\x00__raft__/` prefix (never collides with
 //! printable user keys):

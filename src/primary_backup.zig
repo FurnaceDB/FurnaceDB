@@ -1,4 +1,4 @@
-//! Synchronous primary-backup replication over pebble DBs.
+//! Synchronous primary-backup replication over furnace DBs.
 //!
 //! One primary executes writes and forwards them in order to backups.
 //! A write is acked per the ack policy; reads go to the primary

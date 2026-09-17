@@ -63,7 +63,7 @@ MemTable 的有序索引从 `68f5aed` 起只有跳表：期望 O(log n)，靠固
   count/全量中序 dump/7 个快照点的 get/isShadowed 逐项相等（`approx_size` 除外）。
 - DB 端到端：`db rbtree memtable backend`（写/删/flush/compact/迭代）。
 - 对参考模型：`metamorphic seed 4242 (rbtree memtable)` 600 步。
-- 种子矩阵：`PEBBLE_SEED=1..6` 下 rbtree 全组通过；`zig build test` 全绿；
+- 种子矩阵：`FURNACE_SEED=1..6` 下 rbtree 全组通过；`zig build test` 全绿；
   `zig fmt --check src/ build.zig` 干净；`zig build` 正常。
 - 默认路径零变化：10 个既有文件里 8 个只是签名/类型接线，语义未动。
 

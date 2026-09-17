@@ -1,6 +1,6 @@
 # Raft 选主与日志复制：三个图书馆选馆长抄书
 
-> 一句话：解决“多机如何对同一日志达成一致”——像选馆长+抄书：多数派投票、心跳续约、日志多数复制才算数；源码 `src/raft_node.zig:Node/tick/propose` + `src/raft_cluster.zig:Cluster.tick` + `src/raft_log.zig` + `src/raft_store.zig:PebbleStateMachine`，骨架源 toydb， hardening 见 `6dddbe5/dcdba66/f74f507`，混沌见 `d5c22dd`。
+> 一句话：解决“多机如何对同一日志达成一致”——像选馆长+抄书：多数派投票、心跳续约、日志多数复制才算数；源码 `src/raft_node.zig:Node/tick/propose` + `src/raft_cluster.zig:Cluster.tick` + `src/raft_log.zig` + `src/raft_store.zig:FurnaceStateMachine`，骨架源 toydb， hardening 见 `6dddbe5/dcdba66/f74f507`，混沌见 `d5c22dd`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -8,7 +8,7 @@
 三个分馆要共用一套抄书目录：
 
 - **选馆长**：谁先喊“选我”并拿到 2 票（3 节点多数派），谁当馆长（leader）。任期（term）只增不减，前馆长回来也得让位。
-- **抄书**：馆长把新页编号（index）群发，大家抄完回执；过半回执才盖“已提交”章（commit），再各自誊到自家 Pebble（状态机 apply）。
+- **抄书**：馆长把新页编号（index）群发，大家抄完回执；过半回执才盖“已提交”章（commit），再各自誊到自家 Furnace（状态机 apply）。
 - **心跳**：馆长每轮喊“还活着”，顺带把 commit 进度捎上；跟随者超时没听到就发起新选举。
 - **借书不排队（ReadIndex）**：读可以问馆长“你现在还是馆长吗”，确认后读本地，不必走一遍抄书。
 
@@ -37,7 +37,7 @@ follower 超时 → candidate, term++ → 拉票
 client → leader.propose(cmd) → append 本地 log
   → 广播 AppendEntries → follower 落盘回 ack
   → leader commitIndex = 多数派已复制中位数 → 广播 commit
-  → 各节点 apply → PebbleStateMachine
+  → 各节点 apply → FurnaceStateMachine
 ```
 
 ```
@@ -57,7 +57,7 @@ term 3 | leader A ──heartbeat──► B,C
 
 - `src/raft_node.zig`：`Node.open`（约 162）、`tick`（约 360）、`receive/takeOutbox/takeResponses`、`propose`（约 526）、`clientRead/clientStatus`、`roleTag/isLeader/leaderId`、`RaftMetrics`。
 - `src/raft_cluster.zig`：`Cluster`（约 22）、`open`（约 45）、`tick`（约 156，确定性一轮：收件→计时→投递）、`tickN`、`deliver`、`leader/runUntilLeader/propose`。
-- `src/raft_log.zig:RaftLog.get/compact/splice`、`src/raft_store.zig:PebbleStateMachine.open`、`src/raft_persist.zig` commit 索引持久、`src/raft_types/message.zig` 任期/索引类型与包络。
+- `src/raft_log.zig:RaftLog.get/compact/splice`、`src/raft_store.zig:FurnaceStateMachine.open`、`src/raft_persist.zig` commit 索引持久、`src/raft_types/message.zig` 任期/索引类型与包络。
 - 快照/日志 GC：`compact(last_index,last_term)` 截头，落后者走快照重装（`dcdba66` 补重启覆盖）。
 
 ## 5 在本仓库的演进（git show 核实）

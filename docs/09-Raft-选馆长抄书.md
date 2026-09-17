@@ -26,7 +26,7 @@ Client put(k,v)
   ▼ Leader.append Entry{term,index,cmd}
   │── AppendEntries ──→ Follower ──┐ heartbeat每4 tick (raft_node.zig Config)
   │◀── Ack(match_index) ──────────┘ 选举 10..20 tick 超时
-  ▼ 过半(含自己) → commit → apply到pebble状态机 → 回复客户端
+  ▼ 过半(含自己) → commit → apply到furnace状态机 → 回复客户端
   ▼ Follower.learn commit → apply (可能滞后, 最终一致)
 ```
 
@@ -38,8 +38,8 @@ Client put(k,v)
 | `raft_message.zig` | 信封 | `Envelope/Message{RequestVote/AppendEntries/Heartbeat...}` + `Request{reply_to}` + `Response/ClientResponse{ok/abort}` |
 | `raft_log.zig` | 流水账本 | `entries[next..]` + `commit/applied` 水位，`snapshot` 截断 |
 | `raft_node.zig` | 馆员大脑 | Follower/Candidate/Leader 三态机，tick 驱动，无网络（inbox/outbox 给 harness 抽） |
-| `raft_persist.zig` | 保险柜 | term/vote/log 存进 **pebble 自家**的保留前缀，崩溃重启不失忆 |
-| `raft_store.zig` | 书架 | KV 状态机：`apply Entry → pebble put/del`，`read` 供 ReadIndex，`takeSnapshot/installSnapshot` 整柜复印 |
+| `raft_persist.zig` | 保险柜 | term/vote/log 存进 **furnace 自家**的保留前缀，崩溃重启不失忆 |
+| `raft_store.zig` | 书架 | KV 状态机：`apply Entry → furnace put/del`，`read` 供 ReadIndex，`takeSnapshot/installSnapshot` 整柜复印 |
 | `raft_cluster.zig` | 沙盘 | 确定性 3 节点 harness：tick 步进、kill/restart、隔离/愈合、快照追赶，全是单测 |
 
 `Config`（`raft_node.zig:42-49`）：`election 10..20 tick`、`heartbeat 4 tick`、

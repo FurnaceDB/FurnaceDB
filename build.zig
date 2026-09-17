@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const lib = b.addLibrary(.{
-        .name = "pebble",
+        .name = "furnace",
         .root_module = mod,
     });
     // The zstd codec loads libzstd at runtime via dlopen, which requires a
@@ -25,11 +25,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "pebble", .module = mod },
+            .{ .name = "furnace", .module = mod },
         },
     });
     const exe = b.addExecutable(.{
-        .name = "pebble-zig",
+        .name = "furnacedb",
         .root_module = exe_mod,
     });
     exe_mod.link_libc = true;
@@ -56,6 +56,6 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    const run_step = b.step("run", "Run the pebble-zig CLI");
+    const run_step = b.step("run", "Run the furnacedb CLI");
     run_step.dependOn(&run_cmd.step);
 }

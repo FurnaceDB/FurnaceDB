@@ -1,13 +1,17 @@
-//! Blob files: large-value separation (Pebble value-separation analogue).
+//! Blob files: large-value separation (value-separation analogue).
 //! Values >= threshold are stored in `BLOB-<num>.blob` records; SSTs keep
 //! a 44-byte handle. Handles carry magic + CRC so inline values colliding
 //! with the magic are detected (fail-open to inline on resolve failure).
+//!
+//! NOTE: magic `"\x00__furnace_blob1"` is a FurnaceDB fork identifier.
+//! Databases written by pebble-zig (`__pebble_blob_v1` handles) are NOT
+//! readable after this rename (thorough-rename policy).
 
 const std = @import("std");
 const util = @import("util.zig");
 const compression_mod = @import("compression.zig");
 
-pub const magic: []const u8 = "\x00__pebble_blob_v1";
+pub const magic: []const u8 = "\x00__furnace_blob1";
 pub const handle_len: usize = 16 + 8 + 8 + 8 + 4;
 
 /// Reference to an externalized value: magic + file/offset/len + CRC.

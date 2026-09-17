@@ -34,4 +34,4 @@
 
 - 只覆盖 fail-stop＋分区 heal 的确定性模拟器，未碰真网络（`raft_net.zig` 回环 TCP 是另一提交的事）；无拜占庭、无磁盘损坏、无时钟跳变。
 - 快照断言是 `sent + installed >= 1` 的弱形式——证明快照路径被踩到，不证明快照内容逐字节正确。
-- PRNG 是手写 xorshift64*（与 skiplist 同族），非 `std.Random`；换种子要改源码常量，本提交尚无 `PEBBLE_SEED` 环境变量 override。
+- PRNG 是手写 xorshift64*（与 skiplist 同族），非 `std.Random`；换种子要改源码常量，本提交尚无 `FURNACE_SEED` 环境变量 override。

@@ -1,6 +1,6 @@
 //! Deterministic Raft cluster simulator (toydb `testscripts/node` analogue).
 //!
-//! Owns N nodes, each with its own pebble DB + state machine + Raft node.
+//! Owns N nodes, each with its own furnace DB + state machine + Raft node.
 //! Time advances in explicit `tick` rounds (inbox drain, timers, delivery),
 //! links can drop or isolate nodes, and nodes can be killed/restarted from
 //! their on-disk state. No threads, no sockets, no wall clock: every
@@ -27,7 +27,7 @@ pub const Cluster = struct {
     config: Config,
     size: usize, // fixed cluster membership count (ids 1..=size)
     nodes: std.AutoHashMapUnmanaged(NodeID, *Node),
-    stores: std.AutoHashMapUnmanaged(NodeID, *store_mod.PebbleStateMachine),
+    stores: std.AutoHashMapUnmanaged(NodeID, *store_mod.FurnaceStateMachine),
     dbs: std.AutoHashMapUnmanaged(NodeID, *db_mod.DB),
     dirs: std.AutoHashMapUnmanaged(NodeID, []u8),
     down: std.AutoHashMapUnmanaged(NodeID, void),
@@ -111,7 +111,7 @@ pub const Cluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const store = try store_mod.PebbleStateMachine.open(gpa, db);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, db);
         errdefer store.close();
         try self.stores.put(gpa, id, store);
         errdefer _ = self.stores.fetchRemove(id);
@@ -351,7 +351,7 @@ pub const Cluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const store = try store_mod.PebbleStateMachine.open(gpa, db);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, db);
         errdefer store.close();
         try self.stores.put(gpa, id, store);
         errdefer _ = self.stores.fetchRemove(id);
@@ -775,7 +775,7 @@ test "cluster chaos converges with metrics" {
     defer dir.deleteTree(io, base) catch {};
     var cfg = test_config;
     cfg.snapshot_threshold = 16;
-    // Seed sweep: PEBBLE_SEED=0 keeps the baked-in scenario bit-identical.
+    // Seed sweep: FURNACE_SEED=0 keeps the baked-in scenario bit-identical.
     const seed = util.testSeed(io, gpa);
     var c = try Cluster.open(gpa, io, base, 3, cfg, if (seed == 0) 20240 else seed);
     defer c.close();

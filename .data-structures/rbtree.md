@@ -87,7 +87,7 @@ zig test src/root.zig --test-filter "rbtree"
 实验 2——换种子换命运（确定性可复现）：
 
 ```sh
-PEBBLE_SEED=3 zig test src/root.zig --test-filter "rbtree"
+FURNACE_SEED=3 zig test src/root.zig --test-filter "rbtree"
 ```
 
 实验 3——把 DB 换到红黑树后端（代码里切换，CLI 暂无开关）：
