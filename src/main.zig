@@ -248,6 +248,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                             .blob => |s| {
                                 for (s) |c| try out.print("{X:0>2}", .{c});
                             },
+                            .vec => |s| {
+                                const t = try furnace.sql_value.renderVec(gpa, s);
+                                defer gpa.free(t);
+                                try out.writeAll(t);
+                            },
                         }
                     }
                     try out.writeAll("\n");

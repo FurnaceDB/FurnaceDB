@@ -4,6 +4,7 @@
 const std = @import("std");
 const db_mod = @import("../kv/db.zig");
 const sql = @import("sql_exec.zig");
+const value_mod = @import("sql_value.zig");
 
 fn openDb(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*db_mod.DB {
     const d = std.Io.Dir.cwd();
@@ -31,6 +32,11 @@ fn grid(gpa: std.mem.Allocator, rs: *sql.ResultSet) ![][]u8 {
                 .text => |s| try line.appendSlice(gpa, s),
                 .blob => |s| {
                     for (s) |c| try line.print(gpa, "{X:0>2}", .{c});
+                },
+                .vec => |s| {
+                    const t = try value_mod.renderVec(gpa, s);
+                    defer gpa.free(t);
+                    try line.appendSlice(gpa, t);
                 },
             }
         }
@@ -671,4 +677,106 @@ test "sql persistence across reopen" {
         try expectQuery(gpa, &s, "SELECT id, v FROM a ORDER BY id;", &.{ "1|x", "2|y" });
         try expectQuery(gpa, &s, "SELECT name, sql FROM sql_catalog;", &.{"a|CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT)"});
     }
+}
+
+test "vector ddl validation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vec-ddl-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vec-ddl-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    // Bare VECTOR without dims, zero dims, over-cap dims: all parse errors.
+    try std.testing.expectError(error.UnexpectedToken, s.exec(gpa, "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR);"));
+    try std.testing.expectError(error.BadLiteral, s.exec(gpa, "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(0));"));
+    try std.testing.expectError(error.BadLiteral, s.exec(gpa, "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(99999));"));
+    // Vectors are never PKs and never carry non-NULL defaults.
+    try std.testing.expectError(error.VectorPrimaryKey, s.exec(gpa, "CREATE TABLE t (e VECTOR(2) PRIMARY KEY);"));
+    try std.testing.expectError(error.VectorPrimaryKey, s.exec(gpa, "CREATE TABLE t (id INTEGER, e VECTOR(2), PRIMARY KEY (e));"));
+    try std.testing.expectError(error.VectorDefault, s.exec(gpa, "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(2) DEFAULT '[1,2]');"));
+    // Plain ordered indexes reject vector columns.
+    try expectExec(gpa, &s, "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(2));", 0);
+    try std.testing.expectError(error.VectorPlainIndex, s.exec(gpa, "CREATE INDEX i ON t (e);"));
+    try std.testing.expectError(error.VectorPlainIndex, s.exec(gpa, "CREATE UNIQUE INDEX u ON t (e);"));
+}
+
+test "vector insert validation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vec-ins-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vec-ins-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[1, 0]'), (2, NULL);", 2);
+    // Wrong dims, garbage text, non-finite, wrong value kind: all loud.
+    try std.testing.expectError(error.DimensionMismatch, s.exec(gpa, "INSERT INTO docs VALUES (3, '[1, 2, 3]');"));
+    try std.testing.expectError(error.BadVector, s.exec(gpa, "INSERT INTO docs VALUES (3, 'nope');"));
+    try std.testing.expectError(error.BadVector, s.exec(gpa, "INSERT INTO docs VALUES (3, '[nan, 0]');"));
+    try std.testing.expectError(error.TypeMismatch, s.exec(gpa, "INSERT INTO docs VALUES (3, 42);"));
+    // Table unchanged by the failed writes.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY id;", &.{ "1", "2" });
+}
+
+test "vector exact knn via order by distance" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vec-knn-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vec-knn-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]'), (3, '[0, 4]'), (4, '[3, 4]');", 4);
+    // l2 (squared): [3,0]->9, [0,4]->16, [3,4]->25, [0,0]->0.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "1", "2", "3", "4" });
+    // Alternate spellings agree on this dataset.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY L2_DISTANCE(emb, '[0,0]') LIMIT 1;", &.{"1"});
+    // Cosine over a table holding a zero vector fails loudly (no silent 0.0).
+    try std.testing.expectError(error.ZeroNorm, s.query(gpa, "SELECT id FROM docs ORDER BY cosine_distance(emb, '[1, 0]');"));
+    // ...while on zero-free data it orders by angle: [3,0] first, then [3,4].
+    try expectExec(gpa, &s, "CREATE TABLE ang (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO ang VALUES (1, '[0, 4]'), (2, '[3, 0]'), (3, '[3, 4]');", 3);
+    try expectQuery(gpa, &s, "SELECT id FROM ang ORDER BY cosine_distance(emb, '[1, 0]');", &.{ "2", "3", "1" });
+    // NULL vectors sort first (null < all) and never crash the metric.
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (5, NULL);", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 1;", &.{"5"});
+    // Query-side dim mismatch is loud, not silently wrong.
+    try std.testing.expectError(error.DimensionMismatch, s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[1,2,3]');"));
+    // Unknown function names stay unknown (no prefix shadowing).
+    try std.testing.expectError(error.UnknownFunction, s.query(gpa, "SELECT l2_dist(emb, '[0,0]') FROM docs;"));
+}
+
+test "vector catalog survives reopen" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = "test-sql-vec-reopen-001";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir);
+    {
+        var db = try db_mod.DB.open(gpa, io, dir, db_mod.Options.forTests());
+        var s = sql.SQL.init(db);
+        try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(3));", 0);
+        try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[1, 2, 3]');", 1);
+        db.close(); // directory kept: catalog + SSTs stay on disk.
+    }
+    var db = try db_mod.DB.open(gpa, io, dir, db_mod.Options.forTests());
+    defer {
+        db.close();
+        cwd.deleteTree(io, dir) catch {};
+    }
+    var s = sql.SQL.init(db);
+    // Schema dims survived the roundtrip (wrong-dim insert still rejected),
+    // and the row itself is intact with correct KNN order.
+    try std.testing.expectError(error.DimensionMismatch, s.exec(gpa, "INSERT INTO docs VALUES (2, '[1, 2]');"));
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[1, 2, 3]');", &.{"1"});
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (2, '[4, 5, 6]');", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[1, 2, 3]');", &.{ "1", "2" });
 }

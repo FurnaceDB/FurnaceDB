@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const lex = @import("sql_lex.zig");
+const vec_codec = @import("../vec/vec_codec.zig");
 
 pub const ParseError = error{
     UnexpectedToken,
@@ -35,6 +36,7 @@ pub const ColType = enum {
     real,
     text,
     blob,
+    vector,
 };
 
 /// Literal value (owned text/blob live in the parse arena).
@@ -50,6 +52,8 @@ pub const Literal = union(enum) {
 pub const ColDef = struct {
     name: []u8,
     ctype: ColType,
+    /// Vector dimensions (>0 iff `ctype == .vector`).
+    vec_dims: u16 = 0,
     not_null: bool,
     pk: bool,
     default: ?Literal,
@@ -402,14 +406,30 @@ fn parseStmt(p: *Parser) !Stmt {
     };
 }
 
-fn parseColType(p: *Parser) !ColType {
+/// Parsed column type plus vector dimensions (0 unless vector).
+pub const ParsedColType = struct {
+    ctype: ColType,
+    vec_dims: u16 = 0,
+};
+
+fn parseColType(p: *Parser) !ParsedColType {
     const t = try p.expect(.ident);
-    if (std.ascii.eqlIgnoreCase(t.span, "integer") or std.ascii.eqlIgnoreCase(t.span, "int")) return .integer;
+    if (std.ascii.eqlIgnoreCase(t.span, "integer") or std.ascii.eqlIgnoreCase(t.span, "int")) return .{ .ctype = .integer };
     if (std.ascii.eqlIgnoreCase(t.span, "real") or std.ascii.eqlIgnoreCase(t.span, "float") or
-        std.ascii.eqlIgnoreCase(t.span, "double")) return .real;
+        std.ascii.eqlIgnoreCase(t.span, "double")) return .{ .ctype = .real };
     if (std.ascii.eqlIgnoreCase(t.span, "text") or std.ascii.eqlIgnoreCase(t.span, "varchar") or
-        std.ascii.eqlIgnoreCase(t.span, "char") or std.ascii.eqlIgnoreCase(t.span, "string")) return .text;
-    if (std.ascii.eqlIgnoreCase(t.span, "blob")) return .blob;
+        std.ascii.eqlIgnoreCase(t.span, "char") or std.ascii.eqlIgnoreCase(t.span, "string")) return .{ .ctype = .text };
+    if (std.ascii.eqlIgnoreCase(t.span, "blob")) return .{ .ctype = .blob };
+    if (std.ascii.eqlIgnoreCase(t.span, "vector")) {
+        // VECTOR(n): dimensions are mandatory and range-checked here so a
+        // bare VECTOR or VECTOR(0) fails at parse time, loudly.
+        _ = try p.expect(.lparen);
+        const dt = try p.expect(.integer);
+        const dims = std.fmt.parseInt(u32, dt.span, 10) catch return ParseError.BadLiteral;
+        _ = try p.expect(.rparen);
+        if (dims == 0 or dims > vec_codec.max_dims) return ParseError.BadLiteral;
+        return .{ .ctype = .vector, .vec_dims = @intCast(dims) };
+    }
     return ParseError.UnexpectedToken;
 }
 
@@ -552,7 +572,7 @@ fn parseCreateTable(p: *Parser) !CreateTable {
                 }
             } else break;
         }
-        try cols.append(p.al, .{ .name = cname, .ctype = ctype, .not_null = not_null, .pk = pk, .default = def });
+        try cols.append(p.al, .{ .name = cname, .ctype = ctype.ctype, .vec_dims = ctype.vec_dims, .not_null = not_null, .pk = pk, .default = def });
     }
     // Fold table-level PK into the column.
     if (table_pk) |pkname| {
@@ -1016,6 +1036,31 @@ test "parse create/drop table" {
     var ps2 = try parse(gpa, "DROP TABLE IF EXISTS t;");
     defer ps2.deinit();
     try std.testing.expect(ps2.stmt.drop_table.if_exists);
+}
+
+test "parse vector column types" {
+    const gpa = std.testing.allocator;
+    var ps = try parse(gpa, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(128));");
+    defer ps.deinit();
+    const ct = ps.stmt.create_table;
+    try std.testing.expectEqual(ColType.vector, ct.cols[1].ctype);
+    try std.testing.expectEqual(@as(u16, 128), ct.cols[1].vec_dims);
+    try std.testing.expectEqual(@as(u16, 0), ct.cols[0].vec_dims);
+    // Case-insensitive keyword, dims mandatory and range-checked.
+    var ps2 = try parse(gpa, "CREATE TABLE d2 (id INTEGER PRIMARY KEY, e vector(3));");
+    defer ps2.deinit();
+    try std.testing.expectEqual(@as(u16, 3), ps2.stmt.create_table.cols[1].vec_dims);
+    const bad = [_][]const u8{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR);",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(0));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(5000));",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, e VECTOR(x));",
+    };
+    for (bad) |stmt| {
+        var pb = parse(gpa, stmt) catch continue;
+        pb.deinit();
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "parse select shapes" {

@@ -23,6 +23,7 @@ const parse = @import("sql_parse.zig");
 const db_mod = @import("../kv/db.zig");
 const txn_mod = @import("../txn/txn.zig");
 const util = @import("../kv/util.zig");
+const vec_codec = @import("../vec/vec_codec.zig");
 
 const value_mod = @import("sql_value.zig");
 
@@ -336,6 +337,12 @@ pub const SQL = struct {
         for (ci.cols) |c| {
             if (schema.colIndex(c) == null) return error.NoSuchColumn;
         }
+        // Plain (ordered) indexes cannot hold vectors — byte order is
+        // meaningless for similarity. Use CREATE VECTOR INDEX (P2).
+        for (ci.cols) |c| {
+            const ti = schema.colIndex(c).?;
+            if (schema.cols[ti].ctype == .vector) return error.VectorPlainIndex;
+        }
         var def = IndexDef{
             .name = try gpa.dupe(u8, ci.name),
             .cols = try gpa.alloc([]u8, ci.cols.len),
@@ -637,6 +644,15 @@ pub const SQL = struct {
                 if (pk_index != null) return error.MultiPrimaryKey;
                 pk_index = cols.items.len;
             }
+            // Vectors are never PKs (no meaningful total order) and never
+            // carry non-NULL defaults (literals would need DDL-time parsing;
+            // DEFAULT NULL stays allowed).
+            if (c.ctype == .vector and c.pk) return error.VectorPrimaryKey;
+            if (c.ctype == .vector) {
+                if (c.default) |*d| {
+                    if (d.* != .null) return error.VectorDefault;
+                }
+            }
             // Defaults must be storable in the column (checked now, not
             // rows later — fail fast at DDL time).
             if (c.default) |*d| {
@@ -659,12 +675,18 @@ pub const SQL = struct {
             try cols.append(gpa, .{
                 .name = name,
                 .ctype = c.ctype,
+                .vec_dims = c.vec_dims,
                 .not_null = c.not_null,
                 .pk = c.pk,
                 .default = def,
             });
         }
         if (pk_index == null) return error.NoPrimaryKey;
+        // Table-level PRIMARY KEY folding happens above; a vector folded in
+        // that way is rejected here (same rule as the column-level check).
+        for (cols.items) |*c| {
+            if (c.ctype == .vector and c.pk) return error.VectorPrimaryKey;
+        }
         // `toOwnedSlice` resets `cols` to empty, so the cleanup defer above
         // becomes a no-op from here on; ownership lives in `schema`.
         var schema = TableSchema{
@@ -965,7 +987,7 @@ pub const SQL = struct {
                 const cs = &schema.cols[ti];
                 var v = try evalExpr(gpa, s.e, scope);
                 defer v.deinit(gpa);
-                var cv = try coerceForStore(gpa, cs.ctype, &v);
+                var cv = try coerceForStore(gpa, cs, &v);
                 if (cv.isNull() and cs.not_null) {
                     cv.deinit(gpa);
                     return error.NotNullViolation;
@@ -2148,13 +2170,13 @@ fn evalWhere(gpa: std.mem.Allocator, e: *parse.Expr, scope: *const Scope) !bool 
 }
 
 /// Truthiness for WHERE: integers/reals (0=false), null=unknown.
-/// Text/blob conditions are rejected (silent coercion is a bug farm).
+/// Text/blob/vec conditions are rejected (silent coercion is a bug farm).
 fn toBool(v: *const Value) !?bool {
     return switch (v.*) {
         .null => null,
         .integer => |x| x != 0,
         .real => |x| x != 0,
-        .text, .blob => error.TypeMismatch,
+        .text, .blob, .vec => error.TypeMismatch,
     };
 }
 
@@ -2308,6 +2330,9 @@ fn compareValues(a: *const Value, b: *const Value) std.math.Order {
     }
     if (a.* == .text and b.* == .text) return std.mem.order(u8, a.text, b.text);
     if (a.* == .blob and b.* == .blob) return std.mem.order(u8, a.blob, b.blob);
+    // Deterministic byte order (GROUP BY / DISTINCT need totality, not
+    // meaning); cross-type falls through to typeRank below.
+    if (a.* == .vec and b.* == .vec) return std.mem.order(u8, a.vec, b.vec);
     return std.math.order(typeRank(a), typeRank(b));
 }
 
@@ -2317,6 +2342,7 @@ fn typeRank(v: *const Value) u8 {
         .integer, .real => 1,
         .text => 2,
         .blob => 3,
+        .vec => 4,
     };
 }
 
@@ -2467,7 +2493,47 @@ fn evalScalarFunc(gpa: std.mem.Allocator, name: []const u8, items: []Value) !Val
             else => error.TypeMismatch,
         };
     }
+    // Vector distances: l2_distance / cosine_distance / inner_product.
+    // Operands are vec values or '[..]' text literals (parsed here, so
+    // queries can inline the probe vector); NULL propagates; dim mismatch,
+    // garbage bytes and zero-norm cosine all fail loudly. All three are
+    // distances (smaller = closer), so ORDER BY ASC is uniform.
+    if (vecDistanceFunc(name)) |metric| {
+        if (items.len != 2) return error.ArityMismatch;
+        if (items[0] == .null or items[1] == .null) return .null;
+        const a = try vecOperand(gpa, &items[0], null);
+        defer gpa.free(a);
+        const ad = try vec_codec.decode(a);
+        const b = try vecOperand(gpa, &items[1], ad.dims);
+        defer gpa.free(b);
+        return .{ .real = try metric.distance(a, b) };
+    }
     return error.UnknownFunction;
+}
+
+/// Map a function name to its vector metric, or null when unrelated.
+fn vecDistanceFunc(name: []const u8) ?vec_codec.Metric {
+    if (std.ascii.eqlIgnoreCase(name, "l2_distance") or std.ascii.eqlIgnoreCase(name, "l2sq_distance")) return .l2;
+    if (std.ascii.eqlIgnoreCase(name, "cosine_distance")) return .cosine;
+    if (std.ascii.eqlIgnoreCase(name, "inner_product") or std.ascii.eqlIgnoreCase(name, "dot_product")) return .ip;
+    return null;
+}
+
+/// Coerce one distance operand to owned canonical bytes: vec passes
+/// through (re-validated), text is parsed (dims checked against the peer
+/// when known), anything else is a loud TypeMismatch.
+fn vecOperand(gpa: std.mem.Allocator, v: *const Value, expect_dims: ?u16) ![]u8 {
+    switch (v.*) {
+        .vec => |s| {
+            const d = try vec_codec.decode(s);
+            if (expect_dims) |ed| {
+                if (d.dims != ed) return error.DimensionMismatch;
+            }
+            return gpa.dupe(u8, s);
+        },
+        .text => |s| return vec_codec.parseText(gpa, s, expect_dims),
+        else => return error.TypeMismatch,
+    }
 }
 
 // ---- aggregation ----
@@ -3238,6 +3304,7 @@ fn outTypeOf(v: *const Value) OutType {
         .real => .real,
         .text => .text,
         .blob => .blob,
+        .vec => .vec,
     };
 }
 
@@ -3261,24 +3328,43 @@ fn checkStorable(ctype: parse.ColType, v: *const Value) !void {
             if (ctype != .real) return error.TypeMismatch;
         },
         .text => {
-            if (ctype != .text) return error.TypeMismatch;
+            // Text is also the vector literal form ('[1,2]'); the actual
+            // parse + dim check happens in coerceForStore.
+            if (ctype != .text and ctype != .vector) return error.TypeMismatch;
         },
         .blob => {
             if (ctype != .blob) return error.TypeMismatch;
+        },
+        .vec => {
+            if (ctype != .vector) return error.TypeMismatch;
         },
     }
 }
 
 /// Coerce an evaluated value for storage: int->real allowed; non-finite
 /// reals rejected (NaN/inf would poison ordering and PK encoding).
-fn coerceForStore(gpa: std.mem.Allocator, ctype: parse.ColType, v: *const Value) !Value {
-    try checkStorable(ctype, v);
+fn coerceForStore(gpa: std.mem.Allocator, cs: *const ColSchema, v: *const Value) !Value {
+    try checkStorable(cs.ctype, v);
     switch (v.*) {
         .real => |x| if (!std.math.isFinite(x)) return error.NonFinite,
         else => {},
     }
-    if (v.* == .integer and ctype == .real) {
+    if (v.* == .integer and cs.ctype == .real) {
         return .{ .real = @floatFromInt(v.integer) };
+    }
+    // Vector columns accept '[1,2]' text literals (parsed + dim-checked
+    // here) and already-encoded vecs (re-validated: cross-table
+    // INSERT..SELECT can carry mismatched dims).
+    if (cs.ctype == .vector) {
+        if (v.* == .text) {
+            const enc = try vec_codec.parseText(gpa, v.text, cs.vec_dims);
+            return .{ .vec = enc };
+        }
+        if (v.* == .vec) {
+            const d = try vec_codec.decode(v.vec);
+            if (d.dims != cs.vec_dims) return error.DimensionMismatch;
+            return v.clone(gpa);
+        }
     }
     return v.clone(gpa);
 }
@@ -3303,7 +3389,7 @@ fn buildRowFromValues(
     }
     for (targets, vals) |ti, *v| {
         const cs = &schema.cols[ti];
-        var cv = try coerceForStore(gpa, cs.ctype, v);
+        var cv = try coerceForStore(gpa, cs, v);
         if (cv.isNull() and cs.not_null) {
             cv.deinit(gpa);
             return error.NotNullViolation;
@@ -3350,6 +3436,18 @@ fn renderLiteral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: *const Valu
             }
             try out.append(gpa, '\'');
         },
+        // Canonical '[f, f]' text form (re-parses via parseText).
+        .vec => |s| {
+            const d = try vec_codec.decode(s);
+            try out.append(gpa, '\'');
+            try out.append(gpa, '[');
+            var i: usize = 0;
+            while (i < d.dims) : (i += 1) {
+                if (i > 0) try out.appendSlice(gpa, ", ");
+                try out.print(gpa, "{d}", .{d.at(i)});
+            }
+            try out.appendSlice(gpa, "]'");
+        },
     }
 }
 
@@ -3369,7 +3467,13 @@ fn renderCreate(gpa: std.mem.Allocator, schema: *const TableSchema) ![]u8 {
             .real => "REAL",
             .text => "TEXT",
             .blob => "BLOB",
+            .vector => "VECTOR",
         });
+        if (c.ctype == .vector) {
+            var dimbuf: [8]u8 = undefined;
+            const dims = std.fmt.bufPrint(&dimbuf, "({d})", .{c.vec_dims}) catch unreachable;
+            try out.appendSlice(gpa, dims);
+        }
         if (c.pk) try out.appendSlice(gpa, " PRIMARY KEY");
         if (c.not_null and !c.pk) try out.appendSlice(gpa, " NOT NULL");
         if (c.default) |*d| {

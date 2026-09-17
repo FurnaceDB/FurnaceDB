@@ -50,6 +50,7 @@ pub const raft_net = @import("raft/raft_net.zig");
 pub const replication = @import("replication/replication.zig");
 pub const sql_lex = @import("sql/sql_lex.zig");
 pub const sql_parse = @import("sql/sql_parse.zig");
+pub const sql_value = @import("sql/sql_value.zig");
 pub const sql_exec = @import("sql/sql_exec.zig");
 pub const txn = @import("txn/txn.zig");
 pub const repl_core = @import("replication/repl_core.zig");

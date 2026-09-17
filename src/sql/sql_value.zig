@@ -10,19 +10,24 @@
 const std = @import("std");
 const parse = @import("sql_parse.zig");
 const util = @import("../kv/util.zig");
+const vec_codec = @import("../vec/vec_codec.zig");
 
-/// Runtime value (owned text/blob).
+/// Runtime value (owned text/blob/vec).
 pub const Value = union(enum) {
     null,
     integer: i64,
     real: f64,
     text: []u8,
     blob: []u8,
+    /// Canonical vector bytes (dims u16 LE ++ f32 LE, see vec_codec).
+    /// Owned; always validated at construction, so decoders can trust it.
+    vec: []u8,
 
     pub fn deinit(self: *Value, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .text => |s| gpa.free(s),
             .blob => |b| gpa.free(b),
+            .vec => |v| gpa.free(v),
             else => {},
         }
         self.* = .null;
@@ -35,6 +40,7 @@ pub const Value = union(enum) {
             .real => |v| .{ .real = v },
             .text => |s| .{ .text = try gpa.dupe(u8, s) },
             .blob => |s| .{ .blob = try gpa.dupe(u8, s) },
+            .vec => |s| .{ .vec = try gpa.dupe(u8, s) },
         };
     }
 
@@ -52,6 +58,9 @@ pub const Value = union(enum) {
             .real => |x| x == b.real,
             .text => |x| std.mem.eql(u8, x, b.text),
             .blob => |x| std.mem.eql(u8, x, b.blob),
+            // Bitwise: canonical bytes are validated at construction
+            // (finite-only), so byte equality is exact value equality.
+            .vec => |x| std.mem.eql(u8, x, b.vec),
         };
     }
 
@@ -81,6 +90,11 @@ pub const Value = union(enum) {
                 try util.encodeUvarint(out, gpa, s.len);
                 try out.appendSlice(gpa, s);
             },
+            .vec => |s| {
+                try out.append(gpa, 5);
+                try util.encodeUvarint(out, gpa, s.len);
+                try out.appendSlice(gpa, s);
+            },
         }
     }
 };
@@ -91,9 +105,26 @@ pub const OutType = enum {
     real,
     text,
     blob,
+    vec,
     null,
     mixed,
 };
+
+/// Render canonical vector bytes as owned `'[f, f]'` text (matches
+/// parseText, so CLI/test output round-trips back into queries).
+pub fn renderVec(gpa: std.mem.Allocator, vec_bytes: []const u8) ![]u8 {
+    const d = try vec_codec.decode(vec_bytes);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '[');
+    var i: usize = 0;
+    while (i < d.dims) : (i += 1) {
+        if (i > 0) try out.appendSlice(gpa, ", ");
+        try out.print(gpa, "{d}", .{d.at(i)});
+    }
+    try out.append(gpa, ']');
+    return out.toOwnedSlice(gpa);
+}
 
 pub const Column = struct {
     name: []u8,
@@ -155,6 +186,8 @@ pub const TableSchema = struct {
 pub const ColSchema = struct {
     name: []u8,
     ctype: parse.ColType,
+    /// Vector dimensions (>0 iff `ctype == .vector`).
+    vec_dims: u16 = 0,
     not_null: bool,
     pk: bool,
     default: ?Value,
@@ -194,6 +227,7 @@ pub const Tag = enum(u8) {
     real = 2,
     text = 3,
     blob = 4,
+    vec = 5,
 };
 
 pub fn encodeValue(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
@@ -218,6 +252,11 @@ pub fn encodeValue(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const V
         },
         .blob => |s| {
             try list.append(gpa, @intFromEnum(Tag.blob));
+            try util.encodeUvarint(list, gpa, s.len);
+            try list.appendSlice(gpa, s);
+        },
+        .vec => |s| {
+            try list.append(gpa, @intFromEnum(Tag.vec));
             try util.encodeUvarint(list, gpa, s.len);
             try list.appendSlice(gpa, s);
         },
@@ -249,6 +288,16 @@ pub fn decodeValue(gpa: std.mem.Allocator, buf: []const u8, pos: *usize) !Value 
             pos.* += s.len;
             const duped = try gpa.dupe(u8, s);
             return if (tag == 3) .{ .text = duped } else .{ .blob = duped };
+        },
+        5 => {
+            // Vector bytes are re-validated (dims + length): a hostile or
+            // torn row must fail here, never produce a malformed vec.
+            const ln = try util.decodeUvarint(buf[pos.*..]);
+            pos.* += ln.len;
+            const s = try util.checkedSlice(buf, pos.*, ln.value);
+            pos.* += s.len;
+            _ = try vec_codec.decode(s);
+            return .{ .vec = try gpa.dupe(u8, s) };
         },
         else => return error.Corruption,
     }
@@ -285,6 +334,9 @@ pub fn encodeOrdered(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const
             try util.encodeUvarint(list, gpa, s.len);
             try list.appendSlice(gpa, s);
         },
+        // Vectors are never order-encoded (no vector PKs, no vector plain
+        // indexes): reaching here is an internal invariant violation, loud.
+        .vec => return error.TypeMismatch,
         .null => return error.NullPk,
     }
 }
@@ -477,8 +529,14 @@ pub fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
             .real => 2,
             .text => 3,
             .blob => 4,
+            .vector => 5,
         };
         try out.append(gpa, ct);
+        if (c.ctype == .vector) {
+            // Dims ride right behind the tag: old rows (tags 1-4) decode
+            // byte-identically; tag 5 is Corruption to old binaries (loud).
+            try util.encodeUvarint(&out, gpa, c.vec_dims);
+        }
         var flags: u8 = 0;
         if (c.not_null) flags |= 1;
         if (c.pk) flags |= 2;
@@ -525,17 +583,28 @@ pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) 
         if (pos + 3 > buf.len) return error.Corruption;
         const ct = buf[pos];
         pos += 1;
-        const flags = buf[pos];
-        pos += 1;
-        const has_def = buf[pos];
-        pos += 1;
         const ctype: parse.ColType = switch (ct) {
             1 => .integer,
             2 => .real,
             3 => .text,
             4 => .blob,
+            5 => .vector,
             else => return error.Corruption,
         };
+        // Dims ride immediately behind the tag (encode order: tag|dims|
+        // flags|has_def|default). Old rows (tags 1-4) have no dims field.
+        var vec_dims: u16 = 0;
+        if (ctype == .vector) {
+            const dl = try util.decodeUvarint(buf[pos..]);
+            pos += dl.len;
+            if (dl.value == 0 or dl.value > vec_codec.max_dims) return error.Corruption;
+            vec_dims = @intCast(dl.value);
+        }
+        if (pos + 2 > buf.len) return error.Corruption;
+        const flags = buf[pos];
+        pos += 1;
+        const has_def = buf[pos];
+        pos += 1;
         var def: ?Value = null;
         if (has_def == 1) {
             def = try decodeValue(gpa, buf, &pos);
@@ -552,6 +621,7 @@ pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) 
         try cols.append(gpa, .{
             .name = name,
             .ctype = ctype,
+            .vec_dims = vec_dims,
             .not_null = (flags & 1) != 0,
             .pk = pk,
             .default = def,
