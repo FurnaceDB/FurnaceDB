@@ -57,6 +57,27 @@ fn sleepMs(io: Io, ms: u64) void {
 /// TIME_WAIT leftovers never collide (plus SO_REUSEADDR).
 pub const test_port_base: u16 = 24800;
 
+/// Dial backoff schedule (pure, unit-tested): exponential from 100ms,
+/// capped at 5s. Jitter is applied by the caller (see dialLoop): without it
+/// a whole mesh restart would retry in lockstep and thundering-herd the
+/// listener. Fixed 200ms was the old behavior — fine on loopback, hostile
+/// everywhere else (hot spin against a down peer, synchronized storms).
+pub const dial_base_ms: u64 = 100;
+pub const dial_cap_ms: u64 = 5000;
+
+pub fn dialBackoffMs(fails: u32) u64 {
+    const shift: u6 = @intCast(@min(fails, 6));
+    return @min(dial_cap_ms, dial_base_ms << shift);
+}
+
+/// Full-jitter sleep for one failure count: uniform in [0, backoff].
+/// `rand` is caller-supplied (dialLoop's xorshift); passing it in keeps
+/// this pure and the distribution testable.
+pub fn dialSleepMs(fails: u32, rand: u64) u64 {
+    const cap = dialBackoffMs(fails);
+    return rand % (cap + 1);
+}
+
 /// One mesh edge (our dialed connection to a peer). Exactly one mutex
 /// guards the socket; the dialer is the only creator. Accepted connections
 /// are receive-only and never stored (their reader threads push straight
@@ -68,7 +89,10 @@ const Peer = struct {
     addr: Net.IpAddress,
     mu: std.atomic.Mutex = .unlocked,
     stream: ?Net.Stream = null,
-    last_dial_ms: i64 = 0,
+    /// Consecutive dial failures (saturating); reset on success. Drives
+    /// the backoff schedule above.
+    dial_fails: u32 = 0,
+    next_dial_ms: i64 = 0, // 0 = dial immediately (first attempt, no wait)
     sent: u64 = 0,
     dropped: u64 = 0,
 };
@@ -381,6 +405,12 @@ pub const NetNode = struct {
     }
 
     fn dialLoop(self: *NetNode) void {
+        // Jitter source for backoff (xorshift64*; seeded per node so two
+        // nodes never share a retry phase; wall-clock mixed in so two
+        // restarts of the same node don't either — determinism is not
+        // needed here, desynchronization is).
+        var rng: u64 = @as(u64, self.id) *% 0x9E3779B97F4A7C15 ^ @as(u64, @bitCast(nowMs(self.io)));
+        if (rng == 0) rng = 0x853C49E6748FEA9B;
         while (self.running.load(.acquire)) {
             var it = self.peers.valueIterator();
             while (it.next()) |pp| {
@@ -389,12 +419,18 @@ pub const NetNode = struct {
                 while (!p.mu.tryLock()) std.atomic.spinLoopHint();
                 const need = p.stream == null;
                 const now = nowMs(self.io);
-                const due = now - p.last_dial_ms >= 200;
+                const due = now >= p.next_dial_ms;
                 p.mu.unlock();
                 if (!need or !due) continue;
                 const s = Net.IpAddress.connect(&p.addr, self.io, .{ .mode = .stream }) catch {
+                    // Back off with full jitter (thundering-herd-safe);
+                    // saturate the counter (no wraparound to zero delay).
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
                     while (!p.mu.tryLock()) std.atomic.spinLoopHint();
-                    p.last_dial_ms = nowMs(self.io);
+                    p.dial_fails = @min(p.dial_fails + 1, std.math.maxInt(u32) - 1);
+                    p.next_dial_ms = nowMs(self.io) + @as(i64, @intCast(dialSleepMs(p.dial_fails, rng)));
                     p.mu.unlock();
                     continue;
                 };
@@ -406,8 +442,11 @@ pub const NetNode = struct {
                     var c = s;
                     c.close(self.io);
                 } else {
+                    // Success resets the schedule (next failure starts back
+                    // at the base delay, not the capped one).
                     p.stream = s;
-                    p.last_dial_ms = now;
+                    p.dial_fails = 0;
+                    p.next_dial_ms = now;
                     p.mu.unlock();
                 }
             }
@@ -887,4 +926,26 @@ test "net node lifecycle starts pumps stops cleanly" {
     while (i < 50) : (i += 1) {
         try n.pump();
     }
+}
+
+test "dial backoff schedule is exponential and capped" {
+    try std.testing.expectEqual(@as(u64, 100), dialBackoffMs(0));
+    try std.testing.expectEqual(@as(u64, 200), dialBackoffMs(1));
+    try std.testing.expectEqual(@as(u64, 400), dialBackoffMs(2));
+    try std.testing.expectEqual(@as(u64, 3200), dialBackoffMs(5));
+    try std.testing.expectEqual(@as(u64, 5000), dialBackoffMs(6));
+    try std.testing.expectEqual(@as(u64, 5000), dialBackoffMs(100));
+    try std.testing.expectEqual(@as(u64, 5000), dialBackoffMs(std.math.maxInt(u32)));
+    // Full jitter stays inside [0, backoff] for a sweep of inputs.
+    var i: u32 = 0;
+    while (i < 8) : (i += 1) {
+        const cap = dialBackoffMs(i);
+        var r: u64 = 0;
+        while (r < 50) : (r += 1) {
+            const s = dialSleepMs(i, r *% 0x9E3779B97F4A7C15 +% i);
+            try std.testing.expect(s <= cap);
+        }
+    }
+    // Zero-rand edge: sleep 0 is legal (immediate retry, still correct).
+    try std.testing.expectEqual(@as(u64, 0), dialSleepMs(0, 0));
 }
