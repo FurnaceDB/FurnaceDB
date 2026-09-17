@@ -122,6 +122,14 @@ const SeenSchema = struct {
 };
 
 /// Snapshot-isolated transaction (single-shot: begin -> commit/rollback).
+///
+/// Dependency note: this type takes the concrete `*db.DB`, not the `KvStore`
+/// interface, deliberately. A transaction needs snapshot reads, the
+/// first-committer-wins conflict index, row locks and the live-txn registry
+/// — MVCC primitives the narrow `KvStore` (get/apply/scan) intentionally
+/// does not offer. Widening that interface far enough would mean
+/// re-implementing MVCC in every fake backend: a second database to keep
+/// correct, i.e. a bug farm. Migrate only when a second real backend exists.
 pub const Txn = struct {
     db: *db_mod.DB,
     gpa: std.mem.Allocator,
@@ -927,4 +935,54 @@ test "txn savepoint errors" {
     try std.testing.expectError(error.NoSuchSavepoint, tx.rollbackTo("sp1"));
     try tx.commit();
     try std.testing.expectError(error.TxnClosed, tx.savepoint("late"));
+}
+
+test "txn snapshot pin released on every exit path" {
+    // A leaked pin stalls version GC forever (oldestSnapshot never
+    // advances), so every exit — commit, rollback, conflict-abort,
+    // deinit-drop — must return pinned_snapshots to zero.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const dirname = "test-txn-pin-001";
+    dir.deleteTree(io, dirname) catch {};
+    try dir.createDirPath(io, dirname);
+    defer dir.deleteTree(io, dirname) catch {};
+    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+    defer db.close();
+    try db.set("k", "v0");
+    try std.testing.expectEqual(@as(u64, 0), db.getMetrics().pinned_snapshots);
+
+    var t1 = try Txn.begin(db, gpa);
+    try std.testing.expectEqual(@as(u64, 1), db.getMetrics().pinned_snapshots);
+    try t1.set("k", "v1");
+    try t1.commit();
+    try std.testing.expectEqual(@as(u64, 0), db.getMetrics().pinned_snapshots);
+    t1.deinit();
+
+    var t2 = try Txn.begin(db, gpa);
+    try t2.set("k", "v2");
+    t2.rollback();
+    try std.testing.expectEqual(@as(u64, 0), db.getMetrics().pinned_snapshots);
+    t2.deinit();
+
+    // Conflict abort path.
+    var t3 = try Txn.begin(db, gpa);
+    var t4 = try Txn.begin(db, gpa);
+    try t3.set("k", "w3");
+    try t4.set("k", "w4");
+    try t3.commit();
+    try std.testing.expectError(error.WriteConflict, t4.commit());
+    try std.testing.expectEqual(@as(u64, 0), db.getMetrics().pinned_snapshots);
+    t3.deinit();
+    t4.deinit();
+
+    // Forgotten rollback: deinit must auto-abort.
+    {
+        var t5 = try Txn.begin(db, gpa);
+        defer t5.deinit();
+        try t5.set("k", "dropped");
+        try std.testing.expectEqual(@as(u64, 1), db.getMetrics().pinned_snapshots);
+    }
+    try std.testing.expectEqual(@as(u64, 0), db.getMetrics().pinned_snapshots);
 }
