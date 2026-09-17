@@ -72,6 +72,21 @@ pub const fixed4_comparer: Comparer = .{
     .prefix = fixedPrefixFn(4),
 };
 
+/// Resolve a comparer by name. Unknown names fail open to the default
+/// comparer (same policy as `merger.resolve`); use `tryResolve` +
+/// `Options.validate` when you want typos to fail loudly. Single source
+/// of truth: `Options.comparer()` delegates here.
+pub fn resolve(name: []const u8) *const Comparer {
+    return tryResolve(name) orelse &default_comparer;
+}
+
+/// Strict lookup: null when `name` matches no known comparer.
+pub fn tryResolve(name: []const u8) ?*const Comparer {
+    if (std.mem.eql(u8, name, fixed4_comparer.name)) return &fixed4_comparer;
+    if (std.mem.eql(u8, name, default_comparer.name)) return &default_comparer;
+    return null;
+}
+
 test "default comparer orders bytewise" {
     try std.testing.expect(default_comparer.compare("a", "b") == .lt);
     try std.testing.expect(default_comparer.compare("b", "a") == .gt);

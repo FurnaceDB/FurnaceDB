@@ -5,7 +5,6 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 const util = @import("util.zig");
-const memtable = @import("memtable.zig");
 const iterator_mod = @import("iterator.zig");
 
 /// One point mutation inside a `Batch`.
@@ -243,16 +242,6 @@ pub const Batch = struct {
             if (std.mem.eql(u8, o.key, key)) return .{ .kind = o.kind, .value = o.value };
         }
         return null;
-    }
-
-    /// Apply to memtable with seq base (assigns seq+i to op i). Returns next seq.
-    pub fn applyToMemtable(self: *const Batch, m: *memtable.MemTable, base_seq: keys.SequenceNum) !keys.SequenceNum {
-        var s = base_seq;
-        for (self.ops.items) |*o| {
-            try m.put(s, o.kind, o.key, o.value);
-            s += 1;
-        }
-        return s;
     }
 
     /// Append the WAL encoding (points plus extended sections).
@@ -583,22 +572,6 @@ test "batch decode rejects corrupt inputs" {
         try buf.append(gpa, 7); // invalid kind
         try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
     }
-}
-
-test "batch apply to memtable" {
-    const gpa = std.testing.allocator;
-    var b = Batch.init(gpa);
-    defer b.deinit();
-    try b.set("a", "1");
-    try b.set("b", "2");
-    try b.delete("a");
-    var m = try memtable.MemTable.init(gpa, 1, .skiplist);
-    defer m.deinit();
-    _ = try b.applyToMemtable(&m, 10);
-    try std.testing.expect((try m.isShadowed("a", 99)));
-    const bv = try m.get("b", 99, gpa);
-    defer if (bv) |v| gpa.free(v);
-    try std.testing.expectEqualStrings("2", bv.?);
 }
 
 test "batch extended encode/decode roundtrip" {

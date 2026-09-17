@@ -6,6 +6,7 @@ const std = @import("std");
 // Storage engine layers (bottom-up): encoding -> memory -> log -> tables.
 pub const keys = @import("keys.zig");
 pub const util = @import("util.zig");
+pub const backend = @import("backend.zig");
 pub const skiplist = @import("skiplist.zig");
 pub const rbtree = @import("rbtree.zig");
 pub const memtable = @import("memtable.zig");
@@ -16,6 +17,8 @@ pub const manifest = @import("manifest.zig");
 pub const batch = @import("batch.zig");
 pub const iterator = @import("iterator.zig");
 pub const db = @import("db.zig");
+pub const compaction = @import("compaction.zig");
+pub const kv = @import("kv.zig");
 pub const options = @import("options.zig");
 // Pluggable policies and codecs.
 pub const comparer = @import("comparer.zig");
@@ -82,6 +85,9 @@ test {
     _ = @import("batch.zig");
     _ = @import("iterator.zig");
     _ = @import("db.zig");
+    _ = @import("compaction.zig");
+    _ = @import("kv.zig");
+    _ = @import("backend.zig");
     _ = @import("db_test.zig");
     _ = @import("comparer.zig");
     _ = @import("merger.zig");

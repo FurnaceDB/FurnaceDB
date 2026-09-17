@@ -9,6 +9,7 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 const util = @import("util.zig");
+const merger_mod = @import("merger.zig");
 const compression_mod = @import("compression.zig");
 
 /// Default data-block target size.
@@ -766,7 +767,7 @@ pub const TableReader = struct {
         var chain = try self.getChain(user_key, snapshot, gpa) orelse return null;
         defer chain.deinit(gpa);
         if (chain.deleted) return null;
-        return try util.assembleMergeChain(gpa, chain.base, chain.merges.items);
+        return try merger_mod.assembleDefault(gpa, chain.base, chain.merges.items);
     }
 
     /// Chain-aware tombstone shadowing: walks visible versions newest-first,
@@ -1046,8 +1047,7 @@ test "sstable lz4 roundtrip" {
 
 test "sstable zstd roundtrip when available" {
     const gpa = std.testing.allocator;
-    const zstd = @import("zstd.zig");
-    if (!zstd.available()) return error.SkipZigTest;
+    if (!compression_mod.Compression.zstd.isSupported()) return error.SkipZigTest;
     var b = try TableBuilder.initWithCompression(gpa, 256, .zstd);
     defer b.deinit();
     const entries = [_]struct { k: []const u8, seq: u64, v: []const u8 }{

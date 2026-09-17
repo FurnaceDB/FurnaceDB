@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const core = @import("repl_core.zig");
+const kv_mod = @import("kv.zig");
 const db_mod = @import("db.zig");
 const util = @import("util.zig");
 
@@ -144,7 +145,7 @@ pub const PBCluster = struct {
     pub fn appliedIndex(self: *PBCluster, id: NodeID) Seq {
         const db = self.dbs.get(id) orelse return 0;
         if (self.down.contains(id)) return 0;
-        return core.readApplied(db, self.allocator) catch 0;
+        return core.readApplied(kv_mod.fromDb(db), self.allocator) catch 0;
     }
 
     /// Live backup ids (excludes primary and down nodes), ascending.
@@ -183,11 +184,11 @@ pub const PBCluster = struct {
     pub fn write(self: *PBCluster, key: []const u8, value: []const u8) !Receipt {
         const p = try self.checkPolicy();
         const op = try self.journal.appendSet(key, value);
-        try core.applyOp(self.dbs.get(p).?, op, self.allocator);
+        try core.applyOp(kv_mod.fromDb(self.dbs.get(p).?), op, self.allocator);
         var buf: [3]NodeID = undefined;
         var acked: usize = 1; // primary applied
         for (self.liveBackups(&buf)) |id| {
-            try core.applyOp(self.dbs.get(id).?, op, self.allocator);
+            try core.applyOp(kv_mod.fromDb(self.dbs.get(id).?), op, self.allocator);
             acked += 1;
         }
         const need: usize = switch (self.policy) {
@@ -202,11 +203,11 @@ pub const PBCluster = struct {
     pub fn delete(self: *PBCluster, key: []const u8) !Receipt {
         const p = try self.checkPolicy();
         const op = try self.journal.appendDel(key);
-        try core.applyOp(self.dbs.get(p).?, op, self.allocator);
+        try core.applyOp(kv_mod.fromDb(self.dbs.get(p).?), op, self.allocator);
         var buf: [3]NodeID = undefined;
         var acked: usize = 1;
         for (self.liveBackups(&buf)) |id| {
-            try core.applyOp(self.dbs.get(id).?, op, self.allocator);
+            try core.applyOp(kv_mod.fromDb(self.dbs.get(id).?), op, self.allocator);
             acked += 1;
         }
         const need: usize = switch (self.policy) {
@@ -220,14 +221,14 @@ pub const PBCluster = struct {
     /// Linearizable read from the live primary (stable-primary assumption).
     pub fn read(self: *PBCluster, key: []const u8) !?[]u8 {
         const p = self.livePrimary() orelse return error.NoPrimary;
-        return core.readLocal(self.dbs.get(p).?, key);
+        return core.readLocal(kv_mod.fromDb(self.dbs.get(p).?), self.allocator, key);
     }
 
     /// Possibly-stale read from any live node.
     pub fn readStale(self: *PBCluster, id: NodeID, key: []const u8) !?[]u8 {
         if (self.down.contains(id)) return error.UnknownNode;
         const db = self.dbs.get(id) orelse return error.UnknownNode;
-        return core.readLocal(db, key);
+        return core.readLocal(kv_mod.fromDb(db), self.allocator, key);
     }
 
     /// Crash a node (disk kept for `rejoin`).
@@ -268,8 +269,8 @@ pub const PBCluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const from = try core.readApplied(db, gpa);
-        try core.replay(db, &self.journal, from, gpa);
+        const from = try core.readApplied(kv_mod.fromDb(db), gpa);
+        try core.replay(kv_mod.fromDb(db), &self.journal, from, gpa);
     }
 };
 

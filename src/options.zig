@@ -9,6 +9,12 @@ const comparer_mod = @import("comparer.zig");
 const compression_mod = @import("compression.zig");
 const events_mod = @import("events.zig");
 const merger_mod = @import("merger.zig");
+const backend_mod = @import("backend.zig");
+
+/// Re-exported from the leaf `backend.zig` so existing
+/// `Options.memtable_backend` / `MemtableBackend` uses keep compiling while
+/// storage code (`memtable.zig`) depends only on the leaf.
+pub const MemtableBackend = backend_mod.MemtableBackend;
 
 /// Per-write durability options (Pebble WriteOptions analogue).
 pub const WriteOptions = struct {
@@ -28,13 +34,39 @@ pub const CompactionStyle = enum {
     fifo,
 };
 
-/// In-memory index backing MemTables. Both backends share the exact same
-/// contract (encoded internal-key order, owned copies, snapshot reads);
-/// skiplist is the default, rbtree is the stricter-space alternative
-/// (no per-node tower-pointer array, no PRNG state).
-pub const MemtableBackend = enum {
-    skiplist,
-    rbtree,
+/// Narrow configuration views. `Options` stays the single construction
+/// site (all existing field accesses keep working), but subsystem code
+/// should accept only the view it needs — a compaction change then cannot
+/// accidentally depend on WAL settings, and unit tests build tiny views
+/// instead of a whole `Options`.
+pub const MemtableOptions = struct {
+    backend: MemtableBackend = .skiplist,
+    size_bytes: usize = 4 * 1024 * 1024,
+};
+
+pub const CompactionOptions = struct {
+    style: CompactionStyle = .leveled,
+    l0_compaction_threshold: usize = 4,
+    l0_stop_writes_threshold: usize = 12,
+    target_file_size: usize = 2 * 1024 * 1024,
+    subcompaction_concurrency: usize = 1,
+    fifo_max_files: usize = 8,
+    fifo_max_bytes: u64 = 64 * 1024 * 1024,
+};
+
+pub const BlobOptions = struct {
+    threshold_bytes: usize = 0, // 0 = disabled
+    compression: compression_mod.Compression = .none,
+};
+
+pub const WalOptions = struct {
+    disabled: bool = false,
+    dir: ?[]const u8 = null,
+};
+
+pub const CacheOptions = struct {
+    block_cache_capacity: usize = 8 * 1024 * 1024,
+    file_cache_capacity: usize = 32,
 };
 
 /// Database configuration. `default()` suits production-ish use,
@@ -92,16 +124,62 @@ pub const Options = struct {
         };
     }
 
-    /// Active comparer selected by `comparer_name`.
+    /// Active comparer selected by `comparer_name` (see `comparer.resolve`).
     pub fn comparer(self: *const Options) *const comparer_mod.Comparer {
-        if (std.mem.eql(u8, self.comparer_name, "test.Fixed4Prefix")) return &comparer_mod.fixed4_comparer;
-        return &comparer_mod.default_comparer;
+        return comparer_mod.resolve(self.comparer_name);
     }
 
-    /// Active merge operator selected by `merger_name`.
+    /// Active merge operator selected by `merger_name` (see `merger.resolve`).
     pub fn merger(self: *const Options) *const merger_mod.Merger {
-        if (std.mem.eql(u8, self.merger_name, "test.SemicolonAppend")) return &merger_mod.semicolon_merger;
-        return &merger_mod.default_merger;
+        return merger_mod.resolve(self.merger_name);
+    }
+
+    /// Project the memtable view of this config.
+    pub fn memtableOptions(self: *const Options) MemtableOptions {
+        return .{ .backend = self.memtable_backend, .size_bytes = self.memtable_size_bytes };
+    }
+
+    /// Project the compaction view of this config.
+    pub fn compactionOptions(self: *const Options) CompactionOptions {
+        return .{
+            .style = self.compaction_style,
+            .l0_compaction_threshold = self.l0_compaction_threshold,
+            .l0_stop_writes_threshold = self.l0_stop_writes_threshold,
+            .target_file_size = self.target_file_size,
+            .subcompaction_concurrency = self.subcompaction_concurrency,
+            .fifo_max_files = self.fifo_max_files,
+            .fifo_max_bytes = self.fifo_max_bytes,
+        };
+    }
+
+    /// Project the blob-value view of this config.
+    pub fn blobOptions(self: *const Options) BlobOptions {
+        return .{ .threshold_bytes = self.blob_threshold_bytes, .compression = self.blob_compression };
+    }
+
+    /// Project the WAL view of this config.
+    pub fn walOptions(self: *const Options) WalOptions {
+        return .{ .disabled = self.disable_wal, .dir = self.wal_dir };
+    }
+
+    /// Project the cache view of this config.
+    pub fn cacheOptions(self: *const Options) CacheOptions {
+        return .{ .block_cache_capacity = self.block_cache_capacity, .file_cache_capacity = self.file_cache_capacity };
+    }
+
+    /// Fail-loud config check. `resolve()` helpers fail open to defaults by
+    /// design (old data stays readable), so a typo'd `merger_name` would
+    /// otherwise boot fine and silently change merge semantics. `DB.open`
+    /// runs this first; flag it in tests for hand-built configs too.
+    pub fn validate(self: *const Options) !void {
+        if (merger_mod.tryResolve(self.merger_name) == null) return error.UnknownMerger;
+        if (comparer_mod.tryResolve(self.comparer_name) == null) return error.UnknownComparer;
+        if (!self.compression.isSupported()) return error.UnsupportedCompression;
+        if (!self.blob_compression.isSupported()) return error.UnsupportedCompression;
+        if (self.memtable_size_bytes == 0) return error.InvalidOptions;
+        if (self.block_size == 0) return error.InvalidOptions;
+        if (self.target_file_size == 0) return error.InvalidOptions;
+        if (self.subcompaction_concurrency == 0) return error.InvalidOptions;
     }
 };
 
@@ -190,4 +268,33 @@ test "options comparer selection" {
     try std.testing.expectEqualStrings("leveldb.BytewiseComparator", o.comparer().name);
     o.comparer_name = "test.Fixed4Prefix";
     try std.testing.expectEqualStrings("test.Fixed4Prefix", o.comparer().name);
+}
+
+test "options validate catches typos and bad sizes" {
+    var o = Options.default();
+    try o.validate();
+    o.merger_name = "bogus.Unknown";
+    try std.testing.expectError(error.UnknownMerger, o.validate());
+    o.merger_name = "furnace.DefaultAppend";
+    o.comparer_name = "bogus.Unknown";
+    try std.testing.expectError(error.UnknownComparer, o.validate());
+    o.comparer_name = "leveldb.BytewiseComparator";
+    o.block_size = 0;
+    try std.testing.expectError(error.InvalidOptions, o.validate());
+    o.block_size = 4096;
+    o.subcompaction_concurrency = 0;
+    try std.testing.expectError(error.InvalidOptions, o.validate());
+}
+
+test "options views project matching fields" {
+    var o = Options.default();
+    o.memtable_backend = .rbtree;
+    o.compaction_style = .fifo;
+    try std.testing.expectEqual(MemtableBackend.rbtree, o.memtableOptions().backend);
+    try std.testing.expectEqual(o.memtable_size_bytes, o.memtableOptions().size_bytes);
+    try std.testing.expectEqual(CompactionStyle.fifo, o.compactionOptions().style);
+    try std.testing.expectEqual(o.target_file_size, o.compactionOptions().target_file_size);
+    try std.testing.expectEqual(o.disable_wal, o.walOptions().disabled);
+    try std.testing.expectEqual(o.block_cache_capacity, o.cacheOptions().block_cache_capacity);
+    try std.testing.expectEqual(o.blob_threshold_bytes, o.blobOptions().threshold_bytes);
 }

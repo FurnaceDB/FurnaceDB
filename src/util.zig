@@ -441,19 +441,6 @@ test "joinPath" {
     try std.testing.expectEqualStrings("mydb/000001.sst", p);
 }
 
-/// Assemble one merge-operator value with the default operator
-/// (`merger.default_merger` is the single source of truth; this stays as a
-/// thin alias for existing callers). `merges` is ordered newest-first.
-/// Returns an owned buffer, or null when there is neither base nor operands.
-pub fn assembleMergeChain(
-    allocator: std.mem.Allocator,
-    base: ?[]const u8,
-    merges_newest_first: []const []const u8,
-) !?[]u8 {
-    const merger = @import("merger.zig");
-    return merger.default_merger.assemble(allocator, base, merges_newest_first);
-}
-
 /// Chaos seed override for tests, from `FURNACE_SEED=N`; 0 (unset,
 /// unreadable or unparsable) means "run the baked-in default scenario".
 /// Lets CI sweep many seeds (`FURNACE_SEED=1..N zig build test`) without
@@ -484,18 +471,4 @@ pub fn testSeed(io: std.Io, gpa: std.mem.Allocator) u64 {
         }
     }
     return 0;
-}
-
-test "assembleMergeChain" {
-    const gpa = std.testing.allocator;
-    try std.testing.expect(try assembleMergeChain(gpa, null, &.{}) == null);
-    const solo = (try assembleMergeChain(gpa, "base", &.{})) orelse unreachable;
-    defer gpa.free(solo);
-    try std.testing.expectEqualStrings("base", solo);
-    const full = (try assembleMergeChain(gpa, "base", &.{ "m2", "m1" })) orelse unreachable;
-    defer gpa.free(full);
-    try std.testing.expectEqualStrings("base,m1,m2", full);
-    const partial = (try assembleMergeChain(gpa, null, &.{ "m2", "m1" })) orelse unreachable;
-    defer gpa.free(partial);
-    try std.testing.expectEqualStrings("m1,m2", partial);
 }

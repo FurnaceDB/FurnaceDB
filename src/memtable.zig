@@ -8,8 +8,9 @@ const std = @import("std");
 const keys = @import("keys.zig");
 const skiplist = @import("skiplist.zig");
 const rbtree = @import("rbtree.zig");
-const options_mod = @import("options.zig");
-const util = @import("util.zig");
+const backend_mod = @import("backend.zig");
+const merger_mod = @import("merger.zig");
+const batch_mod = @import("batch.zig");
 
 pub const MemTable = struct {
     allocator: std.mem.Allocator,
@@ -67,7 +68,7 @@ pub const MemTable = struct {
     };
 
     /// Empty table backed by `log_num` (its WAL identity).
-    pub fn init(allocator: std.mem.Allocator, log_num: u64, backend: options_mod.MemtableBackend) !MemTable {
+    pub fn init(allocator: std.mem.Allocator, log_num: u64, backend: backend_mod.MemtableBackend) !MemTable {
         return .{
             .allocator = allocator,
             .store = switch (backend) {
@@ -161,6 +162,19 @@ pub const MemTable = struct {
         return self.put(seq, .merge, key, value);
     }
 
+    /// Ingest a write batch, assigning `base_seq+i` to op `i`.
+    /// Returns the next free seq. Lives here (not on `Batch`) so the
+    /// op container stays storage-agnostic: batches describe writes,
+    /// tables decide how writes land.
+    pub fn applyBatch(self: *MemTable, b: *const batch_mod.Batch, base_seq: keys.SequenceNum) !keys.SequenceNum {
+        var s = base_seq;
+        for (b.ops.items) |*o| {
+            try self.put(s, o.kind, o.key, o.value);
+            s += 1;
+        }
+        return s;
+    }
+
     /// Visible version chain for `key` within this table (borrowed slices).
     /// Returns null when no version is visible at `snapshot`. A merge-only
     /// chain is unterminated: cross-level reads must continue descending.
@@ -211,7 +225,7 @@ pub const MemTable = struct {
         var chain = try self.getChain(key, snapshot, allocator) orelse return null;
         defer chain.deinit(allocator);
         if (chain.deleted) return null;
-        return try util.assembleMergeChain(allocator, chain.base, chain.merges.items);
+        return try merger_mod.assembleDefault(allocator, chain.base, chain.merges.items);
     }
 
     /// Chain-aware tombstone shadowing: true iff the visible version chain
@@ -379,4 +393,21 @@ test "memtable backends agree (skiplist vs rbtree)" {
             try std.testing.expectEqual((try a.isShadowed(key, snap)), (try b.isShadowed(key, snap)));
         }
     }
+}
+
+test "memtable applyBatch ingests ops with seq base" {
+    const gpa = std.testing.allocator;
+    var b = batch_mod.Batch.init(gpa);
+    defer b.deinit();
+    try b.set("a", "1");
+    try b.set("b", "2");
+    try b.delete("a");
+    var m = try MemTable.init(gpa, 1, .skiplist);
+    defer m.deinit();
+    const next = try m.applyBatch(&b, 10);
+    try std.testing.expectEqual(@as(keys.SequenceNum, 13), next);
+    try std.testing.expect((try m.isShadowed("a", 99)));
+    const bv = try m.get("b", 99, gpa);
+    defer if (bv) |v| gpa.free(v);
+    try std.testing.expectEqualStrings("2", bv.?);
 }

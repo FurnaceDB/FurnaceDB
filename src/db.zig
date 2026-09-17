@@ -18,6 +18,7 @@ const blockprop_mod = @import("blockprop.zig");
 const blob_mod = @import("blob.zig");
 const compression_mod = @import("compression.zig");
 const options_mod = @import("options.zig");
+const compaction_mod = @import("compaction.zig");
 
 pub const WriteOptions = options_mod.WriteOptions;
 pub const ExciseSpan = options_mod.ExciseSpan;
@@ -26,140 +27,19 @@ pub const Batch = batch_mod.Batch;
 pub const DBIterator = iterator_mod.DBIterator;
 pub const IterOptions = iterator_mod.IterOptions;
 
-const CompactEntry = struct {
-    enc: []u8,
-    val: []u8,
-};
+// Compaction file-building types live in `compaction.zig` (pure helpers,
+// independently testable). Aliases keep the orchestrator code below
+// readable without a prefix on every line.
+const CompactEntry = compaction_mod.Entry;
+const BuiltFile = compaction_mod.BuiltFile;
 
-/// One finished SSTable image plus its file-metadata inputs, all owned by
-/// the allocator passed to `buildChunkFiles`. `publishBuiltFiles` consumes
-/// these: bounds are duped into the version, bytes are freed after writing.
-const BuiltFile = struct {
-    bytes: []u8,
-    smallest: []u8,
-    largest: []u8,
-    sseq: keys.SequenceNum,
-    lseq: keys.SequenceNum,
-
-    fn deinit(self: *BuiltFile, gpa: std.mem.Allocator) void {
-        gpa.free(self.bytes);
-        gpa.free(self.smallest);
-        gpa.free(self.largest);
-        self.* = undefined;
-    }
-};
-
-/// Build size-rolled SSTable images for a sorted survivor slice (pure CPU:
-/// no file numbers, no I/O, no version edits — safe to run on a worker).
-/// Appends to `out`; on error, entries appended by this call are freed.
-fn buildChunkFiles(
-    alloc: std.mem.Allocator,
-    block_size: usize,
-    compression: compression_mod.Compression,
-    zstd_level: i32,
-    target_file_size: usize,
-    owned: []CompactEntry,
-    kept: []const usize,
-    out: *std.ArrayList(BuiltFile),
-) !void {
-    if (kept.len == 0) return;
-    const start = out.items.len;
-    errdefer {
-        for (out.items[start..]) |*f| f.deinit(alloc);
-        out.items.len = start;
-    }
-    var builder = try sstable.TableBuilder.initWithCompressionLevel(alloc, block_size, compression, zstd_level);
-    var builder_live = true;
-    defer if (builder_live) builder.deinit();
-    var cur_size: usize = 0;
-    var first_in_file: bool = true;
-    var file_small: ?[]u8 = null;
-    defer if (file_small) |b| alloc.free(b);
-    var file_large: ?[]u8 = null;
-    defer if (file_large) |b| alloc.free(b);
-    var file_sseq: keys.SequenceNum = keys.kMaxSequenceNum;
-    var file_lseq: keys.SequenceNum = 0;
-    for (kept) |idx| {
-        const e = owned[idx];
-        try builder.add(e.enc, e.val);
-        cur_size += e.enc.len + e.val.len;
-        const d = try keys.InternalKey.decodeBorrowed(e.enc);
-        if (first_in_file) {
-            if (file_small) |b| alloc.free(b);
-            file_small = try alloc.dupe(u8, e.enc);
-            file_sseq = d.seq;
-            first_in_file = false;
-        }
-        if (file_large) |b| alloc.free(b);
-        file_large = try alloc.dupe(u8, e.enc);
-        if (d.seq < file_sseq) file_sseq = d.seq;
-        if (d.seq > file_lseq) file_lseq = d.seq;
-        if (cur_size >= target_file_size) {
-            const fb = try builder.finish();
-            builder.deinit();
-            builder_live = false;
-            try out.append(alloc, .{
-                .bytes = fb,
-                .smallest = file_small.?,
-                .largest = file_large.?,
-                .sseq = file_sseq,
-                .lseq = file_lseq,
-            });
-            file_small = null;
-            file_large = null;
-            builder = try sstable.TableBuilder.initWithCompressionLevel(alloc, block_size, compression, zstd_level);
-            builder_live = true;
-            cur_size = 0;
-            first_in_file = true;
-            file_sseq = keys.kMaxSequenceNum;
-            file_lseq = 0;
-        }
-    }
-    if (!first_in_file) {
-        const fb = try builder.finish();
-        builder.deinit();
-        builder_live = false;
-        try out.append(alloc, .{
-            .bytes = fb,
-            .smallest = file_small.?,
-            .largest = file_large.?,
-            .sseq = file_sseq,
-            .lseq = file_lseq,
-        });
-        file_small = null;
-        file_large = null;
-    } else {
-        builder.deinit();
-        builder_live = false;
-    }
-}
-
-/// Split sorted survivor indices into <= parts contiguous chunks, snapping
-/// splits forward to user boundaries so no user group straddles files.
-/// Returns owned bound offsets starting with 0 and ending with kept.len.
-fn chunkBounds(
-    allocator: std.mem.Allocator,
-    owned: []CompactEntry,
-    kept: []const usize,
-    parts: usize,
-) !std.ArrayList(usize) {
-    var bounds: std.ArrayList(usize) = .empty;
-    errdefer bounds.deinit(allocator);
-    try bounds.append(allocator, 0);
-    const want = @max(@min(parts, kept.len), 1);
-    var c: usize = 1;
-    while (c < want) : (c += 1) {
-        var pos = (kept.len * c) / want;
-        while (pos < kept.len) {
-            const cur_u = (try keys.InternalKey.decodeBorrowed(owned[kept[pos]].enc)).user_key;
-            const prev_u = (try keys.InternalKey.decodeBorrowed(owned[kept[pos - 1]].enc)).user_key;
-            if (!std.mem.eql(u8, cur_u, prev_u)) break;
-            pos += 1;
-        }
-        if (pos < kept.len) try bounds.append(allocator, pos);
-    }
-    try bounds.append(allocator, kept.len);
-    return bounds;
+fn buildOptsOf(opts: Options) compaction_mod.BuildOptions {
+    return .{
+        .block_size = opts.block_size,
+        .compression = opts.compression,
+        .zstd_level = opts.zstd_level,
+        .target_file_size = opts.target_file_size,
+    };
 }
 
 pub const CompactionStyle = options_mod.CompactionStyle;
@@ -221,6 +101,9 @@ pub const DB = struct {
     /// Open or create a database, replaying WALs into the active memtable.
     /// The caller owns the returned pointer until `close`.
     pub fn open(allocator: std.mem.Allocator, io: std.Io, dirname: []const u8, opts: Options) !*DB {
+        // Loud config check first: a typo'd merger/comparer name must fail
+        // here, not silently boot with different merge semantics.
+        try opts.validate();
         const dir = std.Io.Dir.cwd();
         // Read-only opens must not create anything as a side effect.
         if (!opts.read_only) {
@@ -675,7 +558,7 @@ pub const DB = struct {
         }
         self.metrics.wal_bytes += enc.items.len;
         for (b.log_data.items) |d| self.metrics.log_data_bytes += d.len;
-        _ = try b.applyToMemtable(self.mem, base);
+        _ = try self.mem.applyBatch(b, base);
         // Range ops consume seqs after point ops, in stored order.
         var rseq = base + @as(u64, @intCast(b.pointLen()));
         for (b.range_dels.items) |*rd| {
@@ -1945,16 +1828,7 @@ pub const DB = struct {
         if (kept.len == 0) return 0;
         var built: std.ArrayList(BuiltFile) = .empty;
         defer built.deinit(self.allocator);
-        try buildChunkFiles(
-            self.allocator,
-            self.opts.block_size,
-            self.opts.compression,
-            self.opts.zstd_level,
-            self.opts.target_file_size,
-            owned,
-            kept,
-            &built,
-        );
+        try compaction_mod.buildChunkFiles(self.allocator, buildOptsOf(self.opts), owned, kept, &built);
         return try self.publishBuiltFiles(target, built.items, self.allocator);
     }
 
@@ -1979,12 +1853,14 @@ pub const DB = struct {
     /// Runs on an Io worker thread: touches only the slot arena plus
     /// read-only shared slices, never the caller's allocator or the DB.
     fn buildPartitionJob(slot: *PartitionSlot) std.Io.Cancelable!void {
-        buildChunkFiles(
+        compaction_mod.buildChunkFiles(
             slot.arena.allocator(),
-            slot.block_size,
-            slot.compression,
-            slot.zstd_level,
-            slot.target_file_size,
+            .{
+                .block_size = slot.block_size,
+                .compression = slot.compression,
+                .zstd_level = slot.zstd_level,
+                .target_file_size = slot.target_file_size,
+            },
             slot.owned,
             slot.kept,
             &slot.outputs,
@@ -2018,7 +1894,7 @@ pub const DB = struct {
         kept_idx: []const usize,
         parts: usize,
     ) !usize {
-        var bounds = try chunkBounds(self.allocator, owned, kept_idx, parts);
+        var bounds = try compaction_mod.chunkBounds(self.allocator, owned, kept_idx, parts);
         defer bounds.deinit(self.allocator);
         var nchunks: usize = 0;
         var b: usize = 0;

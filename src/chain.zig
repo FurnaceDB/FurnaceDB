@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const core = @import("repl_core.zig");
+const kv_mod = @import("kv.zig");
 const db_mod = @import("db.zig");
 const util = @import("util.zig");
 
@@ -134,7 +135,7 @@ pub const ChainCluster = struct {
     pub fn appliedIndex(self: *ChainCluster, id: NodeID) Seq {
         const db = self.dbs.get(id) orelse return 0;
         if (self.down.contains(id)) return 0;
-        return core.readApplied(db, self.allocator) catch 0;
+        return core.readApplied(kv_mod.fromDb(db), self.allocator) catch 0;
     }
 
     /// Whole-chain liveness gate. Called BEFORE journaling so a failed
@@ -152,7 +153,7 @@ pub const ChainCluster = struct {
     /// caller; single-threaded, so it cannot change mid-walk).
     fn propagate(self: *ChainCluster, op: *const core.Op) !void {
         for (self.order.items) |id| {
-            try core.applyOp(self.dbs.get(id).?, op, self.allocator);
+            try core.applyOp(kv_mod.fromDb(self.dbs.get(id).?), op, self.allocator);
         }
     }
 
@@ -176,13 +177,13 @@ pub const ChainCluster = struct {
     pub fn read(self: *ChainCluster, key: []const u8) !?[]u8 {
         const t = self.tail() orelse return error.EmptyChain;
         if (!self.isMember(t)) return error.NodeDown;
-        return core.readLocal(self.dbs.get(t).?, key);
+        return core.readLocal(kv_mod.fromDb(self.dbs.get(t).?), self.allocator, key);
     }
 
     /// Possibly-stale read from any live member.
     pub fn readStale(self: *ChainCluster, id: NodeID, key: []const u8) !?[]u8 {
         if (!self.isMember(id)) return error.UnknownNode;
-        return core.readLocal(self.dbs.get(id).?, key);
+        return core.readLocal(kv_mod.fromDb(self.dbs.get(id).?), self.allocator, key);
     }
 
     /// Crash a member (disk kept for `rejoin`). Blocks writes until
@@ -218,8 +219,8 @@ pub const ChainCluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const from = try core.readApplied(db, gpa);
-        try core.replay(db, &self.journal, from, gpa);
+        const from = try core.readApplied(kv_mod.fromDb(db), gpa);
+        try core.replay(kv_mod.fromDb(db), &self.journal, from, gpa);
         try self.order.append(gpa, id);
     }
 };

@@ -14,8 +14,7 @@
 //! so loudly in their docs.
 
 const std = @import("std");
-const db_mod = @import("db.zig");
-const util = @import("util.zig");
+const kv_mod = @import("kv.zig");
 
 pub const NodeID = u64;
 pub const Seq = u64;
@@ -116,55 +115,54 @@ fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// Applied seq persisted in `db` (0 when never applied).
-pub fn readApplied(db: *db_mod.DB, gpa: std.mem.Allocator) !Seq {
+/// Applied seq persisted in `store` (0 when never applied).
+/// Takes the `KvStore` interface (not `*db.DB`) so replication logic is
+/// testable against `MemStore` without a disk; production passes
+/// `kv.fromDb(db)`.
+pub fn readApplied(store: kv_mod.KvStore, gpa: std.mem.Allocator) !Seq {
     const k = try appliedKey(gpa);
     defer gpa.free(k);
-    const v = try db.get(k);
+    const v = try store.get(gpa, k);
     defer if (v) |x| gpa.free(x);
     const val = v orelse return 0;
     if (val.len != 8) return error.Corruption;
     return std.mem.readInt(u64, val[0..8], .little);
 }
 
-/// Apply one op to `db` iff it is exactly the next expected seq, bumping
+/// Apply one op to `store` iff it is exactly the next expected seq, bumping
 /// the persisted applied index atomically in the same batch (the same
 /// pattern `FurnaceStateMachine.applyEntry` uses). Out-of-order apply is a
 /// protocol bug: rejected loudly, never silently reordered.
-pub fn applyOp(db: *db_mod.DB, op: *const Op, gpa: std.mem.Allocator) !void {
-    const cur = try readApplied(db, gpa);
+pub fn applyOp(store: kv_mod.KvStore, op: *const Op, gpa: std.mem.Allocator) !void {
+    const cur = try readApplied(store, gpa);
     if (op.seq != cur + 1) return error.OutOfOrder;
-    var b = db.newBatch();
-    defer b.deinit();
-    switch (op.kind) {
-        .set => try b.set(op.key, op.value),
-        .del => try b.delete(op.key),
-    }
     const ak = try appliedKey(gpa);
     defer gpa.free(ak);
     var ab: [8]u8 = undefined;
     std.mem.writeInt(u64, &ab, op.seq, .little);
-    try b.set(ak, &ab);
-    try db.apply(&b);
+    switch (op.kind) {
+        .set => try store.apply(&.{ .{ .key = op.key, .value = op.value }, .{ .key = ak, .value = &ab } }),
+        .del => try store.apply(&.{ .{ .key = op.key, .value = null }, .{ .key = ak, .value = &ab } }),
+    }
 }
 
-/// Replay journal suffix `(from_seq, last_seq]` onto `db` in order.
+/// Replay journal suffix `(from_seq, last_seq]` onto `store` in order.
 /// Idempotent per op only when applied positions are honored: always pass
-/// the node's real `readApplied`, never 0 on a used DB (that would replay
+/// the node's real `readApplied`, never 0 on a used store (that would replay
 /// the prefix and — while convergent for sets — resurrect deleted keys
 /// out of order... actually in-order full replay converges too, but wastes
 /// work and hides position bugs; the strict `applyOp` check catches them).
-pub fn replay(db: *db_mod.DB, journal: *const Journal, from_seq: Seq, gpa: std.mem.Allocator) !void {
+pub fn replay(store: kv_mod.KvStore, journal: *const Journal, from_seq: Seq, gpa: std.mem.Allocator) !void {
     var s = from_seq + 1;
     while (journal.get(s)) |op| : (s += 1) {
-        try applyOp(db, op, gpa);
+        try applyOp(store, op, gpa);
     }
 }
 
 /// Local point read skipping reserved keys (owned value or null).
-pub fn readLocal(db: *db_mod.DB, key: []const u8) !?[]u8 {
+pub fn readLocal(store: kv_mod.KvStore, gpa: std.mem.Allocator, key: []const u8) !?[]u8 {
     if (std.mem.startsWith(u8, key, applied_prefix)) return null;
-    return db.get(key);
+    return store.get(gpa, key);
 }
 
 /// Replication protocol selector (stringly-typed like `merger_name` /
@@ -206,57 +204,50 @@ test "journal append/get sequencing" {
 }
 
 test "applyOp is strictly in-order with atomic applied index" {
+    // Runs on the memory fake: replication logic needs no disk. The
+    // DB-backed path is covered by `kv.fromDb` (see kv.zig) plus the
+    // chain/primary-backup integration tests.
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-replcore-apply-001";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer db.close();
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
     var j = Journal.init(gpa);
     defer j.deinit();
     const a = try j.appendSet("k", "v1");
     const b = try j.appendSet("k", "v2");
     // Skipping ahead is rejected, never reordered.
-    try std.testing.expectError(error.OutOfOrder, applyOp(db, b, gpa));
-    try applyOp(db, a, gpa);
-    try std.testing.expectEqual(@as(Seq, 1), try readApplied(db, gpa));
+    try std.testing.expectError(error.OutOfOrder, applyOp(store, b, gpa));
+    try applyOp(store, a, gpa);
+    try std.testing.expectEqual(@as(Seq, 1), try readApplied(store, gpa));
     // Re-applying the same op is rejected (no silent double-apply).
-    try std.testing.expectError(error.OutOfOrder, applyOp(db, a, gpa));
-    try applyOp(db, b, gpa);
-    const v = (try readLocal(db, "k")).?;
+    try std.testing.expectError(error.OutOfOrder, applyOp(store, a, gpa));
+    try applyOp(store, b, gpa);
+    const v = (try readLocal(store, gpa, "k")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("v2", v);
     // Reserved keys are invisible to reads.
-    try std.testing.expect(try readLocal(db, "\x00__repl__/applied") == null);
+    try std.testing.expect(try readLocal(store, gpa, "\x00__repl__/applied") == null);
 }
 
-test "replay converges a fresh db to the journal" {
+test "replay converges a fresh store to the journal" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const dir = std.Io.Dir.cwd();
-    const dirname = "test-replcore-replay-001";
-    dir.deleteTree(io, dirname) catch {};
-    try dir.createDirPath(io, dirname);
-    defer dir.deleteTree(io, dirname) catch {};
-    var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
-    defer db.close();
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
     var j = Journal.init(gpa);
     defer j.deinit();
     _ = try j.appendSet("a", "1");
     _ = try j.appendSet("b", "2");
     _ = try j.appendDel("a");
-    try replay(db, &j, 0, gpa);
-    try std.testing.expect(try readLocal(db, "a") == null);
-    const v = (try readLocal(db, "b")).?;
+    try replay(store, &j, 0, gpa);
+    try std.testing.expect(try readLocal(store, gpa, "a") == null);
+    const v = (try readLocal(store, gpa, "b")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("2", v);
-    try std.testing.expectEqual(@as(Seq, 3), try readApplied(db, gpa));
+    try std.testing.expectEqual(@as(Seq, 3), try readApplied(store, gpa));
     // Replaying the suffix from the real position is a no-op.
-    try replay(db, &j, 3, gpa);
-    try std.testing.expectEqual(@as(Seq, 3), try readApplied(db, gpa));
+    try replay(store, &j, 3, gpa);
+    try std.testing.expectEqual(@as(Seq, 3), try readApplied(store, gpa));
 }
 
 test "protocol parse fails open to raft" {
