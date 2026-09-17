@@ -769,8 +769,11 @@ pub const DB = struct {
     }
 
     fn maybeRotateAndFlush(self: *DB) !void {
-        if (self.mem.approxSize() < self.opts.memtable_size_bytes) return;
-        if (self.immutables.items.len + 1 >= self.opts.l0_stop_writes_threshold) {
+        // Narrow views: flush/compact decisions see only their own knobs.
+        const mem_opts = self.opts.memtableOptions();
+        const cmp_opts = self.opts.compactionOptions();
+        if (self.mem.approxSize() < mem_opts.size_bytes) return;
+        if (self.immutables.items.len + 1 >= cmp_opts.l0_stop_writes_threshold) {
             // stop-writes: force flush synchronously
             try self.rotateMemtable();
             try self.flushImmutables();
@@ -786,7 +789,7 @@ pub const DB = struct {
         const m = try self.allocator.create(memtable.MemTable);
         errdefer self.allocator.destroy(m);
         const new_log = self.allocFileNum();
-        m.* = try memtable.MemTable.init(self.allocator, new_log, self.opts.memtable_backend);
+        m.* = try memtable.MemTable.init(self.allocator, new_log, self.opts.memtableOptions().backend);
         try self.immutables.append(self.allocator, self.mem);
         self.mem = m;
         self.log.reset();
@@ -1515,12 +1518,13 @@ pub const DB = struct {
 
     fn maybeAutoCompact(self: *DB) !void {
         if (self.opts.read_only) return;
+        const cmp_opts = self.opts.compactionOptions();
         switch (self.opts.compaction_style) {
             .fifo => try self.maybeFifoCompact(),
             .universal => try self.maybeUniversalCompact(),
             .leveled => {
-                if (self.version.levels[0].items.len >= self.opts.l0_compaction_threshold) {
-                    const parts = @max(self.opts.subcompaction_concurrency, 1);
+                if (self.version.levels[0].items.len >= cmp_opts.l0_compaction_threshold) {
+                    const parts = @max(cmp_opts.subcompaction_concurrency, 1);
                     if (parts > 1) {
                         try self.compactLevelSubcompacted(0, parts);
                     } else {
@@ -1541,6 +1545,7 @@ pub const DB = struct {
 
     /// FIFO: drop oldest files beyond count/byte caps (queue semantics).
     fn maybeFifoCompact(self: *DB) !void {
+        const cmp_opts = self.opts.compactionOptions();
         var total_files: usize = 0;
         var total_bytes: u64 = 0;
         var removed_any = false;
@@ -1548,7 +1553,7 @@ pub const DB = struct {
             total_files += self.version.levels[lvl].items.len;
             total_bytes += self.version.levelSize(lvl);
         }
-        while (total_files > self.opts.fifo_max_files or total_bytes > self.opts.fifo_max_bytes) {
+        while (total_files > cmp_opts.fifo_max_files or total_bytes > cmp_opts.fifo_max_bytes) {
             // Find oldest file (smallest file_num) across levels.
             var oldest_lv: ?usize = null;
             var oldest_idx: usize = 0;
@@ -1589,7 +1594,7 @@ pub const DB = struct {
         for (0..manifest.num_levels) |lvl| total += self.version.levels[lvl].items.len;
         if (total < 2) return;
         // Only auto-trigger when L0 piles up or total exceeds 4 runs.
-        if (self.version.levels[0].items.len < self.opts.l0_compaction_threshold and total < 4) return;
+        if (self.version.levels[0].items.len < self.opts.compactionOptions().l0_compaction_threshold and total < 4) return;
         try self.compactUniversal();
     }
 
@@ -1614,71 +1619,10 @@ pub const DB = struct {
     /// unbounded).
     pub fn compact(self: *DB, start: ?[]const u8, end: ?[]const u8) !void {
         try self.checkWritable();
-        const parts = @max(self.opts.subcompaction_concurrency, 1);
+        const parts = @max(self.opts.compactionOptions().subcompaction_concurrency, 1);
         for (0..manifest.num_levels - 1) |lvl| {
             if (self.version.levels[lvl].items.len == 0) continue;
             try self.compactLevelInner(lvl, start, end, parts);
-        }
-    }
-
-    /// No-snapshot GC for one user group [i, j) (seq desc): appends survivor
-    /// indices to kept_idx. Walks newest-first through merge operands to the
-    /// terminator and keeps the merges plus the terminator; a DEL terminator
-    /// survives alone so it keeps shadowing lower levels and the merges above
-    /// it. Merge-only groups keep every operand.
-    /// Snapshot-aware group GC for one user-key version chain [i..j)
-    /// (newest-first). Keeps every version newer than `oldest`, plus the
-    /// visible chain at `oldest` (newest SET/DEL-terminated run at or below
-    /// it, merges included); drops the rest.
-    ///
-    /// Soundness: a dropped version sits below a terminator visible to the
-    /// oldest snapshot, hence invisible to every snapshot >= oldest (chain
-    /// reads always terminate at it first). Merge chains stay intact
-    /// because the whole visible chain is kept; tombstone shadowing matches
-    /// `gcGroupNoSnaps` (merges above a tombstone stay dropped). Rangedel
-    /// records are never terminators (same as the no-snapshot path).
-    fn gcGroupWithSnap(
-        self: *DB,
-        owned: []CompactEntry,
-        kept_idx: *std.ArrayList(usize),
-        i: usize,
-        j: usize,
-        oldest: keys.SequenceNum,
-    ) !void {
-        try gcGroupWithSnapFree(self.allocator, owned, kept_idx, i, j, oldest);
-    }
-
-    fn gcGroupNoSnaps(
-        self: *DB,
-        owned: []CompactEntry,
-        kept_idx: *std.ArrayList(usize),
-        i: usize,
-        j: usize,
-    ) !void {
-        var t = i;
-        while (t < j) {
-            const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
-            switch (dt.kind) {
-                .merge => {
-                    t += 1;
-                    continue;
-                },
-                .set, .del, .singledel, .deletesized => break,
-                .rangedel, _ => {
-                    t += 1;
-                    continue;
-                },
-            }
-        }
-        if (t >= j) {
-            for (i..j) |k| try kept_idx.append(self.allocator, k);
-        } else {
-            const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
-            if (dt.kind == .del or dt.kind == .singledel or dt.kind == .deletesized) {
-                try kept_idx.append(self.allocator, t);
-            } else {
-                for (i..t + 1) |k| try kept_idx.append(self.allocator, k);
-            }
         }
     }
 
@@ -1813,11 +1757,11 @@ pub const DB = struct {
                 // Snapshots pinned: keep everything newer than the oldest
                 // snapshot plus its visible chain (oldestSnapshot() finally
                 // has a caller); shadowed history below is reclaimed.
-                try self.gcGroupWithSnap(owned.items, kept_idx, i, j, self.oldestSnapshot());
+                try compaction_mod.gcGroupWithSnap(self.allocator, owned.items, kept_idx, i, j, self.oldestSnapshot());
             } else {
                 // No open snapshots: collapse each user group to what the
                 // latest read observes.
-                try self.gcGroupNoSnaps(owned.items, kept_idx, i, j);
+                try compaction_mod.gcGroupNoSnaps(self.allocator, owned.items, kept_idx, i, j);
             }
             i = j;
         }
@@ -2046,7 +1990,7 @@ pub const DB = struct {
     /// [start, end) take part (missing sides are unbounded).
     pub fn compactLevelRange(self: *DB, level: usize, start: ?[]const u8, end: ?[]const u8) !void {
         try self.checkWritable();
-        const parts = @max(self.opts.subcompaction_concurrency, 1);
+        const parts = @max(self.opts.compactionOptions().subcompaction_concurrency, 1);
         return self.compactLevelInner(level, start, end, parts);
     }
 
@@ -2560,144 +2504,3 @@ pub const DB = struct {
         return out;
     }
 };
-
-/// Free-function core of `DB.gcGroupWithSnap` (pure over the entry slice;
-/// unit-testable without a database).
-fn gcGroupWithSnapFree(
-    gpa: std.mem.Allocator,
-    owned: []CompactEntry,
-    kept_idx: *std.ArrayList(usize),
-    i: usize,
-    j: usize,
-    oldest: keys.SequenceNum,
-) !void {
-    var k = i;
-    while (k < j) {
-        const d = try keys.InternalKey.decodeBorrowed(owned[k].enc);
-        if (d.seq <= oldest) break;
-        k += 1;
-    }
-    for (i..k) |t| try kept_idx.append(gpa, t);
-    var t = k;
-    while (t < j) {
-        const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
-        switch (dt.kind) {
-            .merge => {
-                t += 1;
-                continue;
-            },
-            .set, .del, .singledel, .deletesized => break,
-            .rangedel, _ => {
-                t += 1;
-                continue;
-            },
-        }
-    }
-    if (t >= j) {
-        for (k..j) |x| try kept_idx.append(gpa, x);
-    } else {
-        const dt = try keys.InternalKey.decodeBorrowed(owned[t].enc);
-        if (dt.kind == .del or dt.kind == .singledel or dt.kind == .deletesized) {
-            try kept_idx.append(gpa, t);
-        } else {
-            for (k..t + 1) |x| try kept_idx.append(gpa, x);
-        }
-    }
-}
-
-const GcCase = struct {
-    seq: keys.SequenceNum,
-    kind: keys.Kind,
-};
-
-/// Build a newest-first test group (all owned; caller frees via list).
-fn gcTestGroup(gpa: std.mem.Allocator, cases: []const GcCase) !std.ArrayList(CompactEntry) {
-    var out: std.ArrayList(CompactEntry) = .empty;
-    errdefer {
-        for (out.items) |*e| {
-            gpa.free(e.enc);
-            gpa.free(e.val);
-        }
-        out.deinit(gpa);
-    }
-    for (cases) |c| {
-        var enc: std.ArrayList(u8) = .empty;
-        defer enc.deinit(gpa);
-        try enc.appendSlice(gpa, "k");
-        var tr: [8]u8 = undefined;
-        keys.encodeTrailer(&tr, c.seq, c.kind);
-        try enc.appendSlice(gpa, &tr);
-        try out.append(gpa, .{
-            .enc = try enc.toOwnedSlice(gpa),
-            .val = try gpa.dupe(u8, "v"),
-        });
-    }
-    return out;
-}
-
-fn gcKept(gpa: std.mem.Allocator, cases: []const GcCase, oldest: keys.SequenceNum) ![]usize {
-    var owned = try gcTestGroup(gpa, cases);
-    defer {
-        for (owned.items) |*e| {
-            gpa.free(e.enc);
-            gpa.free(e.val);
-        }
-        owned.deinit(gpa);
-    }
-    var kept: std.ArrayList(usize) = .empty;
-    errdefer kept.deinit(gpa);
-    try gcGroupWithSnapFree(gpa, owned.items, &kept, 0, owned.items.len, oldest);
-    return kept.toOwnedSlice(gpa);
-}
-
-test "gc with snap drops shadowed history, keeps visible chain" {
-    const gpa = std.testing.allocator;
-    // SET@12, SET@8, SET@5, oldest 10: keep 12 + visible 8, drop 5.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .set }, .{ .seq = 8, .kind = .set }, .{ .seq = 5, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
-    }
-    // Merge chain intact: MERGE@12, MERGE@8, SET@5 -> all kept.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .merge }, .{ .seq = 8, .kind = .merge }, .{ .seq = 5, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, kept);
-    }
-    // Tombstone terminates: DEL@9, SET@5 -> tombstone only.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 9, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{0}, kept);
-    }
-    // Newer merge + tombstone below: MERGE@12, DEL@9, SET@5 -> [0,1].
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .merge }, .{ .seq = 9, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
-    }
-    // Boundary: SET@10 == oldest is visible, SET@5 drops.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 10, .kind = .set }, .{ .seq = 5, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{0}, kept);
-    }
-    // All newer: nothing drops.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .set }, .{ .seq = 11, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
-    }
-    // Newer tombstone + older base: DEL@12, SET@5 -> both kept.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
-    }
-    // Merge-only history below horizon stays whole.
-    {
-        const kept = try gcKept(gpa, &.{ .{ .seq = 8, .kind = .merge }, .{ .seq = 6, .kind = .merge } }, 10);
-        defer gpa.free(kept);
-        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
-    }
-}
