@@ -17,6 +17,7 @@
 const std = @import("std");
 const lex = @import("sql_lex.zig");
 const vec_codec = @import("../vec/vec_codec.zig");
+const vec_index = @import("../vec/vec_index.zig");
 
 pub const ParseError = error{
     UnexpectedToken,
@@ -228,6 +229,17 @@ pub const DropIndex = struct {
     if_exists: bool,
 };
 
+/// IVF vector index definition (single vector column; never unique).
+pub const CreateVectorIndex = struct {
+    name: []u8,
+    table: []u8,
+    col: []u8,
+    lists: u32,
+    nprobe: u32,
+    metric: vec_codec.Metric,
+    if_not_exists: bool,
+};
+
 pub const Stmt = union(enum) {
     create_table: CreateTable,
     drop_table: DropTable,
@@ -239,6 +251,7 @@ pub const Stmt = union(enum) {
     release_sp: []u8,
     create_index: CreateIndex,
     drop_index: DropIndex,
+    create_vector_index: CreateVectorIndex,
     explain: *Select,
     insert: Insert,
     update: Update,
@@ -353,6 +366,14 @@ fn parseStmt(p: *Parser) !Stmt {
             if (p.pos + 1 < p.toks.len and p.toks[p.pos + 1].kind == .kw_index) {
                 _ = p.next();
                 break :blk .{ .create_index = try parseCreateIndex(p, false) };
+            }
+            // CREATE VECTOR INDEX ... (both contextual idents, no keywords).
+            if (p.pos + 2 < p.toks.len and p.toks[p.pos + 1].kind == .ident and
+                !p.toks[p.pos + 1].quoted and std.ascii.eqlIgnoreCase(p.toks[p.pos + 1].span, "vector") and
+                p.toks[p.pos + 2].kind == .kw_index)
+            {
+                _ = p.next();
+                break :blk .{ .create_vector_index = try parseCreateVectorIndex(p) };
             }
             break :blk .{ .create_table = try parseCreateTable(p) };
         },
@@ -490,6 +511,77 @@ fn parseCreateIndex(p: *Parser, unique: bool) !CreateIndex {
         .name = name,
         .table = table,
         .cols = try cols.toOwnedSlice(p.al),
+        .if_not_exists = ine,
+    };
+}
+
+/// Eat a contextual (unquoted ident) keyword, case-insensitively.
+fn eatWord(p: *Parser, word: []const u8) bool {
+    const t = p.peek();
+    if (t.kind != .ident or t.quoted) return false;
+    if (!std.ascii.eqlIgnoreCase(t.span, word)) return false;
+    _ = p.next();
+    return true;
+}
+
+fn parseCreateVectorIndex(p: *Parser) !CreateVectorIndex {
+    // CREATE VECTOR INDEX [IF NOT EXISTS] name ON table (col)
+    //   [LISTS n] [METRIC name] [NPROBE k]
+    // (Dispatcher already consumed CREATE; VECTOR/INDEX are contextual.)
+    if (!eatWord(p, "vector")) return ParseError.UnexpectedToken;
+    _ = try p.expect(.kw_index);
+    var ine = false;
+    if (eatWord(p, "if")) {
+        _ = try p.expect(.kw_not);
+        const ex = try p.expect(.ident);
+        if (!std.ascii.eqlIgnoreCase(ex.span, "exists")) return ParseError.UnexpectedToken;
+        ine = true;
+    }
+    const name = try p.parseIdent();
+    if (!p.eat(.kw_on)) {
+        const on = try p.expect(.ident);
+        if (!std.ascii.eqlIgnoreCase(on.span, "on")) return ParseError.UnexpectedToken;
+    }
+    const table = try p.parseIdent();
+    _ = try p.expect(.lparen);
+    const col = try p.parseIdent();
+    _ = try p.expect(.rparen);
+    // Single vector column only (multi-column similarity is out of scope).
+    var lists: u32 = 8;
+    var nprobe: ?u32 = null;
+    var metric: vec_codec.Metric = .l2;
+    var seen_lists = false;
+    var seen_metric = false;
+    var seen_nprobe = false;
+    while (true) {
+        if (eatWord(p, "lists")) {
+            if (seen_lists) return ParseError.UnexpectedToken;
+            seen_lists = true;
+            const t = try p.expect(.integer);
+            const n = std.fmt.parseInt(u32, t.span, 10) catch return ParseError.BadLiteral;
+            if (n == 0 or n > vec_index.max_lists) return ParseError.BadLiteral;
+            lists = n;
+        } else if (eatWord(p, "metric")) {
+            if (seen_metric) return ParseError.UnexpectedToken;
+            seen_metric = true;
+            const t = try p.expect(.ident);
+            metric = vec_codec.Metric.parse(t.span) orelse return ParseError.BadLiteral;
+        } else if (eatWord(p, "nprobe")) {
+            if (seen_nprobe) return ParseError.UnexpectedToken;
+            seen_nprobe = true;
+            const t = try p.expect(.integer);
+            nprobe = std.fmt.parseInt(u32, t.span, 10) catch return ParseError.BadLiteral;
+        } else break;
+    }
+    const np = nprobe orelse @min(lists, 4);
+    if (np == 0 or np > lists) return ParseError.BadLiteral;
+    return .{
+        .name = name,
+        .table = table,
+        .col = col,
+        .lists = lists,
+        .nprobe = np,
+        .metric = metric,
         .if_not_exists = ine,
     };
 }

@@ -11,6 +11,7 @@ const std = @import("std");
 const parse = @import("sql_parse.zig");
 const util = @import("../kv/util.zig");
 const vec_codec = @import("../vec/vec_codec.zig");
+const vec_index = @import("../vec/vec_index.zig");
 
 /// Runtime value (owned text/blob/vec).
 pub const Value = union(enum) {
@@ -200,10 +201,39 @@ pub const ColSchema = struct {
 
 /// Secondary index definition (owned). Uniqueness is Postgres-style: rows
 /// with any NULL indexed column occupy no entry and never conflict.
+/// IVF vector-index options attached to an index (null = plain index).
+/// Plain data (no heap): clone/deinit need no extra work.
+pub const VectorDef = struct {
+    lists: u32,
+    nprobe: u32,
+    metric: vec_codec.Metric,
+
+    /// Metric tag byte for the catalog image.
+    pub fn metricTag(self: VectorDef) u8 {
+        return switch (self.metric) {
+            .l2 => 1,
+            .cosine => 2,
+            .ip => 3,
+        };
+    }
+
+    pub fn metricFromTag(tag: u8) !vec_codec.Metric {
+        return switch (tag) {
+            1 => .l2,
+            2 => .cosine,
+            3 => .ip,
+            else => error.Corruption,
+        };
+    }
+};
+
 pub const IndexDef = struct {
     name: []u8, // globally unique
     cols: [][]u8, // >= 1, no duplicates
     unique: bool,
+    /// Non-null iff this is a vector (IVF) index. Single vector column;
+    /// never unique (similarity has no equality to enforce).
+    vector: ?VectorDef = null,
 
     pub fn deinit(self: *IndexDef, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
@@ -561,6 +591,23 @@ pub fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
             try out.appendSlice(gpa, c);
         }
     }
+    // Trailing vector section, written only when at least one vector index
+    // exists (otherwise new rows stay byte-identical to old ones).
+    var nvec: usize = 0;
+    for (s.indexes) |*ix| {
+        if (ix.vector != null) nvec += 1;
+    }
+    if (nvec > 0) {
+        try util.encodeUvarint(&out, gpa, nvec);
+        for (s.indexes) |*ix| {
+            const vd = ix.vector orelse continue;
+            try util.encodeUvarint(&out, gpa, ix.name.len);
+            try out.appendSlice(gpa, ix.name);
+            try util.encodeUvarint(&out, gpa, vd.lists);
+            try util.encodeUvarint(&out, gpa, vd.nprobe);
+            try out.append(gpa, vd.metricTag());
+        }
+    }
     return out.toOwnedSlice(gpa);
 }
 
@@ -677,6 +724,44 @@ pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) 
                 .unique = unique,
             });
         }
+        // Optional trailing vector section (missing = no vector indexes).
+        // Old rows end here byte-identically; old binaries hit the strict
+        // tail check below on new rows (loud Corruption, never misparse).
+        if (pos != buf.len) {
+            const nv = try util.decodeUvarint(buf[pos..]);
+            pos += nv.len;
+            if (nv.value > ni.value) return error.Corruption;
+            var vi: usize = 0;
+            while (vi < nv.value) : (vi += 1) {
+                const vnl = try util.decodeUvarint(buf[pos..]);
+                pos += vnl.len;
+                const vnm = try util.checkedSlice(buf, pos, vnl.value);
+                pos += vnm.len;
+                const vl = try util.decodeUvarint(buf[pos..]);
+                pos += vl.len;
+                const vn = try util.decodeUvarint(buf[pos..]);
+                pos += vn.len;
+                if (pos + 1 > buf.len) return error.Corruption;
+                const metric = try VectorDef.metricFromTag(buf[pos]);
+                pos += 1;
+                if (vl.value == 0 or vl.value > vec_index.max_lists) return error.Corruption;
+                if (vn.value == 0 or vn.value > vl.value) return error.Corruption;
+                // Exactly one match by name (unknown/duplicate = corruption).
+                var matched = false;
+                for (indexes.items) |*ix| {
+                    if (!std.mem.eql(u8, ix.name, vnm)) continue;
+                    if (matched or ix.vector != null) return error.Corruption;
+                    if (ix.unique) return error.Corruption;
+                    ix.vector = .{
+                        .lists = @intCast(vl.value),
+                        .nprobe = @intCast(vn.value),
+                        .metric = metric,
+                    };
+                    matched = true;
+                }
+                if (!matched) return error.Corruption;
+            }
+        }
         if (pos != buf.len) return error.Corruption;
     }
     // Duplicate index names in hostile data: reject.
@@ -728,4 +813,45 @@ test "order-preserving pk encoding sorts like the values" {
     }
     try std.testing.expect(std.mem.order(u8, enc[0], enc[1]) == .lt);
     try std.testing.expect(std.mem.order(u8, enc[1], enc[2]) == .lt);
+}
+
+test "vector catalog section roundtrips and fails loudly" {
+    const gpa = std.testing.allocator;
+    // Stack-borrowed schema (encode reads only); heap strings freed once.
+    const cname = try gpa.dupe(u8, "id");
+    defer gpa.free(cname);
+    const vname = try gpa.dupe(u8, "emb");
+    defer gpa.free(vname);
+    const iname = try gpa.dupe(u8, "iv");
+    defer gpa.free(iname);
+    const ivec = try gpa.dupe(u8, "emb");
+    defer gpa.free(ivec);
+    var icol_arr = [_][]u8{ivec};
+    var cols = [_]ColSchema{
+        .{ .name = cname, .ctype = .integer, .not_null = false, .pk = true, .default = null },
+        .{ .name = vname, .ctype = .vector, .vec_dims = 3, .not_null = false, .pk = false, .default = null },
+    };
+    var idxs = [_]IndexDef{
+        .{ .name = iname, .cols = &icol_arr, .unique = false, .vector = .{ .lists = 4, .nprobe = 2, .metric = .cosine } },
+    };
+    var schema = TableSchema{ .name = try gpa.dupe(u8, "t"), .cols = &cols, .pk_index = 0, .indexes = &idxs, .allocator = gpa };
+    defer gpa.free(schema.name);
+    const enc = try encodeSchema(gpa, &schema);
+    defer gpa.free(enc);
+    var back = try decodeSchema(gpa, "t", enc);
+    defer back.deinit();
+    try std.testing.expectEqual(@as(u16, 3), back.cols[1].vec_dims);
+    try std.testing.expectEqual(@as(u32, 4), back.indexes[0].vector.?.lists);
+    try std.testing.expectEqual(@as(u32, 2), back.indexes[0].vector.?.nprobe);
+    try std.testing.expectEqual(vec_codec.Metric.cosine, back.indexes[0].vector.?.metric);
+    // Truncation and bad metric tag fail loudly.
+    try std.testing.expectError(error.Corruption, decodeSchema(gpa, "t", enc[0 .. enc.len - 1]));
+    const bad = try gpa.dupe(u8, enc);
+    defer gpa.free(bad);
+    bad[bad.len - 1] = 9;
+    if (decodeSchema(gpa, "t", bad)) |c| {
+        var m = c;
+        m.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
 }

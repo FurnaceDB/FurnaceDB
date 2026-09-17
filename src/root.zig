@@ -58,6 +58,7 @@ pub const chain = @import("replication/chain.zig");
 pub const primary_backup = @import("replication/primary_backup.zig");
 // Vector search (embeddings + ANN): codec/distances leaf.
 pub const vec_codec = @import("vec/vec_codec.zig");
+pub const vec_index = @import("vec/vec_index.zig");
 
 // Flat re-exports for the most common API surface.
 pub const DB = db.DB;
@@ -126,6 +127,7 @@ test {
     _ = @import("sql/sql_test.zig");
     _ = @import("replication/repl_core.zig");
     _ = @import("vec/vec_codec.zig");
+    _ = @import("vec/vec_index.zig");
     _ = @import("replication/chain.zig");
     _ = @import("replication/primary_backup.zig");
 }

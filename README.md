@@ -157,6 +157,28 @@ snapshot. Later committer aborts and retries. Old versions are GC'd once no
 snapshot can see them. SI does **not** promise serializability (write skew
 is possible) — see `docs/22-*`.
 
+## Vectors (exact KNN + IVF index)
+
+`VECTOR(n)` columns store validated embeddings (finite-only, fixed dims);
+`l2_distance` / `cosine_distance` / `inner_product` accept columns or
+`'[..]'` literals, `NULL` propagates, mismatches fail loudly:
+
+```sh
+./zig-out/bin/furnacedb sql /tmp/vdb "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));"
+./zig-out/bin/furnacedb sql /tmp/vdb "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]');"
+./zig-out/bin/furnacedb sql /tmp/vdb "SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;"
+./zig-out/bin/furnacedb sql /tmp/vdb "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2 METRIC l2 NPROBE 1;"
+./zig-out/bin/furnacedb sql /tmp/vdb "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;"
+```
+
+`CREATE VECTOR INDEX` trains seeded-deterministic IVF centroids over existing
+rows and maintains postings transactionally on every write. Matching
+`ORDER BY dist LIMIT` queries scan only `NPROBE` lists (see the `Vector IVF`
+plan); anything else — `DESC`, no `LIMIT`, metric mismatch, `DISTINCT` /
+`GROUP BY` / `FOR UPDATE` — falls back to the exact path with identical
+results. Bulk-load before indexing for best recall; centroids are immutable
+(no `REINDEX` yet). Layout: `src/vec/` (`vec_codec` + `vec_index`).
+
 ## Raft & replication
 
 Two transports, one node implementation (`inbox`/`outbox`/`tick` is

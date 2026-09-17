@@ -780,3 +780,225 @@ test "vector catalog survives reopen" {
     try expectExec(gpa, &s, "INSERT INTO docs VALUES (2, '[4, 5, 6]');", 1);
     try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[1, 2, 3]');", &.{ "1", "2" });
 }
+
+test "vector index ddl validation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-ddl-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-ddl-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "CREATE TABLE plain (id INTEGER PRIMARY KEY, v INTEGER);", 0);
+    // Bad options are loud at parse time.
+    try std.testing.expectError(error.BadLiteral, s.exec(gpa, "CREATE VECTOR INDEX i ON docs (emb) LISTS 0;"));
+    try std.testing.expectError(error.BadLiteral, s.exec(gpa, "CREATE VECTOR INDEX i ON docs (emb) METRIC manhattan;"));
+    try std.testing.expectError(error.BadLiteral, s.exec(gpa, "CREATE VECTOR INDEX i ON docs (emb) NPROBE 9 LISTS 4;"));
+    try std.testing.expectError(error.UnexpectedToken, s.exec(gpa, "CREATE VECTOR INDEX i ON docs (emb) LISTS 4 LISTS 4;"));
+    // Wrong column kinds are loud at plan time.
+    try std.testing.expectError(error.NoSuchColumn, s.exec(gpa, "CREATE VECTOR INDEX i ON docs (nope);"));
+    try std.testing.expectError(error.TypeMismatch, s.exec(gpa, "CREATE VECTOR INDEX i ON plain (v);"));
+    try std.testing.expectError(error.TableNotFound, s.exec(gpa, "CREATE VECTOR INDEX i ON nope (e);"));
+    // Duplicates respect IF NOT EXISTS.
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;", 0);
+    try std.testing.expectError(error.IndexExists, s.exec(gpa, "CREATE VECTOR INDEX iv ON docs (emb);"));
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX IF NOT EXISTS iv ON docs (emb);", 0);
+    // EXPLAIN shows the accelerated plan.
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;", &.{"Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)"});
+}
+
+test "vector ivf recall on clustered data" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-recall-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-recall-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    // Two tight integer clusters: x-axis 0..9 and the (100, y) column.
+    // Queries sit at *.4 offsets so no two distances ever tie (std.sort
+    // is not stable; ties would flake).
+    var stmt: std.ArrayList(u8) = .empty;
+    defer stmt.deinit(gpa);
+    try stmt.appendSlice(gpa, "INSERT INTO docs VALUES ");
+    var i: u32 = 0;
+    while (i < 20) : (i += 1) {
+        if (i > 0) try stmt.appendSlice(gpa, ", ");
+        if (i < 10) {
+            try stmt.print(gpa, "({d}, '[{d}, 0]')", .{ i, i });
+        } else {
+            try stmt.print(gpa, "({d}, '[100, {d}]')", .{ i, i });
+        }
+    }
+    try stmt.append(gpa, ';');
+    try expectExec(gpa, &s, stmt.items, 20);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2 NPROBE 1;", 0);
+    // nprobe=1 on separated clusters: perfect recall, deterministic.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[4.4, 0]') LIMIT 3;", &.{ "4", "5", "3" });
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[100, 14.4]') LIMIT 2;", &.{ "14", "15" });
+}
+
+test "vector ivf with full nprobe equals exact search" {
+    // Invariant: nprobe == lists scans every list, so IVF must return
+    // byte-identical results to the exact path on ANY data.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-exact-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-exact-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(3));", 0);
+    var stmt: std.ArrayList(u8) = .empty;
+    defer stmt.deinit(gpa);
+    try stmt.appendSlice(gpa, "INSERT INTO docs VALUES ");
+    var prng = std.Random.DefaultPrng.init(0xBE5);
+    var rnd = prng.random();
+    var i: u32 = 0;
+    while (i < 40) : (i += 1) {
+        if (i > 0) try stmt.appendSlice(gpa, ", ");
+        try stmt.print(gpa, "({d}, '[{d}, {d}, {d}]')", .{ i, rnd.intRangeAtMost(i32, -50, 50), rnd.intRangeAtMost(i32, -50, 50), rnd.intRangeAtMost(i32, -50, 50) });
+    }
+    try stmt.append(gpa, ';');
+    try expectExec(gpa, &s, stmt.items, 40);
+    // Baseline without index (exact).
+    const base = try s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[7, -3, 11]') LIMIT 7;");
+    defer {
+        var b = base;
+        b.deinit();
+    }
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 4;", 0);
+    const fast = try s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[7, -3, 11]') LIMIT 7;");
+    defer {
+        var f = fast;
+        f.deinit();
+    }
+    try std.testing.expectEqual(base.rows.len, fast.rows.len);
+    for (base.rows, fast.rows) |b, f| {
+        const bs = try std.fmt.allocPrint(gpa, "{d}", .{b[0].integer});
+        defer gpa.free(bs);
+        const fs = try std.fmt.allocPrint(gpa, "{d}", .{f[0].integer});
+        defer gpa.free(fs);
+        try std.testing.expectEqualStrings(bs, fs);
+    }
+}
+
+test "vector index maintenance on write/delete/update" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-maint-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-maint-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[50, 50]');", 2);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;", 0);
+    // Insert-after-create is indexed (found with full nprobe).
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (3, '[0.1, 0]');", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "3" });
+    // Update moves the posting: new position found, old one gone.
+    try expectExec(gpa, &s, "UPDATE docs SET emb = '[51, 51]' WHERE id = 3;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[50, 50]') LIMIT 2;", &.{ "2", "3" });
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
+    // Delete removes the posting.
+    try expectExec(gpa, &s, "DELETE FROM docs WHERE id = 1;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "2", "3" });
+}
+
+test "vector planner fallbacks stay correct" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-fb-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-fb-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]'), (3, '[0, 4]');", 3);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2 METRIC cosine;", 0);
+    // DESC: exact path, correct order.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') DESC;", &.{ "3", "2", "1" });
+    // No LIMIT: exact path over all rows.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "1", "2", "3" });
+    // Metric mismatch with the cosine index: exact l2 results.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
+    // WHERE still filters (recall caveat documented; correctness kept).
+    try expectQuery(gpa, &s, "SELECT id FROM docs WHERE id > 1 ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "2", "3" });
+    // Matching cosine query accelerates (default lists=8, nprobe=4).
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY cosine_distance(emb, '[1,0]') LIMIT 1;", &.{"Vector IVF iv ON docs (emb, metric cosine, nprobe 2/2)"});
+    // Non-matching shapes stay sequential.
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[1,0]') LIMIT 1;", &.{"Seq Scan on docs"});
+    // DISTINCT / GROUP BY never accelerate (pruning would change groups).
+    try expectQuery(gpa, &s, "EXPLAIN SELECT DISTINCT id FROM docs ORDER BY l2_distance(emb, '[1,0]') LIMIT 1;", &.{"Seq Scan on docs"});
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id, COUNT(*) FROM docs GROUP BY id ORDER BY l2_distance(emb, '[1,0]') LIMIT 1;", &.{"Seq Scan on docs"});
+    // NULL transitions maintain postings both ways.
+    try expectExec(gpa, &s, "UPDATE docs SET emb = NULL WHERE id = 2;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "2", "1", "3" });
+    try expectExec(gpa, &s, "UPDATE docs SET emb = '[1, 0]' WHERE id = 2;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 1;", &.{"1"});
+}
+
+test "vector index under transactions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-txn-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-txn-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]');", 1);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;", 0);
+    // Buffered writes are visible to the txn's own IVF queries, invisible
+    // outside; rollback retracts postings atomically with rows.
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (2, '[0.1, 0]');", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
+    try expectExec(gpa, &s, "ROLLBACK;", 0);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{"1"});
+    // ...and commit persists both.
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (2, '[0.1, 0]');", 1);
+    try expectExec(gpa, &s, "COMMIT;", 0);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
+    // FOR UPDATE never accelerates (locked set must be exact) but works.
+    try expectExec(gpa, &s, "BEGIN;", 0);
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 1 FOR UPDATE;", &.{"Seq Scan on docs"});
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 1 FOR UPDATE;", &.{"1"});
+    try expectExec(gpa, &s, "COMMIT;", 0);
+}
+
+test "vector drop index and drop table clean postings" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-drop-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-drop-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[9, 9]');", 1);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;", 0);
+    try expectExec(gpa, &s, "DROP INDEX iv;", 0);
+    // Plan falls back, results still exact.
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 1;", &.{"Seq Scan on docs"});
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]');", &.{"1"});
+    // Recreate + drop table: stale postings must not haunt the next table.
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv2 ON docs (emb) LISTS 2;", 0);
+    try expectExec(gpa, &s, "DROP TABLE docs;", 1);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (2, '[0, 0]');", 1);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv3 ON docs (emb) LISTS 2;", 0);
+    // Old row 1's posting is gone: only the new row matches.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[9, 9]');", &.{"2"});
+}
