@@ -1,6 +1,6 @@
 # CRC 校验与腐败判定三铁律：火漆印信
 
-> 一句话：解决“脏数据是该忍、该修还是该扔”——像信封火漆：对不上就整封扔；源码 `src/util.zig:crc32c/maskCrc/unmaskCrc/checkedSlice` + 各处 `error.Corruption`，硬化见 `f74f507`，codec 见 `1caac21`。
+> 一句话：解决“脏数据是该忍、该修还是该扔”——像信封火漆：对不上就整封扔；源码 `src/kv/util.zig:crc32c/maskCrc/unmaskCrc/checkedSlice` + 各处 `error.Corruption`，硬化见 `f74f507`，codec 见 `1caac21`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -41,9 +41,9 @@
 
 ## 4 源码实现（以符号名为准）
 
-- `src/util.zig`：`crc32c`（约 90）、`maskCrc`（约 99）、`unmaskCrc`（约 104）、`checkedSlice`（约 37）、`decodeUvarint` 溢出分支；单测 `crc32c known vector`（"123456789" 标准向量）。
-- `src/wal.zig`：`emit` 算 CRC（约 49–55）、`readRecords` 比对（约 166–168， mismatch 即 break）。
-- `src/sstable.zig`：trailer 编解（约 68–84）、块解析（约 121–143）、footer（约 532–572）；`src/manifest.zig` 文件 CRC（约 215/234）；`src/raft_codec.zig:encode/decode`（约 284/296）同样未知版本/尾长即腐。
+- `src/kv/util.zig`：`crc32c`（约 90）、`maskCrc`（约 99）、`unmaskCrc`（约 104）、`checkedSlice`（约 37）、`decodeUvarint` 溢出分支；单测 `crc32c known vector`（"123456789" 标准向量）。
+- `src/kv/wal.zig`：`emit` 算 CRC（约 49–55）、`readRecords` 比对（约 166–168， mismatch 即 break）。
+- `src/kv/sstable.zig`：trailer 编解（约 68–84）、块解析（约 121–143）、footer（约 532–572）；`src/kv/manifest.zig` 文件 CRC（约 215/234）；`src/raft/raft_codec.zig:encode/decode`（约 284/296）同样未知版本/尾长即腐。
 - 约定：`error.Corruption` 永远意味着“数据不可信”，调用方只许截断/报错，不许猜。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -59,13 +59,13 @@
 
 1. 标准向量：
 ```sh
-zig test src/util.zig -- --test-filter crc
+zig test src/kv/util.zig -- --test-filter crc
 ```
 
 2. 改一字节必败：
 ```sh
-zig test src/sstable.zig -- --test-filter corrupt
-zig test src/wal.zig
+zig test src/kv/sstable.zig -- --test-filter corrupt
+zig test src/kv/wal.zig
 # 手改 trailer 最后一字节，期望 Corruption
 ```
 

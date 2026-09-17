@@ -1,7 +1,7 @@
 # SQL：迷你关系层
 
-> 源码：`src/sql_lex.zig`（词法），`src/sql_parse.zig`（AST+递归下降），
-> `src/sql_exec.zig`（catalog+求值+执行），测试 `src/sql_test.zig` + 脏水。
+> 源码：`src/sql/sql_lex.zig`（词法），`src/sql/sql_parse.zig`（AST+递归下降），
+> `src/sql/sql_exec.zig`（catalog+求值+执行），测试 `src/sql/sql_test.zig` + 脏水。
 > 学习目标：讲清存储布局、三值逻辑、严格类型线、聚合管线。
 
 ## 开场：KV 上的翻译官
@@ -19,7 +19,7 @@
 - DML：`INSERT VALUES` 多行 / `INSERT..SELECT`、`UPDATE`（含改 PK 搬家）、`DELETE`，全部单语句原子
 - 查询：`WHERE`、`ORDER BY`（输出列/别名/序号；聚合查询限输出引用）、`LIMIT/OFFSET`（含 `LIMIT m, n`）、`DISTINCT`、`JOIN..ON`（内连接，可链）、逗号交叉、`GROUP BY`（列/序号）+`HAVING`（见别名）、聚合 `COUNT/SUM/MIN/MAX/AVG`、`INSERT..SELECT`
 - 表达式：比较/算术/`AND/OR/NOT`/`IS NULL`/`LIKE`（`%_`）/`IN`/`BETWEEN`/`||`、标量函数 `coalesce/length/upper/lower/abs`、`SELECT 1+1` 无表查询
-- 内省：只读视图 `sql_catalog(name, sql)`、`sql_indexes(name, tbl, is_unique, cols)`、`EXPLAIN SELECT`
+- 内省：只读视图 `sql_catalog(name, sql)`、`sql_indexes(name, tbl, is_unique, cols[, kind, vmetric, vlists, vnprobe, vquant])`（向量索引见 24 号文档）、`EXPLAIN [ANALYZE] SELECT`
 - 索引：`CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a, b)`、`DROP INDEX`（见下节）
 - 事务：`BEGIN [TRANSACTION]/COMMIT/ROLLBACK`、`SAVEPOINT/ROLLBACK TO/RELEASE`、`SELECT..FOR UPDATE`（单表，见 22 号文档）
 - 工具：`execScript` 分号脚本、`furnacedb sql <dir> <语句...>`（SELECT 打表，其余报 affected）

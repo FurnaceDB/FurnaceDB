@@ -1,6 +1,6 @@
 # WAL：飞机的黑匣子
 
-> 源码：`src/wal.zig:1-295`，帧格式头注释 `wal.zig:1-4`，增量 sync `wal.zig:95-121`
+> 源码：`src/kv/wal.zig:1-295`，帧格式头注释 `src/kv/wal.zig:1-4`，增量 sync `src/kv/wal.zig:95-121`
 > 学习目标：画出7字节帧头、讲清分片与截断、说出sync增量原理。
 
 ## 开场：停电的外卖店
@@ -20,11 +20,11 @@ MemTable 是小黑板，停电就没。WAL（Write-Ahead Log）就是**先记小
 ```
 Batch编码 (opaque payload)
    │
-   ▼ addRecord (wal.zig:67-93)
+   ▼ addRecord (src/kv/wal.zig:67-93)
 32KB大箱子(block)装小包裹:
   [header7B|crc|len|type|payload] [header|payload] ... [零填充 trailer]
    │  type: FULL / FIRST+MIDDLE*+LAST (跨箱分片)
-   ▼ sync (wal.zig:99-121)
+   ▼ sync (src/kv/wal.zig:99-121)
 positional尾写 + fsync; 磁盘对不上号就全量重写 (torn tail自愈)
    ▼ 重启
 readFileRecords → readRecords 重组 → 重放进MemTable
@@ -32,7 +32,7 @@ readFileRecords → readRecords 重组 → 重放进MemTable
 
 ## 帧格式：7字节快递面单
 
-`block_size = 32KB`（`wal.zig:10`），`header_size = 7`（`wal.zig:12`）：
+`block_size = 32KB`（`src/kv/wal.zig:10`），`header_size = 7`（`src/kv/wal.zig:12`）：
 
 ```
 header = crc_masked(4B LE) ++ len(2B LE) ++ type(1B)
@@ -40,17 +40,17 @@ type: 0=ZERO(填充) 1=FULL 2=FIRST 3=MIDDLE 4=LAST
 ```
 
 - 小记录 → 一个 `FULL` 搞定。
-- 大记录（>32KB，比如测试里 `2*block+123` 字节，`wal.zig:235-250`）→ 切成 `FIRST/MIDDLE/LAST`。
-- 块尾剩 `<7B` → 填 0，下块重来（`wal.zig:73-77`）。
-- CRC = `crc32c(type字节 ++ payload)` 再 mask（`wal.zig:166-168`）。校验不过 → **停**（像 Pebble 一样截断，后面的当没写过）。
+- 大记录（>32KB，比如测试里 `2*block+123` 字节，`src/kv/wal.zig:235-250`）→ 切成 `FIRST/MIDDLE/LAST`。
+- 块尾剩 `<7B` → 填 0，下块重来（`src/kv/wal.zig:73-77`）。
+- CRC = `crc32c(type字节 ++ payload)` 再 mask（`src/kv/wal.zig:166-168`）。校验不过 → **停**（像 Pebble 一样截断，后面的当没写过）。
 
-读侧（`readRecords`，`wal.zig:132-204`）：按块边界跳 trailer 零、`ZERO` 跳块、
+读侧（`readRecords`，`src/kv/wal.zig:132-204`）：按块边界跳 trailer 零、`ZERO` 跳块、
 坏 CRC 截断、孤儿 `MIDDLE/LAST` 丢弃、`torn write`（len 越界）截断。条条都是 crash 一线换来的教训。
 
 ## sync：增量尾写
 
 ```zig
-// wal.zig:99-121
+// src/kv/wal.zig:99-121
 sync():
   if (buf.len == synced_len) return; // 无新货, 直接回
   tail = buf[synced_len..];
@@ -59,9 +59,9 @@ sync():
   synced_len = buf.len;
 ```
 
-- 两次 `sync` 之间只写增量（测试断言 `size2 == buf.len` 且 `> size1`，`wal.zig:278-286`）。
-- 无新记录的 `sync` 是 no-op（`wal.zig:287-289`）。
-- 文件名按 `log_num` 取，`DB` 切换 MemTable 时切新 WAL，`wal_dir` 可把日志单独放一块盘（`options.zig:54-57`）。
+- 两次 `sync` 之间只写增量（测试断言 `size2 == buf.len` 且 `> size1`，`src/kv/wal.zig:278-286`）。
+- 无新记录的 `sync` 是 no-op（`src/kv/wal.zig:287-289`）。
+- 文件名按 `log_num` 取，`DB` 切换 MemTable 时切新 WAL，`wal_dir` 可把日志单独放一块盘（`src/kv/options.zig:54-57`）。
 
 ## 动手玩
 
@@ -72,7 +72,7 @@ try w.addRecord("hello");
 try w.addRecord("world-123");
 try w.sync(io, dir, "000001.log");
 var recs = try readFileRecords(gpa, io, dir, "000001.log");
-defer freeRecords(gpa, &recs); // payload + 列表一起 free, wal.zig:217-220
+defer freeRecords(gpa, &recs); // payload + 列表一起 free, src/kv/wal.zig:217-220
 ```
 
 ## 什么时候会丢数据？

@@ -1,8 +1,8 @@
 # Batch 与 Iterator：打包员与导游
 
-> 源码：`src/batch.zig:1-686`（`Batch` 在 `batch.zig:55-72`），
-> `src/iterator.zig:1-535`（`IterOptions` 在 `iterator.zig:13-22`），
-> 快照 `Snapshot` 在 `options.zig:119-122`
+> 源码：`src/kv/batch.zig:1-686`（`Batch` 在 `src/kv/batch.zig:55-72`），
+> `src/kv/iterator.zig:1-535`（`IterOptions` 在 `src/kv/iterator.zig:13-22`），
+> 快照 `Snapshot` 在 `src/kv/options.zig:119-122`
 
 ## Batch：原子打包盒
 
@@ -10,7 +10,7 @@
 盒里能装五样（对应 Pebble 的点/区间/LogData）：
 
 ```zig
-// batch.zig:55-62
+// src/kv/batch.zig:55-62
 pub const Batch = struct {
     ops: ArrayList(Op),             // 点写: SET/MERGE/DEL/SINGLEDEL/DELETESIZED
     range_dels: ArrayList(RangeDelOp), // 片区拆迁 [start,end)
@@ -21,7 +21,7 @@ pub const Batch = struct {
 };
 ```
 
-编码（WAL 落盘用，`batch.zig:2-3`）：`count u32LE ++ ops...`，
+编码（WAL 落盘用，`src/kv/batch.zig:2-3`）：`count u32LE ++ ops...`，
 每 op：`kind u8 ++ key_len uvarint ++ key ++ (val_len ++ val)`。
 `DeleteSized` 多带一个 `extra`（删掉的值大小，advisory，只记 WAL 不参与 GC，README 有声明）。
 
@@ -47,7 +47,7 @@ try db.apply(&b, .{ .sync = true });
 后面 `setBounds` 只能**收紧**（构造时被滤掉的 key 回不来了，README 行 67-68）。
 
 ```zig
-pub const IterOptions = struct { // iterator.zig:13-22
+pub const IterOptions = struct { // src/kv/iterator.zig:13-22
     lower: ?[]const u8 = null,  // 含 lower
     upper: ?[]const u8 = null,  // 不含 upper
     prefix: ?[]const u8 = null, // 只看此前缀
@@ -58,7 +58,7 @@ pub const IterOptions = struct { // iterator.zig:13-22
 ```
 
 导游手势：`seekToFirst/seekToLast/SeekGE(key)/next/prev/valid/key/value`。
-内部实现是自写快排（`quickSortOwned` + median-of-three，`iterator.zig:44-79`），
+内部实现是自写快排（`quickSortOwned` + median-of-three，`src/kv/iterator.zig:44-79`），
 简单直接，数据量中等时够用。
 
 ```
@@ -72,16 +72,16 @@ newIter({lower="a", upper="m", snapshot=S}):
   游标: 双向走, next/prev 都是 O(1) amortized
 ```
 
-`table_filter` 是按 key 的谓词（`iterator.zig:10`），`blockprop`（`blockprop.zig:89` 行小模块）
+`table_filter` 是按 key 的谓词（`src/kv/iterator.zig:10`），`blockprop`（`src/kv/blockprop.zig:89` 行小模块）
 提供按表属性跳过整表的粗筛 —— 先粗后细，读放大杀手。
 
 ## 快照与 RangeDel/RangeKey
 
-- `Snapshot{seq}`（`options.zig:119-122`）：`DB.newSnapshot()`  pin 住当前 seq，
+- `Snapshot{seq}`（`src/kv/options.zig:119-122`）：`DB.newSnapshot()`  pin 住当前 seq，
   用完 `DB.releaseSnapshot`。长快照会挡住 compaction 回收旧版本（空间换时间）。
-- `RangeDel`（`keyspan.zig:11-30`）：`[start,end)` 的拆迁令，`covers(key,snapshot)` 判遮蔽。
+- `RangeDel`（`src/kv/keyspan.zig:11-30`）：`[start,end)` 的拆迁令，`covers(key,snapshot)` 判遮蔽。
   点查不管它（memtable 点查跳过 rangedel），迭代器/compaction 才处理。
-- `RangeKey`（`keyspan.zig:36-59`）：区间键值 triple（set/unset/del + suffix + value），
+- `RangeKey`（`src/kv/keyspan.zig:36-59`）：区间键值 triple（set/unset/del + suffix + value），
   覆盖判断同理。`fragmenting/interleaving` 辅助 compaction 切片。
 
 ```zig

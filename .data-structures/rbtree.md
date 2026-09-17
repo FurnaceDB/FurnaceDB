@@ -1,6 +1,6 @@
 # 红黑树：给内存黑板换一副自我平衡的骨架
 
-> 一句话：它是 MemTable 的**可选有序索引**（跳表的替代后端），像一棵戴红黑袖标、自己保持平衡的二叉搜索树；源码在 `src/rbtree.zig`（`RBTree/Node/Color/put/insertFixup/checkInvariants`），切换开关 `Options.memtable_backend = .rbtree`，落地于 `1626c68`。（行号漂移，以符号名为准）
+> 一句话：它是 MemTable 的**可选有序索引**（跳表的替代后端），像一棵戴红黑袖标、自己保持平衡的二叉搜索树；源码在 `src/kv/rbtree.zig`（`RBTree/Node/Color/put/insertFixup/checkInvariants`），切换开关 `Options.memtable_backend = .rbtree`，落地于 `1626c68`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -57,23 +57,23 @@ MemTable 的“书架骨架”默认是跳表（给链表修高速公路，见�
 
 ## 4 源码实现
 
-- `src/rbtree.zig: Color`：`pub const Color = enum { red, black };`
-- `src/rbtree.zig: Node`：`{ key: []u8, value: []u8, color: Color, left/right/parent: ?*Node }`，key/value owned，`deinit` 递归释放整棵子树。
-- `src/rbtree.zig: RBTree`：`{ allocator, root, len, approx_size }` 加 `init/deinit/put/get/isShadowed/iterator`。
-- `src/rbtree.zig: rotateLeft/rotateRight`：只改三组指针（父、孩子、自己的子树），调用点保证旋转方向的子树存在。
-- `src/rbtree.zig: insertFixup`：CLRS 三态循环——叔叔红则“变色上推”，叔叔黑则“三角先转、直线变色再转”，循环收尾把根染黑。
-- `src/rbtree.zig: put`：先 BST 下降找位；等键（同编码内部键）走**替换 value** 分支并更新 `approx_size`；新节点红色挂上后 fixup，`len += 1`。
-- `src/rbtree.zig: minimum/successor/findGreaterOrEqual`：最左节点（`iterator` 起点）、中序后继（范围扫推进）、下界（seek 定位）。
-- `src/rbtree.zig: get/isShadowed`：与跳表后端逐行同语义——`userSeekKey` 用 1024 字节栈缓冲拼 `(user_key, maxSeq)` 定位版本链起点，超大 key 回退堆分配；`seq <= snapshot` 可见性、MERGE 续找、DEL 终结。
-- `src/memtable.zig: Store`：`union(enum) { skiplist, rbtree }`，`MemTable.init(allocator, log_num, backend)` 三参选定后端；`getChain/isShadowed/iterator` 内部 switch 分派，外部只看到统一的 `MemTable.Iterator`。
-- `src/rbtree.zig: checkInvariants`：测试专用在线体检——根黑、父指针一致、无红红、黑高一致、中序严格有序、`len`/`approx_size` 与重算值相等。差分模糊测试每 32 次写入就体检一次。
+- `src/kv/rbtree.zig: Color`：`pub const Color = enum { red, black };`
+- `src/kv/rbtree.zig: Node`：`{ key: []u8, value: []u8, color: Color, left/right/parent: ?*Node }`，key/value owned，`deinit` 递归释放整棵子树。
+- `src/kv/rbtree.zig: RBTree`：`{ allocator, root, len, approx_size }` 加 `init/deinit/put/get/isShadowed/iterator`。
+- `src/kv/rbtree.zig: rotateLeft/rotateRight`：只改三组指针（父、孩子、自己的子树），调用点保证旋转方向的子树存在。
+- `src/kv/rbtree.zig: insertFixup`：CLRS 三态循环——叔叔红则“变色上推”，叔叔黑则“三角先转、直线变色再转”，循环收尾把根染黑。
+- `src/kv/rbtree.zig: put`：先 BST 下降找位；等键（同编码内部键）走**替换 value** 分支并更新 `approx_size`；新节点红色挂上后 fixup，`len += 1`。
+- `src/kv/rbtree.zig: minimum/successor/findGreaterOrEqual`：最左节点（`iterator` 起点）、中序后继（范围扫推进）、下界（seek 定位）。
+- `src/kv/rbtree.zig: get/isShadowed`：与跳表后端逐行同语义——`userSeekKey` 用 1024 字节栈缓冲拼 `(user_key, maxSeq)` 定位版本链起点，超大 key 回退堆分配；`seq <= snapshot` 可见性、MERGE 续找、DEL 终结。
+- `src/kv/memtable.zig: Store`：`union(enum) { skiplist, rbtree }`，`MemTable.init(allocator, log_num, backend)` 三参选定后端；`getChain/isShadowed/iterator` 内部 switch 分派，外部只看到统一的 `MemTable.Iterator`。
+- `src/kv/rbtree.zig: checkInvariants`：测试专用在线体检——根黑、父指针一致、无红红、黑高一致、中序严格有序、`len`/`approx_size` 与重算值相等。差分模糊测试每 32 次写入就体检一次。
 
 ## 5 在本仓库的演进
 
 - `68f5aed` first commit：内存层立起，**跳表是唯一后端**；`MemTable` 直接内嵌 `list: SkipList`。
 - `7a4bcbe` style pass：收窄错误、补 pub 文档，行为不变。
 - `c64527f` 按需读块、`8b69c1e` MVCC 收官等：改的是读路径/事务层，内存索引保持不动——底座稳定是企业级信号。
-- `1626c68` red-black tree backend（本篇主角）：新增 `src/rbtree.zig`（572 行，CLRS 插入 + 不变量检查 + fuzz vs 有序模型），`MemTable` 改 `store: Store` union、init 加第三参、迭代器统一；新增三件验证：`memtable.zig` 双后端逐项一致性单测、`db_test.zig` 端到端 rbtree 用例、`metamorphic.zig` seed 4242 对参考模型跑 600 步。默认仍 `.skiplist`，旧行为一字不变。
+- `1626c68` red-black tree backend（本篇主角）：新增 `src/kv/rbtree.zig`（572 行，CLRS 插入 + 不变量检查 + fuzz vs 有序模型），`MemTable` 改 `store: Store` union、init 加第三参、迭代器统一；新增三件验证：`src/kv/memtable.zig` 双后端逐项一致性单测、`src/kv/db_test.zig` 端到端 rbtree 用例、`src/kv/metamorphic.zig` seed 4242 对参考模型跑 600 步。默认仍 `.skiplist`，旧行为一字不变。
 
 ## 6 动手玩
 

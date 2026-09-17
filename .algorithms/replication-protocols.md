@@ -1,6 +1,6 @@
 # 复制协议选型：主备 / 链式 / 同步主备 + 共享 journal
 
-> 一句话：解决“Raft 之外还有什么复制可选”——像选送货方式：专车直送（主备）、接力（链式）、双人签字（同步主备）；源码 `src/repl_core.zig:Journal/Op/Receipt` + `src/replication.zig:Cluster/Replication` + `src/chain.zig:ChainCluster` + `src/primary_backup.zig`，协议见 `680e19e/998307f`，混沌见 `aab5739`。
+> 一句话：解决“Raft 之外还有什么复制可选”——像选送货方式：专车直送（主备）、接力（链式）、双人签字（同步主备）；源码 `src/replication/repl_core.zig:Journal/Op/Receipt` + `src/replication/replication.zig:Cluster/Replication` + `src/replication/chain.zig:ChainCluster` + `src/replication/primary_backup.zig`，协议见 `680e19e/998307f`，混沌见 `aab5739`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -55,10 +55,10 @@ head 写 → 逐跳 propagate → tail 确认 → Receipt
 
 ## 4 源码实现（以符号名为准）
 
-- `src/repl_core.zig`：`Journal/Op/Seq/Receipt`、`Journal.get`（约 102），共享账本抽象。
-- `src/replication.zig`：`Cluster`（复用 raft Cluster）、`Replication.init`、分级读（`readOnLeader`/stale）、`tick/tickN` 驱动、`lag(id)`。
-- `src/chain.zig:ChainCluster.open/head/tail/write/delete/read/readStale/kill/reconfigure/rejoin/propagate`。
-- `src/primary_backup.zig`：`open/journal`、主备角色、同步变体、`appliedIndex`。
+- `src/replication/repl_core.zig`：`Journal/Op/Seq/Receipt`、`Journal.get`（约 102），共享账本抽象。
+- `src/replication/replication.zig`：`Cluster`（复用 raft Cluster）、`Replication.init`、分级读（`readOnLeader`/stale）、`tick/tickN` 驱动、`lag(id)`。
+- `src/replication/chain.zig:ChainCluster.open/head/tail/write/delete/read/readStale/kill/reconfigure/rejoin/propagate`。
+- `src/replication/primary_backup.zig`：`open/journal`、主备角色、同步变体、`appliedIndex`。
 - 不变量：`isMember/checkLive` 先验活；`Receipt` 只对 committed 签发。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -73,13 +73,13 @@ head 写 → 逐跳 propagate → tail 确认 → Receipt
 
 1. 主备读写分级：
 ```sh
-zig test src/replication.zig
-zig test src/primary_backup.zig
+zig test src/replication/replication.zig
+zig test src/replication/primary_backup.zig
 ```
 
 2. 链式杀头重配：
 ```sh
-zig test src/chain.zig
+zig test src/replication/chain.zig
 # 找 kill/reconfigure/rejoin 用例，看尾读仍有序
 ```
 

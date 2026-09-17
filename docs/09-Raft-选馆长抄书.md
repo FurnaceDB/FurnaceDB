@@ -1,8 +1,8 @@
 # Raft：三个图书馆选馆长抄书
 
-> 源码：`src/raft_types.zig:62` 行，`raft_message.zig:229` 行，`raft_log.zig:197` 行，
-> `raft_node.zig:981` 行（头注释 `raft_node.zig:1-19` 必读），`raft_persist.zig:306` 行，
-> `raft_store.zig:386` 行，`raft_cluster.zig:1061` 行。README 总述 `README.md:42-57`
+> 源码：`src/raft/raft_types.zig:62` 行，`src/raft/raft_message.zig:229` 行，`src/raft/raft_log.zig:197` 行，
+> `src/raft/raft_node.zig:981` 行（头注释 `src/raft/raft_node.zig:1-19` 必读），`src/raft/raft_persist.zig:306` 行，
+> `src/raft/raft_store.zig:386` 行，`src/raft/raft_cluster.zig:1061` 行。README 总述 `README.md:42-57`
 > 学习目标：手推选主→复制→提交→应用，讲清多数派与ReadIndex。
 
 ## 开场：三个分馆抄书
@@ -24,7 +24,7 @@
 Client put(k,v)
   │ (no leader? → forward + reply_to改写,  exact-once本地完成)
   ▼ Leader.append Entry{term,index,cmd}
-  │── AppendEntries ──→ Follower ──┐ heartbeat每4 tick (raft_node.zig Config)
+  │── AppendEntries ──→ Follower ──┐ heartbeat每4 tick (src/raft/raft_node.zig Config)
   │◀── Ack(match_index) ──────────┘ 选举 10..20 tick 超时
   ▼ 过半(含自己) → commit → apply到furnace状态机 → 回复客户端
   ▼ Follower.learn commit → apply (可能滞后, 最终一致)
@@ -34,15 +34,15 @@ Client put(k,v)
 
 | 文件 | 角色 | 一句话 |
 |---|---|---|
-| `raft_types.zig` | 户口本 | `NodeID/Term/Index/Entry{term,index,cmd}` |
-| `raft_message.zig` | 信封 | `Envelope/Message{RequestVote/AppendEntries/Heartbeat...}` + `Request{reply_to}` + `Response/ClientResponse{ok/abort}` |
-| `raft_log.zig` | 流水账本 | `entries[next..]` + `commit/applied` 水位，`snapshot` 截断 |
-| `raft_node.zig` | 馆员大脑 | Follower/Candidate/Leader 三态机，tick 驱动，无网络（inbox/outbox 给 harness 抽） |
-| `raft_persist.zig` | 保险柜 | term/vote/log 存进 **furnace 自家**的保留前缀，崩溃重启不失忆 |
-| `raft_store.zig` | 书架 | KV 状态机：`apply Entry → furnace put/del`，`read` 供 ReadIndex，`takeSnapshot/installSnapshot` 整柜复印 |
-| `raft_cluster.zig` | 沙盘 | 确定性 3 节点 harness：tick 步进、kill/restart、隔离/愈合、快照追赶，全是单测 |
+| `src/raft/raft_types.zig` | 户口本 | `NodeID/Term/Index/Entry{term,index,cmd}` |
+| `src/raft/raft_message.zig` | 信封 | `Envelope/Message{RequestVote/AppendEntries/Heartbeat...}` + `Request{reply_to}` + `Response/ClientResponse{ok/abort}` |
+| `src/raft/raft_log.zig` | 流水账本 | `entries[next..]` + `commit/applied` 水位，`snapshot` 截断 |
+| `src/raft/raft_node.zig` | 馆员大脑 | Follower/Candidate/Leader 三态机，tick 驱动，无网络（inbox/outbox 给 harness 抽） |
+| `src/raft/raft_persist.zig` | 保险柜 | term/vote/log 存进 **furnace 自家**的保留前缀，崩溃重启不失忆 |
+| `src/raft/raft_store.zig` | 书架 | KV 状态机：`apply Entry → furnace put/del`，`read` 供 ReadIndex，`takeSnapshot/installSnapshot` 整柜复印 |
+| `src/raft/raft_cluster.zig` | 沙盘 | 确定性 3 节点 harness：tick 步进、kill/restart、隔离/愈合、快照追赶，全是单测 |
 
-`Config`（`raft_node.zig:42-49`）：`election 10..20 tick`、`heartbeat 4 tick`、
+`Config`（`src/raft/raft_node.zig:42-49`）：`election 10..20 tick`、`heartbeat 4 tick`、
 `max_append 100`、`snapshot_threshold=1024（0=关）`。tick 制时间是**确定性**的根：单测无睡眠、无网络。
 
 ## 与 toydb 的四个故意不同（README 原话展开）
@@ -56,7 +56,7 @@ Client put(k,v)
 
 Out of scope（和 toydb 一样不做）：成员变更、租约/pre-vote、真网络、快照分片。
 
-## 状态机契约（`raft_node.zig:55-62`）
+## 状态机契约（`src/raft/raft_node.zig:55-62`）
 
 ```zig
 pub const StateMachine = struct {
@@ -69,7 +69,7 @@ pub const StateMachine = struct {
 
 确定性是铁律：三馆跑同一 log 必须长出同一书架，否则分叉。`assemble` 的 merger 同理。
 
-## 沙盘剧本（`raft_cluster.zig` 单测即文档）
+## 沙盘剧本（`src/raft/raft_cluster.zig` 单测即文档）
 
 - 选举 + 复制 + 提交 + 应用；
 - kill 馆长 → 重选 → 重启老馆长追 log；
@@ -88,7 +88,7 @@ try c.waitApplied(p.index, 200);
 
 ## 坑
 
-- 信封在谁手里谁拥有，handler 只借，看完要留必须 dupe（`raft_node.zig:17-19`）。
+- 信封在谁手里谁拥有，handler 只借，看完要留必须 dupe（`src/raft/raft_node.zig:17-19`）。
 - `responses` 攒着等 harness 抽，别指望自动投递。
 - 真网替换 transport 时，先把 tick 换成时钟 + 重试，再谈 snapshot chunking。
 

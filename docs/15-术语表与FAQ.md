@@ -8,32 +8,32 @@
 
 | 词 | 一句话 | 源码 |
 |---|---|---|
-| LSM | 写先记小黑板、攒多装订进书库的结构 | `db.zig` |
-| 内部键 | 用户key + 8字节邮戳(seq+kind) | `keys.zig:59-63` |
-| seq | 56位递增版本号，越大越新 | `keys.zig:8-14` |
-| kind | SET/MERGE/DEL/RANGEDEL... 信件种类 | `keys.zig:17-29` |
-| 快照 | pin 住的 seq，只看 `<=seq` 的世界 | `options.zig:119-122` |
-| MemTable | 有序黑板（默认跳表，可换红黑树），当日订单 | `memtable.zig` |
-| MemtableBackend | MemTable 索引后端（skiplist/rbtree） | `options.zig` |
-| WAL | 小票黑匣子，先记后上菜 | `wal.zig` |
-| SSTable | 装订藏书，不可变有序 | `sstable.zig` |
-| Manifest | 楼层总图 + CURRENT 纸条 | `manifest.zig` |
-| flush | 黑板装订成 L0 新书 | `db.zig` |
-| compaction | 旧城改造，归并下沉 | `db.zig` |
+| LSM | 写先记小黑板、攒多装订进书库的结构 | `src/kv/db.zig` |
+| 内部键 | 用户key + 8字节邮戳(seq+kind) | `src/kv/keys.zig:59-63` |
+| seq | 56位递增版本号，越大越新 | `src/kv/keys.zig:8-14` |
+| kind | SET/MERGE/DEL/RANGEDEL... 信件种类 | `src/kv/keys.zig:17-29` |
+| 快照 | pin 住的 seq，只看 `<=seq` 的世界 | `src/kv/options.zig:119-122` |
+| MemTable | 有序黑板（默认跳表，可换红黑树），当日订单 | `src/kv/memtable.zig` |
+| MemtableBackend | MemTable 索引后端（skiplist/rbtree） | `src/kv/options.zig` |
+| WAL | 小票黑匣子，先记后上菜 | `src/kv/wal.zig` |
+| SSTable | 装订藏书，不可变有序 | `src/kv/sstable.zig` |
+| Manifest | 楼层总图 + CURRENT 纸条 | `src/kv/manifest.zig` |
+| flush | 黑板装订成 L0 新书 | `src/kv/db.zig` |
+| compaction | 旧城改造，归并下沉 | `src/kv/db.zig` |
 | subcompaction | 按 user 边界切孤岛并行建书 | `docs/parallel-subcompaction.md` |
-| Batch | 原子打包盒 | `batch.zig:55-72` |
-| 迭代器 | 拍立得导游，detached 快照 | `iterator.zig` |
-| Merger | 配料菜谱，读时煮 | `merger.zig:16-23` |
-| Comparer | 字典，怎么排 | `comparer.zig:7-25` |
-| RangeDel | 片区拆迁令 `[start,end)` | `keyspan.zig:11-30` |
-| RangeKey | 区间键值 triple | `keyspan.zig:36-59` |
-| Blob | 大值托运，SST 只留 44B 提取牌 | `blob.zig:10-42` |
+| Batch | 原子打包盒 | `src/kv/batch.zig:55-72` |
+| 迭代器 | 拍立得导游，detached 快照 | `src/kv/iterator.zig` |
+| Merger | 配料菜谱，读时煮 | `src/kv/merger.zig:16-23` |
+| Comparer | 字典，怎么排 | `src/kv/comparer.zig:7-25` |
+| RangeDel | 片区拆迁令 `[start,end)` | `src/kv/keyspan.zig:11-30` |
+| RangeKey | 区间键值 triple | `src/kv/keyspan.zig:36-59` |
+| Blob | 大值托运，SST 只留 44B 提取牌 | `src/kv/blob.zig:10-42` |
 | Raft | 三馆选馆长抄书协议 | `raft_*.zig` |
-| term/index | 任期/流水号 | `raft_types.zig` |
-| commit/apply | 过半抄好/各自上架 | `raft_log.zig:72-77` |
-| ReadIndex | 问馆长“你还是馆长吗”再读 | `raft_node.zig` |
-| VFS | 文件替身（磁盘/内存） | `vfs.zig` |
-| metamorphic | 种子工作负载 vs 参考模型质检员 | `metamorphic.zig` |
+| term/index | 任期/流水号 | `src/raft/raft_types.zig` |
+| commit/apply | 过半抄好/各自上架 | `src/raft/raft_log.zig:72-77` |
+| ReadIndex | 问馆长“你还是馆长吗”再读 | `src/raft/raft_node.zig` |
+| VFS | 文件替身（磁盘/内存） | `src/kv/vfs.zig` |
+| metamorphic | 种子工作负载 vs 参考模型质检员 | `src/kv/metamorphic.zig` |
 
 ## FAQ
 
@@ -66,5 +66,5 @@ A: 显式分配器（谁分配谁释放）+ unmanaged 集合（`.empty` + 显式
 
 **Q: 从哪开始读代码？**
 A: 新人：`root.zig` → `keys` → `skiplist/rbtree/memtable` → `wal` → `sstable` → `manifest` → `batch/iterator` → `db`（对照 00 号总览图）。
-调 compaction：`db.zig:buildChunkFiles/publishBuiltFiles/emitParallel` + 并行文档。
-调 Raft：`raft_node.zig` 头注释 → `raft_log` 单测 → `raft_cluster` 剧本。
+调 compaction：`src/kv/db.zig:buildChunkFiles/publishBuiltFiles/emitParallel` + 并行文档。
+调 Raft：`src/raft/raft_node.zig` 头注释 → `raft_log` 单测 → `raft_cluster` 剧本。

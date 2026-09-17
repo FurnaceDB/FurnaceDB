@@ -1,6 +1,6 @@
 # 内存表：咖啡馆那块总写最新的小黑板
 
-> 一句话：它是“最新版本暂存区”，像咖啡馆只记今天新单的小黑板；有序索引默认跳表、可切红黑树（`store: Store` 分派），源码在 `src/memtable.zig`（`MemTable/getChain/isShadowed`，底座 `src/skiplist.zig` / `src/rbtree.zig`），最早见 `68f5aed`，merger 接线见 `014ab8d`。（行号漂移，以符号名为准）
+> 一句话：它是“最新版本暂存区”，像咖啡馆只记今天新单的小黑板；有序索引默认跳表、可切红黑树（`store: Store` 分派），源码在 `src/kv/memtable.zig`（`MemTable/getChain/isShadowed`，底座 `src/kv/skiplist.zig` / `src/kv/rbtree.zig`），最早见 `68f5aed`，merger 接线见 `014ab8d`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -8,7 +8,7 @@
 
 ## 2 为什么需要它
 
-不用会怎样？每次 put 都直接写 SSTable 文件：小写放大成灾、文件数爆炸、compaction 永不停。内存表把随机小写先攒成有序内存结构（有序索引默认跳表，可换红黑树；都经 `store: Store` 分派），攒满一次性顺序刷盘，把“多次随机写”变成“一次顺序写”。对应 commit：`68f5aed` 第一版就建 `memtable.zig`（约 200 行）+ 跳表底座；`1626c68` 加入红黑树后端与双后端一致性单测；`014ab8d` 把 merger 接线（`MemTable.get` 注释提醒生产读走 `getChain` + 配置 merger，而非便捷 `get`），读时才“煮”merge 链，写时只存配料。
+不用会怎样？每次 put 都直接写 SSTable 文件：小写放大成灾、文件数爆炸、compaction 永不停。内存表把随机小写先攒成有序内存结构（有序索引默认跳表，可换红黑树；都经 `store: Store` 分派），攒满一次性顺序刷盘，把“多次随机写”变成“一次顺序写”。对应 commit：`68f5aed` 第一版就建 `src/kv/memtable.zig`（约 200 行）+ 跳表底座；`1626c68` 加入红黑树后端与双后端一致性单测；`014ab8d` 把 merger 接线（`MemTable.get` 注释提醒生产读走 `getChain` + 配置 merger，而非便捷 `get`），读时才“煮”merge 链，写时只存配料。
 
 ## 3 长什么样
 
@@ -38,21 +38,21 @@ get("a", snap=2)  → 只看 seq<=2：
 
 ## 4 源码实现
 
-- `src/memtable.zig: MemTable`：`pub const MemTable = struct { min_seq, max_seq, store: Store, ... }`，`store` 是 `union(enum){ skiplist, rbtree }`，`init(allocator, log_num, backend)` 三参选定后端；`trackSeq` 维护 seq 水位。
-- `src/memtable.zig: put`：`pub fn put(self: *MemTable, seq, kind, key, value)`，短 key 走栈上 4KB 缓冲、长 key（>4KB-8）切堆分配，tombstone value 存空。
-- `src/memtable.zig: getChain`：`pub fn getChain(self: *MemTable, key, snapshot, allocator) !?keys.Chain`，`store.get(key, cur)` 按后端分派，找 `<=cur` 最新版；`switch(kind){ .set收锅底终结, .merge收配料cur=seq-1继续, .del/singledel/deletesized盖帽终结, .rangedel跳过 }`。
-- `src/memtable.zig: get`：注释明说生产跨层读走 `getChain` + 配置 merger，别走这个。
-- `src/memtable.zig: isShadowed`：链终结于 DEL 即 true，上面的 MERGE 救不活。
-- 接线点 `014ab8d`：`memtable.zig` 2 行改动——把默认煮锅换成可配置 merger（详见合并迭代器篇）。
+- `src/kv/memtable.zig: MemTable`：`pub const MemTable = struct { min_seq, max_seq, store: Store, ... }`，`store` 是 `union(enum){ skiplist, rbtree }`，`init(allocator, log_num, backend)` 三参选定后端；`trackSeq` 维护 seq 水位。
+- `src/kv/memtable.zig: put`：`pub fn put(self: *MemTable, seq, kind, key, value)`，短 key 走栈上 4KB 缓冲、长 key（>4KB-8）切堆分配，tombstone value 存空。
+- `src/kv/memtable.zig: getChain`：`pub fn getChain(self: *MemTable, key, snapshot, allocator) !?keys.Chain`，`store.get(key, cur)` 按后端分派，找 `<=cur` 最新版；`switch(kind){ .set收锅底终结, .merge收配料cur=seq-1继续, .del/singledel/deletesized盖帽终结, .rangedel跳过 }`。
+- `src/kv/memtable.zig: get`：注释明说生产跨层读走 `getChain` + 配置 merger，别走这个。
+- `src/kv/memtable.zig: isShadowed`：链终结于 DEL 即 true，上面的 MERGE 救不活。
+- 接线点 `014ab8d`：`src/kv/memtable.zig` 2 行改动——把默认煮锅换成可配置 merger（详见合并迭代器篇）。
 
 ## 5 在本仓库的演进
 
-- `68f5aed` first commit：新建 `src/memtable.zig`，`getChain` 雏形 + `set/delete/merge` + 单测。
-- `e4c6e03`：`memtable.zig | 4 +-` 小改（DeleteSized kind 接线），主改 iterator/batch。
+- `68f5aed` first commit：新建 `src/kv/memtable.zig`，`getChain` 雏形 + `set/delete/merge` + 单测。
+- `e4c6e03`：`src/kv/memtable.zig | 4 +-` 小改（DeleteSized kind 接线），主改 iterator/batch。
 - `7a4bcbe` style pass：文档与 exhaustive switch，语义不变。
-- `014ab8d` pluggable merger：`memtable.zig | 2 +`，`get` 从写死默认煮锅改为走配置 merger 注释/接线，compaction 从不煮、读时才煮的架构定型。
-- `1626c68` red-black tree backend：新增 `src/rbtree.zig`（CLRS 插入 + `checkInvariants`），`MemTable` 改用 `store: Store` union 分派，默认仍是跳表；`memtable.zig: backends agree` 单测保证两后端排序/可见性/owned 拷贝逐项一致。
-- 后续 flush/恢复（`db.zig` flush、WAL 重放）都以 MemTable 为交汇点，但 MemTable 本体保持精简——“黑板只记新，装订归别人”。
+- `014ab8d` pluggable merger：`src/kv/memtable.zig | 2 +`，`get` 从写死默认煮锅改为走配置 merger 注释/接线，compaction 从不煮、读时才煮的架构定型。
+- `1626c68` red-black tree backend：新增 `src/kv/rbtree.zig`（CLRS 插入 + `checkInvariants`），`MemTable` 改用 `store: Store` union 分派，默认仍是跳表；`src/kv/memtable.zig: backends agree` 单测保证两后端排序/可见性/owned 拷贝逐项一致。
+- 后续 flush/恢复（`src/kv/db.zig` flush、WAL 重放）都以 MemTable 为交汇点，但 MemTable 本体保持精简——“黑板只记新，装订归别人”。
 
 ## 6 动手玩
 
@@ -99,4 +99,4 @@ try m.delete(3, "k");
 - 误区 1：“delete 把数据删了”→ 纠正：只是写了个 DEL 墓碑，物理清除要等 compaction。
 - 误区 2：“`get` 就是生产读路径”→ 纠正：生产跨层读走 `getChain` + 配置 merger，`get` 只是单层便捷包装。
 - 误区 3：“Chain 切片可长期持有”→ 纠正：全是 borrowed，底层索引（跳表/红黑树）释放/mutate 前必须用完或 dupe。
-- 下一步：读 `docs/02-跳表与内存表-小黑板.md` → `.data-structures/rbtree.md`（备选后端）→ `src/merger.zig`（煮锅逻辑）→ `.commit/014ab8d-pluggable-merger.md`。
+- 下一步：读 `docs/02-跳表与内存表-小黑板.md` → `.data-structures/rbtree.md`（备选后端）→ `src/kv/merger.zig`（煮锅逻辑）→ `.commit/014ab8d-pluggable-merger.md`。

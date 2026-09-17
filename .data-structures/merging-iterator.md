@@ -1,6 +1,6 @@
 # 合并迭代器：多路归并的导游与相机
 
-> 一句话：它是把“内存黑板 + 各层 SST + Batch 镜像”按内部序归并、按快照过滤、按 merger 煮锅的只读装配器，像拿着旧照片（快照）带团的导游，源码在 `src/iterator.zig`（`IterOptions/DBIterator/BorrowedEntry`）+ `src/merger.zig`（`Merger`），最早见 `68f5aed`，剪枝/悬垂/prune 修 Important 见 `870ba01/c8c1320/9130462/014ab8d`。（行号漂移，以符号名为准）
+> 一句话：它是把“内存黑板 + 各层 SST + Batch 镜像”按内部序归并、按快照过滤、按 merger 煮锅的只读装配器，像拿着旧照片（快照）带团的导游，源码在 `src/kv/iterator.zig`（`IterOptions/DBIterator/BorrowedEntry`）+ `src/kv/merger.zig`（`Merger`），最早见 `68f5aed`，剪枝/悬垂/prune 修 Important 见 `870ba01/c8c1320/9130462/014ab8d`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -30,21 +30,21 @@
 
 ## 4 源码实现
 
-- `src/iterator.zig: IterOptions`：`lower（含）/upper（不含）/prefix/table_filter/snapshot/merger`，注释写明 DB 迭代器用配置 merger、batch 迭代器用默认。
-- `src/iterator.zig: BorrowedEntry`：借用对，`DBIterator.init` 内 dupe 成 owned 再 `quickSortOwned`。
-- `src/iterator.zig: DBIterator`：`init` 做“排序→分组→bounds/prefix/filter→快照→tombstone→merge assemble”全链；`seekGE/next/prev/valid` 为游标操作（拍照后不动）。
-- `src/merger.zig: Merger`：`{ name, assemble }`，默认 `appendComma`（`base,m1,m2`，oldest-first 折叠，输入是 newest-first）；`Options.merger_name` 可插拔；compaction 从不 assemble（读时才煮，换算子对历史 retroactive 生效）。
+- `src/kv/iterator.zig: IterOptions`：`lower（含）/upper（不含）/prefix/table_filter/snapshot/merger`，注释写明 DB 迭代器用配置 merger、batch 迭代器用默认。
+- `src/kv/iterator.zig: BorrowedEntry`：借用对，`DBIterator.init` 内 dupe 成 owned 再 `quickSortOwned`。
+- `src/kv/iterator.zig: DBIterator`：`init` 做“排序→分组→bounds/prefix/filter→快照→tombstone→merge assemble”全链；`seekGE/next/prev/valid` 为游标操作（拍照后不动）。
+- `src/kv/merger.zig: Merger`：`{ name, assemble }`，默认 `appendComma`（`base,m1,m2`，oldest-first 折叠，输入是 newest-first）；`Options.merger_name` 可插拔；compaction 从不 assemble（读时才煮，换算子对历史 retroactive 生效）。
 - 调用规矩：`MemTable.getChain`/`TableReader.getChain` 产链 + `merger.assemble` 煮锅；`014ab8d` 把散落各处的 assemble 收敛到一处。
 - 以符号名为准：搜 `IterOptions`、`DBIterator.init`、`Merger.assemble` 即到。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：`src/iterator.zig`（约 400 行）出生：collect-sort-dedupe + 快照 + tombstone + merge。
-- `e4c6e03`：`iterator.zig | 153 +++---`，iterator/batch API 补齐（DeleteSized/range compaction 配套）。
-- `870ba01`：iterator file pruning——Bloom/stats 先剪文件，少解码（`--stat: db.zig 182 行`配合）。
-- `c8c1320`：修 use-after-free（缓存驱逐后迭代器持悬垂切片）+ `materializeRangeDel` 扫描加界：修法是 dupe 断悬垂（`db.zig 61 行`）。
-- `9130462` audit：修“prune 误删”（剪枝谓词与迭代器失效交互，`db.zig 13 行`）+ const-correct。
-- `014ab8d`：`Merger` vtable + `IterOptions/db` 接线 + assemble 去重（新增 `merger.zig 113 行`，`iterator.zig 78 行`重排）。
+- `68f5aed`：`src/kv/iterator.zig`（约 400 行）出生：collect-sort-dedupe + 快照 + tombstone + merge。
+- `e4c6e03`：`src/kv/iterator.zig | 153 +++---`，iterator/batch API 补齐（DeleteSized/range compaction 配套）。
+- `870ba01`：iterator file pruning——Bloom/stats 先剪文件，少解码（`--stat: src/kv/db.zig 182 行`配合）。
+- `c8c1320`：修 use-after-free（缓存驱逐后迭代器持悬垂切片）+ `materializeRangeDel` 扫描加界：修法是 dupe 断悬垂（`src/kv/db.zig 61 行`）。
+- `9130462` audit：修“prune 误删”（剪枝谓词与迭代器失效交互，`src/kv/db.zig 13 行`）+ const-correct。
+- `014ab8d`：`Merger` vtable + `IterOptions/db` 接线 + assemble 去重（新增 `src/kv/merger.zig 113 行`，`src/kv/iterator.zig 78 行`重排）。
 
 ## 6 动手玩
 

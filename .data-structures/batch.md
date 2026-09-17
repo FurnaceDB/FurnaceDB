@@ -1,6 +1,6 @@
 # 写批 Batch：要么全上桌，要么全撤单
 
-> 一句话：它是“多个读写打包成一次原子提交”的暂存单，像饭馆的拼单小票，源码在 `src/batch.zig`（`Batch/Op/RangeDelOp`），经 `DB.apply` 提交，最早见 `68f5aed`，API 补齐见 `e4c6e03/ab92fea`。（行号漂移，以符号名为准）
+> 一句话：它是“多个读写打包成一次原子提交”的暂存单，像饭馆的拼单小票，源码在 `src/kv/batch.zig`（`Batch/Op/RangeDelOp`），经 `DB.apply` 提交，最早见 `68f5aed`，API 补齐见 `e4c6e03/ab92fea`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -8,7 +8,7 @@
 
 ## 2 为什么需要它
 
-不用会怎样？多次 `put` 各自提交：中途崩溃留半截（A 上了、B 没了），并发交错破坏“这组操作是一个意思”（如转账：扣 A + 加 B 必须同生死）。Batch 给三个保证：原子性（全有或全无）、顺序性（ops 按序给 seq）、可读性（indexed batch 提交前自查）。对应 commit：`68f5aed` 建 `batch.zig`（约 450 行）；`e4c6e03` 补 iterator/batch API（含 DeleteSized/range）；`ab92fea` 做一致性 pass（paranoid 检查、事件接线）。
+不用会怎样？多次 `put` 各自提交：中途崩溃留半截（A 上了、B 没了），并发交错破坏“这组操作是一个意思”（如转账：扣 A + 加 B 必须同生死）。Batch 给三个保证：原子性（全有或全无）、顺序性（ops 按序给 seq）、可读性（indexed batch 提交前自查）。对应 commit：`68f5aed` 建 `src/kv/batch.zig`（约 450 行）；`e4c6e03` 补 iterator/batch API（含 DeleteSized/range）；`ab92fea` 做一致性 pass（paranoid 检查、事件接线）。
 
 ## 3 长什么样
 
@@ -30,20 +30,20 @@ Batch{ ops, log_data, range_dels, range_keys, seq(提交时赋，0=未赋), inde
 
 ## 4 源码实现
 
-- `src/batch.zig: Op/RangeDelOp/RangeKeyOp`：三种操作体，`Op.deinit` 释放 key/value，注释写明编码格式。
-- `src/batch.zig: Batch`：`init/initIndexed/deinit/reset/len/isEmpty`，`indexed=true` 才可读/可迭代（省索引开销的取舍）。
-- `src/batch.zig: set/merge/delete/...` 系列 builder：攒 op 不赋 seq（seq 在 `DB.apply` 时连续分配，保证原子组的 seq 连续）。
-- 提交点 `src/db.zig: DB.apply`（以符号名为准）：判空→编码→`WalWriter.addRecord`+sync→逐 op `MemTable.put`（默认跳表/可红黑树）→注册 seq/事件。失败则整批不生效（原子性落点）。
+- `src/kv/batch.zig: Op/RangeDelOp/RangeKeyOp`：三种操作体，`Op.deinit` 释放 key/value，注释写明编码格式。
+- `src/kv/batch.zig: Batch`：`init/initIndexed/deinit/reset/len/isEmpty`，`indexed=true` 才可读/可迭代（省索引开销的取舍）。
+- `src/kv/batch.zig: set/merge/delete/...` 系列 builder：攒 op 不赋 seq（seq 在 `DB.apply` 时连续分配，保证原子组的 seq 连续）。
+- 提交点 `src/kv/db.zig: DB.apply`（以符号名为准）：判空→编码→`WalWriter.addRecord`+sync→逐 op `MemTable.put`（默认跳表/可红黑树）→注册 seq/事件。失败则整批不生效（原子性落点）。
 - 恢复：WAL `readRecords` 解出 batch 编码→重放 `apply`（`f74f507` rangedel replay 即此处语义收紧）。
 - 以符号名为准：搜 `Batch.initIndexed`、`DB.apply`、`isTombstone` 即到。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：新建 `src/batch.zig`，原子组 + WAL 编码 + `apply` 初版。
-- `e4c6e03`：`batch.zig | 105 +++++-`，DeleteSized/range/iterator API 补齐（`--stat` 主改之一）。
-- `7a4bcbe`：`batch.zig | 17 ++`，文档与 exhaustive kind。
-- `ab92fea`：`batch.zig | 10 +-`，paranoid 检查接线（空批、readonly 守卫配合）。
-- `f74f507`：`batch.zig | 232 +++---` 大改：rangedel replay + overflow-safe 解析（编解码 fail-closed）。
+- `68f5aed`：新建 `src/kv/batch.zig`，原子组 + WAL 编码 + `apply` 初版。
+- `e4c6e03`：`src/kv/batch.zig | 105 +++++-`，DeleteSized/range/iterator API 补齐（`--stat` 主改之一）。
+- `7a4bcbe`：`src/kv/batch.zig | 17 ++`，文档与 exhaustive kind。
+- `ab92fea`：`src/kv/batch.zig | 10 +-`，paranoid 检查接线（空批、readonly 守卫配合）。
+- `f74f507`：`src/kv/batch.zig | 232 +++---` 大改：rangedel replay + overflow-safe 解析（编解码 fail-closed）。
 - 后续 txn/SQL（`ab7f6f0/a355461`）复用 Batch 做原子提交载体——“事务的原子性先由 Batch 扛一半”。
 
 ## 6 动手玩
@@ -60,7 +60,7 @@ try db.apply(&b); // 要么全进，要么全不进
 
 实验 2——indexed 自查：`initIndexed` 的 batch 在 apply 前自己迭代一遍，看得到自己的写；换 `init` 的再试，看读到什么（思考为什么默认不索引）。
 
-实验 3——编码：读 `batch.zig` 头注释编码格式，手算 `set("hi","yo")` 的字节，再对照 WAL dump。
+实验 3——编码：读 `src/kv/batch.zig` 头注释编码格式，手算 `set("hi","yo")` 的字节，再对照 WAL dump。
 
 ## 7 自测3问
 

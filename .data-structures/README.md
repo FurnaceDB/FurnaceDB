@@ -6,21 +6,21 @@
 
 | # | 篇 | 解决什么 | 复杂度 | 源码 | 对应 commit | 先读哪篇 |
 |---|---|---|---|---|---|---|
-| 1 | [跳表](skiplist.md) | 内存有序+多版本+范围扫 | 期望 O(log n) | `skiplist.zig: max_height/Node/SkipList`（默认后端；可选 rbtree） | `68f5aed, 7a4bcbe` | 第 1 批 |
-| 2 | [内部键](internal-key.md) | 全序+MVCC 可见性 | O(key) 比较 | `keys.zig: SequenceNum/Kind/InternalKey/Chain` | `68f5aed, f74f507` | 第 1 批（最先） |
-| 3 | [内存表](memtable.md) | 攒写+版本链折叠 | 写 O(log n) | `memtable.zig: MemTable/getChain`（store 可选后端 rbtree） | `68f5aed, 014ab8d, 1626c68` | 第 1 批 |
-| 4 | [红黑树](rbtree.md) | 内存有序的最坏 O(log n) 备选 | 最坏 O(log n) | `rbtree.zig: RBTree/put/checkInvariants` | `1626c68` | 随内存表 |
-| 5 | [SSTable](sstable.md) | 有序持久+压缩+目录 | 点查 O(log 块) | `sstable.zig: TableBuilder/TableReader/BlockHandle` | `68f5aed, 104d6f2, c64527f, 5e1dbca` | 第 2 批 |
-| 6 | [布隆过滤器](bloom-filter.md) | 跳过整文件 | O(7) | `sstable.zig: filter_bytes/filter_probes` + `util.zig: BloomFilter` | `870ba01, c64527f` | 随 SSTable |
-| 7 | [块缓存+文件缓存](block-cache.md) | 拿空间换 I/O | 命中 O(1) | `util.zig: BlockCache` + `filecache.zig: FileCache` | `e4c6e03, 870ba01, c64527f` | 随 SSTable |
-| 8 | [WAL](wal.md) | 掉电重放 | 写 O(payload) | `wal.zig: WalWriter/readRecords` | `68f5aed, 870ba01, 4db914b, f74f507` | 第 2 批 |
-| 9 | [Manifest](manifest.md) | 7 层版本集+原子换图 | 定位 O(文件数) | `manifest.zig: FileMeta/Version` | `ab92fea, f74f507` | 第 2 批 |
-| 10 | [合并迭代器](merging-iterator.md) | 多路归并+快照+煮锅 | 构造 O(n log n) | `iterator.zig: DBIterator/IterOptions` + `merger.zig: Merger` | `e4c6e03, 870ba01, c8c1320, 9130462, 014ab8d` | 第 3 批 |
-| 11 | [写批](batch.md) | 原子提交组 | O(ops log n) | `batch.zig: Batch` + `DB.apply` | `e4c6e03, ab92fea` | 第 3 批 |
-| 12 | [Blob](blob.md) | 大值分离+GC | 读写 O(val) | `blob.zig: BlobHandle/handle_len=44` | `e4c6e03, 870ba01, 8b69c1e, 4db914b` | 第 3 批 |
-| 13 | [Raft 日志](raft-log.md) | 选主复制提交 | 消息 O(n) | `raft_log.zig: RaftLog` + `raft_node.zig: Node` | `6dddbe5, dcdba66, f74f507` | 第 4 批 |
-| 14 | [复制状态](replication.md) | 角色回执延迟故障转移 | 写 O(n) 消息 | `replication.zig: Replication/Receipt` + `chain/primary_backup/repl_core` | `680e19e, aab5739, 998307f` | 随 Raft |
-| 15 | [MVCC 事务](mvcc-txn.md) | 快照隔离+UNIQUE 索引 | 提交 O(写集 log n) | `txn.zig: Txn/Savepoint/SeenSchema` | `ab7f6f0, a355461, 8b69c1e, 9308f35` | 第 4 批 |
+| 1 | [跳表](skiplist.md) | 内存有序+多版本+范围扫 | 期望 O(log n) | `src/kv/skiplist.zig: max_height/Node/SkipList`（默认后端；可选 rbtree） | `68f5aed, 7a4bcbe` | 第 1 批 |
+| 2 | [内部键](internal-key.md) | 全序+MVCC 可见性 | O(key) 比较 | `src/kv/keys.zig: SequenceNum/Kind/InternalKey/Chain` | `68f5aed, f74f507` | 第 1 批（最先） |
+| 3 | [内存表](memtable.md) | 攒写+版本链折叠 | 写 O(log n) | `src/kv/memtable.zig: MemTable/getChain`（store 可选后端 rbtree） | `68f5aed, 014ab8d, 1626c68` | 第 1 批 |
+| 4 | [红黑树](rbtree.md) | 内存有序的最坏 O(log n) 备选 | 最坏 O(log n) | `src/kv/rbtree.zig: RBTree/put/checkInvariants` | `1626c68` | 随内存表 |
+| 5 | [SSTable](sstable.md) | 有序持久+压缩+目录 | 点查 O(log 块) | `src/kv/sstable.zig: TableBuilder/TableReader/BlockHandle` | `68f5aed, 104d6f2, c64527f, 5e1dbca` | 第 2 批 |
+| 6 | [布隆过滤器](bloom-filter.md) | 跳过整文件 | O(7) | `src/kv/sstable.zig: filter_bytes/filter_probes` + `src/kv/util.zig: BloomFilter` | `870ba01, c64527f` | 随 SSTable |
+| 7 | [块缓存+文件缓存](block-cache.md) | 拿空间换 I/O | 命中 O(1) | `src/kv/util.zig: BlockCache` + `src/kv/filecache.zig: FileCache` | `e4c6e03, 870ba01, c64527f` | 随 SSTable |
+| 8 | [WAL](wal.md) | 掉电重放 | 写 O(payload) | `src/kv/wal.zig: WalWriter/readRecords` | `68f5aed, 870ba01, 4db914b, f74f507` | 第 2 批 |
+| 9 | [Manifest](manifest.md) | 7 层版本集+原子换图 | 定位 O(文件数) | `src/kv/manifest.zig: FileMeta/Version` | `ab92fea, f74f507` | 第 2 批 |
+| 10 | [合并迭代器](merging-iterator.md) | 多路归并+快照+煮锅 | 构造 O(n log n) | `src/kv/iterator.zig: DBIterator/IterOptions` + `src/kv/merger.zig: Merger` | `e4c6e03, 870ba01, c8c1320, 9130462, 014ab8d` | 第 3 批 |
+| 11 | [写批](batch.md) | 原子提交组 | O(ops log n) | `src/kv/batch.zig: Batch` + `DB.apply` | `e4c6e03, ab92fea` | 第 3 批 |
+| 12 | [Blob](blob.md) | 大值分离+GC | 读写 O(val) | `src/kv/blob.zig: BlobHandle/handle_len=44` | `e4c6e03, 870ba01, 8b69c1e, 4db914b` | 第 3 批 |
+| 13 | [Raft 日志](raft-log.md) | 选主复制提交 | 消息 O(n) | `src/raft/raft_log.zig: RaftLog` + `src/raft/raft_node.zig: Node` | `6dddbe5, dcdba66, f74f507` | 第 4 批 |
+| 14 | [复制状态](replication.md) | 角色回执延迟故障转移 | 写 O(n) 消息 | `src/replication/replication.zig: Replication/Receipt` + `chain/primary_backup/repl_core` | `680e19e, aab5739, 998307f` | 随 Raft |
+| 15 | [MVCC 事务](mvcc-txn.md) | 快照隔离+UNIQUE 索引 | 提交 O(写集 log n) | `src/txn/txn.zig: Txn/Savepoint/SeenSchema` | `ab7f6f0, a355461, 8b69c1e, 9308f35` | 第 4 批 |
 
 ## 3 条学习路线
 

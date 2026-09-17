@@ -1,6 +1,6 @@
 # 快照隔离事务：first-committer-wins 与行锁（SI）
 
-> 一句话：解决“并发读写互不踩脚”——像每人发一张旧地图拍照读，交卷时撞车者重考；源码 `src/txn.zig:Txn/savepoint/commit` + `src/db.zig:registerTxn/hasConflict/tryLock`，见 `ab7f6f0/a355461/8b69c1e`。
+> 一句话：解决“并发读写互不踩脚”——像每人发一张旧地图拍照读，交卷时撞车者重考；源码 `src/txn/txn.zig:Txn/savepoint/commit` + `src/kv/db.zig:registerTxn/hasConflict/tryLock`，见 `ab7f6f0/a355461/8b69c1e`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -44,8 +44,8 @@ SAVEPOINT sp → 记 cursor+镜像 clone；ROLLBACK TO sp → 截 batch 尾+恢�
 
 ## 4 源码实现（以符号名为准）
 
-- `src/txn.zig`：`Txn`（含 `savepoints` 约 133）、`savepoint`（约 454）、回滚/释放（约 485–520）、`commit` first-committer-wins（约 396）、`get`（约 280，读镜像+快照合并）。
-- `src/db.zig`：`nextTxnId`（约 1277）、`registerTxn/unregisterTxn`（约 1284/1291）、`tryLock/lockedByOther`（约 1329/1341）、`hasConflict/rangeConflicted/noteWriteConflict`（约 1410–1422）、`checkUniquePending/claimUnique/truncateUniquePending`（二级索引协同）。
+- `src/txn/txn.zig`：`Txn`（含 `savepoints` 约 133）、`savepoint`（约 454）、回滚/释放（约 485–520）、`commit` first-committer-wins（约 396）、`get`（约 280，读镜像+快照合并）。
+- `src/kv/db.zig`：`nextTxnId`（约 1277）、`registerTxn/unregisterTxn`（约 1284/1291）、`tryLock/lockedByOther`（约 1329/1341）、`hasConflict/rangeConflicted/noteWriteConflict`（约 1410–1422）、`checkUniquePending/claimUnique/truncateUniquePending`（二级索引协同）。
 - SQL 侧：`BEGIN/COMMIT/ROLLBACK/SAVEPOINT/SELECT FOR UPDATE` 在 `sql_parse/sql_exec` 落为 Txn 调用（见 sql 篇）。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -60,13 +60,13 @@ SAVEPOINT sp → 记 cursor+镜像 clone；ROLLBACK TO sp → 截 batch 尾+恢�
 
 1. 双句柄隔离：
 ```sh
-zig test src/txn.zig
+zig test src/txn/txn.zig
 # 看 t1/t2 同 key 交错提交，后提交者 WriteConflict
 ```
 
 2. savepoint 部分回滚：
 ```sh
-zig test src/txn.zig -- --test-filter savepoint
+zig test src/txn/txn.zig -- --test-filter savepoint
 ```
 
 3. SQL 事务：

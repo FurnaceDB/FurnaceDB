@@ -1,6 +1,6 @@
 # 内部键：给每条记录盖时间邮戳的信封
 
-> 一句话：它是“用户键 + 8 字节 trailer（seq+kind）”的编码，像信封上的邮戳+印章，源码在 `src/keys.zig`（`SequenceNum/Kind/trailer_len/InternalKey/Chain`），最早见 `68f5aed`，rangedel 重放修复见 `f74f507`。（行号漂移，以符号名为准）
+> 一句话：它是“用户键 + 8 字节 trailer（seq+kind）”的编码，像信封上的邮戳+印章，源码在 `src/kv/keys.zig`（`SequenceNum/Kind/trailer_len/InternalKey/Chain`），最早见 `68f5aed`，rangedel 重放修复见 `f74f507`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -21,7 +21,7 @@
 foo@10(SET) < foo@9(SET) < foobar@...(user 不同先比 user)
 ```
 
-字段表（`src/keys.zig`）：
+字段表（`src/kv/keys.zig`）：
 
 | 符号 | 含义 |
 |---|---|
@@ -36,20 +36,20 @@ foo@10(SET) < foo@9(SET) < foobar@...(user 不同先比 user)
 
 ## 4 源码实现
 
-- `src/keys.zig: SequenceNum / kMaxSequenceNum / kZeroSequenceNum / kMaxVisibleSeq`：时间类型与哨兵，快照默认 `kMaxSequenceNum` 即“看到一切”。
-- `src/keys.zig: Kind`：`pub const Kind = enum(u8) { set=1, merge=2, del=4, ... _, pub fn fromInt }`，非穷举，未知值落 `._`。
-- `src/keys.zig: trailer_len`：`pub const trailer_len: usize = 8;`。
-- `src/keys.zig: packTrailer/unpackTrailer/encodeTrailer`：`packTrailer(seq,kind)=(seq<<8)|kind`，`unpackTrailer` 反之（低 8 位是 kind）。
-- `src/keys.zig: InternalKey`：`init/deinit/clone/encodedLen/encode/decode/decodeBorrowed/compare/compareEncoded/visible` 全套；`compare` 先 `compareUser`，seq 大者排前（`lt`），kind 大者排前。
-- `src/keys.zig: Chain`：`merges: ArrayList([]const u8)`（borrowed operand，newest-first）+ `base/deleted/terminated`；点查把各层 Chain newest-level-first 折叠，merge-only 段继续下探，SET/DEL 终结。
+- `src/kv/keys.zig: SequenceNum / kMaxSequenceNum / kZeroSequenceNum / kMaxVisibleSeq`：时间类型与哨兵，快照默认 `kMaxSequenceNum` 即“看到一切”。
+- `src/kv/keys.zig: Kind`：`pub const Kind = enum(u8) { set=1, merge=2, del=4, ... _, pub fn fromInt }`，非穷举，未知值落 `._`。
+- `src/kv/keys.zig: trailer_len`：`pub const trailer_len: usize = 8;`。
+- `src/kv/keys.zig: packTrailer/unpackTrailer/encodeTrailer`：`packTrailer(seq,kind)=(seq<<8)|kind`，`unpackTrailer` 反之（低 8 位是 kind）。
+- `src/kv/keys.zig: InternalKey`：`init/deinit/clone/encodedLen/encode/decode/decodeBorrowed/compare/compareEncoded/visible` 全套；`compare` 先 `compareUser`，seq 大者排前（`lt`），kind 大者排前。
+- `src/kv/keys.zig: Chain`：`merges: ArrayList([]const u8)`（borrowed operand，newest-first）+ `base/deleted/terminated`；点查把各层 Chain newest-level-first 折叠，merge-only 段继续下探，SET/DEL 终结。
 
 ## 5 在本仓库的演进
 
-- `68f5aed` first commit：新建 `src/keys.zig`（约 200 行），定下 trailer 编码与 `user asc, seq desc` 全序，配套单测 `trailer pack/unpack`、`ordering: user asc, seq desc`、`encode/decode roundtrip`。
-- `e4c6e03`：`keys.zig` 仅 1 行级改动（`--stat` 显示 `keys.zig | 1 +`），主改动在上层 DeleteSized 接线——说明编码层已稳定。
-- `7a4bcbe` style pass：`keys.zig` 补文档与 exhaustive switch 相关小改（`5 ++++-`）。
-- `f74f507` security hardening：rangedel replay + overflow-safe parsing（`batch.zig/sstable.zig` 大改，`--stat` 共 10+ 文件），内部键的比较/可见性语义是这次修复的判定基准。
-- `ab92fea` consistency pass：`keys.zig | 4 ----` 删死代码，语义不变。
+- `68f5aed` first commit：新建 `src/kv/keys.zig`（约 200 行），定下 trailer 编码与 `user asc, seq desc` 全序，配套单测 `trailer pack/unpack`、`ordering: user asc, seq desc`、`encode/decode roundtrip`。
+- `e4c6e03`：`src/kv/keys.zig` 仅 1 行级改动（`--stat` 显示 `src/kv/keys.zig | 1 +`），主改动在上层 DeleteSized 接线——说明编码层已稳定。
+- `7a4bcbe` style pass：`src/kv/keys.zig` 补文档与 exhaustive switch 相关小改（`5 ++++-`）。
+- `f74f507` security hardening：rangedel replay + overflow-safe parsing（`src/kv/batch.zig/sstable.zig` 大改，`--stat` 共 10+ 文件），内部键的比较/可见性语义是这次修复的判定基准。
+- `ab92fea` consistency pass：`src/kv/keys.zig | 4 ----` 删死代码，语义不变。
 - 以符号名为准：若行号对不上，直接搜 `packTrailer`、`InternalKey.compare`、`Chain`。
 
 ## 6 动手玩

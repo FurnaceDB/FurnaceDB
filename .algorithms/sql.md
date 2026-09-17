@@ -1,6 +1,6 @@
 # SQL 执行三段式：词法 → 语法 → 执行（迷你数据库）
 
-> 一句话：解决“让人说人话、库干脏活”——像餐馆：迎宾断句（lex 182行级）→厨师看单（parse 314行级）→炒菜上桌（exec 828行级）；源码 `src/sql_lex.zig/sql_parse.zig/sql_exec.zig` + `src/sql_test.zig`，落地见 `496680d`，索引见 `9308f35`。
+> 一句话：解决“让人说人话、库干脏活”——像餐馆：迎宾断句（lex 182行级）→厨师看单（parse 314行级）→炒菜上桌（exec 828行级）；源码 `src/sql/sql_lex.zig/sql_parse.zig/sql_exec.zig` + `src/sql/sql_test.zig`，落地见 `496680d`，索引见 `9308f35`。
 > 行号/182·314·828为任务给定规模量级，漂移时以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -45,10 +45,10 @@ SQL串 → lex(tokens) → parse(AST: Stmt/Create/Insert/Select/Join/GroupBy)
 
 ## 4 源码实现（以符号名为准）
 
-- `src/sql_lex.zig`（约 438 行）：分词器，关键字/标识/字面量/引号（`"…"/`…`/[...]`）。
-- `src/sql_parse.zig`（约 1134 行）：建 AST，DDL/DML/JOIN/GROUP BY/事务语句/EXPLAIN。
-- `src/sql_exec.zig`（约 3975 行）：执行器，schema(`colIndex` 约 398)、行编解码(`pos` 边界约 241–620 全 `Corruption`)、索引维护、planner、聚合、三值逻辑。
-- `src/sql_test.zig`（约 674 行）+ `src/hostile_test.zig` 脏 SQL；CLI：`src/main.zig sql` 动词；`src/db.zig:claimUnique/checkUniquePending` 与事务协同。
+- `src/sql/sql_lex.zig`（约 438 行）：分词器，关键字/标识/字面量/引号（`"…"/`…`/[...]`）。
+- `src/sql/sql_parse.zig`（约 1134 行）：建 AST，DDL/DML/JOIN/GROUP BY/事务语句/EXPLAIN。
+- `src/sql/sql_exec.zig`（约 3975 行）：执行器，schema(`colIndex` 约 398)、行编解码(`pos` 边界约 241–620 全 `Corruption`)、索引维护、planner、聚合、三值逻辑。
+- `src/sql/sql_test.zig`（约 674 行）+ `src/hostile_test.zig` 脏 SQL；CLI：`src/main.zig sql` 动词；`src/kv/db.zig:claimUnique/checkUniquePending` 与事务协同。
 
 ## 5 在本仓库的演进（git show 核实）
 
@@ -77,7 +77,7 @@ zig build
 
 3. 脏 SQL 不 panic：
 ```sh
-zig test src/sql_test.zig
+zig test src/sql/sql_test.zig
 zig test src/hostile_test.zig
 ```
 

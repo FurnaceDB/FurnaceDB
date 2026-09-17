@@ -1,6 +1,6 @@
 # 块缓存与文件缓存：图书馆的热门书架
 
-> 一句话：它们是“拿空间换磁盘 I/O”的两层速查架，像前台的热门书小推车，源码在 `src/util.zig`（`BlockCache`）+ `src/filecache.zig`（`FileCache`）+ `src/db.zig`（`block_cache/blob cache` 接线），最早见 `68f5aed/e4c6e03`，成型见 `870ba01/c64527f`。（行号漂移，以符号名为准）
+> 一句话：它们是“拿空间换磁盘 I/O”的两层速查架，像前台的热门书小推车，源码在 `src/kv/util.zig`（`BlockCache`）+ `src/kv/filecache.zig`（`FileCache`）+ `src/kv/db.zig`（`block_cache/blob cache` 接线），最早见 `68f5aed/e4c6e03`，成型见 `870ba01/c64527f`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -8,7 +8,7 @@
 
 ## 2 为什么需要它
 
-不用会怎样？每次点查都走：open 文件→解 filter/index→解数据块→CRC→解压，一次 get 放大成多次磁盘读与解码，热点 key 也每次重算。两层缓存把“反复读”变成“读一次、享多次”。对应 commit：`68f5aed` 首版带 `filecache.zig`（约 100 行）与 `util.BlockCache`；`e4c6e03` 接线 block/blob cache（`--stat: db.zig 635 行`大改）；`870ba01` 加 blob cache + cached stats + close dirty tracking；`c64527f` 诚实声明“解码块（scratch）不缓存”，只缓存干净拷贝。
+不用会怎样？每次点查都走：open 文件→解 filter/index→解数据块→CRC→解压，一次 get 放大成多次磁盘读与解码，热点 key 也每次重算。两层缓存把“反复读”变成“读一次、享多次”。对应 commit：`68f5aed` 首版带 `src/kv/filecache.zig`（约 100 行）与 `util.BlockCache`；`e4c6e03` 接线 block/blob cache（`--stat: src/kv/db.zig 635 行`大改）；`870ba01` 加 blob cache + cached stats + close dirty tracking；`c64527f` 诚实声明“解码块（scratch）不缓存”，只缓存干净拷贝。
 
 ## 3 长什么样
 
@@ -30,20 +30,20 @@ get(key)：
 
 ## 4 源码实现
 
-- `src/util.zig: BlockCache`：`init/lookup/insert/remove`，`lookup` 命中 `hits+=1` 返借用切片，未中 `misses+=1`；`insert` 超大值直接拒收、按 `used_bytes` 驱逐、自带 map 索引修正；`remove` 精确一次 free（注释强调 kv.key 与 e.key 同一分配）。
-- `src/filecache.zig: FileCache`：`init(allocator, capacity)`（0→默认 32）、`lookup/insert/evict`，`insert` 超容 `orderedRemove(0)` 扔最旧并 `deinit` 旧 reader；`evict` 删文件时调。
-- `src/db.zig: block_cache/blob cache`：`DB{ block_cache: util.BlockCache, ... }`，`opts.block_cache_capacity`（默认 8MB，0 表禁用），`metrics.block_cache_hits/misses`，读路径 `lookup→miss→解码→insert`，删文件/compact 后 `remove`。
+- `src/kv/util.zig: BlockCache`：`init/lookup/insert/remove`，`lookup` 命中 `hits+=1` 返借用切片，未中 `misses+=1`；`insert` 超大值直接拒收、按 `used_bytes` 驱逐、自带 map 索引修正；`remove` 精确一次 free（注释强调 kv.key 与 e.key 同一分配）。
+- `src/kv/filecache.zig: FileCache`：`init(allocator, capacity)`（0→默认 32）、`lookup/insert/evict`，`insert` 超容 `orderedRemove(0)` 扔最旧并 `deinit` 旧 reader；`evict` 删文件时调。
+- `src/kv/db.zig: block_cache/blob cache`：`DB{ block_cache: util.BlockCache, ... }`，`opts.block_cache_capacity`（默认 8MB，0 表禁用），`metrics.block_cache_hits/misses`，读路径 `lookup→miss→解码→insert`，删文件/compact 后 `remove`。
 - `c64527f` 契约：`TableReader.scratch` 两槽环是过程草稿，不直接入缓存；入缓存的是干净拷贝（诚实声明，防悬垂/脏读）。
 - 以符号名为准：搜 `BlockCache.lookup`、`FileCache.insert`、`block_cache_hits` 即到。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：`filecache.zig` + `util.BlockCache` 出生，DB 侧简单接线。
-- `e4c6e03` wire block and blob caches：`db.zig` 大改，读路径正式走缓存，`util.zig | 30 +++` 补基础件。
-- `870ba01`：blob cache 接入 + cached table stats（少解码）+ close dirty tracking（脏关跟踪），`db.zig 182 行`重排。
+- `68f5aed`：`src/kv/filecache.zig` + `util.BlockCache` 出生，DB 侧简单接线。
+- `e4c6e03` wire block and blob caches：`src/kv/db.zig` 大改，读路径正式走缓存，`src/kv/util.zig | 30 +++` 补基础件。
+- `870ba01`：blob cache 接入 + cached table stats（少解码）+ close dirty tracking（脏关跟踪），`src/kv/db.zig 182 行`重排。
 - `c8c1320`：修迭代器 use-after-free（缓存驱逐致悬垂）——缓存“借出切片”的代价，修法是 dupe 断悬垂（详见合并迭代器篇）。
-- `c64527f`：按需读后重申“解码块（scratch）不缓存”，缓存只收干净拷贝；`db.zig 61 行`配合 lazy open。
-- `9130462` audit：修 prune 误删（剪枝与缓存/迭代器交互），`db.zig 13 行`。
+- `c64527f`：按需读后重申“解码块（scratch）不缓存”，缓存只收干净拷贝；`src/kv/db.zig 61 行`配合 lazy open。
+- `9130462` audit：修 prune 误删（剪枝与缓存/迭代器交互），`src/kv/db.zig 13 行`。
 
 ## 6 动手玩
 
@@ -53,7 +53,7 @@ get(key)：
 zig test src/root.zig --test-filter "block_cache"
 ```
 
-或看 `db_test.zig` 中 `block_cache_hits>=1, misses>=1` 的断言；同一 key 读两次，看 hits 涨。
+或看 `src/kv/db_test.zig` 中 `block_cache_hits>=1, misses>=1` 的断言；同一 key 读两次，看 hits 涨。
 
 实验 2——关缓存对比（`docs/17 Lab3` 风格）：
 

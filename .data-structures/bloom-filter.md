@@ -1,6 +1,6 @@
 # 布隆过滤器：宁可错杀一千的试纸
 
-> 一句话：它是用几 KB 位数组回答“肯定没有 / 可能有”的概率试纸，像图书馆门口的“本书无此人名”速查条，源码在 `src/sstable.zig`（`filter_bytes/filter_probes`）+ `src/util.zig`（`BloomFilter.mayContain`）+ `TableReader.mayContainPrefix`，最早见 `68f5aed`，优化见 `870ba01/c64527f`。（行号漂移，以符号名为准）
+> 一句话：它是用几 KB 位数组回答“肯定没有 / 可能有”的概率试纸，像图书馆门口的“本书无此人名”速查条，源码在 `src/kv/sstable.zig`（`filter_bytes/filter_probes`）+ `src/kv/util.zig`（`BloomFilter.mayContain`）+ `TableReader.mayContainPrefix`，最早见 `68f5aed`，优化见 `870ba01/c64527f`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -32,24 +32,24 @@ add(key)：h=Wyhash(key)；delta=rot(h,15)；7次：bit[h%nbits]=1，h+=delta
 p ≈ (1 - e^(-kn/m))^k，最优 k = (m/n)·ln2
 ```
 
-本仓库每表固定 m=8192：表内 key 越多误判越高（key 少时极准）；`util.zig: bitsPerKeyToProbes` 即 `k≈bpk·0.69` 的落点，通用 `BloomFilter` 可按 key 数选大小，SST 内嵌版取固定 1KB 简化。
+本仓库每表固定 m=8192：表内 key 越多误判越高（key 少时极准）；`src/kv/util.zig: bitsPerKeyToProbes` 即 `k≈bpk·0.69` 的落点，通用 `BloomFilter` 可按 key 数选大小，SST 内嵌版取固定 1KB 简化。
 
 ## 4 源码实现
 
-- `src/sstable.zig: filter_bytes/filter_probes`：`1024` / `7`，Builder `filterAdd` 与 Reader 探针数同源。
-- `src/sstable.zig: TableBuilder.filterAdd`：Wyhash→折叠→`delta=(h>>17)|(h<<15)`，7 次置位。
-- `src/sstable.zig: TableReader.mayContain`：`pub fn mayContain(self: *const TableReader, user_key)`，空 filter 返回 true（fail-open）；否则 7 探针全 1 才 true。
-- `src/sstable.zig: mayContainPrefix`：带 `prefix_extractor` 的前缀版（前缀 Bloom 思想，`870ba01` 剪枝链路上）。
-- `src/util.zig: BloomFilter`：通用版，`initForKeys/initWithBytes/add/mayContain/bitsPerKeyToProbes/hashKey`；`mayContain` 空 filter 返回 true，与 SST 语义一致。
-- `src/sstable.zig: getChain` 点查链：先 Bloom→再 index→最后 scratch 解块；`c64527f` 后 Bloom 未中直接返回，scratch 环不动。
+- `src/kv/sstable.zig: filter_bytes/filter_probes`：`1024` / `7`，Builder `filterAdd` 与 Reader 探针数同源。
+- `src/kv/sstable.zig: TableBuilder.filterAdd`：Wyhash→折叠→`delta=(h>>17)|(h<<15)`，7 次置位。
+- `src/kv/sstable.zig: TableReader.mayContain`：`pub fn mayContain(self: *const TableReader, user_key)`，空 filter 返回 true（fail-open）；否则 7 探针全 1 才 true。
+- `src/kv/sstable.zig: mayContainPrefix`：带 `prefix_extractor` 的前缀版（前缀 Bloom 思想，`870ba01` 剪枝链路上）。
+- `src/kv/util.zig: BloomFilter`：通用版，`initForKeys/initWithBytes/add/mayContain/bitsPerKeyToProbes/hashKey`；`mayContain` 空 filter 返回 true，与 SST 语义一致。
+- `src/kv/sstable.zig: getChain` 点查链：先 Bloom→再 index→最后 scratch 解块；`c64527f` 后 Bloom 未中直接返回，scratch 环不动。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：filter 块格式 + `filterAdd/mayContain` 一起出生（`sstable.zig` 首版）。
-- `e4c6e03`：`util.zig | 30 +++`（BlockCache 等基础件），Bloom 本体未大改。
+- `68f5aed`：filter 块格式 + `filterAdd/mayContain` 一起出生（`src/kv/sstable.zig` 首版）。
+- `e4c6e03`：`src/kv/util.zig | 30 +++`（BlockCache 等基础件），Bloom 本体未大改。
 - `870ba01` optimize：cached table stats + iterator file pruning（`mayContainPrefix` 参与剪枝：前缀不命中整文件跳过）+ blob cache。
-- `c64527f` on-demand：Bloom 未中路径显式不碰 scratch/`ensureEntries`（`--stat: sstable.zig 533 行`大改的核心收益之一）。
-- `014ab8d` 后：`util.zig` 通用 Bloom 被 merger 相关整理小幅改动（`46 ---`），SST 内嵌 1KB 版保持不动。
+- `c64527f` on-demand：Bloom 未中路径显式不碰 scratch/`ensureEntries`（`--stat: src/kv/sstable.zig 533 行`大改的核心收益之一）。
+- `014ab8d` 后：`src/kv/util.zig` 通用 Bloom 被 merger 相关整理小幅改动（`46 ---`），SST 内嵌 1KB 版保持不动。
 - 以符号名为准：搜 `filterAdd`、`mayContain`、`filter_probes` 即到。
 
 ## 6 动手玩

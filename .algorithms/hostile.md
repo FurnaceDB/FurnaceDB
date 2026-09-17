@@ -1,6 +1,6 @@
 # 脏水 fuzzing：恶意输入电池（hostile）
 
-> 一句话：解决“解析器遇到坏人怎么办”——像给水管灌脏水：全偏移截断、尾赃、坏版本、恶意长度全灌一遍，只能 `Corruption` 不能 panic；源码 `src/hostile_test.zig` 电池 + `src/util.zig:decodeUvarint/checkedSlice`，两真 bug 见 `104d6f2`，电池见 `496680d`。
+> 一句话：解决“解析器遇到坏人怎么办”——像给水管灌脏水：全偏移截断、尾赃、坏版本、恶意长度全灌一遍，只能 `Corruption` 不能 panic；源码 `src/hostile_test.zig` 电池 + `src/kv/util.zig:decodeUvarint/checkedSlice`，两真 bug 见 `104d6f2`，电池见 `496680d`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -46,8 +46,8 @@ for (off in 0..buf.len) {
 ## 4 源码实现（以符号名为准）
 
 - `src/hostile_test.zig`（约 310 行初版，后续追加）：WAL/SST/压缩/SQL 电池入口。
-- `src/util.zig:decodeUvarint/checkedSlice/crc32c`：变长与边界总闸；`src/sstable.zig` 块/footer 解析全 `mul/add/cast + rangeIn`。
-- `src/wal.zig:readRecords` 脏即停；`src/raft_codec.zig:decode` 坏版本/尾长即腐；`src/sql_*` 脏输入即 `Corruption`/语法错，不 panic。
+- `src/kv/util.zig:decodeUvarint/checkedSlice/crc32c`：变长与边界总闸；`src/kv/sstable.zig` 块/footer 解析全 `mul/add/cast + rangeIn`。
+- `src/kv/wal.zig:readRecords` 脏即停；`src/raft/raft_codec.zig:decode` 坏版本/尾长即腐；`src/sql_*` 脏输入即 `Corruption`/语法错，不 panic。
 - 修复点：`TableReader.open` 失败路径释放 file image；`decodeUvarint` 十字节后仍有延续即错。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -64,7 +64,7 @@ for (off in 0..buf.len) {
 1. 跑电池：
 ```sh
 zig test src/hostile_test.zig
-zig test src/sstable.zig -- --test-filter corrupt
+zig test src/kv/sstable.zig -- --test-filter corrupt
 ```
 
 2. 手灌脏水（思路）：
@@ -76,7 +76,7 @@ zig build
 
 3. 看两真 bug 修复：
 ```sh
-git show 104d6f2 -- src/util.zig src/sstable.zig | head -n 120
+git show 104d6f2 -- src/kv/util.zig src/kv/sstable.zig | head -n 120
 ```
 
 ## 7 自测 3 问（含答案）

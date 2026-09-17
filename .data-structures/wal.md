@@ -1,6 +1,6 @@
 # WAL：飞机上的黑匣子
 
-> 一句话：它是掉电后重放的“先记账再干活”日志，像飞机黑匣子只记关键操作，源码在 `src/wal.zig`（`block_size/header_size/RecordType/WalWriter/readRecords`），最早见 `68f5aed`，增量 append/fsync/截断见 `870ba01/f74f507/4db914b`。（行号漂移，以符号名为准）
+> 一句话：它是掉电后重放的“先记账再干活”日志，像飞机黑匣子只记关键操作，源码在 `src/kv/wal.zig`（`block_size/header_size/RecordType/WalWriter/readRecords`），最早见 `68f5aed`，增量 append/fsync/截断见 `870ba01/f74f507/4db914b`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -8,7 +8,7 @@
 
 ## 2 为什么需要它
 
-不用会怎样？MemTable 在内存里，kill -9 就没了。WAL 让“已确认的写”先落盘：`put` 路径是 `Batch→WAL记账→MemTable上黑板`（`docs/00总览`），恢复时重放 WAL 即重建黑板。对应 commit：`68f5aed` 建 `wal.zig`（约 230 行）；`870ba01` 做增量 append（只写 tail，不全量重写）；`f74f507` 加 fsync 原子语义；`4db914b` 做 WAL 截断 sweep（坏尾截断）+ kill-9 loop 实证。
+不用会怎样？MemTable 在内存里，kill -9 就没了。WAL 让“已确认的写”先落盘：`put` 路径是 `Batch→WAL记账→MemTable上黑板`（`docs/00总览`），恢复时重放 WAL 即重建黑板。对应 commit：`68f5aed` 建 `src/kv/wal.zig`（约 230 行）；`870ba01` 做增量 append（只写 tail，不全量重写）；`f74f507` 加 fsync 原子语义；`4db914b` 做 WAL 截断 sweep（坏尾截断）+ kill-9 loop 实证。
 
 ## 3 长什么样
 
@@ -28,20 +28,20 @@ WalWriter{ buf, block_offset, synced_len }：内存攒帧，sync 落盘
 
 ## 4 源码实现
 
-- `src/wal.zig: block_size/header_size`：`32*1024` / `7`，文件头注释即 LevelDB/Pebble-compatible 帧格式声明。
-- `src/wal.zig: RecordType`：`enum(u8){ zero=0, full=1, first=2, middle=3, last=4 }`。
-- `src/wal.zig: WalWriter`：`init/deinit/bytesBuffered/emit/addRecord/sync/reset`；`emit` 算 `crc(type+payload)` 再 mask；`addRecord` 处理 `leftover<header_size` 补零、`avail` 切片、`first/last` 选型。
-- `src/wal.zig: sync`：`buf.len==synced_len` 直接返；否则 tail positional 写 + `f.sync`；`stat.size != synced_len`（外部截断/撕裂尾）则全量重写 + sync——增量为主、修复兜底。
-- `src/wal.zig: readRecords`：`pub fn readRecords(allocator, data) !ArrayList([]u8)`，块边界零 trailer 跳过，坏 CRC 即停（`docs/17 Lab2` 引用的语义落点）。
+- `src/kv/wal.zig: block_size/header_size`：`32*1024` / `7`，文件头注释即 LevelDB/Pebble-compatible 帧格式声明。
+- `src/kv/wal.zig: RecordType`：`enum(u8){ zero=0, full=1, first=2, middle=3, last=4 }`。
+- `src/kv/wal.zig: WalWriter`：`init/deinit/bytesBuffered/emit/addRecord/sync/reset`；`emit` 算 `crc(type+payload)` 再 mask；`addRecord` 处理 `leftover<header_size` 补零、`avail` 切片、`first/last` 选型。
+- `src/kv/wal.zig: sync`：`buf.len==synced_len` 直接返；否则 tail positional 写 + `f.sync`；`stat.size != synced_len`（外部截断/撕裂尾）则全量重写 + sync——增量为主、修复兜底。
+- `src/kv/wal.zig: readRecords`：`pub fn readRecords(allocator, data) !ArrayList([]u8)`，块边界零 trailer 跳过，坏 CRC 即停（`docs/17 Lab2` 引用的语义落点）。
 - 以符号名为准：搜 `WalWriter.addRecord`、`readRecords`、`synced_len` 即到。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：新建 `src/wal.zig`，帧化 + CRC + 重组一次到位。
-- `e4c6e03`：WAL 与 readonly options 接线（`--stat` 主改 `db.zig/iterator/batch`，WAL 侧配合）。
-- `870ba01`：增量 WAL append（`wal.zig | 54 +++---`）：`synced_len` 尾写 + 脏关跟踪，避免每次全量重写。
-- `ab92fea`：wal-created 事件接线（`events.zig` 精简、`db.zig` 37 行），可观测性补齐。
-- `f74f507`：fsync/原子语义 hardening（`db.zig 149 行` + batch 232 行配合），确认的写必须过 fsync。
+- `68f5aed`：新建 `src/kv/wal.zig`，帧化 + CRC + 重组一次到位。
+- `e4c6e03`：WAL 与 readonly options 接线（`--stat` 主改 `src/kv/db.zig/iterator/batch`，WAL 侧配合）。
+- `870ba01`：增量 WAL append（`src/kv/wal.zig | 54 +++---`）：`synced_len` 尾写 + 脏关跟踪，避免每次全量重写。
+- `ab92fea`：wal-created 事件接线（`src/kv/events.zig` 精简、`src/kv/db.zig` 37 行），可观测性补齐。
+- `f74f507`：fsync/原子语义 hardening（`src/kv/db.zig 149 行` + batch 232 行配合），确认的写必须过 fsync。
 - `4db914b`：crash evidence——kill-9 loop + WAL truncation sweep（坏尾截断实证）+ blob GC rerun。
 
 ## 6 动手玩

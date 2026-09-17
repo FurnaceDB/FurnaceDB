@@ -1,7 +1,7 @@
 # Manifest：七层楼的管理员
 
-> 源码：`src/manifest.zig:1-396`，`num_levels=7`（`manifest.zig:12`），
-> `FileMeta`（`manifest.zig:43-76`），版本名 `FormatMajorVersion`（`manifest.zig:15-40`）
+> 源码：`src/kv/manifest.zig:1-396`，`num_levels=7`（`src/kv/manifest.zig:12`），
+> `FileMeta`（`src/kv/manifest.zig:43-76`），版本名 `FormatMajorVersion`（`src/kv/manifest.zig:15-40`）
 > 学习目标：说清L0可重叠/L1+不重叠、CURRENT指针、三种compaction风格。
 
 ## 开场：商场楼层导览图
@@ -28,14 +28,14 @@ MANIFEST-000007:
   next_file_num, last_seq ...
 ```
 
-持久化策略（文件头 `manifest.zig:1-4`）：**全量快照 + 原子替换**，
+持久化策略（文件头 `src/kv/manifest.zig:1-4`）：**全量快照 + 原子替换**，
 每次写新 MANIFEST 文件再改 CURRENT 指向。简单、crash-safe，代价是文件数多时重写成本高 ——
 本移植刻意选简单正确。
 
 ## FileMeta：每本书的身份证
 
 ```zig
-// manifest.zig:43-50
+// src/kv/manifest.zig:43-50
 pub const FileMeta = struct {
     file_num: u64,
     size: u64,
@@ -46,13 +46,13 @@ pub const FileMeta = struct {
 };
 ```
 
-- `overlapsUser`（`manifest.zig:79`）：只看用户 key 判交叠（seq 忽略）。
+- `overlapsUser`（`src/kv/manifest.zig:79`）：只看用户 key 判交叠（seq 忽略）。
   L1+ 要求同层文件互不交叠，`checkLevels` 就查这个，交叠了就是腐败。
 - flush 产物进 L0（允许重叠），compaction 把重叠理顺搬下去。
 
 ## 七层怎么搬？三种风格
 
-`CompactionStyle`（`options.zig:25-29`）：
+`CompactionStyle`（`src/kv/options.zig:25-29`）：
 
 | 风格 | 比喻 | 行为 |
 |---|---|---|
@@ -61,7 +61,7 @@ pub const FileMeta = struct {
 | `fifo` | 自动碎纸机 | 超 `fifo_max_files/max_bytes` 就删最老的文件（TTL 场景），不归并 |
 
 阈值都在 `Options` 里：`l0_compaction_threshold=4`、`l0_stop_writes_threshold=12`（写停保护）、
-`target_file_size=2MB`（`options.zig:33-51`）。
+`target_file_size=2MB`（`src/kv/options.zig:33-51`）。
 
 ## FormatMajorVersion：装修版本号
 
@@ -77,7 +77,7 @@ value_blocks=12, flushable_ingest=13, virtual_sstables=16, columnar_blocks=19
 
 1. 读 `CURRENT` → 读 `MANIFEST` → 重建 `Version{levels}`。
 2. 扫 SST 文件，`checkLevels` 可选验货（范围/交叠/条目）。
-3. 重放 WAL（`read_only` 模式也重放，保证读到一致视图，但拒绝一切写，`options.zig:58-60`）。
+3. 重放 WAL（`read_only` 模式也重放，保证读到一致视图，但拒绝一切写，`src/kv/options.zig:58-60`）。
 
 ## 动手查楼
 

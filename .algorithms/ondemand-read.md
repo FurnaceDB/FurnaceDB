@@ -1,6 +1,6 @@
 # 按需读块：懒开书 + 两槽备忘环（on-demand read）
 
-> 一句话：解决“打开 SSTable 就全量解码太贵”——像查字典只翻要的那页，随手夹两张书签；源码 `src/sstable.zig:TableReader.open/ensureEntries` + 两槽 `scratch` 环，最早 `c64527f`。
+> 一句话：解决“打开 SSTable 就全量解码太贵”——像查字典只翻要的那页，随手夹两张书签；源码 `src/kv/sstable.zig:TableReader.open/ensureEntries` + 两槽 `scratch` 环，最早 `c64527f`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -47,8 +47,8 @@ scratch: [slot0=b1][slot1=b2]  cursor=0 → 下次复用 slot0
 
 ## 4 源码实现（以符号名为准）
 
-- `src/sstable.zig`：`restart_interval=16`（约 17）、`TableReader`（约 442）、`scratch:[2]?ScratchSlot`（约 464）、`scratch_cursor`（约 465）、`open`（约 476，只解元数据）、`deinit/freeScratch`（约 506/520）、`ensureEntries`（约 582）、`getChain`（约 681）、`get`（约 751）。
-- `src/db.zig:getCachedReader`（约 971）+ `FileCache` 配合：热书常驻，冷书懒开；`src/util.zig:checkedSlice/decodeUvarint` 保块内解析不 panic。
+- `src/kv/sstable.zig`：`restart_interval=16`（约 17）、`TableReader`（约 442）、`scratch:[2]?ScratchSlot`（约 464）、`scratch_cursor`（约 465）、`open`（约 476，只解元数据）、`deinit/freeScratch`（约 506/520）、`ensureEntries`（约 582）、`getChain`（约 681）、`get`（约 751）。
+- `src/kv/db.zig:getCachedReader`（约 971）+ `FileCache` 配合：热书常驻，冷书懒开；`src/kv/util.zig:checkedSlice/decodeUvarint` 保块内解析不 panic。
 - 语义：`get` 走 scratch 环，`newIter` 扫区间前调 `ensureEntries`。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -65,7 +65,7 @@ scratch: [slot0=b1][slot1=b2]  cursor=0 → 下次复用 slot0
 
 1. 对等测试：
 ```sh
-zig test src/sstable.zig
+zig test src/kv/sstable.zig
 zig test src/hostile_test.zig
 ```
 
@@ -79,7 +79,7 @@ zig build
 3. 看 scratch 复用：
 ```sh
 # 在 TableReader.get 加临时 std.debug.print，看二次点查是否命中 slot
-zig test src/sstable.zig -- --test-filter scratch
+zig test src/kv/sstable.zig -- --test-filter scratch
 ```
 
 ## 7 自测 3 问（含答案）

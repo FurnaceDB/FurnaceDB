@@ -1,6 +1,6 @@
 # 确定性模拟 + 混沌测试：导演排练法
 
-> 一句话：解决“分布式 bug 靠运气复现”——像导演喊卡：seed 定剧本、kill/partition 演灾难、收敛+metrics 验结局；源码 `src/util.zig:testSeed` + `src/raft_cluster.zig:Cluster.tick/tickN` + 各 `*_test` 收敛断言，`testSeed` 走 `/proc/self/environ`，混沌见 `d5c22dd/aab5739`，多种子见 `104d6f2`。
+> 一句话：解决“分布式 bug 靠运气复现”——像导演喊卡：seed 定剧本、kill/partition 演灾难、收敛+metrics 验结局；源码 `src/kv/util.zig:testSeed` + `src/raft/raft_cluster.zig:Cluster.tick/tickN` + 各 `*_test` 收敛断言，`testSeed` 走 `/proc/self/environ`，混沌见 `d5c22dd/aab5739`，多种子见 `104d6f2`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -41,10 +41,10 @@ metrics 六轴（以符号名为准，见 `RaftMetrics`）：发送/接收/心�
 
 ## 4 源码实现（以符号名为准）
 
-- `src/util.zig:testSeed`（约 468，走 `/proc/self/environ` 取 seed，可复现）。
-- `src/raft_cluster.zig:Cluster.tick/tickN/runUntilLeader/raftMetrics`；`src/raft_node.zig:RaftMetrics/addInto`。
-- `src/replication.zig` 与 `src/primary_backup.zig` 混沌：`tickN` 驱动 + `lag/receipts` 断言；`src/hostile_test.zig` 脏水电池；`.github/workflows/ci.yml` 多 seed 矩阵。
-- 剧本位置：`raft_cluster.zig` 内 chaos 用例、`replication.zig` 内 fault 用例（以 `test "` 名检索为准）。
+- `src/kv/util.zig:testSeed`（约 468，走 `/proc/self/environ` 取 seed，可复现）。
+- `src/raft/raft_cluster.zig:Cluster.tick/tickN/runUntilLeader/raftMetrics`；`src/raft/raft_node.zig:RaftMetrics/addInto`。
+- `src/replication/replication.zig` 与 `src/replication/primary_backup.zig` 混沌：`tickN` 驱动 + `lag/receipts` 断言；`src/hostile_test.zig` 脏水电池；`.github/workflows/ci.yml` 多 seed 矩阵。
+- 剧本位置：`src/raft/raft_cluster.zig` 内 chaos 用例、`src/replication/replication.zig` 内 fault 用例（以 `test "` 名检索为准）。
 
 ## 5 在本仓库的演进（git show 核实）
 
@@ -59,13 +59,13 @@ metrics 六轴（以符号名为准，见 `RaftMetrics`）：发送/接收/心�
 
 1. 定 seed 复跑：
 ```sh
-TEST_SEED=1 zig test src/raft_cluster.zig
-TEST_SEED=2 zig test src/replication.zig
+TEST_SEED=1 zig test src/raft/raft_cluster.zig
+TEST_SEED=2 zig test src/replication/replication.zig
 ```
 
 2. 矩阵全跑：
 ```sh
-for s in 1 2 3 4 5 6; do TEST_SEED=$s zig test src/raft_cluster.zig || echo "seed $s FAIL"; done
+for s in 1 2 3 4 5 6; do TEST_SEED=$s zig test src/raft/raft_cluster.zig || echo "seed $s FAIL"; done
 ```
 
 3. 真故障：

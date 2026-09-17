@@ -1,6 +1,6 @@
 # LSM 读写全路径：城市大脑的一天（put/get/flush/恢复）
 
-> 一句话：解决“写得快、读得对、 crash 不丢”——像城市前台接单→记账→上黑板→装订→找书；源码 `src/db.zig`（2759 行，`DB.open/get/flush/checkLevels`），最早 commit `68f5aed`。
+> 一句话：解决“写得快、读得对、 crash 不丢”——像城市前台接单→记账→上黑板→装订→找书；源码 `src/kv/db.zig`（2759 行，`DB.open/get/flush/checkLevels`），最早 commit `68f5aed`。
 > 行号会漂移，一律以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -60,8 +60,8 @@ get(k) → MemTable.getChain
 
 ## 4 源码实现（src/xx.zig 符号 + 行，以符号名为准）
 
-- `src/db.zig`：`DB.open`（约 222 行）、`DB.apply/applyWithOptions`、`DB.set/delete/merge` 系列、`DB.get`（约 881）、`DB.getAt`（约 909，快照读）、`DB.getCachedReader`（约 971）、`DB.flush`（约 1477）、`flushImmutables`（约 1483）、`DB.compact/compactUniversal`（约 1658/1676）、`compactLevelRange/compactLevelSubcompacted`（约 2104/2111）、`publishBuiltFiles`（约 1896）、`emitParallel`（约 1996）、`DB.checkLevels`（约 2384）、`buildChunkFiles`（约 55）。
-- 协作件：`src/memtable.zig:MemTable.put/getChain/get`、`src/rbtree.zig:RBTree`（可选后端）、`src/options.zig:memtable_backend`、`src/wal.zig:WalWriter.addRecord/sync/readRecords`、`src/sstable.zig:TableReader.get/getChain/ensureEntries`、`src/manifest.zig:num_levels=7`、`src/keys.zig:InternalKey/SequenceNum`、`src/merger.zig:Merger.assemble`（读时才煮，compaction 从不煮）。
+- `src/kv/db.zig`：`DB.open`（约 222 行）、`DB.apply/applyWithOptions`、`DB.set/delete/merge` 系列、`DB.get`（约 881）、`DB.getAt`（约 909，快照读）、`DB.getCachedReader`（约 971）、`DB.flush`（约 1477）、`flushImmutables`（约 1483）、`DB.compact/compactUniversal`（约 1658/1676）、`compactLevelRange/compactLevelSubcompacted`（约 2104/2111）、`publishBuiltFiles`（约 1896）、`emitParallel`（约 1996）、`DB.checkLevels`（约 2384）、`buildChunkFiles`（约 55）。
+- 协作件：`src/kv/memtable.zig:MemTable.put/getChain/get`、`src/kv/rbtree.zig:RBTree`（可选后端）、`src/kv/options.zig:memtable_backend`、`src/kv/wal.zig:WalWriter.addRecord/sync/readRecords`、`src/kv/sstable.zig:TableReader.get/getChain/ensureEntries`、`src/kv/manifest.zig:num_levels=7`、`src/kv/keys.zig:InternalKey/SequenceNum`、`src/kv/merger.zig:Merger.assemble`（读时才煮，compaction 从不煮）。
 - 不变量：L0 可重叠，L1+ 层内不重叠有序；快照读只看 `seq ≤ snapshot`；行号漂移时以符号名检索为准。
 
 ## 5 在本仓库的演进（按时间，git show 核实）
@@ -71,7 +71,7 @@ get(k) → MemTable.getChain
 - `b7ec730` readonly side-effect guards, checkLevels self-check…：只读卫兵 + 楼层自检 + ingest 统计。
 - `7a4bcbe` zig-0.16 style pass：穷举 kind、收窄错误、全 pub 文档。
 - `870ba01` optimize…：堆表/统计缓存/文件剪枝/增量 WAL 追加。
-- `538d059` modularize…：拆 `options.zig`，DB 集成测试搬 `db_test.zig`。
+- `538d059` modularize…：拆 `src/kv/options.zig`，DB 集成测试搬 `src/kv/db_test.zig`。
 - `f74f507` security hardening…：quorum 修 + rangedel 重放 + fsync/原子 manifest。
 - `c64527f` on-demand block reads…：懒打开 + scratch 环，读路径大改但全路径语义不变。
 
@@ -88,7 +88,7 @@ zig build
 
 2. flush 与层级自检：
 ```sh
-zig test src/db_test.zig
+zig test src/kv/db_test.zig
 # 或在单测里调 DB.flush() 后调 DB.checkLevels()，看 CheckLevelsStats
 ./zig-out/bin/furnacedb verify /tmp/demo
 ```

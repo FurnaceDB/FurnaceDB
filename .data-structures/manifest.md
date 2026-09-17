@@ -1,6 +1,6 @@
 # Manifest：七层楼的楼层管理员
 
-> 一句话：它是“哪本书在第几层、范围多大”的版本集，像图书馆的楼层分布图+换图原子翻页，源码在 `src/manifest.zig`（`num_levels/FileMeta/Version`），文件名见 `src/filenames.zig`，最早见 `68f5aed`，原子换图见 `f74f507/ab92fea`。（行号漂移，以符号名为准）
+> 一句话：它是“哪本书在第几层、范围多大”的版本集，像图书馆的楼层分布图+换图原子翻页，源码在 `src/kv/manifest.zig`（`num_levels/FileMeta/Version`），文件名见 `src/kv/filenames.zig`，最早见 `68f5aed`，原子换图见 `f74f507/ab92fea`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -8,7 +8,7 @@
 
 ## 2 为什么需要它
 
-不用会怎样？SST 文件散在盘上，没人知道 `get(k)` 该翻哪几本、compaction 该搬哪几本、恢复时该信哪张图。Manifest 解决三个问题：定位（每层文件集合 + 范围）、不变量（L1+ 不重叠，`checkLevels` 自检）、崩溃一致性（原子换图 + CURRENT 指针）。对应 commit：`68f5aed` 建 `manifest.zig`（约 400 行）；`ab92fea` 做 filenames/一致性 pass；`f74f507` 做 fsync/原子 manifest hardening。
+不用会怎样？SST 文件散在盘上，没人知道 `get(k)` 该翻哪几本、compaction 该搬哪几本、恢复时该信哪张图。Manifest 解决三个问题：定位（每层文件集合 + 范围）、不变量（L1+ 不重叠，`checkLevels` 自检）、崩溃一致性（原子换图 + CURRENT 指针）。对应 commit：`68f5aed` 建 `src/kv/manifest.zig`（约 400 行）；`ab92fea` 做 filenames/一致性 pass；`f74f507` 做 fsync/原子 manifest hardening。
 
 ## 3 长什么样
 
@@ -30,20 +30,20 @@ Version{ levels[7]: ArrayList(FileMeta) }
 
 ## 4 源码实现
 
-- `src/manifest.zig: num_levels`：`pub const num_levels: usize = 7;`，L0 + L1..L6。
-- `src/manifest.zig: FormatMajorVersion`：Pebble 子集版本号（注释写明 monotonic），`persist/encodeWithFormat` 用它。
-- `src/manifest.zig: FileMeta`：`init/deinit/overlapsUser/overlaps`，bounds 都是 owned 编码内部键；`overlapsUser` 解码失败 fail-open 返 true（宁可多查，不可漏查）。
-- `src/manifest.zig: Version`：`init/deinit/numFiles/levelSize/add/encode/encodeWithFormat/persist`；`add` 注释“Insert a file (L0 appends; L1+ stays sorted by smallest key)”。
-- `src/filenames.zig`：`MANIFEST-/CURRENT/`SST/BLOB/LOG 命名规则（`ab92fea` 一致性 pass 的落点）。
+- `src/kv/manifest.zig: num_levels`：`pub const num_levels: usize = 7;`，L0 + L1..L6。
+- `src/kv/manifest.zig: FormatMajorVersion`：Pebble 子集版本号（注释写明 monotonic），`persist/encodeWithFormat` 用它。
+- `src/kv/manifest.zig: FileMeta`：`init/deinit/overlapsUser/overlaps`，bounds 都是 owned 编码内部键；`overlapsUser` 解码失败 fail-open 返 true（宁可多查，不可漏查）。
+- `src/kv/manifest.zig: Version`：`init/deinit/numFiles/levelSize/add/encode/encodeWithFormat/persist`；`add` 注释“Insert a file (L0 appends; L1+ stays sorted by smallest key)”。
+- `src/kv/filenames.zig`：`MANIFEST-/CURRENT/`SST/BLOB/LOG 命名规则（`ab92fea` 一致性 pass 的落点）。
 - 原子换图（`persist` 思想）：新 MANIFEST 写 + sync → CURRENT 原子指过去；恢复只信 CURRENT 指的那张。
 - 以符号名为准：搜 `num_levels`、`FileMeta.overlaps`、`Version.persist` 即到。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：新建 `src/manifest.zig` + `filenames.zig`，7 层 + FileMeta + Version + 编解码。
+- `68f5aed`：新建 `src/kv/manifest.zig` + `src/kv/filenames.zig`，7 层 + FileMeta + Version + 编解码。
 - `b7ec730`：`checkLevels` 自检 + ingest stats（`--stat` 外的自检线，读侧防腐）。
-- `ab92fea` consistency pass：`manifest.zig | 32 ++---`，filenames 接线、paranoid 检查、删死代码。
-- `f74f507` hardening：`manifest.zig | 10 +-`，fsync/原子 manifest（CURRENT 翻转语义收紧）。
+- `ab92fea` consistency pass：`src/kv/manifest.zig | 32 ++---`，filenames 接线、paranoid 检查、删死代码。
+- `f74f507` hardening：`src/kv/manifest.zig | 10 +-`，fsync/原子 manifest（CURRENT 翻转语义收紧）。
 - `4d1545a` CLI：`verify/dump/checkpoint` 动词落地，`dump` 看 `[smallest..largest]`，`verify` 做交叠检查——Manifest 的可观测面。
 - 以 git 为准：`git show f74f507 --stat` 看 manifest/diff，`git show ab92fea --stat` 看 filenames 接线。
 

@@ -1,8 +1,8 @@
 # 并行 Subcompaction：设计与编码手记
 
-> 对应改动：`src/db.zig`（`BuiltFile`＋`buildChunkFiles`＋`publishBuiltFiles`
+> 对应改动：`src/kv/db.zig`（`BuiltFile`＋`buildChunkFiles`＋`publishBuiltFiles`
 > 三权分立，`PartitionSlot`＋`buildPartitionJob`＋`emitParallel`）、
-> `src/options.zig`（`subcompaction_concurrency` 语义修正）。
+> `src/kv/options.zig`（`subcompaction_concurrency` 语义修正）。
 > 验证：161/161，含与 leveled 的等价测试、多 worker×多文件规模测试、
 > metamorphic 777 种子（universal＋并行压缩对照模型）。
 

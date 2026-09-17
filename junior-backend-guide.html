@@ -277,17 +277,17 @@ git log --reverse --oneline | head -n 40</code></pre>
   <h3>核心概念 <span class="tag interview">★ 内部键与跳表是面试必会</span></h3>
   <table>
     <tr><th>结构</th><th>比喻</th><th>复杂度</th><th>源码 / 手册</th></tr>
-    <tr><td>内部键 InternalKey</td><td>用户键 + 8 字节时间邮戳（seq+kind）</td><td>比较 O(key)</td><td><code>src/keys.zig: InternalKey</code> / <a href=".data-structures/internal-key.md">手册</a> / <a href="docs/01-内部键-时间邮戳.md">docs/01</a></td></tr>
-    <tr><td>跳表 Skiplist</td><td>给链表修的高速公路（12 层）</td><td>期望 O(log n)</td><td><code>src/skiplist.zig: SkipList</code>（可选后端 <code>src/rbtree.zig: RBTree</code>）/ <a href=".data-structures/skiplist.md">手册</a> / <a href="docs/02-跳表与内存表-小黑板.md">docs/02</a></td></tr>
-    <tr><td>内存表 MemTable</td><td>只记最新的小黑板，版本链折叠（底座可选：跳表/红黑树）</td><td>写 O(log n)</td><td><code>src/memtable.zig: MemTable</code> / <a href=".data-structures/memtable.md">手册</a></td></tr>
-    <tr><td>写批 Batch</td><td>要么全上桌的拼单小票（原子性）</td><td>O(ops log n)</td><td><code>src/batch.zig: Batch</code> / <a href=".data-structures/batch.md">手册</a> / <a href="docs/06-Batch与Iterator-打包员与导游.md">docs/06</a></td></tr>
+    <tr><td>内部键 InternalKey</td><td>用户键 + 8 字节时间邮戳（seq+kind）</td><td>比较 O(key)</td><td><code>src/kv/keys.zig: InternalKey</code> / <a href=".data-structures/internal-key.md">手册</a> / <a href="docs/01-内部键-时间邮戳.md">docs/01</a></td></tr>
+    <tr><td>跳表 Skiplist</td><td>给链表修的高速公路（12 层）</td><td>期望 O(log n)</td><td><code>src/kv/skiplist.zig: SkipList</code>（可选后端 <code>src/kv/rbtree.zig: RBTree</code>）/ <a href=".data-structures/skiplist.md">手册</a> / <a href="docs/02-跳表与内存表-小黑板.md">docs/02</a></td></tr>
+    <tr><td>内存表 MemTable</td><td>只记最新的小黑板，版本链折叠（底座可选：跳表/红黑树）</td><td>写 O(log n)</td><td><code>src/kv/memtable.zig: MemTable</code> / <a href=".data-structures/memtable.md">手册</a></td></tr>
+    <tr><td>写批 Batch</td><td>要么全上桌的拼单小票（原子性）</td><td>O(ops log n)</td><td><code>src/kv/batch.zig: Batch</code> / <a href=".data-structures/batch.md">手册</a> / <a href="docs/06-Batch与Iterator-打包员与导游.md">docs/06</a></td></tr>
   </table>
   <h3>关键理解：同一 key 的多版本怎么排？</h3>
   <p>排序规则是 <b>user 升序、同 user 按 seq 降序</b>。点查时从最新版往旧找，第一个 <code>seq ≤ 快照</code> 的版本即可见——这就是 MVCC 的雏形，后面事务、迭代器全是这个规则的延伸。</p>
   <div class="memory"><b class="t">记忆钩：</b>想象快递柜每格贴着“取件码 + 到达时间”，找你的包裹只看“到达时间 ≤ 你进门时间”的最新一件。seq 就是到达时间，快照就是你进门的时间点。</div>
   <h3><span class="tag lab">动手实验</span></h3>
 <pre><code># 读跳表核心（只看这 4 个符号就够了）
-# src/skiplist.zig: max_height / Node / SkipList / randHeight
+# src/kv/skiplist.zig: max_height / Node / SkipList / randHeight
 
 # 跑跳表与内存表测试
 zig test src/root.zig --test-filter "skiplist"
@@ -324,13 +324,13 @@ zig test src/root.zig --test-filter "rbtree"
   <h3>核心概念 <span class="tag interview">★ WAL、SSTable、布隆是面试必会</span></h3>
   <table>
     <tr><th>结构</th><th>比喻</th><th>要点</th><th>源码 / 手册</th></tr>
-    <tr><td>WAL 预写日志</td><td>飞机黑匣子：32KB 页 + 7B 头，先记账再干活</td><td>坏尾即停、只认前缀</td><td><code>src/wal.zig: WalWriter</code> / <a href=".data-structures/wal.md">手册</a> / <a href="docs/03-WAL-黑匣子.md">docs/03</a> / <a href=".algorithms/wal-recovery.md">恢复算法</a></td></tr>
-    <tr><td>SSTable</td><td>只读压缩饼干书：4KB 块 + 每 16 个 restart + 40B footer</td><td>不可原地改，全表有序</td><td><code>src/sstable.zig: TableBuilder/TableReader</code> / <a href=".data-structures/sstable.md">手册</a> / <a href="docs/04-SSTable-压缩饼干.md">docs/04</a></td></tr>
-    <tr><td>布隆过滤器</td><td>试纸：“没有”必真，“有”待查</td><td>1024B + 7 探针，零漏报、有误判</td><td><code>src/sstable.zig: mayContain</code> / <a href=".data-structures/bloom-filter.md">手册</a></td></tr>
-    <tr><td>块/文件缓存</td><td>热门书架：命中 O(1)</td><td>草稿（scratch）不入缓存</td><td><code>src/filecache.zig: FileCache</code> / <a href=".data-structures/block-cache.md">手册</a> / <a href="docs/11-边角关键-印章耳朵与缓存.md">docs/11</a></td></tr>
-    <tr><td>Manifest 版本集</td><td>7 层楼分布图：L0 可重叠、L1+ 有序，原子换图</td><td>CURRENT 原子翻转</td><td><code>src/manifest.zig: Version</code> / <a href=".data-structures/manifest.md">手册</a> / <a href="docs/05-Manifest-楼层管理员.md">docs/05</a></td></tr>
-    <tr><td>合并迭代器</td><td>拍照式多路归并导游：快照过滤 + 墓碑跳过</td><td>借来内存要 dupe（UAF 教训）</td><td><code>src/iterator.zig: DBIterator</code> / <a href=".data-structures/merging-iterator.md">手册</a> / <a href=".commit/c8c1320-iterator-use-after-free.md">.commit/c8c1320</a></td></tr>
-    <tr><td>Blob 大值分离</td><td>行李托运：表里只留 44B 存根</td><td>读 fail-open、删 fail-closed</td><td><code>src/blob.zig</code> / <a href=".data-structures/blob.md">手册</a> / <a href="docs/08-压缩与Blob-行李托运.md">docs/08</a></td></tr>
+    <tr><td>WAL 预写日志</td><td>飞机黑匣子：32KB 页 + 7B 头，先记账再干活</td><td>坏尾即停、只认前缀</td><td><code>src/kv/wal.zig: WalWriter</code> / <a href=".data-structures/wal.md">手册</a> / <a href="docs/03-WAL-黑匣子.md">docs/03</a> / <a href=".algorithms/wal-recovery.md">恢复算法</a></td></tr>
+    <tr><td>SSTable</td><td>只读压缩饼干书：4KB 块 + 每 16 个 restart + 40B footer</td><td>不可原地改，全表有序</td><td><code>src/kv/sstable.zig: TableBuilder/TableReader</code> / <a href=".data-structures/sstable.md">手册</a> / <a href="docs/04-SSTable-压缩饼干.md">docs/04</a></td></tr>
+    <tr><td>布隆过滤器</td><td>试纸：“没有”必真，“有”待查</td><td>1024B + 7 探针，零漏报、有误判</td><td><code>src/kv/sstable.zig: mayContain</code> / <a href=".data-structures/bloom-filter.md">手册</a></td></tr>
+    <tr><td>块/文件缓存</td><td>热门书架：命中 O(1)</td><td>草稿（scratch）不入缓存</td><td><code>src/kv/filecache.zig: FileCache</code> / <a href=".data-structures/block-cache.md">手册</a> / <a href="docs/11-边角关键-印章耳朵与缓存.md">docs/11</a></td></tr>
+    <tr><td>Manifest 版本集</td><td>7 层楼分布图：L0 可重叠、L1+ 有序，原子换图</td><td>CURRENT 原子翻转</td><td><code>src/kv/manifest.zig: Version</code> / <a href=".data-structures/manifest.md">手册</a> / <a href="docs/05-Manifest-楼层管理员.md">docs/05</a></td></tr>
+    <tr><td>合并迭代器</td><td>拍照式多路归并导游：快照过滤 + 墓碑跳过</td><td>借来内存要 dupe（UAF 教训）</td><td><code>src/kv/iterator.zig: DBIterator</code> / <a href=".data-structures/merging-iterator.md">手册</a> / <a href=".commit/c8c1320-iterator-use-after-free.md">.commit/c8c1320</a></td></tr>
+    <tr><td>Blob 大值分离</td><td>行李托运：表里只留 44B 存根</td><td>读 fail-open、删 fail-closed</td><td><code>src/kv/blob.zig</code> / <a href=".data-structures/blob.md">手册</a> / <a href="docs/08-压缩与Blob-行李托运.md">docs/08</a></td></tr>
   </table>
   <div class="memory"><b class="t">记忆钩：</b>背四字诀“<b>账、书、录、纸、架、游、仓</b>”——账（WAL 先记）、书（SSTable 装订）、录（Manifest 目录）、纸（布隆试纸）、架（缓存书架）、游（迭代器导游）、仓（Blob 托运仓）。get 请求就是按这个顺序过五关。</div>
   <h3>读路径五关（对照上表走一遍）</h3>
@@ -350,7 +350,7 @@ zig test src/root.zig --test-filter "rbtree"
 ./zig-out/bin/furnacedb get /tmp/crash k1               # 重启后仍在
 
 # 跑 SSTable 与 hostile 单测
-zig test src/sstable.zig
+zig test src/kv/sstable.zig
 zig test src/hostile_test.zig</code></pre>
   <h3>自测</h3>
   <div class="qa">
@@ -398,8 +398,8 @@ zig test src/hostile_test.zig</code></pre>
 ./zig-out/bin/furnacedb verify /tmp/ds
 
 # 只跑压缩与脏水相关测试
-zig test src/compression.zig
-zig test src/zstd.zig -lc   # -lc 是关键，否则走 SKIP</code></pre>
+zig test src/kv/compression.zig
+zig test src/kv/zstd.zig -lc   # -lc 是关键，否则走 SKIP</code></pre>
   <div class="progress"><div data-bar="s4"></div></div><div class="sec-progress" data-text="s4"></div>
   <div class="check" data-sec="s4">
     <label><input type="checkbox"><span>读完 .algorithms/lsm-path + compaction + ondemand-read + prefix-coding + compression + crc</span></label>
@@ -436,7 +436,7 @@ T2: BEGIN(snap=10) ─────── 写 k=2 ───── COMMIT ✗ (k �
 
 # 双句柄隔离实验（开两个 CLI，一个 BEGIN 不提交，另一个读写观察）
 # 跑 SQL 与事务单测
-zig test src/sql_test.zig</code></pre>
+zig test src/sql/sql_test.zig</code></pre>
   <h3>自测</h3>
   <div class="qa">
     <details><summary>1. first-committer-wins 解决了什么？代价是什么？</summary><p>解决并发写冲突：后提交者 abort 重试。代价是写倾斜（write skew）仍可能发生——SI 不保证可串行化，手册第 6 节“不保证”清单必读。</p></details>
@@ -468,15 +468,15 @@ zig test src/sql_test.zig</code></pre>
   <div class="memory"><b class="t">记忆钩：</b>Raft 三句半——“<b>超时就竞选（election）、过半才提交（commit）、心跳续租约（heartbeat）、落后补快照（snapshot）</b>”。任何 Raft 考题，先把这四句摆出来，再往里填细节，稳拿基础分。</div>
   <h3><span class="tag lab">动手实验</span></h3>
 <pre><code># 沙盘选主与混沌收敛（确定性，可重放）
-zig test src/raft_cluster.zig
-zig test src/raft_node.zig
+zig test src/raft/raft_cluster.zig
+zig test src/raft/raft_node.zig
 
 # 回环三节点真网络（选举+复制+kill 主重选）
-zig test src/raft_net.zig
+zig test src/raft/raft_net.zig
 
 # 多种子矩阵（ chaos 的精髓：换种子重跑）
-FURNACE_SEED=1 zig test src/raft_cluster.zig
-FURNACE_SEED=2 zig test src/raft_cluster.zig</code></pre>
+FURNACE_SEED=1 zig test src/raft/raft_cluster.zig
+FURNACE_SEED=2 zig test src/raft/raft_cluster.zig</code></pre>
   <h3>自测</h3>
   <div class="qa">
     <details><summary>1. 为什么必须是多数派？3 节点 quorum 是几？</summary><p>两多数派必交叠，保证“已提交”不被后任推翻。3 节点 quorum=2。</p></details>
@@ -513,7 +513,7 @@ zig test src/hostile_test.zig
 bash scripts/crash-loop.sh 3
 
 # 种子矩阵（1..6 全跑一遍，体会“换种子换命运”）
-for s in 1 2 3 4 5 6; do FURNACE_SEED=$s zig test src/raft_cluster.zig; done</code></pre>
+for s in 1 2 3 4 5 6; do FURNACE_SEED=$s zig test src/raft/raft_cluster.zig; done</code></pre>
   <div class="progress"><div data-bar="s7"></div></div><div class="sec-progress" data-text="s7"></div>
   <div class="check" data-sec="s7">
     <label><input type="checkbox"><span>读完 .algorithms/chaos + hostile</span></label>
@@ -628,7 +628,7 @@ for s in 1 2 3 4 5 6; do FURNACE_SEED=$s zig test src/raft_cluster.zig; done</co
     <details><summary>★ 8. 你们怎么做测试保证正确性？（开放题加分项）</summary><p>四层：单测 → 确定性混沌（seeded 故障 + 收敛断言）→ 脏水 fuzzing（只能 Corruption 不 panic）→ kill-9 崩溃实测。并举两个真 bug。答案：<a href=".algorithms/chaos.md">chaos</a>、<a href=".algorithms/hostile.md">hostile</a>、<a href=".commit/4db914b-crash-evidence.md">.commit/4db914b</a>。</p></details>
     <details><summary>＋ 9. 主从复制和链式复制怎么选？</summary><p>看读写比与延迟要求：主备读可分流、写单点；链式写流水线、尾延迟高。failover 都保已确认写。答案：<a href="docs/19-多种复制算法-怎么选.md">docs/19</a>。</p></details>
     <details><summary>＋ 10. UNIQUE 索引在 LSM 里难在哪？</summary><p>写入是追加的，冲突检查要读；用 pending claims 占位 + 前缀 planner 加速。答案：<a href=".commit/9308f35-unique-index.md">.commit/9308f35</a>。</p></details>
-    <details><summary>＋ 11. 跳表和红黑树怎么选？</summary><p>本仓库两者皆有：默认 skiplist（实现短、并发友好、期望 O(log n)，确定性种子保测试可重现），红黑树由 <code>rbtree.zig</code> 提供（最坏 O(log n)、省塔指针、无 PRNG），经 <code>Options.memtable_backend</code> 切换；两者共享同一契约与“backends agree”一致性单测。答案：<a href=".data-structures/skiplist.md">skiplist</a>、<a href=".data-structures/rbtree.md">rbtree</a>。</p></details>
+    <details><summary>＋ 11. 跳表和红黑树怎么选？</summary><p>本仓库两者皆有：默认 skiplist（实现短、并发友好、期望 O(log n)，确定性种子保测试可重现），红黑树由 <code>src/kv/rbtree.zig</code> 提供（最坏 O(log n)、省塔指针、无 PRNG），经 <code>Options.memtable_backend</code> 切换；两者共享同一契约与“backends agree”一致性单测。答案：<a href=".data-structures/skiplist.md">skiplist</a>、<a href=".data-structures/rbtree.md">rbtree</a>。</p></details>
     <details><summary>＋ 12. 传输层为什么不做 ACK 重传？</summary><p>Raft 活性本就建在不可靠网络假设上，心跳/复制重试兜底；加 ACK 只加延迟和 bug。答案：<a href=".commit/1caac21-raft-tcp-transport.md">.commit/1caac21</a>。</p></details>
   </div>
 </section>

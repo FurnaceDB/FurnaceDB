@@ -1,7 +1,7 @@
 # SSTable：压缩饼干与图书馆藏书
 
-> 源码：`src/sstable.zig:1-882`，块尾/脚注格式见文件头 `sstable.zig:1-7`，
-> 常量 `sstable.zig:14-28`，读写 `verifyBlock` 在 `sstable.zig:75-88`
+> 源码：`src/kv/sstable.zig:1-882`，块尾/脚注格式见文件头 `src/kv/sstable.zig:1-7`，
+> 常量 `src/kv/sstable.zig:14-28`，读写 `verifyBlock` 在 `src/kv/sstable.zig:75-88`
 > 学习目标：画出文件五段式、讲清前缀压缩/Bloom/CRC三招、会用TableBuilder。
 
 ## 开场：装订毕业纪念册
@@ -28,24 +28,24 @@ MemTable 黑板写满 → 抄一遍排好序 → 装订成一本 SSTable 搬进�
 └──────────────┘└──────────────┘      └─────────┘└─────────┘└─────────────┘
 trailer = 压缩类型(1B) ++ masked_crc32c(压缩后数据++类型)(4B)
 footer  = index_off u64 ++ index_len u64 ++ filter_off u64 ++ filter_len u64 ++ magic u64
-magic   = 0x5a47454c42424550 ("PPEBLEGZ"-ish, sstable.zig:21, 自创格式!)
+magic   = 0x5a47454c42424550 ("PPEBLEGZ"-ish, src/kv/sstable.zig:21, 自创格式!)
 ```
 
 **三个压缩饼干技巧**：
 
 1. **前缀压缩**：块内条目按序排，相邻 key 前缀相同的部分只存“和上一条相同几个字节”。
-   `sharedPrefix`（`sstable.zig:30-35`）算重叠，restarts 每 16 条（`restart_interval`）存一个完整 key 做跳表入口
+   `sharedPrefix`（`src/kv/sstable.zig:30-35`）算重叠，restarts 每 16 条（`restart_interval`）存一个完整 key 做跳表入口
    （准确说是块内二分索引的锚点，与 MemTable 的 skiplist 后端是两回事）。
 2. **Bloom 过滤器**：1KB + 7 探针（`filter_bytes/filter_probes`）。`get` 前先问“这本书可能有这个 key 吗”，
    没有就跳过整本书 —— 读放大的守门员。
-3. **CRC 防伪**：每块 5 字节 trailer，`verifyBlock` 解包时验货（`sstable.zig:75-88`），
+3. **CRC 防伪**：每块 5 字节 trailer，`verifyBlock` 解包时验货（`src/kv/sstable.zig:75-88`），
    坏了报 `error.Corruption`。压缩类型字节不对 → `UnsupportedCompression`。
 
 > 注意：`Reader` 是**懒汉式**（lazy decode）—— 打开只解析 footer/filter/index
 > （给点查留路），点查（`getChain`）经块索引二分、最多解两块进两槽 scratch，
 > 全量扫描才走 `ensureEntries` 一次解完。只被 bloom 拒掉的表约等于没花钱。
 > `BlockCache` 与 SST 数据块无关——它只装 blob 文件镜像（`blob-<num>` 键，
-> 见 `db.zig` 解析路径）；解码块缓存是下一步，不在这轮。
+> 见 `src/kv/db.zig` 解析路径）；解码块缓存是下一步，不在这轮。
 
 ## 写书：TableBuilder
 
@@ -65,8 +65,8 @@ defer gpa.free(bytes);
 
 ## 文件名人类学
 
-`src/filenames.zig`（69 行小文件）：`MANIFEST-xxx`、`000123.sst`、`BLOB-*.blob`、`*.log` 解析。
-`DB.sstables()` 返回的 `SstableInfo`（`options.zig:125-138`）就是靠它 + Manifest 拼出来的，
+`src/kv/filenames.zig`（69 行小文件）：`MANIFEST-xxx`、`000123.sst`、`BLOB-*.blob`、`*.log` 解析。
+`DB.sstables()` 返回的 `SstableInfo`（`src/kv/options.zig:125-138`）就是靠它 + Manifest 拼出来的，
 CLI `dump` 命令打印的 `L{d} #{d} entries=... [{s}..{s}]` 即此（`main.zig:156-170`）。
 
 ## 动手玩

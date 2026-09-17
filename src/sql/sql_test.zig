@@ -1164,3 +1164,21 @@ test "explain analyze reports actuals" {
     // Failing queries propagate the error, not a partial plan.
     try std.testing.expectError(error.DimensionMismatch, s.query(gpa, "EXPLAIN ANALYZE SELECT id FROM docs ORDER BY l2_distance(emb, '[1,2,3]');"));
 }
+
+test "sql_indexes view exposes vector params" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-idxview-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-idxview-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2), v INTEGER);", 0);
+    try expectExec(gpa, &s, "CREATE UNIQUE INDEX ux ON docs (v);", 0);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 4 METRIC cosine NPROBE 2 QUANTIZE sq8;", 0);
+    // Legacy explicit-column shape is unchanged.
+    try expectQuery(gpa, &s, "SELECT name, tbl, is_unique, cols FROM sql_indexes ORDER BY name;", &.{ "iv|docs|0|emb", "ux|docs|1|v" });
+    // Vector params: NULL where not applicable.
+    try expectQuery(gpa, &s, "SELECT name, kind, vmetric, vlists, vnprobe, vquant FROM sql_indexes ORDER BY name;", &.{ "iv|ivf|cosine|4|2|sq8", "ux|btree|NULL|NULL|NULL|NULL" });
+}

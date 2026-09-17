@@ -1,7 +1,7 @@
 # CLI 动词与一次 stdout 死锁：设计与编码手记
 
 > 对应改动：`src/main.zig`（`run()` 全走注入 writer＋6 个新动词＋3 个单测）、
-> `build.zig`（exe 单测并入 `test` 步骤）、`src/db.zig`（`compactLevelRange`
+> `build.zig`（exe 单测并入 `test` 步骤）、`src/kv/db.zig`（`compactLevelRange`
 > 公开、`sstables` 复用）。验证：`zig build test` 退出 0，
 > `zig-out/bin/furnacedb put/get/verify/dump` 真机通过。
 

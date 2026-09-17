@@ -1,7 +1,7 @@
 # 压缩与 Blob：行李打包与超大托运
 
-> 源码：`src/compression.zig:1-107`，`src/snappy.zig:346` 行，`src/lz4.zig:238` 行，
-> `src/blob.zig:1-214`（magic/handle 见 `blob.zig:10-42`）
+> 源码：`src/kv/compression.zig:1-107`，`src/kv/snappy.zig:346` 行，`src/kv/lz4.zig:238` 行，
+> `src/kv/blob.zig:1-214`（magic/handle 见 `src/kv/blob.zig:10-42`）
 > 学习目标：选对压缩算法、讲清44B提取牌、说出GC何时删文件。
 
 ## 开场：搬家打包
@@ -13,8 +13,8 @@
 
 ## 压缩：三种打包法 + 一个空位
 
-`Compression`（`compression.zig:14-20`）是块级打包法，写在每块 trailer 的 1 字节标签里
-（`sstable.zig:23-25`：0=none, 1=snappy, 3=lz4）：
+`Compression`（`src/kv/compression.zig:14-20`）是块级打包法，写在每块 trailer 的 1 字节标签里
+（`src/kv/sstable.zig:23-25`：0=none, 1=snappy, 3=lz4）：
 
 | 法 | 比喻 | 源码 | 特点 |
 |---|---|---|---|
@@ -24,14 +24,14 @@
 | `zstd` | 物流外包 | `dlopen` 系统库（默认 level 3），缺库则 `UnsupportedCompression`，零构建依赖 |
 
 ```zig
-// compression.zig:51-68, 分配器永远第一参 (std惯例)
+// src/kv/compression.zig:51-68, 分配器永远第一参 (std惯例)
 const enc = try compression.compress(gpa, .snappy, block);
 defer gpa.free(enc);
 const dec = try compression.decompress(gpa, .snappy, enc);
 defer gpa.free(dec);
 ```
 
-读侧守卫（`sstable.zig:84-87`）：先看**原始字节**是不是认识的标签，
+读侧守卫（`src/kv/sstable.zig:84-87`）：先看**原始字节**是不是认识的标签，
 不认识直接报错，别信 `fromU8` 的 fail-open 默认（注释写明了为什么）。
 
 选型口诀：**热数据 lz4/snappy（CPU 换 I/O），冷数据 zstd（压得最狠，解稍慢），本来就不读的用 none**。
@@ -40,7 +40,7 @@ defer gpa.free(dec);
 
 ## Blob：超大行李去托运
 
-值太大（`>= blob_threshold_bytes`，0=关闭，`options.zig:64`）塞 SST 会让 compaction
+值太大（`>= blob_threshold_bytes`，0=关闭，`src/kv/options.zig:64`）塞 SST 会让 compaction
 反复搬大件 —— 分离出去：SST 只留 44 字节**提取牌**，真身放 `BLOB-<num>.blob`。
 
 ```
@@ -49,14 +49,14 @@ SST内: key → BlobHandle(44B) = magic(16B "\x00__furnace_blob1") ++ file_num u
 BLOB文件: key_len ++ key ++ seq u64 ++ codec u8 ++ val_len ++ stored(压缩后) ++ crc
 ```
 
-- `BlobHandle.encode/decode`（`blob.zig:21-41`）：magic + CRC 双保险，
+- `BlobHandle.encode/decode`（`src/kv/blob.zig:21-41`）：magic + CRC 双保险，
   内联值撞 magic 但 CRC 不过 → fail-open 当普通值读，不崩。
-- `appendRecord`（`blob.zig:54` 起）：`stored` 按 `blob_compression` 压缩，handle 记**未压缩长度**。
+- `appendRecord`（`src/kv/blob.zig:54` 起）：`stored` 按 `blob_compression` 压缩，handle 记**未压缩长度**。
 - GC：`DB` 定期扫“还有谁指着这个 blob”，没人指就删文件。compaction 搬 SST 时 handle 原样搬（和 Merge 操作数同理：不拆包）。
 - `DeleteSized` 的 size 只是 WAL 里的 advisory（README 行 64-66），不进 GC 启发式 —— 别指望它省空间。
 
 ```zig
-// options.zig:64-65
+// src/kv/options.zig:64-65
 .{ .blob_threshold_bytes = 1024, .blob_compression = .snappy }
 ```
 

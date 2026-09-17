@@ -1,6 +1,6 @@
 # 三编解码：Snappy / LZ4 / Zstd（行李打包术）
 
-> 一句话：解决“块太大、IO 太贵”——像托运行李选压缩袋：Snappy 快、LZ4 更省、Zstd 最狠但要外借工具；源码 `src/compression.zig` 门面 + `src/snappy.zig/lz4.zig/zstd.zig`，`zstd` 经 `dlopen` 运行时加载，最早 `68f5aed`，dlopen 见 `5e1dbca`，堆表见 `870ba01`，脏水见 `104d6f2`。
+> 一句话：解决“块太大、IO 太贵”——像托运行李选压缩袋：Snappy 快、LZ4 更省、Zstd 最狠但要外借工具；源码 `src/kv/compression.zig` 门面 + `src/kv/snappy.zig/lz4.zig/zstd.zig`，`zstd` 经 `dlopen` 运行时加载，最早 `68f5aed`，dlopen 见 `5e1dbca`，堆表见 `870ba01`，脏水见 `104d6f2`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -40,19 +40,19 @@ trailer 切分 → 重算 crc32c 比对 → 按 ctype 调 decode
 | 编解码 | 速度 | 压缩比 | 实现 | 脏水策略 |
 |---|---|---|---|---|
 | none | 最快 | 1.0 | 恒等 | 只验 CRC |
-| Snappy | 快 | 中 | 自研 `snappy.zig` | 坏流→Corruption |
-| LZ4 | 较快 | 中高 | 自研 `lz4.zig`，`max_decode_bytes` 封顶 | 超限/越界→Corruption |
+| Snappy | 快 | 中 | 自研 `src/kv/snappy.zig` | 坏流→Corruption |
+| LZ4 | 较快 | 中高 | 自研 `src/kv/lz4.zig`，`max_decode_bytes` 封顶 | 超限/越界→Corruption |
 | Zstd | 慢（但比 IO 便宜） | 最高 | `dlopen` 系统 lib，缺库则不可用 | 长度不符/截断→Corruption |
 
 Zstd dlopen 要点：绝对路径优先候选、只绑五函数、输出 1GB 封顶、版本≥1.5.7、无 libc 目标不支持（诚实 `available()`）。
 
 ## 4 源码实现（以符号名为准）
 
-- `src/compression.zig`：`Compression` 枚举（`none/snappy/zstd/lz4`，约 2–27）、`name()`、`encode/decode` 门面。
-- `src/snappy.zig`：自研编解码 + `Corruption` 分支（`f74f507` 加固）。
-- `src/lz4.zig`：`decode`（约 117–171，全分支 `Corruption`）、`max_decode_bytes` 封顶。
-- `src/zstd.zig`：`available/isSupportedTarget/encode/decode`（约 94–159）、`dlopen` 候选路径、五函数绑定、`want > max_decode_bytes→Corruption`。
-- `src/sstable.zig`：`encodeTrailer/decodeTrailer`（约 68–84，`crc(block+ctype)`），`ctype` 未知即腐败（见 crc 篇）。
+- `src/kv/compression.zig`：`Compression` 枚举（`none/snappy/zstd/lz4`，约 2–27）、`name()`、`encode/decode` 门面。
+- `src/kv/snappy.zig`：自研编解码 + `Corruption` 分支（`f74f507` 加固）。
+- `src/kv/lz4.zig`：`decode`（约 117–171，全分支 `Corruption`）、`max_decode_bytes` 封顶。
+- `src/kv/zstd.zig`：`available/isSupportedTarget/encode/decode`（约 94–159）、`dlopen` 候选路径、五函数绑定、`want > max_decode_bytes→Corruption`。
+- `src/kv/sstable.zig`：`encodeTrailer/decodeTrailer`（约 68–84，`crc(block+ctype)`），`ctype` 未知即腐败（见 crc 篇）。
 
 ## 5 在本仓库的演进（git show 核实）
 
@@ -68,10 +68,10 @@ Zstd dlopen 要点：绝对路径优先候选、只绑五函数、输出 1GB 封
 
 1. 门面单测：
 ```sh
-zig test src/compression.zig
-zig test src/snappy.zig
-zig test src/lz4.zig
-zig test src/zstd.zig
+zig test src/kv/compression.zig
+zig test src/kv/snappy.zig
+zig test src/kv/lz4.zig
+zig test src/kv/zstd.zig
 ```
 
 2. 有无 zstd 对比：

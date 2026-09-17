@@ -25,7 +25,7 @@ const v2 = try m.get("k", 2, gpa);   // → "base,m1"? 还是 "base"? 为什么?
 **预期**：`get(k,2)` 见 `base+m1`（merge 煮了），`get(k,99)` 为 null（DEL 盖帽），
 `isShadowed=true`（配料救不活销户）。`get(k,1)` 回 `base`（时光机）。
 
-**思考**：DEL 上面再叠 MERGE 能复活吗？`getChain` 哪一行决定了不能？（看 `memtable.zig: MemTable.getChain`）
+**思考**：DEL 上面再叠 MERGE 能复活吗？`getChain` 哪一行决定了不能？（看 `src/kv/memtable.zig: MemTable.getChain`）
 
 **小实验（换后端）**：把上面的 `.skiplist` 换成 `.rbtree`，同一套断言应完全相同——两后端契约逐项一致；
 再跑 `zig test src/root.zig --test-filter "rbtree"`，看红黑树不变量与 fuzz 对照模型怎么查。
@@ -43,7 +43,7 @@ furnacedb verify /tmp/lab2  # ok: levels/files/entries
 furnacedb dump /tmp/lab2    # 看 L0 文件与 [smallest..largest]
 ```
 
-**预期**：半截尾不影响已提交数据（WAL 读到坏 CRC 即停，`wal.zig:166-168`）。
+**预期**：半截尾不影响已提交数据（WAL 读到坏 CRC 即停，`src/kv/wal.zig:166-168`）。
 `dump` 看到 flush 前 L0 为空、flush 后有书；`verify` 交叠检查全过。
 
 **思考**：`disable_wal=true` 重来一次，kill -9 后 `a` 还在吗？为什么 SST 里的数据不受影响？
@@ -81,7 +81,7 @@ std.debug.print("flush={d} compact={d} sst={d} sst_reads={d} hits={d}/{d}\n", .{
 zig test src/root.zig --test-filter "raft_cluster" -v  # 看沙盘剧本名
 ```
 
-剧本（对照 `raft_cluster.zig` 单测照着念）：
+剧本（对照 `src/raft/raft_cluster.zig` 单测照着念）：
 1. `runUntilLeader` 选主 → `propose` 写 → `waitCommitted/waitApplied` 过半确认
 2. `kill(leader)` → `tickN` 看重选（election 10..20 tick + 随机）
 3. 老主 `restart` → 追 log（splice 对账，已提交绝不换）
@@ -89,7 +89,7 @@ zig test src/root.zig --test-filter "raft_cluster" -v  # 看沙盘剧本名
 5. 掉队太久 → 收 snapshot 整柜（`compact` 移 base）
 
 **思考**：为什么读要走 ReadIndex 而不能直接读 follower？（stale 读反例）
-同 term 老 leader 收到新 leader 心跳为什么 step down 而不是 panic？（toydb delta，`raft_node.zig:1-19`）
+同 term 老 leader 收到新 leader 心跳为什么 step down 而不是 panic？（toydb delta，`src/raft/raft_node.zig:1-19`）
 
 ## 统一自测卷（10 分钟，8/10 过）
 

@@ -1800,6 +1800,31 @@ pub const SQL = struct {
                 // failure: no errdefer may cross the move either way.
                 try appendBinding(gpa, &blist, alias, "cols", .{ .text = try colcsv.toOwnedSlice(gpa) });
                 blen += 1;
+                // Vector params (NULL = not a vector index): kind/vmetric
+                // text, vlists/vnprobe integers.
+                if (ix.vector) |vd| {
+                    try appendBinding(gpa, &blist, alias, "kind", .{ .text = try gpa.dupe(u8, "ivf") });
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vmetric", .{ .text = try gpa.dupe(u8, vd.metric.name()) });
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vlists", .{ .integer = @intCast(vd.lists) });
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vnprobe", .{ .integer = @intCast(vd.nprobe) });
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vquant", .{ .text = try gpa.dupe(u8, vd.quant.name()) });
+                    blen += 1;
+                } else {
+                    try appendBinding(gpa, &blist, alias, "kind", .{ .text = try gpa.dupe(u8, "btree") });
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vmetric", .null);
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vlists", .null);
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vnprobe", .null);
+                    blen += 1;
+                    try appendBinding(gpa, &blist, alias, "vquant", .null);
+                    blen += 1;
+                }
                 try out.append(gpa, .{ .bindings = try blist.toOwnedSlice(gpa) });
             }
         }
@@ -2306,7 +2331,7 @@ pub const SQL = struct {
 // ---- scopes, bindings, work rows ----
 
 const catalog_view_cols: []const []const u8 = &.{ "name", "sql" };
-const indexes_view_cols: []const []const u8 = &.{ "name", "tbl", "is_unique", "cols" };
+const indexes_view_cols: []const []const u8 = &.{ "name", "tbl", "is_unique", "cols", "kind", "vmetric", "vlists", "vnprobe", "vquant" };
 
 /// Planned index seek: equality values for an index's leading columns.
 /// The executor still applies the full WHERE afterwards (belt and

@@ -1,6 +1,6 @@
 # MVCC 事务与 UNIQUE 索引：时光机里的第一优胜者
 
-> 一句话：它是“BEGIN 拍照、写进草稿、COMMIT 比谁先交卷”的快照隔离事务 + 唯一二级索引，像考场交卷与点名册，源码在 `src/txn.zig`（`Txn/KV/Savepoint/SeenSchema`），最早见 `ab7f6f0`，冲突/GC/索引见 `a355461/8b69c1e/9308f35`。（行号漂移，以符号名为准）
+> 一句话：它是“BEGIN 拍照、写进草稿、COMMIT 比谁先交卷”的快照隔离事务 + 唯一二级索引，像考场交卷与点名册，源码在 `src/txn/txn.zig`（`Txn/KV/Savepoint/SeenSchema`），最早见 `ab7f6f0`，冲突/GC/索引见 `a355461/8b69c1e/9308f35`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -32,18 +32,18 @@ UNIQUE：索引表（uniqKey→pk）+ pending claims（本 txn 占位）+ 前缀
 
 ## 4 源码实现
 
-- `src/txn.zig: MirrorOp/KV/State/Savepoint/SeenSchema/Txn`：草稿折叠、KV 拥有语义、状态机（active/committed/rolledback）、savepoint 深拷贝（`cloneMirror`）、schema 观测。
-- `src/txn.zig: Txn.begin/deinit/commit`：`begin` 取 `newSnapshot + registerTxn`；`deinit` active 自动 `abortActive`（RAII）；`commit` 先冲突检（点精确走 DB 冲突索引 + 区间 fence），冲突自滚返 `WriteConflict`，只读永不冲突，通过则 Batch apply。
+- `src/txn/txn.zig: MirrorOp/KV/State/Savepoint/SeenSchema/Txn`：草稿折叠、KV 拥有语义、状态机（active/committed/rolledback）、savepoint 深拷贝（`cloneMirror`）、schema 观测。
+- `src/txn/txn.zig: Txn.begin/deinit/commit`：`begin` 取 `newSnapshot + registerTxn`；`deinit` active 自动 `abortActive`（RAII）；`commit` 先冲突检（点精确走 DB 冲突索引 + 区间 fence），冲突自滚返 `WriteConflict`，只读永不冲突，通过则 Batch apply。
 - 只读优化：read-only txn 跳过冲突检；`SELECT FOR UPDATE`（`8b69c1e`）显式加锁读。
 - UNIQUE（`9308f35`，`sql_exec/txn` 配合）：DDL 建索引表、写时维护 + pending claims 占位、读走前缀 planner（等值直达）、`EXPLAIN` 展示路径。
-- 配套 DB 侧（以符号名为准）：`registerTxn/nextTxnId/oldest-snapshot GC/metrics`（`a355461` 加 `db.zig 265 行`）。
+- 配套 DB 侧（以符号名为准）：`registerTxn/nextTxnId/oldest-snapshot GC/metrics`（`a355461` 加 `src/kv/db.zig 265 行`）。
 - 以符号名为准：搜 `Txn.begin`、`Txn.commit`、`WriteConflict`、`Savepoint`、`pending claims` 即到。
 
 ## 5 在本仓库的演进
 
-- `ab7f6f0` snapshot-isolated txn：`txn.zig 438 行` + SQL 动词（BEGIN/COMMIT/ROLLBACK），零改 `db.zig` 核心读路径（只加只读 merger 取 accessor）。
-- `a355461` P0：`txn.zig 129 + db.zig 265 行`，first-committer-wins + oldest-snapshot version GC + metrics。
-- `8b69c1e` complete MVCC：`txn.zig 399 行`，schema conflicts + fail-closed blob GC + SELECT FOR UPDATE + savepoints。
+- `ab7f6f0` snapshot-isolated txn：`src/txn/txn.zig 438 行` + SQL 动词（BEGIN/COMMIT/ROLLBACK），零改 `src/kv/db.zig` 核心读路径（只加只读 merger 取 accessor）。
+- `a355461` P0：`src/txn/txn.zig 129 + src/kv/db.zig 265 行`，first-committer-wins + oldest-snapshot version GC + metrics。
+- `8b69c1e` complete MVCC：`src/txn/txn.zig 399 行`，schema conflicts + fail-closed blob GC + SELECT FOR UPDATE + savepoints。
 - `9308f35` UNIQUE：`sql_exec 1218 行`大改 + planner/EXPLAIN + pending claims（索引与事务会师）。
 - `4db914b` 附带：列名修正等一致性小改（crash 实证周期的整理）。
 - 以 git 为准：`git show ab7f6f0 --stat` 看 txn 出生清单；`git show 9308f35 --stat` 看索引落点。

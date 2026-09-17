@@ -1,6 +1,6 @@
 # 压缩理架算法：三权分立与并行搬书（compaction）
 
-> 一句话：解决“L0 越堆越乱、读放大爆炸”——像图书馆闭馆理架：挑书→并行搬→原子换目录；源码 `src/db.zig:compact/buildChunkFiles/publishBuiltFiles/emitParallel`，最早 `68f5aed`，range 见 `e4c6e03`，并行见 `723bf33`。
+> 一句话：解决“L0 越堆越乱、读放大爆炸”——像图书馆闭馆理架：挑书→并行搬→原子换目录；源码 `src/kv/db.zig:compact/buildChunkFiles/publishBuiltFiles/emitParallel`，最早 `68f5aed`，range 见 `e4c6e03`，并行见 `723bf33`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -50,8 +50,8 @@ publishBuiltFiles(target, built); // 原子换图
 
 ## 4 源码实现（以符号名为准）
 
-- `src/db.zig`：`buildChunkFiles`（约 55）、`publishBuiltFiles`（约 1896）、`emitParallel`（约 1996）、`compact`（约 1676）、`compactUniversal`（约 1658）、`compactLevelRange`（约 2111）、`compactLevelSubcompacted`（约 2104）、`checkLevels`（约 2384）、`getMetrics`。
-- `src/manifest.zig`：`num_levels=7`、版本切换/原子落盘；`src/sstable.zig:TableBuilder/TableReader` 负责新书编码与校验；`src/options.zig` 可调 L0 阈值与 parts 数。
+- `src/kv/db.zig`：`buildChunkFiles`（约 55）、`publishBuiltFiles`（约 1896）、`emitParallel`（约 1996）、`compact`（约 1676）、`compactUniversal`（约 1658）、`compactLevelRange`（约 2111）、`compactLevelSubcompacted`（约 2104）、`checkLevels`（约 2384）、`getMetrics`。
+- `src/kv/manifest.zig`：`num_levels=7`、版本切换/原子落盘；`src/kv/sstable.zig:TableBuilder/TableReader` 负责新书编码与校验；`src/kv/options.zig` 可调 L0 阈值与 parts 数。
 - 并行要点：arena 隔离分配、`Io.Group` 调度、有序发表；分配器规则“谁分配谁释放”，三个历史 bug 全是 arena/越界释放（见 `docs/parallel-subcompaction.md`）。
 
 ## 5 在本仓库的演进（git log 核实）
@@ -76,7 +76,7 @@ zig build
 
 2. 并行子压缩单测：
 ```sh
-zig test src/db_test.zig
+zig test src/kv/db_test.zig
 # 找 compactLevelSubcompacted / parallel 相关用例，看 parts=4 是否有序发表
 ```
 

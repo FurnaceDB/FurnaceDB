@@ -1,6 +1,6 @@
 # Raft 日志与状态机：三个图书馆抄书选馆长
 
-> 一句话：它是“多数派说了算”的复制日志 + 节点状态机，像三个分馆选馆长抄书，源码在 `src/raft_log.zig`（`RaftLog`）+ `src/raft_node.zig`（`Node/Config/StateMachine`）+ `src/raft_types.zig`（`Term/Index/Entry`），最早见 `6dddbe5`，exact-once/quorum 见 `dcdba66/f74f507`。（行号漂移，以符号名为准）
+> 一句话：它是“多数派说了算”的复制日志 + 节点状态机，像三个分馆选馆长抄书，源码在 `src/raft/raft_log.zig`（`RaftLog`）+ `src/raft/raft_node.zig`（`Node/Config/StateMachine`）+ `src/raft/raft_types.zig`（`Term/Index/Entry`），最早见 `6dddbe5`，exact-once/quorum 见 `dcdba66/f74f507`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -31,11 +31,11 @@ Config：election 10..20 tick，heartbeat 4 tick，max_append 100，snapshot_thr
 
 ## 4 源码实现
 
-- `src/raft_types.zig: NodeID/Term/Index/ReadSequence/RequestID/Entry`：ID 类型与 `Entry{index,term,command}`（`clone/deinit` 深拷贝语义）。
-- `src/raft_log.zig: RaftLog`：`init/deinit/lastIndex/lastTerm/has/get/append/commit/splice/compact`；文件头注释四不变量（contiguous、term 非减、不超当前 term、已提交不截不换）；`splice` 三断言（touch log、不回退 base、不换已提交）。
-- `src/raft_node.zig: Node/Config/StateMachine`：`Config` 默认值即上表；`StateMachine` vtable（`apply/read/takeSnapshot/installSnapshot`，apply 错也计 applied + 回 abort，确定性要求）；`propose(command, reply_to, id)` 客户端入口；角色结构体 `Follower/Candidate/Progress`。
-- `src/raft_node.zig` 头注释 delta（必读）：同 term leader claim 让位不 panic、同 term 拉票 fast-deny、`reply_to` 直接路由、快照三件套。
-- 持久化 `src/raft_persist.zig` + 落盘 `src/raft_store.zig`（furnace 存 log），沙盘 `src/raft_cluster.zig`（`propose/waitCommitted/waitApplied/kill/restart`）。
+- `src/raft/raft_types.zig: NodeID/Term/Index/ReadSequence/RequestID/Entry`：ID 类型与 `Entry{index,term,command}`（`clone/deinit` 深拷贝语义）。
+- `src/raft/raft_log.zig: RaftLog`：`init/deinit/lastIndex/lastTerm/has/get/append/commit/splice/compact`；文件头注释四不变量（contiguous、term 非减、不超当前 term、已提交不截不换）；`splice` 三断言（touch log、不回退 base、不换已提交）。
+- `src/raft/raft_node.zig: Node/Config/StateMachine`：`Config` 默认值即上表；`StateMachine` vtable（`apply/read/takeSnapshot/installSnapshot`，apply 错也计 applied + 回 abort，确定性要求）；`propose(command, reply_to, id)` 客户端入口；角色结构体 `Follower/Candidate/Progress`。
+- `src/raft/raft_node.zig` 头注释 delta（必读）：同 term leader claim 让位不 panic、同 term 拉票 fast-deny、`reply_to` 直接路由、快照三件套。
+- 持久化 `src/raft/raft_persist.zig` + 落盘 `src/raft/raft_store.zig`（furnace 存 log），沙盘 `src/raft/raft_cluster.zig`（`propose/waitCommitted/waitApplied/kill/restart`）。
 - 以符号名为准：搜 `RaftLog.splice`、`Node.propose`、`StateMachine.apply` 即到。
 
 ## 5 在本仓库的演进
@@ -56,7 +56,7 @@ Config：election 10..20 tick，heartbeat 4 tick，max_append 100，snapshot_thr
 zig test src/root.zig --test-filter "raft_cluster" -v
 ```
 
-照 `raft_cluster.zig` 单测念：`runUntilLeader→propose→waitCommitted/waitApplied→kill(leader)→tickN 重选→restart 追 log（splice）`。
+照 `src/raft/raft_cluster.zig` 单测念：`runUntilLeader→propose→waitCommitted/waitApplied→kill(leader)→tickN 重选→restart 追 log（splice）`。
 
 实验 2——少数派写不提交：隔离少数派后 propose，看提交停住；愈合后再提交（quorum 保护眼见为实）。
 

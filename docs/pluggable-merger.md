@@ -1,9 +1,9 @@
 # 可插拔 Merger：设计与编码手记
 
-> 对应改动：`src/merger.zig`（`Merger` vtable＋默认/分号实现）、
-> `src/options.zig`（`merger_name`＋`merger()`）、`src/iterator.zig`
-> （`IterOptions.merger`＋两处内联装配消除）、`src/db.zig`
-> （`foldLevelChain` 与三处 `newIter*` 走配置）、`src/util.zig`
+> 对应改动：`src/kv/merger.zig`（`Merger` vtable＋默认/分号实现）、
+> `src/kv/options.zig`（`merger_name`＋`merger()`）、`src/kv/iterator.zig`
+> （`IterOptions.merger`＋两处内联装配消除）、`src/kv/db.zig`
+> （`foldLevelChain` 与三处 `newIter*` 走配置）、`src/kv/util.zig`
 > （`assembleMergeChain` 收敛为默认实现的薄包装）。
 > 验证：159/159（新增 merger 单测×2、options 选择、DB 端到端）。
 

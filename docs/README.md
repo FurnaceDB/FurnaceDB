@@ -15,40 +15,41 @@
 
 | 篇 | 核心概念 | 关键源码 | 实验 |
 |---|---|---|---|
-| `01-内部键-时间邮戳.md` | 全序、MVCC 可见性 `seq≤snapshot` | `keys.zig:108-133` | Lab1 前半 |
-| `02-跳表与内存表-小黑板.md` | 跳表 `O(log n)`、后端可插拔、版本链折叠 | `skiplist.zig:65-79` `rbtree.zig: RBTree` `options.zig: MemtableBackend` `memtable.zig: MemTable.getChain` | Lab1 后半 |
-| `06-Batch与Iterator-打包员与导游.md` | 原子性、快照隔离、区间语义 | `batch.zig:55-72` `iterator.zig:13-22` | Lab1 |
+| `01-内部键-时间邮戳.md` | 全序、MVCC 可见性 `seq≤snapshot` | `src/kv/keys.zig:108-133` | Lab1 前半 |
+| `02-跳表与内存表-小黑板.md` | 跳表 `O(log n)`、后端可插拔、版本链折叠 | `src/kv/skiplist.zig:65-79` `src/kv/rbtree.zig: RBTree` `src/kv/options.zig: MemtableBackend` `src/kv/memtable.zig: MemTable.getChain` | Lab1 后半 |
+| `06-Batch与Iterator-打包员与导游.md` | 原子性、快照隔离、区间语义 | `src/kv/batch.zig:55-72` `src/kv/iterator.zig:13-22` | Lab1 |
 
 ## L2 持久化（第 2 周，对应操作系统）
 
 | 篇 | 核心概念 | 关键源码 | 实验 |
 |---|---|---|---|
-| `03-WAL-黑匣子.md` | 帧化、CRC、撕裂截断、fsync | `wal.zig:67-121,132-204` | Lab2 |
-| `04-SSTable-压缩饼干.md` | 前缀压缩、restart、Bloom、trailer | `sstable.zig:30-88` | Lab2 |
-| `05-Manifest-楼层管理员.md` | L0 可重叠/L1+ 有序、原子换图 | `manifest.zig:12,43-79` | Lab2 |
-| `07-DB-城市大脑.md`（前半） | flush、恢复三步、Metrics | `db.zig` flush/恢复 | Lab2 |
+| `03-WAL-黑匣子.md` | 帧化、CRC、撕裂截断、fsync | `src/kv/wal.zig:67-121,132-204` | Lab2 |
+| `04-SSTable-压缩饼干.md` | 前缀压缩、restart、Bloom、trailer | `src/kv/sstable.zig:30-88` | Lab2 |
+| `05-Manifest-楼层管理员.md` | L0 可重叠/L1+ 有序、原子换图 | `src/kv/manifest.zig:12,43-79` | Lab2 |
+| `07-DB-城市大脑.md`（前半） | flush、恢复三步、Metrics | `src/kv/db.zig` flush/恢复 | Lab2 |
 
 ## L3 演进与代价（第 3 周，对应数据库进阶）
 
 | 篇 | 核心概念 | 关键源码 | 实验 |
 |---|---|---|---|
-| `07-DB-城市大脑.md`（后半） | compaction 三权分立、三种风格 | `db.zig:buildChunkFiles/publish` | Lab3 |
+| `07-DB-城市大脑.md`（后半） | compaction 三权分立、三种风格 | `src/kv/db.zig:buildChunkFiles/publish` | Lab3 |
 | `08-压缩与Blob-行李托运.md` + `12-压缩双子星-内脏.md` | 熵、字典编码、分离式存储/GC | `compression/snappy/lz4/blob.zig` | Lab3 |
 | `11-边角关键-印章耳朵与缓存.md` | 文件分类、监听器、VFS、前缀过滤、LRU | `filenames/events/vfs/blockprop/filecache` | Lab3 |
-| 手记 `pluggable-merger` + `parallel-subcompaction` | 读时装配、arena 隔离、有序发表 | `merger.zig` `db.zig:emitParallel` | Lab3 |
+| 手记 `pluggable-merger` + `parallel-subcompaction` | 读时装配、arena 隔离、有序发表 | `src/kv/merger.zig` `src/kv/db.zig:emitParallel` | Lab3 |
 
 ## L4 分布式（第 4 周，对应分布式系统）
 
 | 篇 | 核心概念 | 关键源码 | 实验 |
 |---|---|---|---|
-| `09-Raft-选馆长抄书.md` | 选主/复制/提交/ReadIndex | `raft_node.zig:1-49` | Lab4 |
-| `18-主从复制-一主多从.md` | 角色/读写分级/延迟/故障转移 | `replication.zig` | Lab4 |
+| `09-Raft-选馆长抄书.md` | 选主/复制/提交/ReadIndex | `src/raft/raft_node.zig:1-49` | Lab4 |
+| `18-主从复制-一主多从.md` | 角色/读写分级/延迟/故障转移 | `src/replication/replication.zig` | Lab4 |
 | `23-真网络-TCP传输.md` | 线格式/连接模型/teardown 四仗 | `raft_codec/net.zig` | 动手：回环三节点 |
 | `19-多种复制算法-怎么选.md` | Raft/链式/主备选型+双铁律 | `repl_core/chain/primary_backup.zig` | Lab4 |
 | `20-种子与恶意输入.md` | 多种子矩阵+脏水电池+两战果 | `util.testSeed/hostile_test.zig` | 全 Lab |
 | `21-SQL-迷你数据库.md` | 词法/语法/执行+三铁律 | `sql_lex/parse/exec/test.zig` | 动手：CLI sql 动词 |
-| `22-事务-快照隔离.md` | 四件套+读合并+不保证 | `txn.zig` + SQL 事务语句 | 动手：双句柄隔离实验 |
-| `13-Raft深水区-日志与沙盘.md` | splice/compact、持久化、沙盘剧本 | `raft_log.zig:83-131` `raft_cluster.zig` | Lab4 |
+| `22-事务-快照隔离.md` | 四件套+读合并+不保证 | `src/txn/txn.zig` + SQL 事务语句 | 动手：双句柄隔离实验 |
+| `24-向量检索-IVF索引.md` | 指纹列/距离函数/候选集窄化+六条边界 | `src/vec/` + SQL 向量语句 | 动手：vecbench recall 矩阵 |
+| `13-Raft深水区-日志与沙盘.md` | splice/compact、持久化、沙盘剧本 | `src/raft/raft_log.zig:83-131` `src/raft/raft_cluster.zig` | Lab4 |
 | `10-工具箱-旋钮与质检员.md` + 手记 `cli-stdout-ipc` | 配置、CLI、metamorphic 参考模型 | `options/main/metamorphic` | 全 Lab |
 
 ## 工具篇（随时查）

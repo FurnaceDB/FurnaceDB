@@ -1,6 +1,6 @@
 # Raft 选主与日志复制：三个图书馆选馆长抄书
 
-> 一句话：解决“多机如何对同一日志达成一致”——像选馆长+抄书：多数派投票、心跳续约、日志多数复制才算数；源码 `src/raft_node.zig:Node/tick/propose` + `src/raft_cluster.zig:Cluster.tick` + `src/raft_log.zig` + `src/raft_store.zig:FurnaceStateMachine`，骨架源 toydb， hardening 见 `6dddbe5/dcdba66/f74f507`，混沌见 `d5c22dd`。
+> 一句话：解决“多机如何对同一日志达成一致”——像选馆长+抄书：多数派投票、心跳续约、日志多数复制才算数；源码 `src/raft/raft_node.zig:Node/tick/propose` + `src/raft/raft_cluster.zig:Cluster.tick` + `src/raft/raft_log.zig` + `src/raft/raft_store.zig:FurnaceStateMachine`，骨架源 toydb， hardening 见 `6dddbe5/dcdba66/f74f507`，混沌见 `d5c22dd`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -55,9 +55,9 @@ term 3 | leader A ──heartbeat──► B,C
 
 ## 4 源码实现（以符号名为准）
 
-- `src/raft_node.zig`：`Node.open`（约 162）、`tick`（约 360）、`receive/takeOutbox/takeResponses`、`propose`（约 526）、`clientRead/clientStatus`、`roleTag/isLeader/leaderId`、`RaftMetrics`。
-- `src/raft_cluster.zig`：`Cluster`（约 22）、`open`（约 45）、`tick`（约 156，确定性一轮：收件→计时→投递）、`tickN`、`deliver`、`leader/runUntilLeader/propose`。
-- `src/raft_log.zig:RaftLog.get/compact/splice`、`src/raft_store.zig:FurnaceStateMachine.open`、`src/raft_persist.zig` commit 索引持久、`src/raft_types/message.zig` 任期/索引类型与包络。
+- `src/raft/raft_node.zig`：`Node.open`（约 162）、`tick`（约 360）、`receive/takeOutbox/takeResponses`、`propose`（约 526）、`clientRead/clientStatus`、`roleTag/isLeader/leaderId`、`RaftMetrics`。
+- `src/raft/raft_cluster.zig`：`Cluster`（约 22）、`open`（约 45）、`tick`（约 156，确定性一轮：收件→计时→投递）、`tickN`、`deliver`、`leader/runUntilLeader/propose`。
+- `src/raft/raft_log.zig:RaftLog.get/compact/splice`、`src/raft/raft_store.zig:FurnaceStateMachine.open`、`src/raft/raft_persist.zig` commit 索引持久、`src/raft_types/message.zig` 任期/索引类型与包络。
 - 快照/日志 GC：`compact(last_index,last_term)` 截头，落后者走快照重装（`dcdba66` 补重启覆盖）。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -73,20 +73,20 @@ term 3 | leader A ──heartbeat──► B,C
 
 1. 沙盘选主：
 ```sh
-zig test src/raft_cluster.zig -- --test-filter leader
-zig test src/raft_node.zig
+zig test src/raft/raft_cluster.zig -- --test-filter leader
+zig test src/raft/raft_node.zig
 ```
 
 2. 混沌收敛：
 ```sh
-zig test src/replication.zig
-zig test src/raft_cluster.zig -- --test-filter chaos
+zig test src/replication/replication.zig
+zig test src/raft/raft_cluster.zig -- --test-filter chaos
 # 看 kill/restart/partition 后 tickN 收敛 + metrics 断言
 ```
 
 3. 真网三节点（见 tcp-codec 篇）：
 ```sh
-zig test src/raft_net.zig
+zig test src/raft/raft_net.zig
 ```
 
 ## 7 自测 3 问（含答案）

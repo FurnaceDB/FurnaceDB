@@ -1,6 +1,6 @@
 # 真网络：给 Raft 通上 TCP
 
-> 底层：`src/raft_codec.zig`（线格式 v1）+ `src/raft_net.zig`（回环 TCP 网格）。
+> 底层：`src/raft/raft_codec.zig`（线格式 v1）+ `src/raft/raft_net.zig`（回环 TCP 网格）。
 > 设计手记见 `.commit/1caac21-raft-tcp-transport.md`。
 > 学习目标：说清线格式、连接模型、丢包语义与明确边界。
 

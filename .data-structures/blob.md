@@ -1,6 +1,6 @@
 # Blob：超大行李的托运处
 
-> 一句话：它是“大 value 搬出 SST、只留 44 字节存根”的分离存储，像机场超规行李托运，源码在 `src/blob.zig`（`BlobHandle/appendRecord`，`handle_len=44`），最早见 `68f5aed`，增量 append/GC/fail-closed 见 `870ba01/8b69c1e/4db914b`。（行号漂移，以符号名为准）
+> 一句话：它是“大 value 搬出 SST、只留 44 字节存根”的分离存储，像机场超规行李托运，源码在 `src/kv/blob.zig`（`BlobHandle/appendRecord`，`handle_len=44`），最早见 `68f5aed`，增量 append/GC/fail-closed 见 `870ba01/8b69c1e/4db914b`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -8,7 +8,7 @@
 
 ## 2 为什么需要它
 
-不用会怎样？大 value 混在 SST 里：块膨胀→前缀压缩失效→读小 key 也拖大块→compaction 搬大象→写放大爆炸。分离后 SST 只留小存根，compaction/缓存/扫描全变轻。对应 commit：`68f5aed` 建 `blob.zig`（约 170 行）；`e4c6e03` 接线 blob 读写；`870ba01` 做 blob cache + 增量 append（positional 尾写，不全量读改写）；`8b69c1e` 做 fail-closed GC；`4db914b` 做 GC rerun 实证。
+不用会怎样？大 value 混在 SST 里：块膨胀→前缀压缩失效→读小 key 也拖大块→compaction 搬大象→写放大爆炸。分离后 SST 只留小存根，compaction/缓存/扫描全变轻。对应 commit：`68f5aed` 建 `src/kv/blob.zig`（约 170 行）；`e4c6e03` 接线 blob 读写；`870ba01` 做 blob cache + 增量 append（positional 尾写，不全量读改写）；`8b69c1e` 做 fail-closed GC；`4db914b` 做 GC rerun 实证。
 
 ## 3 长什么样
 
@@ -28,18 +28,18 @@ blob 记录：key_len + key + seq u64 + codec u8 + val_len + stored(压缩后) +
 
 ## 4 源码实现
 
-- `src/blob.zig: magic/handle_len`：`magic="\x00__furnace_blob1"`，`handle_len=16+8+8+8+4=44`。
-- `src/blob.zig: BlobHandle`：`encode(out *[44]u8)` / `decode(value) ?BlobHandle`（长度+magic+CRC 三检，不过返 null→fail-open inline）。
-- `src/blob.zig: blobPath/appendRecord/encodeRecord`：`BLOB-{d}.blob` 命名；`appendRecord` 先编码再 `stat.size` 处 positional 尾写 + `f.sync`（注释：blob 背 SST handle 的 manifest，必须 durable）；`encodeRecord` 记 key/seq/codec，stored 按 comp 压缩，handle 记**未压缩长**。
-- 读侧（`db.zig`，以符号名为准）：SST value 先试 `BlobHandle.decode`，命中则读 blob 并解压；失败回 inline（老数据/碰撞不炸）。
+- `src/kv/blob.zig: magic/handle_len`：`magic="\x00__furnace_blob1"`，`handle_len=16+8+8+8+4=44`。
+- `src/kv/blob.zig: BlobHandle`：`encode(out *[44]u8)` / `decode(value) ?BlobHandle`（长度+magic+CRC 三检，不过返 null→fail-open inline）。
+- `src/kv/blob.zig: blobPath/appendRecord/encodeRecord`：`BLOB-{d}.blob` 命名；`appendRecord` 先编码再 `stat.size` 处 positional 尾写 + `f.sync`（注释：blob 背 SST handle 的 manifest，必须 durable）；`encodeRecord` 记 key/seq/codec，stored 按 comp 压缩，handle 记**未压缩长**。
+- 读侧（`src/kv/db.zig`，以符号名为准）：SST value 先试 `BlobHandle.decode`，命中则读 blob 并解压；失败回 inline（老数据/碰撞不炸）。
 - GC（以符号名为准）：`8b69c1e` fail-closed（GC 判不准就不删），`4db914b` rerun（重跑收敛）。
 - 以符号名为准：搜 `BlobHandle.decode`、`appendRecord`、`handle_len` 即到。
 
 ## 5 在本仓库的演进
 
-- `68f5aed`：新建 `src/blob.zig`，handle + append + resolve 雏形。
-- `e4c6e03`：`blob.zig | 59 +++-`，DB 读写接线（大值自动托运/取回）。
-- `870ba01`：`blob.zig | 44 +++---`，增量 append（去读改写）+ blob cache（热点大值不反复解）。
+- `68f5aed`：新建 `src/kv/blob.zig`，handle + append + resolve 雏形。
+- `e4c6e03`：`src/kv/blob.zig | 59 +++-`，DB 读写接线（大值自动托运/取回）。
+- `870ba01`：`src/kv/blob.zig | 44 +++---`，增量 append（去读改写）+ blob cache（热点大值不反复解）。
 - `8b69c1e` complete MVCC：fail-closed blob GC（宁可残留，不可误删活值）+ SELECT FOR UPDATE/savepoints 配套。
 - `4db914b` crash evidence：blob GC rerun（崩溃后重跑收敛）+ kill-9 loop 实证。
 - `9308f35` UNIQUE 索引：索引维护与 blob 互不干扰（大值表 + 索引表各自语义，见 MVCC 篇）。

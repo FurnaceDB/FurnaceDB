@@ -1,6 +1,6 @@
 # WAL 重放与撕裂截断恢复：飞机黑匣子
 
-> 一句话：解决“kill-9 后哪些写算数”——像飞机黑匣子：帧化记账→CRC 验封→坏尾整段丢；源码 `src/wal.zig:WalWriter.addRecord/sync/readRecords/readFileRecords`，最早 `68f5aed`，硬化见 `f74f507`，证据见 `4db914b`。
+> 一句话：解决“kill-9 后哪些写算数”——像飞机黑匣子：帧化记账→CRC 验封→坏尾整段丢；源码 `src/kv/wal.zig:WalWriter.addRecord/sync/readRecords/readFileRecords`，最早 `68f5aed`，硬化见 `f74f507`，证据见 `4db914b`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -48,8 +48,8 @@ readFileRecords → 逐帧: 读 header → checkedSlice 取载荷
 
 ## 4 源码实现（以符号名为准）
 
-- `src/wal.zig`：`block_size`（约 10）、`header_size`（约 12）、`RecordType`（约 15）、`WalWriter.init/deinit/emit/addRecord/sync/reset`（约 24–124）、`readRecords`（约 132）、`readFileRecords`（约 207）、`freeRecords`。
-- `src/util.zig:crc32c/maskCrc/unmaskCrc/checkedSlice/decodeUvarint`：CRC 与溢出安全边界；`src/db.zig:DB.open/applyWithOptions` 调恢复与写路径；`src/manifest.zig` 原子换图配合同步。
+- `src/kv/wal.zig`：`block_size`（约 10）、`header_size`（约 12）、`RecordType`（约 15）、`WalWriter.init/deinit/emit/addRecord/sync/reset`（约 24–124）、`readRecords`（约 132）、`readFileRecords`（约 207）、`freeRecords`。
+- `src/kv/util.zig:crc32c/maskCrc/unmaskCrc/checkedSlice/decodeUvarint`：CRC 与溢出安全边界；`src/kv/db.zig:DB.open/applyWithOptions` 调恢复与写路径；`src/kv/manifest.zig` 原子换图配合同步。
 - 语义：CRC 不对=截断点，不是跳过；未知类型/tag 即停（见 crc 篇三铁律）。
 
 ## 5 在本仓库的演进（git show 核实）
@@ -65,7 +65,7 @@ readFileRecords → 逐帧: 读 header → checkedSlice 取载荷
 
 1. 单测 sweep：
 ```sh
-zig test src/wal.zig
+zig test src/kv/wal.zig
 zig test src/hostile_test.zig
 ```
 

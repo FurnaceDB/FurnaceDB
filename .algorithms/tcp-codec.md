@@ -1,6 +1,6 @@
 # TCP 线格式编解码与 teardown：信封与挂电话礼仪
 
-> 一句话：解决“Raft 包在真网上怎么封、怎么拆、怎么好聚好散”——像寄信：u32 长度+载荷，64MB 封顶，双表跟踪连接，自拨号唤醒 accept；源码 `src/raft_codec.zig:encode/decode/version/max_frame_bytes` + `src/raft_net.zig:NetNode/NetCluster`，见 `1caac21/fd1e46e`。
+> 一句话：解决“Raft 包在真网上怎么封、怎么拆、怎么好聚好散”——像寄信：u32 长度+载荷，64MB 封顶，双表跟踪连接，自拨号唤醒 accept；源码 `src/raft/raft_codec.zig:encode/decode/version/max_frame_bytes` + `src/raft/raft_net.zig:NetNode/NetCluster`，见 `1caac21/fd1e46e`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -54,9 +54,9 @@ kill → 模拟对端消失 → pumpAll 跳过 dead → restart 重建
 
 ## 4 源码实现（以符号名为准）
 
-- `src/raft_codec.zig`：`version`（约 26）、`max_frame_bytes`（约 31）、`Envelope/Message/Request/Response/Entry` 别名（约 20–24）、`encode`（约 284）、`decode`（约 296）。
-- `src/raft_net.zig`：`Inbox.push/drain`、`NetNode.open/start/stop/close/pump`（约 152–434）、`NetCluster.open/close/pumpAll/leader/runUntilLeader/propose/waitCommitted/waitApplied/readOnLeader/kill/restart`（约 506–731）。
-- `src/raft_message.zig` 心跳/提交语义、`src/raft_types.zig` 任期/索引类型；双表与 `shutdown both` 在 `NetNode.stop/close` 内（以符号名检索为准）。
+- `src/raft/raft_codec.zig`：`version`（约 26）、`max_frame_bytes`（约 31）、`Envelope/Message/Request/Response/Entry` 别名（约 20–24）、`encode`（约 284）、`decode`（约 296）。
+- `src/raft/raft_net.zig`：`Inbox.push/drain`、`NetNode.open/start/stop/close/pump`（约 152–434）、`NetCluster.open/close/pumpAll/leader/runUntilLeader/propose/waitCommitted/waitApplied/readOnLeader/kill/restart`（约 506–731）。
+- `src/raft/raft_message.zig` 心跳/提交语义、`src/raft/raft_types.zig` 任期/索引类型；双表与 `shutdown both` 在 `NetNode.stop/close` 内（以符号名检索为准）。
 
 ## 5 在本仓库的演进（git show 核实）
 
@@ -71,19 +71,19 @@ kill → 模拟对端消失 → pumpAll 跳过 dead → restart 重建
 
 1. 编解码往返 + 脏包：
 ```sh
-zig test src/raft_codec.zig
+zig test src/raft/raft_codec.zig
 zig test src/hostile_test.zig
 ```
 
 2. 回环三节点选主：
 ```sh
-zig test src/raft_net.zig
+zig test src/raft/raft_net.zig
 # 看 runUntilLeader → propose → waitApplied 全绿
 ```
 
 3. teardown 不 hangs：
 ```sh
-zig test src/raft_net.zig -- --test-filter teardown
+zig test src/raft/raft_net.zig -- --test-filter teardown
 # 或 kill/restart 用例，观察 fd 无泄漏（zig test 自带泄漏检查）
 ```
 

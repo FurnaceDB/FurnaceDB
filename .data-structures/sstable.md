@@ -1,6 +1,6 @@
 # SSTable：搬不走的压缩饼干仓库书
 
-> 一句话：它是“排好序、压紧、前缀压缩、带目录和防伪封条”的只读文件，像装订好的压缩饼干合集，源码在 `src/sstable.zig`（`TableBuilder/Entry/IndexEntry/TableReader/BlockHandle`），最早见 `68f5aed`，按需读/泄漏修复/zstd 见 `c64527f/104d6f2/5e1dbca`。（行号漂移，以符号名为准）
+> 一句话：它是“排好序、压紧、前缀压缩、带目录和防伪封条”的只读文件，像装订好的压缩饼干合集，源码在 `src/kv/sstable.zig`（`TableBuilder/Entry/IndexEntry/TableReader/BlockHandle`），最早见 `68f5aed`，按需读/泄漏修复/zstd 见 `c64527f/104d6f2/5e1dbca`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -36,21 +36,21 @@ footer：index_off u64 + index_len u64 + filter_off u64 + filter_len u64 + magic
 
 ## 4 源码实现
 
-- `src/sstable.zig: default_block_size/restart_interval/footer_len/magic`：见上表，文件头注释即格式契约。
-- `src/sstable.zig: compression_none/snappy/zstd/lz4` 与 `filter_bytes/filter_probes`：封条 tag 与 Bloom 参数。
-- `src/sstable.zig: BlockHandle`：`encode` 写 uvarint 对，`decode` 拆回并报消费长度。
-- `src/sstable.zig: TableBuilder`：`init/initWithCompression/add/encodeEntry/flushBlock/finish`；`add` 要求 internal-key 有序（debug assert），同步维护 smallest/largest、filter、index；`encodeEntry` 做前缀压缩（整 restart 点 shared=0）。
-- `src/sstable.zig: Entry/IndexEntry/DecodedBlock/decodeBlock`：块解码与 owned 归属；`verifyBlock` 验 5B 封条（CRC + 未知 tag 报 `UnsupportedCompression`）。
-- `src/sstable.zig: TableReader`：`open` 只解析 footer/filter/index（小而必需）；`getChain` 走 Bloom→index→scratch 环至多解两块；`ensureEntries` 才全量解；`mayContain/mayContainPrefix/get/isShadowed` 全套；`rangeIn` 做溢出安全 fail-closed。
+- `src/kv/sstable.zig: default_block_size/restart_interval/footer_len/magic`：见上表，文件头注释即格式契约。
+- `src/kv/sstable.zig: compression_none/snappy/zstd/lz4` 与 `filter_bytes/filter_probes`：封条 tag 与 Bloom 参数。
+- `src/kv/sstable.zig: BlockHandle`：`encode` 写 uvarint 对，`decode` 拆回并报消费长度。
+- `src/kv/sstable.zig: TableBuilder`：`init/initWithCompression/add/encodeEntry/flushBlock/finish`；`add` 要求 internal-key 有序（debug assert），同步维护 smallest/largest、filter、index；`encodeEntry` 做前缀压缩（整 restart 点 shared=0）。
+- `src/kv/sstable.zig: Entry/IndexEntry/DecodedBlock/decodeBlock`：块解码与 owned 归属；`verifyBlock` 验 5B 封条（CRC + 未知 tag 报 `UnsupportedCompression`）。
+- `src/kv/sstable.zig: TableReader`：`open` 只解析 footer/filter/index（小而必需）；`getChain` 走 Bloom→index→scratch 环至多解两块；`ensureEntries` 才全量解；`mayContain/mayContainPrefix/get/isShadowed` 全套；`rangeIn` 做溢出安全 fail-closed。
 - 归属契约（`open` 注释原文思想）：成功 reader 全拥有，失败 caller 仍拥有 `file_data`——`104d6f2` 泄漏修复的根因行。
 
 ## 5 在本仓库的演进
 
-- `68f5aed` first commit：新建 `src/sstable.zig`，格式、Builder、Reader、CRC、单测一次到位。
-- `e4c6e03`：`sstable.zig | 4 +-` 小改（配合 DeleteSized/缓存接线）。
-- `870ba01` optimize：`sstable.zig | 42 +++---`，cached table stats（`cached_data_bytes/smallest/largest`，`ensureEntries` 时一次 rollup）+ 编解码表堆化。
+- `68f5aed` first commit：新建 `src/kv/sstable.zig`，格式、Builder、Reader、CRC、单测一次到位。
+- `e4c6e03`：`src/kv/sstable.zig | 4 +-` 小改（配合 DeleteSized/缓存接线）。
+- `870ba01` optimize：`src/kv/sstable.zig | 42 +++---`，cached table stats（`cached_data_bytes/smallest/largest`，`ensureEntries` 时一次 rollup）+ 编解码表堆化。
 - `104d6f2` hostile battery：修 2 真 bug 之其一——sstable open 泄漏（失败路径释放约定）+ varint 溢出 fail-closed（`rangeIn` 思想的落点）。
-- `c64527f` on-demand：`sstable.zig | 533 +++---` 大改，`all_entries/entries_loaded` 改名门卫（逼所有直读走门）、scratch 两槽环点查、bloom 未中 scratch 不动。
+- `c64527f` on-demand：`src/kv/sstable.zig | 533 +++---` 大改，`all_entries/entries_loaded` 改名门卫（逼所有直读走门）、scratch 两槽环点查、bloom 未中 scratch 不动。
 - `5e1dbca` zstd：tag 2 落盘（`compression_zstd=2`），`verifyBlock` 未知 tag 显式报错，运行时 dlopen、无库则 `UnsupportedCompression`。
 
 ## 6 动手玩

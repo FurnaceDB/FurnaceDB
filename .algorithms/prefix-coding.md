@@ -1,6 +1,6 @@
 # 前缀压缩编码：restart + varint（省纸术）
 
-> 一句话：解决“有序 key 存全字太浪费”——像记名单只写与上行的不同处，每 16 行重写一行全名；源码 `src/sstable.zig:restart_interval=16` + `src/util.zig:encodeUvarint/decodeUvarint/checkedSlice`，修复见 `104d6f2`、`f74f507`。
+> 一句话：解决“有序 key 存全字太浪费”——像记名单只写与上行的不同处，每 16 行重写一行全名；源码 `src/kv/sstable.zig:restart_interval=16` + `src/kv/util.zig:encodeUvarint/decodeUvarint/checkedSlice`，修复见 `104d6f2`、`f74f507`。
 > 行号漂移，以符号名为准。
 
 ## 1 生活比喻（故事化开场）
@@ -51,9 +51,9 @@ key16 = 全名 (restart1)
 
 ## 4 源码实现（以符号名为准）
 
-- `src/sstable.zig`：`restart_interval`（约 17）、`TableBuilder.flushBlock`（约 305，`block_entries % restart_interval==0` 记点）、块解析（约 121–143，`mul/add/cast` 全溢出检查）、`TableReader.open/ensureEntries/get`。
-- `src/util.zig`：`encodeUvarint`（约 12）、`varintLen`（约 22）、`DecodeResult`（约 33）、`checkedSlice`（约 37）、`decodeUvarint`（约 47，注释“第 11 字节永不存在→Overflow”）。
-- `src/keys.zig:InternalKey.encode/decodeBorrowed`：内部键（用户 key + seq + kind）同样走 varint/定长混合，解失败即腐败。
+- `src/kv/sstable.zig`：`restart_interval`（约 17）、`TableBuilder.flushBlock`（约 305，`block_entries % restart_interval==0` 记点）、块解析（约 121–143，`mul/add/cast` 全溢出检查）、`TableReader.open/ensureEntries/get`。
+- `src/kv/util.zig`：`encodeUvarint`（约 12）、`varintLen`（约 22）、`DecodeResult`（约 33）、`checkedSlice`（约 37）、`decodeUvarint`（约 47，注释“第 11 字节永不存在→Overflow”）。
+- `src/kv/keys.zig:InternalKey.encode/decodeBorrowed`：内部键（用户 key + seq + kind）同样走 varint/定长混合，解失败即腐败。
 
 ## 5 在本仓库的演进（git show 核实）
 
@@ -68,19 +68,19 @@ key16 = 全名 (restart1)
 
 1. 看 16 的威力：
 ```sh
-zig test src/sstable.zig
+zig test src/kv/sstable.zig
 # 搜 restart 相关用例，改 restart_interval=4/64 对比体积（仅实验分支）
 ```
 
 2. 脏 restart 必须是 Corruption：
 ```sh
-zig test src/sstable.zig -- --test-filter corrupt
+zig test src/kv/sstable.zig -- --test-filter corrupt
 zig test src/hostile_test.zig
 ```
 
 3. 手算 varint：
 ```sh
-zig test src/util.zig
+zig test src/kv/util.zig
 # encode 0/127/128/300，看 varintLen 1/1/2/2
 ```
 

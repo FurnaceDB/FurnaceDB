@@ -1,6 +1,6 @@
 # 复制状态：主从、链式与回执的三套队形
 
-> 一句话：它是 Raft 之上的“谁对外负责、读走哪档、写到什么算数”的队形层，像连锁店的值班表+签收单，源码在 `src/replication.zig`（`Replication/Role/Receipt`）+ `src/repl_core.zig` + `src/chain.zig`（`ChainCluster`）+ `src/primary_backup.zig`，最早见 `680e19e`，混沌与多协议见 `aab5739/998307f`。（行号漂移，以符号名为准）
+> 一句话：它是 Raft 之上的“谁对外负责、读走哪档、写到什么算数”的队形层，像连锁店的值班表+签收单，源码在 `src/replication/replication.zig`（`Replication/Role/Receipt`）+ `src/replication/repl_core.zig` + `src/replication/chain.zig`（`ChainCluster`）+ `src/replication/primary_backup.zig`，最早见 `680e19e`，混沌与多协议见 `aab5739/998307f`。（行号漂移，以符号名为准）
 
 ## 1 生活比喻
 
@@ -29,19 +29,19 @@ Receipt{ index, primary }：已提交+所有可达节点已 apply 才给条
 
 ## 4 源码实现
 
-- `src/replication.zig: Role/Receipt/Replication`：`Role{primary,secondary}`（null 表未知/挂）；`Receipt{index,primary}`；`Replication{cluster（借用）}`，`init/primary/role/write`；`write` 先 `encodeSet` 再 `propose→waitCommitted(200轮)→等可达 apply` 才返条。
+- `src/replication/replication.zig: Role/Receipt/Replication`：`Role{primary,secondary}`（null 表未知/挂）；`Receipt{index,primary}`；`Replication{cluster（借用）}`，`init/primary/role/write`；`write` 先 `encodeSet` 再 `propose→waitCommitted(200轮)→等可达 apply` 才返条。
 - 设计四铁律（文件头注释原文思想）：roles 永不缓存（每次 live 查）；等待皆有界（`max_rounds`，只报 `Timeout` 不 hang）；`write` 返条 ⇔ 全可达已 apply，`Timeout` ≠ 没提交（可能稍后提交，重试同 key+value 收敛）；借 cluster（调用方保活）。
-- `src/repl_core.zig`：多协议共享 journal/角色/延迟原语（`998307f` 抽的公共底）。
-- `src/chain.zig: ChainCluster/Receipt`：链式写穿头→尾、故障摘环。
-- `src/primary_backup.zig: Receipt/...`：同步主备版（全同步才回条）。
+- `src/replication/repl_core.zig`：多协议共享 journal/角色/延迟原语（`998307f` 抽的公共底）。
+- `src/replication/chain.zig: ChainCluster/Receipt`：链式写穿头→尾、故障摘环。
+- `src/replication/primary_backup.zig: Receipt/...`：同步主备版（全同步才回条）。
 - 以符号名为准：搜 `Replication.write`、`Replication.role`、`ChainCluster` 即到。
 
 ## 5 在本仓库的演进
 
-- `680e19e` primary-backup：`replication.zig 394 行` + 值班表文档一次落地（roles/tiered reads/lag/failover + tests + docs）。
-- `aab5739` replication chaos：`replication.zig +257 行`，fault 下 receipts 存活、roles/lag 诚实（`role()` 挂了返 null 不冒充 secondary）。
-- `998307f` multi-protocols：`chain.zig 337 + primary_backup.zig 550 + repl_core.zig 268 行`，三协议 + 选型文档（`docs/19`）。
-- `104d6f2` 附带：`replication.zig/primary_backup/cluster` 共几行 hostile 修正（输入校验收紧）。
+- `680e19e` primary-backup：`src/replication/replication.zig 394 行` + 值班表文档一次落地（roles/tiered reads/lag/failover + tests + docs）。
+- `aab5739` replication chaos：`src/replication/replication.zig +257 行`，fault 下 receipts 存活、roles/lag 诚实（`role()` 挂了返 null 不冒充 secondary）。
+- `998307f` multi-protocols：`src/replication/chain.zig 337 + src/replication/primary_backup.zig 550 + src/replication/repl_core.zig 268 行`，三协议 + 选型文档（`docs/19`）。
+- `104d6f2` 附带：`src/replication/replication.zig/primary_backup/cluster` 共几行 hostile 修正（输入校验收紧）。
 - 以 git 为准：`git show 680e19e --stat`、`git show 998307f --stat` 看三文件分工。
 
 ## 6 动手玩
