@@ -27,6 +27,8 @@ const vec_codec = @import("../vec/vec_codec.zig");
 const vec_index = @import("../vec/vec_index.zig");
 
 const value_mod = @import("sql_value.zig");
+const scope_mod = @import("sql_scope.zig");
+const eval_mod = @import("sql_eval.zig");
 
 // Re-exports / aliases for names now owned by sql_value.zig.
 // `pub` ones preserve the external API (sql_test, main, hostile);
@@ -35,32 +37,13 @@ pub const Value = value_mod.Value;
 const OutType = value_mod.OutType;
 const Column = value_mod.Column;
 pub const ResultSet = value_mod.ResultSet;
-const catalog_pfx = value_mod.catalog_pfx;
-const data_pfx = value_mod.data_pfx;
 pub const TableSchema = value_mod.TableSchema;
 pub const ColSchema = value_mod.ColSchema;
+const Scope = scope_mod.Scope;
+const Binding = scope_mod.Binding;
 const IndexDef = value_mod.IndexDef;
 const VectorDef = value_mod.VectorDef;
-const Tag = value_mod.Tag;
-const encodeValue = value_mod.encodeValue;
-const decodeValue = value_mod.decodeValue;
-const encodeOrdered = value_mod.encodeOrdered;
-const encodePk = value_mod.encodePk;
-const index_pfx = value_mod.index_pfx;
-const encodeIndexCols = value_mod.encodeIndexCols;
-const indexEntryKey = value_mod.indexEntryKey;
-const indexPrefix = value_mod.indexPrefix;
-const indexRowPrefix = value_mod.indexRowPrefix;
-const indexHasEntry = value_mod.indexHasEntry;
-const indexColVals = value_mod.indexColVals;
 const BuiltEntry = value_mod.BuiltEntry;
-const buildIndexEntry = value_mod.buildIndexEntry;
-const freeValues = value_mod.freeValues;
-const rowKey = value_mod.rowKey;
-const rowPrefix = value_mod.rowPrefix;
-const catalogKey = value_mod.catalogKey;
-const encodeSchema = value_mod.encodeSchema;
-const decodeSchema = value_mod.decodeSchema;
 
 /// UNIQUE enforcement: no *other* row may hold these indexed values.
 /// Checks this statement's seen prefixes plus committed/own-uncommitted
@@ -313,13 +296,13 @@ pub const SQL = struct {
 
     /// Locate the table owning index `name` (global namespace).
     fn findIndexTable(self: *SQL, gpa: std.mem.Allocator, name: []const u8) !?[]u8 {
-        const kvs = try self.sScan(gpa, catalog_pfx);
+        const kvs = try self.sScan(gpa, value_mod.catalog_pfx);
         defer txn_mod.freeKVs(gpa, kvs);
         for (kvs) |*kv| {
             const full = kv.key;
-            if (!std.mem.startsWith(u8, full, catalog_pfx)) continue;
-            const tname = full[catalog_pfx.len..];
-            var schema = decodeSchema(gpa, tname, kv.value) catch |e| return e;
+            if (!std.mem.startsWith(u8, full, value_mod.catalog_pfx)) continue;
+            const tname = full[value_mod.catalog_pfx.len..];
+            var schema = value_mod.decodeSchema(gpa, tname, kv.value) catch |e| return e;
             defer schema.deinit();
             for (schema.indexes) |*ix| {
                 if (std.mem.eql(u8, ix.name, name)) return try gpa.dupe(u8, tname);
@@ -374,7 +357,7 @@ pub const SQL = struct {
         for (rows.items) |*scope| {
             const row = try scopeRow(gpa, schema.cols.len, scope);
             defer freeRow(gpa, row);
-            var be = try buildIndexEntry(gpa, schema.name, &schema, &def, row) orelse continue;
+            var be = try value_mod.buildIndexEntry(gpa, schema.name, &schema, &def, row) orelse continue;
             var be_live = true;
             errdefer if (be_live) be.deinit(gpa);
             if (def.unique) {
@@ -428,9 +411,9 @@ pub const SQL = struct {
         cols_moved = true;
         idx_moved = true;
         defer newschema.deinit();
-        const ck = try catalogKey(gpa, schema.name);
+        const ck = try value_mod.catalogKey(gpa, schema.name);
         defer gpa.free(ck);
-        const enc = try encodeSchema(gpa, &newschema);
+        const enc = try value_mod.encodeSchema(gpa, &newschema);
         defer gpa.free(enc);
         var sink = Sink.init(self);
         defer sink.deinit();
@@ -552,9 +535,9 @@ pub const SQL = struct {
         cols_moved = true;
         idx_moved = true;
         defer newschema.deinit();
-        const ck = try catalogKey(gpa, schema.name);
+        const ck = try value_mod.catalogKey(gpa, schema.name);
         defer gpa.free(ck);
-        const enc = try encodeSchema(gpa, &newschema);
+        const enc = try value_mod.encodeSchema(gpa, &newschema);
         defer gpa.free(enc);
         const ckc = try vec_index.centroidsKey(gpa, schema.name, ci.name);
         defer gpa.free(ckc);
@@ -667,14 +650,14 @@ pub const SQL = struct {
             .allocator = gpa,
         };
         defer newschema.deinit();
-        const ck = try catalogKey(gpa, tname);
+        const ck = try value_mod.catalogKey(gpa, tname);
         defer gpa.free(ck);
-        const enc = try encodeSchema(gpa, &newschema);
+        const enc = try value_mod.encodeSchema(gpa, &newschema);
         defer gpa.free(enc);
         // Delete every entry key under x/<table>/<name>/.
         var xpfx: std.ArrayList(u8) = .empty;
         defer xpfx.deinit(gpa);
-        try xpfx.appendSlice(gpa, index_pfx);
+        try xpfx.appendSlice(gpa, value_mod.index_pfx);
         try xpfx.appendSlice(gpa, tname);
         try xpfx.append(gpa, '/');
         try xpfx.appendSlice(gpa, name);
@@ -779,7 +762,7 @@ pub const SQL = struct {
     fn loadSchema(self: *SQL, gpa: std.mem.Allocator, table: []const u8) !TableSchema {
         if (std.mem.eql(u8, table, "sql_catalog")) return error.TableNotFound;
         if (std.mem.eql(u8, table, "sql_indexes")) return error.TableNotFound;
-        const k = try catalogKey(gpa, table);
+        const k = try value_mod.catalogKey(gpa, table);
         defer gpa.free(k);
         if (self.txn) |*t| {
             const committed = try self.db.get(k);
@@ -789,13 +772,13 @@ pub const SQL = struct {
         const v = try self.sGet(gpa, k);
         defer if (v) |x| gpa.free(x);
         const raw = v orelse return error.TableNotFound;
-        return decodeSchema(gpa, table, raw);
+        return value_mod.decodeSchema(gpa, table, raw);
     }
 
     fn execCreate(self: *SQL, gpa: std.mem.Allocator, ct: *parse.CreateTable) !u64 {
         if (ct.name.len == 0 or std.mem.indexOfScalar(u8, ct.name, '/') != null) return error.BadTableName;
         if (std.mem.eql(u8, ct.name, "sql_catalog")) return error.ReservedName;
-        const k = try catalogKey(gpa, ct.name);
+        const k = try value_mod.catalogKey(gpa, ct.name);
         defer gpa.free(k);
         if (try self.db.get(k)) |v| {
             gpa.free(v);
@@ -828,7 +811,7 @@ pub const SQL = struct {
             // Defaults must be storable in the column (checked now, not
             // rows later — fail fast at DDL time).
             if (c.default) |*d| {
-                var dv = try valueFromLiteral(gpa, d);
+                var dv = try eval_mod.valueFromLiteral(gpa, d);
                 defer dv.deinit(gpa);
                 try checkStorable(c.ctype, &dv);
                 if (dv.isNull() and c.not_null) return error.NotNullViolation;
@@ -837,7 +820,7 @@ pub const SQL = struct {
             errdefer gpa.free(name);
             var def: ?Value = null;
             if (c.default) |*d| {
-                def = try valueFromLiteral(gpa, d);
+                def = try eval_mod.valueFromLiteral(gpa, d);
             }
             errdefer if (def) |*x| x.deinit(gpa);
             // Duplicate column names rejected.
@@ -869,7 +852,7 @@ pub const SQL = struct {
             .allocator = gpa,
         };
         defer schema.deinit();
-        const enc = try encodeSchema(gpa, &schema);
+        const enc = try value_mod.encodeSchema(gpa, &schema);
         defer gpa.free(enc);
         var sink = Sink.init(self);
         defer sink.deinit();
@@ -886,10 +869,10 @@ pub const SQL = struct {
         defer schema.deinit();
         var sink = Sink.init(self);
         defer sink.deinit();
-        const ck = try catalogKey(gpa, name);
+        const ck = try value_mod.catalogKey(gpa, name);
         defer gpa.free(ck);
         try sink.delete(ck);
-        const pfx = try rowPrefix(gpa, name);
+        const pfx = try value_mod.rowPrefix(gpa, name);
         defer gpa.free(pfx);
         const rows = try self.sScan(gpa, pfx);
         defer txn_mod.freeKVs(gpa, rows);
@@ -903,7 +886,7 @@ pub const SQL = struct {
         // under yet another prefix: dropping them here keeps a later
         // same-name table from inheriting stale postings.
         if (schema.indexes.len > 0) {
-            const xpfx = try indexRowPrefix(gpa, name);
+            const xpfx = try value_mod.indexRowPrefix(gpa, name);
             defer gpa.free(xpfx);
             const xrows = try self.sScan(gpa, xpfx);
             defer txn_mod.freeKVs(gpa, xrows);
@@ -981,7 +964,7 @@ pub const SQL = struct {
                 }
                 // INSERT expressions are constant (columns/aggregates have
                 // no scope here and fail loudly in eval).
-                for (vrow) |e| try evaled.append(gpa, try evalExpr(gpa, e, &scope));
+                for (vrow) |e| try evaled.append(gpa, try eval_mod.evalExpr(gpa, e, &scope));
                 const row = try buildRowFromValues(gpa, &schema, targets, evaled.items);
                 errdefer freeRow(gpa, row);
                 try rows.append(gpa, row);
@@ -994,7 +977,7 @@ pub const SQL = struct {
             pks.deinit(gpa);
         }
         for (rows.items) |row| {
-            const kk = try rowKey(gpa, ins.table, &row[schema.pk_index]);
+            const kk = try value_mod.rowKey(gpa, ins.table, &row[schema.pk_index]);
             errdefer gpa.free(kk);
             if (try self.sGet(gpa, kk)) |v| {
                 gpa.free(v);
@@ -1043,7 +1026,7 @@ pub const SQL = struct {
                 if (def.vector != null) continue; // handled below
                 // Explicit ownership handoff (no errdefer across the
                 // transfer: a later failure must not free moved entries).
-                var be = try buildIndexEntry(gpa, ins.table, &schema, def, row) orelse continue;
+                var be = try value_mod.buildIndexEntry(gpa, ins.table, &schema, def, row) orelse continue;
                 if (def.unique) {
                     checkUnique(self, gpa, &be, null, &idx_seen) catch |e| {
                         be.deinit(gpa);
@@ -1074,7 +1057,7 @@ pub const SQL = struct {
             var vb: std.ArrayList(u8) = .empty;
             defer vb.deinit(gpa);
             try util.encodeUvarint(&vb, gpa, row.len);
-            for (row) |*v| try encodeValue(&vb, gpa, v);
+            for (row) |*v| try value_mod.encodeValue(&vb, gpa, v);
             try sink.set(pks.items[i], vb.items);
         }
         for (idx_writes.items) |*be| {
@@ -1106,7 +1089,7 @@ pub const SQL = struct {
         }
         var i: usize = 0;
         while (i < n.value) : (i += 1) {
-            const v = try decodeValue(gpa, raw, &pos);
+            const v = try value_mod.decodeValue(gpa, raw, &pos);
             const t = gpa.dupe(u8, schema.name) catch |e| {
                 var m = v;
                 m.deinit(gpa);
@@ -1150,7 +1133,7 @@ pub const SQL = struct {
         }
         if (use) |u| {
             const def = &schema.indexes[u.def_index];
-            const pfx = try indexPrefix(gpa, schema.name, def, u.prefix);
+            const pfx = try value_mod.indexPrefix(gpa, schema.name, def, u.prefix);
             defer gpa.free(pfx);
             const hits = try self.sScan(gpa, pfx);
             defer txn_mod.freeKVs(gpa, hits);
@@ -1199,7 +1182,7 @@ pub const SQL = struct {
             self.db.noteVectorScan(out.items.len);
             return out;
         }
-        const pfx = try rowPrefix(gpa, schema.name);
+        const pfx = try value_mod.rowPrefix(gpa, schema.name);
         defer gpa.free(pfx);
         const kvs = try self.sScan(gpa, pfx);
         defer txn_mod.freeKVs(gpa, kvs);
@@ -1228,9 +1211,9 @@ pub const SQL = struct {
             ops.deinit(gpa);
         }
         for (rows.items) |*scope| {
-            if (!std.mem.eql(u8, alias, u.table)) try rescopeAlias(gpa, scope, alias);
+            if (!std.mem.eql(u8, alias, u.table)) try scope_mod.rescopeAlias(gpa, scope, alias);
             if (u.where_clause) |w| {
-                if (!(try evalWhere(gpa, w, scope))) continue;
+                if (!(try eval_mod.evalWhere(gpa, w, scope))) continue;
             }
             const new_row = try gpa.alloc(Value, schema.cols.len);
             errdefer gpa.free(new_row);
@@ -1239,7 +1222,7 @@ pub const SQL = struct {
             for (u.sets) |*s| {
                 const ti = schema.colIndex(s.col).?;
                 const cs = &schema.cols[ti];
-                var v = try evalExpr(gpa, s.e, scope);
+                var v = try eval_mod.evalExpr(gpa, s.e, scope);
                 defer v.deinit(gpa);
                 var cv = try coerceForStore(gpa, cs, &v);
                 if (cv.isNull() and cs.not_null) {
@@ -1319,12 +1302,12 @@ pub const SQL = struct {
                 if (def.vector != null) continue; // vector delta below
                 // Explicit handoff flags: once an entry moves into a list,
                 // its errdefer disarms (later failures must not free it).
-                var obe = try buildIndexEntry(gpa, u.table, &schema, def, o.old_row);
+                var obe = try value_mod.buildIndexEntry(gpa, u.table, &schema, def, o.old_row);
                 var obe_live = obe != null;
                 errdefer if (obe_live) {
                     if (obe) |*x| x.deinit(gpa);
                 };
-                var nbe = try buildIndexEntry(gpa, u.table, &schema, def, o.row);
+                var nbe = try value_mod.buildIndexEntry(gpa, u.table, &schema, def, o.row);
                 var nbe_live = nbe != null;
                 errdefer if (nbe_live) {
                     if (nbe) |*x| x.deinit(gpa);
@@ -1386,9 +1369,9 @@ pub const SQL = struct {
         var sink = Sink.init(self);
         defer sink.deinit();
         for (ops.items) |*o| {
-            const old_k = try rowKey(gpa, u.table, &o.old_pk);
+            const old_k = try value_mod.rowKey(gpa, u.table, &o.old_pk);
             defer gpa.free(old_k);
-            const new_k = try rowKey(gpa, u.table, &o.new_pk);
+            const new_k = try value_mod.rowKey(gpa, u.table, &o.new_pk);
             defer gpa.free(new_k);
             if (!std.mem.eql(u8, old_k, new_k)) {
                 if (try self.sGet(gpa, new_k)) |v| {
@@ -1397,10 +1380,10 @@ pub const SQL = struct {
                 }
                 for (ops.items) |*o2| {
                     if (o2 == o) continue;
-                    const k2 = try rowKey(gpa, u.table, &o2.new_pk);
+                    const k2 = try value_mod.rowKey(gpa, u.table, &o2.new_pk);
                     defer gpa.free(k2);
                     if (std.mem.eql(u8, new_k, k2)) return error.DuplicateKey;
-                    const s2 = try rowKey(gpa, u.table, &o2.old_pk);
+                    const s2 = try value_mod.rowKey(gpa, u.table, &o2.old_pk);
                     defer gpa.free(s2);
                     if (std.mem.eql(u8, new_k, s2)) return error.DuplicateKey;
                 }
@@ -1409,7 +1392,7 @@ pub const SQL = struct {
             var vb: std.ArrayList(u8) = .empty;
             defer vb.deinit(gpa);
             try util.encodeUvarint(&vb, gpa, o.row.len);
-            for (o.row) |*v| try encodeValue(&vb, gpa, v);
+            for (o.row) |*v| try value_mod.encodeValue(&vb, gpa, v);
             try sink.set(new_k, vb.items);
         }
         for (idx_dels.items) |*be| try sink.delete(be.key);
@@ -1451,13 +1434,13 @@ pub const SQL = struct {
             }
         }
         for (rows.items) |*scope| {
-            if (!std.mem.eql(u8, alias, d.table)) try rescopeAlias(gpa, scope, alias);
+            if (!std.mem.eql(u8, alias, d.table)) try scope_mod.rescopeAlias(gpa, scope, alias);
             if (d.where_clause) |w| {
-                if (!(try evalWhere(gpa, w, scope))) continue;
+                if (!(try eval_mod.evalWhere(gpa, w, scope))) continue;
             }
             var pk = try scope.bindings[schema.pk_index].val.clone(gpa);
             defer pk.deinit(gpa);
-            const kk = try rowKey(gpa, d.table, &pk);
+            const kk = try value_mod.rowKey(gpa, d.table, &pk);
             defer gpa.free(kk);
             try sink.delete(kk);
             // Secondary-index entries for the deleted row.
@@ -1469,7 +1452,7 @@ pub const SQL = struct {
                 for (schema.indexes) |*def| {
                     if (def.vector != null) continue; // vector dels below
                     // Explicit handoff (append-free paths only below).
-                    if (try buildIndexEntry(gpa, d.table, &schema, def, tmp)) |be| {
+                    if (try value_mod.buildIndexEntry(gpa, d.table, &schema, def, tmp)) |be| {
                         var entry = be;
                         defer entry.deinit(gpa);
                         try sink.delete(entry.key);
@@ -1622,9 +1605,9 @@ pub const SQL = struct {
             }
             for (rows.items) |*l| {
                 for (jrows.items) |*rr| {
-                    var m = try mergeScopes(gpa, l, rr);
+                    var m = try scope_mod.mergeScopes(gpa, l, rr);
                     errdefer m.deinit(gpa);
-                    if (try evalWhere(gpa, j.on, &m)) {
+                    if (try eval_mod.evalWhere(gpa, j.on, &m)) {
                         try combined.append(gpa, m);
                     } else {
                         m.deinit(gpa);
@@ -1673,13 +1656,13 @@ pub const SQL = struct {
             for (out.items) |*s| s.deinit(gpa);
             out.deinit(gpa);
         }
-        const kvs = try self.sScan(gpa, catalog_pfx);
+        const kvs = try self.sScan(gpa, value_mod.catalog_pfx);
         defer txn_mod.freeKVs(gpa, kvs);
         for (kvs) |*kv| {
             const full = kv.key;
-            if (!std.mem.startsWith(u8, full, catalog_pfx)) continue;
-            const tname = full[catalog_pfx.len..];
-            var schema = decodeSchema(gpa, tname, kv.value) catch continue;
+            if (!std.mem.startsWith(u8, full, value_mod.catalog_pfx)) continue;
+            const tname = full[value_mod.catalog_pfx.len..];
+            var schema = value_mod.decodeSchema(gpa, tname, kv.value) catch continue;
             defer schema.deinit();
             var blist: std.ArrayList(Binding) = .empty;
             var blen: usize = 0;
@@ -1710,13 +1693,13 @@ pub const SQL = struct {
             for (out.items) |*s| s.deinit(gpa);
             out.deinit(gpa);
         }
-        const kvs = try self.sScan(gpa, catalog_pfx);
+        const kvs = try self.sScan(gpa, value_mod.catalog_pfx);
         defer txn_mod.freeKVs(gpa, kvs);
         for (kvs) |*kv| {
             const full = kv.key;
-            if (!std.mem.startsWith(u8, full, catalog_pfx)) continue;
-            const tname = full[catalog_pfx.len..];
-            var schema = decodeSchema(gpa, tname, kv.value) catch continue;
+            if (!std.mem.startsWith(u8, full, value_mod.catalog_pfx)) continue;
+            const tname = full[value_mod.catalog_pfx.len..];
+            var schema = value_mod.decodeSchema(gpa, tname, kv.value) catch continue;
             defer schema.deinit();
             for (schema.indexes) |*ix| {
                 var colcsv: std.ArrayList(u8) = .empty;
@@ -1869,7 +1852,7 @@ pub const SQL = struct {
             }
             for (out.items) |*base| {
                 for (t.rows) |*r| {
-                    try next.append(gpa, try mergeScopes(gpa, base, r));
+                    try next.append(gpa, try scope_mod.mergeScopes(gpa, base, r));
                 }
             }
             for (out.items) |*s| s.deinit(gpa);
@@ -1883,7 +1866,7 @@ pub const SQL = struct {
                 kept.deinit(gpa);
             }
             for (out.items) |*s| {
-                if (try evalWhere(gpa, w, s)) {
+                if (try eval_mod.evalWhere(gpa, w, s)) {
                     try kept.append(gpa, s.*);
                 } else {
                     var m = s.*;
@@ -2016,7 +1999,7 @@ pub const SQL = struct {
                 // carry schema-order bindings, so pk indexing is exact).
                 if (lock_target) |lt| {
                     const t = &(self.txn orelse return error.NoTransaction);
-                    const kk = try rowKey(gpa, lt.table, &scope.bindings[lt.pk].val);
+                    const kk = try value_mod.rowKey(gpa, lt.table, &scope.bindings[lt.pk].val);
                     defer gpa.free(kk);
                     try t.lock(kk);
                 }
@@ -2027,9 +2010,9 @@ pub const SQL = struct {
                 }
                 for (exp.items) |*e| {
                     if (e.from_col) |*fc| {
-                        try vals.append(gpa, try resolveCol(gpa, scope, fc.table, fc.name));
+                        try vals.append(gpa, try scope_mod.resolveCol(gpa, scope, fc.table, fc.name));
                     } else {
-                        try vals.append(gpa, try evalExpr(gpa, e.e.?, scope));
+                        try vals.append(gpa, try eval_mod.evalExpr(gpa, e.e.?, scope));
                     }
                 }
                 try wrows.append(gpa, .{
@@ -2122,7 +2105,7 @@ pub const SQL = struct {
                 for (out.order_keys) |*k| {
                     switch (k.*) {
                         .output => |idx| try kv.append(gpa, try w.vals[idx].clone(gpa)),
-                        .scope => |e| try kv.append(gpa, try evalExpr(gpa, e, &w.scope)),
+                        .scope => |e| try kv.append(gpa, try eval_mod.evalExpr(gpa, e, &w.scope)),
                     }
                 }
                 w.order = try kv.toOwnedSlice(gpa);
@@ -2212,99 +2195,6 @@ pub const SQL = struct {
 
 // ---- scopes, bindings, work rows ----
 
-pub const Binding = struct {
-    table: []u8, // alias (owned)
-    col: []u8, // owned
-    val: Value, // owned
-};
-
-pub const Scope = struct {
-    bindings: []Binding,
-
-    pub fn deinit(self: *Scope, gpa: std.mem.Allocator) void {
-        for (self.bindings) |*b| {
-            gpa.free(b.table);
-            gpa.free(b.col);
-            b.val.deinit(gpa);
-        }
-        gpa.free(self.bindings);
-        self.* = undefined;
-    }
-
-    pub fn clone(self: *const Scope, gpa: std.mem.Allocator) !Scope {
-        const out = try gpa.alloc(Binding, self.bindings.len);
-        var n: usize = 0;
-        errdefer {
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                gpa.free(out[i].table);
-                gpa.free(out[i].col);
-                out[i].val.deinit(gpa);
-            }
-            gpa.free(out);
-        }
-        for (self.bindings, 0..) |*b, i| {
-            out[i] = .{
-                .table = try gpa.dupe(u8, b.table),
-                .col = try gpa.dupe(u8, b.col),
-                .val = try b.val.clone(gpa),
-            };
-            n += 1;
-        }
-        return .{ .bindings = out };
-    }
-};
-
-/// Retag a single-table scope to an alias (UPDATE/DELETE ... AS).
-fn rescopeAlias(gpa: std.mem.Allocator, scope: *Scope, alias: []const u8) !void {
-    for (scope.bindings) |*b| {
-        const nt = try gpa.dupe(u8, alias);
-        gpa.free(b.table);
-        b.table = nt;
-    }
-}
-
-fn mergeScopes(gpa: std.mem.Allocator, a: *const Scope, b: *const Scope) !Scope {
-    const out = try gpa.alloc(Binding, a.bindings.len + b.bindings.len);
-    var n: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            gpa.free(out[i].table);
-            gpa.free(out[i].col);
-            out[i].val.deinit(gpa);
-        }
-        gpa.free(out);
-    }
-    for (a.bindings) |*bd| {
-        out[n] = .{ .table = try gpa.dupe(u8, bd.table), .col = try gpa.dupe(u8, bd.col), .val = try bd.val.clone(gpa) };
-        n += 1;
-    }
-    for (b.bindings) |*bd| {
-        out[n] = .{ .table = try gpa.dupe(u8, bd.table), .col = try gpa.dupe(u8, bd.col), .val = try bd.val.clone(gpa) };
-        n += 1;
-    }
-    return .{ .bindings = out };
-}
-
-/// Resolve `table.name` (table optional) in a scope. Qualified mismatches
-/// and unknown names are errors; unqualified ambiguity is an error.
-fn resolveCol(gpa: std.mem.Allocator, scope: *const Scope, table: ?[]const u8, name: []const u8) !Value {
-    var found: ?*const Binding = null;
-    for (scope.bindings) |*b| {
-        if (table) |t| {
-            if (!std.mem.eql(u8, b.table, t)) continue;
-            if (!std.mem.eql(u8, b.col, name)) continue;
-            return b.val.clone(gpa);
-        }
-        if (!std.mem.eql(u8, b.col, name)) continue;
-        if (found != null) return error.AmbiguousColumn;
-        found = b;
-    }
-    const f = found orelse return error.NoSuchColumn;
-    return f.val.clone(gpa);
-}
-
 const catalog_view_cols: []const []const u8 = &.{ "name", "sql" };
 const indexes_view_cols: []const []const u8 = &.{ "name", "tbl", "is_unique", "cols" };
 
@@ -2317,7 +2207,7 @@ pub const IndexUse = struct {
     prefix: []Value, // owned equality values (non-null)
 
     pub fn deinit(self: *IndexUse, gpa: std.mem.Allocator) void {
-        freeValues(gpa, self.prefix);
+        value_mod.freeValues(gpa, self.prefix);
         self.* = undefined;
     }
 };
@@ -2394,7 +2284,7 @@ const OrderCtx = struct {
 
     pub fn lessThan(ctx: @This(), a: WorkRow, b: WorkRow) bool {
         for (0..ctx.keys.len) |i| {
-            const c = compareValues(&a.order[i], &b.order[i]);
+            const c = eval_mod.compareValues(&a.order[i], &b.order[i]);
             if (c == .eq) continue;
             if (ctx.descs[i]) return c == .gt;
             return c == .lt;
@@ -2411,7 +2301,7 @@ const OrderCtx = struct {
         const ra = &rows[a];
         const rb = &rows[b];
         for (0..self.keys.len) |i| {
-            const c = compareValues(&ra.order[i], &rb.order[i]);
+            const c = eval_mod.compareValues(&ra.order[i], &rb.order[i]);
             if (c == .eq) continue;
             if (self.descs[i]) return c == .gt;
             return c == .lt;
@@ -2646,382 +2536,6 @@ fn findAlias(aliases: []const AliasDef, name: []const u8) ?*const AliasDef {
 
 // ---- expression evaluation (three-valued) ----
 
-fn evalWhere(gpa: std.mem.Allocator, e: *parse.Expr, scope: *const Scope) !bool {
-    var v = try evalExpr(gpa, e, scope);
-    defer v.deinit(gpa);
-    return (try toBool(&v)) orelse false;
-}
-
-/// Truthiness for WHERE: integers/reals (0=false), null=unknown.
-/// Text/blob/vec conditions are rejected (silent coercion is a bug farm).
-fn toBool(v: *const Value) !?bool {
-    return switch (v.*) {
-        .null => null,
-        .integer => |x| x != 0,
-        .real => |x| x != 0,
-        .text, .blob, .vec => error.TypeMismatch,
-    };
-}
-
-fn evalExpr(gpa: std.mem.Allocator, e: *parse.Expr, scope: *const Scope) anyerror!Value {
-    switch (e.*) {
-        .literal => |*lit| return valueFromLiteral(gpa, lit),
-        .column => |*c| return resolveCol(gpa, scope, c.table, c.name),
-        .star, .table_star => return error.UnexpectedStar,
-        .unary => |*u| {
-            var v = try evalExpr(gpa, u.e, scope);
-            defer v.deinit(gpa);
-            switch (u.op) {
-                .not => {
-                    const b = try toBool(&v);
-                    if (b == null) return .null;
-                    return .{ .integer = if (b.?) 0 else 1 };
-                },
-                .neg => switch (v) {
-                    .integer => |x| return .{ .integer = try std.math.negate(x) },
-                    .real => |x| return .{ .real = -x },
-                    .null => return .null,
-                    else => return error.TypeMismatch,
-                },
-            }
-        },
-        .binary => |*b| return evalBinary(gpa, b.op, b.l, b.r, scope),
-        .is_null => |inner| {
-            var v = try evalExpr(gpa, inner, scope);
-            defer v.deinit(gpa);
-            return .{ .integer = if (v == .null) 1 else 0 };
-        },
-        .is_not_null => |inner| {
-            var v = try evalExpr(gpa, inner, scope);
-            defer v.deinit(gpa);
-            return .{ .integer = if (v == .null) 0 else 1 };
-        },
-        .between => |*bw| {
-            var v = try evalExpr(gpa, bw.e, scope);
-            defer v.deinit(gpa);
-            var lo = try evalExpr(gpa, bw.lo, scope);
-            defer lo.deinit(gpa);
-            var hi = try evalExpr(gpa, bw.hi, scope);
-            defer hi.deinit(gpa);
-            const ge = try cmpValues(&v, &lo, .gte);
-            const le = try cmpValues(&v, &hi, .lte);
-            const r = and3(ge, le);
-            if (r == null) return .null;
-            return .{ .integer = if (r.? != bw.not) 1 else 0 };
-        },
-        .in_list => |*il| return evalIn(gpa, il.e, il.list, il.not, scope),
-        .func => |*f| return evalFunc(gpa, f.name, f.args, scope),
-        .agg => return error.UnexpectedAggregate,
-    }
-}
-
-fn and3(a: ?bool, b: ?bool) ?bool {
-    if (a != null and !a.?) return false;
-    if (b != null and !b.?) return false;
-    if (a == null or b == null) return null;
-    return true;
-}
-
-fn or3(a: ?bool, b: ?bool) ?bool {
-    if (a != null and a.?) return true;
-    if (b != null and b.?) return true;
-    if (a == null or b == null) return null;
-    return false;
-}
-
-fn evalBinary(gpa: std.mem.Allocator, op: parse.BinOp, l: *parse.Expr, r: *parse.Expr, scope: *const Scope) !Value {
-    // Both sides are pure (no side effects): evaluate both, then combine.
-    // Errors (e.g. TypeMismatch) surface from either side deterministically.
-    if (op == .and_op or op == .or_op) {
-        var lv = try evalExpr(gpa, l, scope);
-        defer lv.deinit(gpa);
-        var rv = try evalExpr(gpa, r, scope);
-        defer rv.deinit(gpa);
-        const out = if (op == .and_op) and3(try toBool(&lv), try toBool(&rv)) else or3(try toBool(&lv), try toBool(&rv));
-        if (out == null) return .null;
-        return .{ .integer = if (out.?) 1 else 0 };
-    }
-    var lv = try evalExpr(gpa, l, scope);
-    defer lv.deinit(gpa);
-    var rv = try evalExpr(gpa, r, scope);
-    defer rv.deinit(gpa);
-    switch (op) {
-        .add, .sub, .mul, .div, .mod => return evalArith(op, &lv, &rv),
-        .concat => {
-            if (lv == .null or rv == .null) return .null;
-            if (lv != .text or rv != .text) return error.TypeMismatch;
-            var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(gpa);
-            try out.appendSlice(gpa, lv.text);
-            try out.appendSlice(gpa, rv.text);
-            return .{ .text = try out.toOwnedSlice(gpa) };
-        },
-        .eq, .neq, .lt, .lte, .gt, .gte => {
-            const b = try cmpValues(&lv, &rv, op);
-            if (b == null) return .null;
-            return .{ .integer = if (b.?) 1 else 0 };
-        },
-        .like, .not_like => {
-            if (lv == .null or rv == .null) return .null;
-            if (lv != .text or rv != .text) return error.TypeMismatch;
-            const m = likeMatch(lv.text, rv.text);
-            return .{ .integer = if ((op == .like) == m) 1 else 0 };
-        },
-        else => return error.UnsupportedOperator,
-    }
-}
-
-/// Comparison with three-valued result: null in -> null. int/real mix
-/// numerically; identical types natively; anything else is TypeMismatch.
-fn cmpValues(a: *const Value, b: *const Value, op: parse.BinOp) !?bool {
-    if (a.* == .null or b.* == .null) return null;
-    const ord: std.math.Order = blk: {
-        if (a.* == .integer and b.* == .integer) {
-            break :blk std.math.order(a.integer, b.integer);
-        }
-        if ((a.* == .integer or a.* == .real) and (b.* == .integer or b.* == .real)) {
-            const x: f64 = if (a.* == .integer) @floatFromInt(a.integer) else a.real;
-            const y: f64 = if (b.* == .integer) @floatFromInt(b.integer) else b.real;
-            break :blk std.math.order(x, y);
-        }
-        if (a.* == .text and b.* == .text) break :blk std.mem.order(u8, a.text, b.text);
-        if (a.* == .blob and b.* == .blob) break :blk std.mem.order(u8, a.blob, b.blob);
-        return error.TypeMismatch;
-    };
-    return switch (op) {
-        .eq => ord == .eq,
-        .neq => ord != .eq,
-        .lt => ord == .lt,
-        .lte => ord == .lt or ord == .eq,
-        .gt => ord == .gt,
-        .gte => ord == .gt or ord == .eq,
-        else => error.UnsupportedOperator,
-    };
-}
-
-/// ORDER BY / DISTINCT total order: null sorts first on ASC (SQLite
-/// convention; DESC reverses at the sort site).
-fn compareValues(a: *const Value, b: *const Value) std.math.Order {
-    if (a.* == .null and b.* == .null) return .eq;
-    if (a.* == .null) return .lt;
-    if (b.* == .null) return .gt;
-    if (a.* == .integer and b.* == .integer) return std.math.order(a.integer, b.integer);
-    if ((a.* == .integer or a.* == .real) and (b.* == .integer or b.* == .real)) {
-        const x: f64 = if (a.* == .integer) @floatFromInt(a.integer) else a.real;
-        const y: f64 = if (b.* == .integer) @floatFromInt(b.integer) else b.real;
-        return std.math.order(x, y);
-    }
-    if (a.* == .text and b.* == .text) return std.mem.order(u8, a.text, b.text);
-    if (a.* == .blob and b.* == .blob) return std.mem.order(u8, a.blob, b.blob);
-    // Deterministic byte order (GROUP BY / DISTINCT need totality, not
-    // meaning); cross-type falls through to typeRank below.
-    if (a.* == .vec and b.* == .vec) return std.mem.order(u8, a.vec, b.vec);
-    return std.math.order(typeRank(a), typeRank(b));
-}
-
-fn typeRank(v: *const Value) u8 {
-    return switch (v.*) {
-        .null => 0,
-        .integer, .real => 1,
-        .text => 2,
-        .blob => 3,
-        .vec => 4,
-    };
-}
-
-fn evalArith(op: parse.BinOp, a: *const Value, b: *const Value) !Value {
-    if (a.* == .null or b.* == .null) return .null;
-    if (a.* != .real and b.* != .real) {
-        if (a.* != .integer or b.* != .integer) return error.TypeMismatch;
-        const x = a.integer;
-        const y = b.integer;
-        return switch (op) {
-            .add => .{ .integer = try std.math.add(i64, x, y) },
-            .sub => .{ .integer = try std.math.sub(i64, x, y) },
-            .mul => .{ .integer = try std.math.mul(i64, x, y) },
-            .div => {
-                if (y == 0) return error.DivisionByZero;
-                if (x == std.math.minInt(i64) and y == -1) return error.NumericOverflow;
-                return .{ .integer = @divTrunc(x, y) };
-            },
-            .mod => {
-                if (y == 0) return error.DivisionByZero;
-                if (x == std.math.minInt(i64) and y == -1) return error.NumericOverflow;
-                return .{ .integer = @mod(x, y) };
-            },
-            else => error.UnsupportedOperator,
-        };
-    }
-    const x: f64 = switch (a.*) {
-        .integer => |v| @floatFromInt(v),
-        .real => |v| v,
-        else => return error.TypeMismatch,
-    };
-    const y: f64 = switch (b.*) {
-        .integer => |v| @floatFromInt(v),
-        .real => |v| v,
-        else => return error.TypeMismatch,
-    };
-    return switch (op) {
-        .add => .{ .real = x + y },
-        .sub => .{ .real = x - y },
-        .mul => .{ .real = x * y },
-        .div => {
-            if (y == 0) return error.DivisionByZero;
-            return .{ .real = x / y };
-        },
-        .mod => error.TypeMismatch,
-        else => error.UnsupportedOperator,
-    };
-}
-
-/// SQL LIKE: `%` any run, `_` one byte. No ESCAPE clause (documented).
-fn likeMatch(s: []const u8, pat: []const u8) bool {
-    var si: usize = 0;
-    var pi: usize = 0;
-    var star: ?usize = null;
-    var match: usize = 0;
-    while (si < s.len) {
-        if (pi < pat.len and (pat[pi] == '_' or pat[pi] == s[si])) {
-            si += 1;
-            pi += 1;
-        } else if (pi < pat.len and pat[pi] == '%') {
-            star = pi;
-            match = si;
-            pi += 1;
-        } else if (star != null) {
-            pi = star.? + 1;
-            match += 1;
-            si = match;
-        } else return false;
-    }
-    while (pi < pat.len and pat[pi] == '%') pi += 1;
-    return pi == pat.len;
-}
-
-fn evalIn(
-    gpa: std.mem.Allocator,
-    e: *parse.Expr,
-    list: []*parse.Expr,
-    not: bool,
-    scope: *const Scope,
-) !Value {
-    var v = try evalExpr(gpa, e, scope);
-    defer v.deinit(gpa);
-    var null_seen = (v == .null);
-    for (list) |item| {
-        var iv = try evalExpr(gpa, item, scope);
-        defer iv.deinit(gpa);
-        if (iv == .null) {
-            null_seen = true;
-            continue;
-        }
-        if (v == .null) continue;
-        const eq = try cmpValues(&v, &iv, .eq);
-        if (eq != null and eq.?) {
-            return .{ .integer = if (not) 0 else 1 };
-        }
-    }
-    // No definite match: null if any unknown participated (`2 IN (1,
-    // NULL)` is NULL, not false), else the opposite verdict.
-    if (null_seen) return .null;
-    return .{ .integer = if (not) 1 else 0 };
-}
-
-fn evalFunc(gpa: std.mem.Allocator, name: []const u8, args: []*parse.Expr, scope: *const Scope) !Value {
-    var evaled: std.ArrayList(Value) = .empty;
-    defer {
-        for (evaled.items) |*v| v.deinit(gpa);
-        evaled.deinit(gpa);
-    }
-    for (args) |a| try evaled.append(gpa, try evalExpr(gpa, a, scope));
-    return evalScalarFunc(gpa, name, evaled.items);
-}
-
-/// Pure scalar functions over evaluated args (shared by row and group
-/// evaluation so semantics cannot drift between the two paths).
-fn evalScalarFunc(gpa: std.mem.Allocator, name: []const u8, items: []Value) !Value {
-    if (std.ascii.eqlIgnoreCase(name, "coalesce")) {
-        if (items.len == 0) return error.ArityMismatch;
-        for (items) |*v| {
-            if (v.* != .null) return v.clone(gpa);
-        }
-        return .null;
-    }
-    if (std.ascii.eqlIgnoreCase(name, "length")) {
-        if (items.len != 1) return error.ArityMismatch;
-        return switch (items[0]) {
-            .null => .null,
-            .text => |s| .{ .integer = @intCast(s.len) },
-            .blob => |s| .{ .integer = @intCast(s.len) },
-            else => error.TypeMismatch,
-        };
-    }
-    if (std.ascii.eqlIgnoreCase(name, "upper") or std.ascii.eqlIgnoreCase(name, "lower")) {
-        if (items.len != 1) return error.ArityMismatch;
-        if (items[0] == .null) return .null;
-        if (items[0] != .text) return error.TypeMismatch;
-        const lower = std.ascii.eqlIgnoreCase(name, "lower");
-        const out = try gpa.dupe(u8, items[0].text);
-        errdefer gpa.free(out);
-        for (out) |*c| c.* = if (lower) std.ascii.toLower(c.*) else std.ascii.toUpper(c.*);
-        return .{ .text = out };
-    }
-    if (std.ascii.eqlIgnoreCase(name, "abs")) {
-        if (items.len != 1) return error.ArityMismatch;
-        return switch (items[0]) {
-            .null => .null,
-            .integer => |x| .{ .integer = if (x < 0) try std.math.negate(x) else x },
-            .real => |x| .{ .real = @abs(x) },
-            else => error.TypeMismatch,
-        };
-    }
-    // Vector distances: l2_distance / cosine_distance / inner_product.
-    // Operands are vec values or '[..]' text literals (parsed here, so
-    // queries can inline the probe vector); NULL propagates; dim mismatch,
-    // garbage bytes and zero-norm cosine all fail loudly. All three are
-    // distances (smaller = closer), so ORDER BY ASC is uniform. Note
-    // l2_distance is the true Euclidean distance (sqrt); the codec's l2sq
-    // is monotone-equivalent and used internally where sqrt is waste.
-    if (vecDistanceFunc(name)) |metric| {
-        if (items.len != 2) return error.ArityMismatch;
-        if (items[0] == .null or items[1] == .null) return .null;
-        const a = try vecOperand(gpa, &items[0], null);
-        defer gpa.free(a);
-        const ad = try vec_codec.decode(a);
-        const b = try vecOperand(gpa, &items[1], ad.dims);
-        defer gpa.free(b);
-        const d = try metric.distance(a, b);
-        return .{ .real = if (metric == .l2) @sqrt(d) else d };
-    }
-    return error.UnknownFunction;
-}
-
-/// Map a function name to its vector metric, or null when unrelated.
-fn vecDistanceFunc(name: []const u8) ?vec_codec.Metric {
-    if (std.ascii.eqlIgnoreCase(name, "l2_distance") or std.ascii.eqlIgnoreCase(name, "l2sq_distance")) return .l2;
-    if (std.ascii.eqlIgnoreCase(name, "cosine_distance")) return .cosine;
-    if (std.ascii.eqlIgnoreCase(name, "inner_product") or std.ascii.eqlIgnoreCase(name, "dot_product")) return .ip;
-    return null;
-}
-
-/// Coerce one distance operand to owned canonical bytes: vec passes
-/// through (re-validated), text is parsed (dims checked against the peer
-/// when known), anything else is a loud TypeMismatch.
-fn vecOperand(gpa: std.mem.Allocator, v: *const Value, expect_dims: ?u16) ![]u8 {
-    switch (v.*) {
-        .vec => |s| {
-            const d = try vec_codec.decode(s);
-            if (expect_dims) |ed| {
-                if (d.dims != ed) return error.DimensionMismatch;
-            }
-            return gpa.dupe(u8, s);
-        },
-        .text => |s| return vec_codec.parseText(gpa, s, expect_dims),
-        else => return error.TypeMismatch,
-    }
-}
-
 // ---- aggregation ----
 
 fn exprHasAgg(e: *parse.Expr) bool {
@@ -3207,7 +2721,7 @@ fn aggregate(
             for (kv.items) |*v| v.deinit(gpa);
             kv.deinit(gpa);
         }
-        for (keys.items) |gk| try kv.append(gpa, try evalExpr(gpa, gk, scope));
+        for (keys.items) |gk| try kv.append(gpa, try eval_mod.evalExpr(gpa, gk, scope));
         var enc: std.ArrayList(u8) = .empty;
         defer enc.deinit(gpa);
         for (kv.items) |*v| try v.hash(gpa, &enc);
@@ -3271,7 +2785,7 @@ fn aggregate(
         if (having) |h| {
             var hv = try evalGroupExpr(gpa, h, gr, keys.items, agg_items.items);
             defer hv.deinit(gpa);
-            if (!((try toBool(&hv)) orelse false)) {
+            if (!((try eval_mod.toBool(&hv)) orelse false)) {
                 for (vals.items) |*v| v.deinit(gpa);
                 vals.deinit(gpa);
                 continue;
@@ -3299,7 +2813,7 @@ fn accumAgg(gpa: std.mem.Allocator, a: *const parse.AggExpr, st: *AggState, memb
         return;
     }
     for (members) |scope| {
-        var v = try evalExpr(gpa, a.arg.?, scope);
+        var v = try eval_mod.evalExpr(gpa, a.arg.?, scope);
         if (v == .null) {
             v.deinit(gpa);
             continue;
@@ -3320,14 +2834,14 @@ fn accumAgg(gpa: std.mem.Allocator, a: *const parse.AggExpr, st: *AggState, memb
                 v.deinit(gpa);
             },
             .min => {
-                if (!st.has_minmax or compareValues(&v, &st.min) == .lt) {
+                if (!st.has_minmax or eval_mod.compareValues(&v, &st.min) == .lt) {
                     st.min.deinit(gpa);
                     st.min = v;
                 } else v.deinit(gpa);
                 st.has_minmax = true;
             },
             .max => {
-                if (!st.has_minmax or compareValues(&v, &st.max) == .gt) {
+                if (!st.has_minmax or eval_mod.compareValues(&v, &st.max) == .gt) {
                     st.max.deinit(gpa);
                     st.max = v;
                 } else v.deinit(gpa);
@@ -3439,13 +2953,13 @@ fn evalGroupExpr(
             const gi = groupKeyIndex(e, gkeys) orelse return error.NotGrouped;
             return gr.keys[gi].clone(gpa);
         },
-        .literal => |*lit| return valueFromLiteral(gpa, lit),
+        .literal => |*lit| return eval_mod.valueFromLiteral(gpa, lit),
         .unary => |*u| {
             var v = try evalGroupExpr(gpa, u.e, gr, gkeys, agg_items);
             defer v.deinit(gpa);
             switch (u.op) {
                 .not => {
-                    const b = try toBool(&v);
+                    const b = try eval_mod.toBool(&v);
                     if (b == null) return .null;
                     return .{ .integer = if (b.?) 0 else 1 };
                 },
@@ -3463,7 +2977,7 @@ fn evalGroupExpr(
                 defer lv.deinit(gpa);
                 var rv = try evalGroupExpr(gpa, b.r, gr, gkeys, agg_items);
                 defer rv.deinit(gpa);
-                const out = if (b.op == .and_op) and3(try toBool(&lv), try toBool(&rv)) else or3(try toBool(&lv), try toBool(&rv));
+                const out = if (b.op == .and_op) eval_mod.and3(try eval_mod.toBool(&lv), try eval_mod.toBool(&rv)) else eval_mod.or3(try eval_mod.toBool(&lv), try eval_mod.toBool(&rv));
                 if (out == null) return .null;
                 return .{ .integer = if (out.?) 1 else 0 };
             }
@@ -3472,7 +2986,7 @@ fn evalGroupExpr(
             var rv = try evalGroupExpr(gpa, b.r, gr, gkeys, agg_items);
             defer rv.deinit(gpa);
             switch (b.op) {
-                .add, .sub, .mul, .div, .mod => return evalArith(b.op, &lv, &rv),
+                .add, .sub, .mul, .div, .mod => return eval_mod.evalArith(b.op, &lv, &rv),
                 .concat => {
                     if (lv == .null or rv == .null) return .null;
                     if (lv != .text or rv != .text) return error.TypeMismatch;
@@ -3483,14 +2997,14 @@ fn evalGroupExpr(
                     return .{ .text = try out.toOwnedSlice(gpa) };
                 },
                 .eq, .neq, .lt, .lte, .gt, .gte => {
-                    const r = try cmpValues(&lv, &rv, b.op);
+                    const r = try eval_mod.cmpValues(&lv, &rv, b.op);
                     if (r == null) return .null;
                     return .{ .integer = if (r.?) 1 else 0 };
                 },
                 .like, .not_like => {
                     if (lv == .null or rv == .null) return .null;
                     if (lv != .text or rv != .text) return error.TypeMismatch;
-                    const m = likeMatch(lv.text, rv.text);
+                    const m = eval_mod.likeMatch(lv.text, rv.text);
                     return .{ .integer = if ((b.op == .like) == m) 1 else 0 };
                 },
                 else => return error.UnsupportedOperator,
@@ -3513,7 +3027,7 @@ fn evalGroupExpr(
             defer lo.deinit(gpa);
             var hi = try evalGroupExpr(gpa, bw.hi, gr, gkeys, agg_items);
             defer hi.deinit(gpa);
-            const r = and3(try cmpValues(&v, &lo, .gte), try cmpValues(&v, &hi, .lte));
+            const r = eval_mod.and3(try eval_mod.cmpValues(&v, &lo, .gte), try eval_mod.cmpValues(&v, &hi, .lte));
             if (r == null) return .null;
             return .{ .integer = if (r.? != bw.not) 1 else 0 };
         },
@@ -3529,7 +3043,7 @@ fn evalGroupExpr(
                     continue;
                 }
                 if (v == .null) continue;
-                const eq = try cmpValues(&v, &iv, .eq);
+                const eq = try eval_mod.cmpValues(&v, &iv, .eq);
                 if (eq != null and eq.?) return .{ .integer = if (il.not) 0 else 1 };
             }
             if (null_seen) return .null;
@@ -3542,7 +3056,7 @@ fn evalGroupExpr(
                 evaled.deinit(gpa);
             }
             for (f.args) |a| try evaled.append(gpa, try evalGroupExpr(gpa, a, gr, gkeys, agg_items));
-            return evalScalarFunc(gpa, f.name, evaled.items);
+            return eval_mod.evalScalarFunc(gpa, f.name, evaled.items);
         },
         else => return error.UnsupportedInAggregate,
     }
@@ -3665,7 +3179,7 @@ fn planVectorUse(
     const ob = &sel.order_by[0];
     if (ob.desc) return null;
     if (ob.e.* != .func) return null;
-    const metric = vecDistanceFunc(ob.e.func.name) orelse return null;
+    const metric = eval_mod.vecDistanceFunc(ob.e.func.name) orelse return null;
     if (ob.e.func.args.len != 2) return null;
     // One side must be a plain column of this table, the other a constant.
     const empty_scope = Scope{ .bindings = &.{} };
@@ -3685,7 +3199,7 @@ fn planVectorUse(
     // reproduces the identical error while sorting).
     for (ob.e.func.args) |a| {
         if (a.* == .column) continue;
-        var cv = evalExpr(gpa, a, &empty_scope) catch return null;
+        var cv = eval_mod.evalExpr(gpa, a, &empty_scope) catch return null;
         defer cv.deinit(gpa);
         if (cv != .text) return null;
         const enc = vec_codec.parseText(gpa, cv.text, schema.cols[ci].vec_dims) catch return null;
@@ -3743,10 +3257,10 @@ fn buildVectorPosting(
     const list = try vec_index.assign(vd.metric, cc, frow);
     var pkbuf: std.ArrayList(u8) = .empty;
     defer pkbuf.deinit(gpa);
-    try encodeOrdered(&pkbuf, gpa, &row[schema.pk_index]);
+    try value_mod.encodeOrdered(&pkbuf, gpa, &row[schema.pk_index]);
     const pkenc = try pkbuf.toOwnedSlice(gpa);
     defer gpa.free(pkenc);
-    const rowkey = try rowKey(gpa, schema.name, &row[schema.pk_index]);
+    const rowkey = try value_mod.rowKey(gpa, schema.name, &row[schema.pk_index]);
     errdefer gpa.free(rowkey);
     const key = try vec_index.postingKey(gpa, schema.name, def.name, list, pkenc);
     return .{ .key = key, .rowkey = rowkey };
@@ -3786,7 +3300,7 @@ fn planTableUse(
             const cref = &s.column;
             if (cref.table != null and !std.mem.eql(u8, cref.table.?, alias)) continue;
             const other = sides[1 - si];
-            const v = evalExpr(gpa, other, &empty_scope) catch continue;
+            const v = eval_mod.evalExpr(gpa, other, &empty_scope) catch continue;
             if (v == .null) {
                 var m = v;
                 m.deinit(gpa);
@@ -3914,16 +3428,6 @@ fn outTypeOf(v: *const Value) OutType {
         .text => .text,
         .blob => .blob,
         .vec => .vec,
-    };
-}
-
-fn valueFromLiteral(gpa: std.mem.Allocator, lit: *const parse.Literal) !Value {
-    return switch (lit.*) {
-        .null => .null,
-        .integer => |v| .{ .integer = v },
-        .real => |v| .{ .real = v },
-        .text => |s| .{ .text = try gpa.dupe(u8, s) },
-        .blob => |s| .{ .blob = try gpa.dupe(u8, s) },
     };
 }
 
