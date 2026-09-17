@@ -216,12 +216,15 @@ pub const DB = struct {
                 const base = if (b.seq == 0) replayed_max + 1 else b.seq;
                 for (b.ops.items, 0..) |*op, idx| {
                     const s: keys.SequenceNum = base + @as(u64, @intCast(idx));
-                    replay_mem.put(s, op.kind, op.key, op.value) catch continue;
+                    // OOM here must fail open loudly: skipping one op would
+                    // silently lose a write that the WAL claims is durable.
+                    try replay_mem.put(s, op.kind, op.key, op.value);
                     if (s > replayed_max) replayed_max = s;
                 }
                 var rseq = base + @as(u64, @intCast(b.pointLen()));
                 for (b.range_dels.items) |*rd| {
-                    self.range_dels.add(rd.start, rd.end, rseq) catch {};
+                    // Same rule: a dropped tombstone resurrects deleted data.
+                    try self.range_dels.add(rd.start, rd.end, rseq);
                     if (rseq > replayed_max) replayed_max = rseq;
                     // Remember for eager-DEL re-materialization below: point
                     // DELs are WAL-bypassed, so the spans alone would not
@@ -234,9 +237,9 @@ pub const DB = struct {
                     rseq += 1;
                 }
                 for (b.range_keys.items) |*rk| {
-                    if (rk.kind == 1) self.range_keys.rangeKeySet(rk.start, rk.end, rk.suffix, rk.value, rseq) catch {};
-                    if (rk.kind == 2) self.range_keys.rangeKeyUnset(rk.start, rk.end, rk.suffix, rseq) catch {};
-                    if (rk.kind == 3) self.range_keys.rangeKeyDelete(rk.start, rk.end, rseq) catch {};
+                    if (rk.kind == 1) try self.range_keys.rangeKeySet(rk.start, rk.end, rk.suffix, rk.value, rseq);
+                    if (rk.kind == 2) try self.range_keys.rangeKeyUnset(rk.start, rk.end, rk.suffix, rseq);
+                    if (rk.kind == 3) try self.range_keys.rangeKeyDelete(rk.start, rk.end, rseq);
                     if (rseq > replayed_max) replayed_max = rseq;
                     rseq += 1;
                 }
@@ -474,7 +477,9 @@ pub const DB = struct {
                     if (pos + 8 > data.len) break;
                     const sq = std.mem.readInt(u64, data[pos..][0..8], .little);
                     pos += 8;
-                    self.range_dels.add(st, en, sq) catch {};
+                    // Decode errors break (torn file); OOM propagates (a
+                    // dropped span would resurrect deleted data).
+                    try self.range_dels.add(st, en, sq);
                 }
             }
         } else |_| {}
@@ -511,9 +516,9 @@ pub const DB = struct {
                     if (pos + 8 > data.len) break;
                     const sq = std.mem.readInt(u64, data[pos..][0..8], .little);
                     pos += 8;
-                    if (kint == 1) self.range_keys.rangeKeySet(st, en, xs, vv, sq) catch {};
-                    if (kint == 2) self.range_keys.rangeKeyUnset(st, en, xs, sq) catch {};
-                    if (kint == 3) self.range_keys.rangeKeyDelete(st, en, sq) catch {};
+                    if (kint == 1) try self.range_keys.rangeKeySet(st, en, xs, vv, sq);
+                    if (kint == 2) try self.range_keys.rangeKeyUnset(st, en, xs, sq);
+                    if (kint == 3) try self.range_keys.rangeKeyDelete(st, en, sq);
                 }
             }
         } else |_| {}

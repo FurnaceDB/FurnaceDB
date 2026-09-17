@@ -3188,9 +3188,9 @@ fn aggregate(
     var agg_items: std.ArrayList(*parse.Expr) = .empty;
     defer agg_items.deinit(gpa);
     for (exp.items) |*e| {
-        if (e.e) |ex| collectAggs(gpa, ex, &agg_items);
+        if (e.e) |ex| try collectAggs(gpa, ex, &agg_items);
     }
-    if (having) |h| collectAggs(gpa, h, &agg_items);
+    if (having) |h| try collectAggs(gpa, h, &agg_items);
 
     // Resolve GROUP BY ordinals to select items (must be non-agg).
     var keys: std.ArrayList(*parse.Expr) = .empty;
@@ -3376,28 +3376,30 @@ fn aggResult(a: *const parse.AggExpr, st: *const AggState, gpa: std.mem.Allocato
     };
 }
 
-fn collectAggs(gpa: std.mem.Allocator, e: *parse.Expr, out: *std.ArrayList(*parse.Expr)) void {
+/// Collect aggregate nodes in visit order. Fallible: a dropped agg on OOM
+/// would silently compute the wrong result, so allocation failure propagates.
+fn collectAggs(gpa: std.mem.Allocator, e: *parse.Expr, out: *std.ArrayList(*parse.Expr)) !void {
     switch (e.*) {
-        .agg => out.append(gpa, e) catch {},
-        .unary => |*u| collectAggs(gpa, u.e, out),
+        .agg => try out.append(gpa, e),
+        .unary => |*u| try collectAggs(gpa, u.e, out),
         .binary => |*b| {
-            collectAggs(gpa, b.l, out);
-            collectAggs(gpa, b.r, out);
+            try collectAggs(gpa, b.l, out);
+            try collectAggs(gpa, b.r, out);
         },
         .between => |*bw| {
-            collectAggs(gpa, bw.e, out);
-            collectAggs(gpa, bw.lo, out);
-            collectAggs(gpa, bw.hi, out);
+            try collectAggs(gpa, bw.e, out);
+            try collectAggs(gpa, bw.lo, out);
+            try collectAggs(gpa, bw.hi, out);
         },
         .in_list => |*il| {
-            collectAggs(gpa, il.e, out);
-            for (il.list) |x| collectAggs(gpa, x, out);
+            try collectAggs(gpa, il.e, out);
+            for (il.list) |x| try collectAggs(gpa, x, out);
         },
         .func => |*f| {
-            for (f.args) |x| collectAggs(gpa, x, out);
+            for (f.args) |x| try collectAggs(gpa, x, out);
         },
-        .is_null => |x| collectAggs(gpa, x, out),
-        .is_not_null => |x| collectAggs(gpa, x, out),
+        .is_null => |x| try collectAggs(gpa, x, out),
+        .is_not_null => |x| try collectAggs(gpa, x, out),
         else => {},
     }
 }

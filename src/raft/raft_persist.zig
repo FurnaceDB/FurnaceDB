@@ -153,7 +153,10 @@ pub fn deleteLogRange(store: KvStore, gpa: std.mem.Allocator, from_incl: Index, 
     var writes: std.ArrayList(kv_mod.Write) = .empty;
     defer writes.deinit(gpa);
     for (kvs) |*kv| {
-        const idx = parseLogIndex(kv.key) orelse continue;
+        // Strict: this prefix is our own namespace, so an unparseable key
+        // can only mean corruption — skipping it would silently diverge the
+        // log (delete the wrong range, load a shifted suffix).
+        const idx = parseLogIndex(kv.key) orelse return error.Corruption;
         if (idx >= from_incl and idx <= to_incl) {
             try writes.append(gpa, .{ .key = kv.key, .value = null });
         }
@@ -174,7 +177,7 @@ pub fn loadLogEntries(store: KvStore, allocator: std.mem.Allocator, from: Index)
     const kvs = try store.scan(allocator, log_prefix);
     defer kv_mod.freeKVs(allocator, kvs);
     for (kvs) |*kv| {
-        const idx = parseLogIndex(kv.key) orelse continue;
+        const idx = parseLogIndex(kv.key) orelse return error.Corruption;
         if (idx < from) continue;
         const raw = kv.value;
         if (raw.len < 8) return error.Corruption;
@@ -197,7 +200,7 @@ pub fn loadLastIndex(store: KvStore, gpa: std.mem.Allocator) !Index {
     const kvs = try store.scan(gpa, log_prefix);
     defer kv_mod.freeKVs(gpa, kvs);
     if (kvs.len == 0) return 0;
-    return parseLogIndex(kvs[kvs.len - 1].key) orelse 0;
+    return parseLogIndex(kvs[kvs.len - 1].key) orelse return error.Corruption;
 }
 
 /// Persist the commit index + term (best-effort durable; recoverable via quorum).
@@ -301,4 +304,17 @@ test "log entries roundtrip with truncation" {
     var loaded_snap = (try loadSnapshot(store, gpa)).?;
     defer loaded_snap.deinit(gpa);
     try std.testing.expectEqualStrings("snapdata", loaded_snap.data);
+}
+
+test "malformed log keys fail loudly, never silently skipped" {
+    const gpa = std.testing.allocator;
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
+    // A key under our own log prefix that doesn't parse: only corruption
+    // (or version skew) can put it there.
+    try store.put("\x00__raft__/log/not-an-index", "junk");
+    try std.testing.expectError(error.Corruption, loadLogEntries(store, gpa, 0));
+    try std.testing.expectError(error.Corruption, loadLastIndex(store, gpa));
+    try std.testing.expectError(error.Corruption, deleteLogRange(store, gpa, 0, 99));
 }

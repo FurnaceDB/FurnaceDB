@@ -181,9 +181,16 @@ pub const Protocol = enum {
     }
 
     pub fn parse(s: []const u8) Protocol {
+        return tryParse(s) orelse .raft;
+    }
+
+    /// Strict parse: null on unknown names. Prefer this over `parse` in new
+    /// code — silent fallback to `.raft` turns a typo into a wrong protocol.
+    pub fn tryParse(s: []const u8) ?Protocol {
+        if (std.mem.eql(u8, s, "repl.Raft")) return .raft;
         if (std.mem.eql(u8, s, "repl.ChainReplication")) return .chain;
         if (std.mem.eql(u8, s, "repl.PrimaryBackup")) return .primary_backup;
-        return .raft;
+        return null;
     }
 };
 
@@ -256,4 +263,10 @@ test "protocol parse fails open to raft" {
     try std.testing.expectEqual(Protocol.primary_backup, Protocol.parse("repl.PrimaryBackup"));
     try std.testing.expectEqual(Protocol.raft, Protocol.parse("bogus"));
     try std.testing.expectEqualStrings("repl.ChainReplication", Protocol.chain.name());
+}
+
+test "protocol tryParse is strict" {
+    try std.testing.expectEqual(Protocol.chain, Protocol.tryParse("repl.ChainReplication").?);
+    try std.testing.expect(Protocol.tryParse("bogus") == null);
+    try std.testing.expect(Protocol.tryParse("") == null);
 }
