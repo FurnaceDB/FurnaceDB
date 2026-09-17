@@ -18,9 +18,9 @@
 
 const std = @import("std");
 const core = @import("repl_core.zig");
-const kv_mod = @import("kv.zig");
-const db_mod = @import("db.zig");
-const util = @import("util.zig");
+const kv_mod = @import("../kv/kv.zig");
+const db_mod = @import("../kv/db.zig");
+const util = @import("../kv/util.zig");
 
 pub const NodeID = core.NodeID;
 pub const Seq = core.Seq;

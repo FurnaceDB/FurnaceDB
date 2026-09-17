@@ -15,7 +15,7 @@
 const std = @import("std");
 const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
-const util = @import("util.zig");
+const util = @import("../kv/util.zig");
 
 pub const Envelope = message.Envelope;
 pub const Message = message.Message;

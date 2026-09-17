@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const types = @import("raft_types.zig");
-const kv_mod = @import("kv.zig");
+const kv_mod = @import("../kv/kv.zig");
 
 const KvStore = kv_mod.KvStore;
 

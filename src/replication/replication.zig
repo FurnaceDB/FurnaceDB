@@ -20,10 +20,10 @@
 //! (caller frees with the same allocator); `Receipt` is a plain value.
 
 const std = @import("std");
-const types = @import("raft_types.zig");
-const cluster_mod = @import("raft_cluster.zig");
-const store_mod = @import("raft_store.zig");
-const util = @import("util.zig");
+const types = @import("../raft/raft_types.zig");
+const cluster_mod = @import("../raft/raft_cluster.zig");
+const store_mod = @import("../raft/raft_store.zig");
+const util = @import("../kv/util.zig");
 
 pub const NodeID = types.NodeID;
 pub const Index = types.Index;

@@ -2,7 +2,7 @@
 //! joins, aggregation, strict typing, catalog view, persistence.
 
 const std = @import("std");
-const db_mod = @import("db.zig");
+const db_mod = @import("../kv/db.zig");
 const sql = @import("sql_exec.zig");
 
 fn openDb(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*db_mod.DB {

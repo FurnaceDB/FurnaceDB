@@ -14,7 +14,7 @@
 //! so loudly in their docs.
 
 const std = @import("std");
-const kv_mod = @import("kv.zig");
+const kv_mod = @import("../kv/kv.zig");
 
 pub const NodeID = u64;
 pub const Seq = u64;

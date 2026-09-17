@@ -13,8 +13,8 @@ const std = @import("std");
 const types = @import("raft_types.zig");
 const node_mod = @import("raft_node.zig");
 const persist = @import("raft_persist.zig");
-const kv_mod = @import("kv.zig");
-const util = @import("util.zig");
+const kv_mod = @import("../kv/kv.zig");
+const util = @import("../kv/util.zig");
 
 pub const Index = types.Index;
 

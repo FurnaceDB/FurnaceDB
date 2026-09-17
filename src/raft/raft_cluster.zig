@@ -11,9 +11,9 @@ const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
 const node_mod = @import("raft_node.zig");
 const store_mod = @import("raft_store.zig");
-const kv_mod = @import("kv.zig");
-const db_mod = @import("db.zig");
-const util = @import("util.zig");
+const kv_mod = @import("../kv/kv.zig");
+const db_mod = @import("../kv/db.zig");
+const util = @import("../kv/util.zig");
 
 pub const NodeID = types.NodeID;
 pub const Index = types.Index;

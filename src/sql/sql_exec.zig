@@ -20,9 +20,9 @@
 
 const std = @import("std");
 const parse = @import("sql_parse.zig");
-const db_mod = @import("db.zig");
-const txn_mod = @import("txn.zig");
-const util = @import("util.zig");
+const db_mod = @import("../kv/db.zig");
+const txn_mod = @import("../txn/txn.zig");
+const util = @import("../kv/util.zig");
 
 /// Runtime value (owned text/blob).
 pub const Value = union(enum) {

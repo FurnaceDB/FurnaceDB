@@ -24,8 +24,8 @@
 //! `error.ReadOnly`.
 
 const std = @import("std");
-const db_mod = @import("db.zig");
-const merger_mod = @import("merger.zig");
+const db_mod = @import("../kv/db.zig");
+const merger_mod = @import("../kv/merger.zig");
 
 /// Folded per-key write state (operations applied in call order).
 const MirrorOp = struct {

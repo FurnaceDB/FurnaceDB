@@ -40,60 +40,67 @@ CI uses the same stable release — nightlies get purged, don't track them).
 
 ## Layout
 
-LSM core:
+Source is split by feature block; each block only depends on blocks listed
+above it (`kv` <- `txn`/`sql`, `kv` <- `replication`/`raft` via the `KvStore`
+interface — see `src/kv/kv.zig`):
 
-- `src/keys.zig` — internal keys, sequence numbers, comparators
-- `src/skiplist.zig`, `src/rbtree.zig`, `src/memtable.zig` — mutable in-memory
-  store with a pluggable ordered index (`Options.memtable_backend`: skiplist
-  default, red-black tree alternative; identical contract, invariant-checked)
-- `src/wal.zig` — write-ahead log (32KB blocked, CRC-framed records)
-- `src/sstable.zig` — sorted string tables (prefix compression, bloom filter, CRC,
+LSM core (`src/kv/`):
+
+- `kv/keys.zig` — internal keys, sequence numbers, comparators
+- `kv/skiplist.zig`, `kv/rbtree.zig`, `kv/memtable.zig` (+ `kv/backend.zig` selector) —
+  mutable in-memory store with a pluggable ordered index (`Options.memtable_backend`:
+  skiplist default, red-black tree alternative; identical contract, invariant-checked)
+- `kv/wal.zig` — write-ahead log (32KB blocked, CRC-framed records)
+- `kv/sstable.zig` — sorted string tables (prefix compression, bloom filter, CRC,
   on-demand block reads with scratch ring)
-- `src/manifest.zig` — 7-level version metadata + atomic persistence
-- `src/batch.zig` — atomic write batches (point/range/range-key/LogData ops)
-- `src/iterator.zig`, `src/db.zig` — merging iterators, snapshots, flush/compaction
-- `src/keyspan.zig` — range deletions + range keys
-- `src/merger.zig` — pluggable merge operators (`Options.merger_name`)
-- `src/blob.zig` — large-value separation + GC
+- `kv/manifest.zig` — 7-level version metadata + atomic persistence
+- `kv/batch.zig` — atomic write batches (point/range/range-key/LogData ops)
+- `kv/iterator.zig`, `kv/db.zig` — merging iterators, snapshots, flush/compaction
+- `kv/compaction.zig` — pure file-building step (size-rolled SST images, chunking)
+- `kv/kv.zig` — `KvStore` interface + DB adapter + memory fake (the seam upper
+  layers program against instead of the concrete DB)
+- `kv/keyspan.zig` — range deletions + range keys
+- `kv/merger.zig` — pluggable merge operators (`Options.merger_name`)
+- `kv/blob.zig` — large-value separation + GC
 
-Compression (`src/compression.zig` facade + `snappy`/`lz4`/`zstd`):
+Compression (`src/kv/` too: `compression.zig` facade + `snappy`/`lz4`/`zstd`):
 
-- `src/snappy.zig`, `src/lz4.zig` — self-contained codecs with heap tables
-- `src/zstd.zig` — runtime `dlopen` of system libzstd (no build-time dep);
+- `kv/snappy.zig`, `kv/lz4.zig` — self-contained codecs with heap tables
+- `kv/zstd.zig` — runtime `dlopen` of system libzstd (no build-time dep);
   without libc/libzstd it cleanly reports `UnsupportedCompression`
 
-Distribution (`src/raft_*.zig`, toydb-inspired):
+Distribution (`src/raft/`, toydb-inspired):
 
-- `src/raft_types.zig`, `src/raft_message.zig`, `src/raft_log.zig` — types, envelopes, log
-- `src/raft_node.zig` — node state machine (election/replication/commit/ReadIndex,
+- `raft/raft_types.zig`, `raft/raft_message.zig`, `raft/raft_log.zig` — types, envelopes, log
+- `raft/raft_node.zig` — node state machine (election/replication/commit/ReadIndex,
   exact-once reply routing, no-spurious-abdication voting)
-- `src/raft_cluster.zig` — deterministic in-process harness (kill/restart/partition scripts)
-- `src/raft_store.zig`, `src/raft_persist.zig` — furnace-backed state machine + persistence
-- `src/raft_codec.zig`, `src/raft_net.zig` — wire format v1 + loopback TCP mesh
+- `raft/raft_cluster.zig` — deterministic in-process harness (kill/restart/partition scripts)
+- `raft/raft_store.zig`, `raft/raft_persist.zig` — furnace-backed state machine + persistence
+- `raft/raft_codec.zig`, `raft/raft_net.zig` — wire format v1 + loopback TCP mesh
   (length-prefixed frames, 64MB cap, reconnect; loss-tolerant by Raft design)
 
-Replication (`src/replication.zig` facade + `repl_core`/`chain`/`primary_backup`):
+Replication (`src/replication/`: `replication.zig` facade + `repl_core`/`chain`/`primary_backup`):
 
 - roles with live lookup, tiered reads, lag accounting, receipts, failover
   preserving acknowledged writes; seeded chaos coverage
 
-SQL + transactions:
+SQL (`src/sql/`) + transactions (`src/txn/`):
 
-- `src/sql_lex.zig`, `src/sql_parse.zig`, `src/sql_exec.zig` — SELECT/INSERT/
+- `sql/sql_lex.zig`, `sql/sql_parse.zig`, `sql/sql_exec.zig` — SELECT/INSERT/
   UPDATE/DELETE, DDL, JOIN, GROUP BY, EXPLAIN, three-valued logic
-- `src/txn.zig` — snapshot-isolated transactions over the public API + SQL
+- `txn/txn.zig` — snapshot-isolated transactions over the public API + SQL
 
 Infra, options, tests:
 
-- `src/options.zig` — configuration leaf types (no DB imports)
-- `src/comparer.zig`, `src/events.zig`, `src/vfs.zig` — comparer, listeners, VFS (disk + mem)
-- `src/blockprop.zig`, `src/filecache.zig`, `src/filenames.zig` — properties, handle cache, names
-- `src/util.zig` — varint, CRC32C, bloom filter, seeded RNG (`FURNACE_SEED`)
-- `src/db_test.zig`, `src/sql_test.zig` — integration tests (public API only)
-- `src/metamorphic.zig` — deterministic seeded conformance vs a reference model
+- `kv/options.zig` — configuration leaf types (no DB imports)
+- `kv/comparer.zig`, `kv/events.zig`, `kv/vfs.zig` — comparer, listeners, VFS (disk + mem)
+- `kv/blockprop.zig`, `kv/filecache.zig`, `kv/filenames.zig` — properties, handle cache, names
+- `kv/util.zig` — varint, CRC32C, bloom filter, seeded RNG (`FURNACE_SEED`)
+- `kv/db_test.zig`, `sql/sql_test.zig` — integration tests (public API only)
+- `kv/metamorphic.zig` — deterministic seeded conformance vs a reference model
 - `src/hostile_test.zig` — hostile-input battery (truncation/garbage/overflow → `Corruption`, never panic/OOM)
 - `src/main.zig` — the `furnacedb` CLI (12 verbs, testable `run()`)
-- `src/root.zig` — library root
+- `src/root.zig` — library root (re-exports every block)
 
 ## Build & test
 
@@ -143,7 +150,7 @@ Supports `JOIN … ON`, `GROUP BY`, `UNIQUE` indexes, savepoints,
 
 ## Transactions
 
-Snapshot isolation over the public API (`src/txn.zig`) and SQL:
+Snapshot isolation over the public API (`src/txn/txn.zig`) and SQL:
 `BEGIN` takes a snapshot, writes buffer privately, `COMMIT` runs
 first-committer-wins conflict checks against everything committed after the
 snapshot. Later committer aborts and retries. Old versions are GC'd once no

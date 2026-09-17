@@ -9,17 +9,17 @@
 //! bytes cannot crash the process or leak memory.
 
 const std = @import("std");
-const keys = @import("keys.zig");
-const util = @import("util.zig");
-const wal = @import("wal.zig");
-const sstable = @import("sstable.zig");
-const db_mod = @import("db.zig");
-const store_mod = @import("raft_store.zig");
-const kv_mod = @import("kv.zig");
-const snappy = @import("snappy.zig");
-const lz4 = @import("lz4.zig");
-const zstd = @import("zstd.zig");
-const sql_exec = @import("sql_exec.zig");
+const keys = @import("kv/keys.zig");
+const util = @import("kv/util.zig");
+const wal = @import("kv/wal.zig");
+const sstable = @import("kv/sstable.zig");
+const db_mod = @import("kv/db.zig");
+const store_mod = @import("raft/raft_store.zig");
+const kv_mod = @import("kv/kv.zig");
+const snappy = @import("kv/snappy.zig");
+const lz4 = @import("kv/lz4.zig");
+const zstd = @import("kv/zstd.zig");
+const sql_exec = @import("sql/sql_exec.zig");
 
 /// Deterministic xorshift64* stream (same family as the skiplist heights).
 const Mut = struct {
