@@ -118,6 +118,7 @@ test {
     _ = @import("replication/replication.zig");
     _ = @import("sql/sql_lex.zig");
     _ = @import("sql/sql_parse.zig");
+    _ = @import("sql/sql_value.zig");
     _ = @import("sql/sql_exec.zig");
     _ = @import("sql/sql_test.zig");
     _ = @import("replication/repl_core.zig");

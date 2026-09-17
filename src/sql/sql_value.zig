@@ -1,0 +1,661 @@
+//! SQL value model, schema types and storage codecs (leaf module).
+//!
+//! Verbatim home of everything `sql_exec.zig` needs but that never touches
+//! a database, a transaction or an iterator: the `Value` model (Postgres-
+//! strict, three-valued), table/index schema types, and the `\x00__sql__/`
+//! key/value encodings (order-preserving PKs, index entries, catalog rows).
+//! Depending only on `std` + `sql_parse`, this file is independently
+//! testable; the executor (`sql_exec.zig`) re-exports the names it shares.
+
+const std = @import("std");
+const parse = @import("sql_parse.zig");
+const util = @import("../kv/util.zig");
+
+/// Runtime value (owned text/blob).
+pub const Value = union(enum) {
+    null,
+    integer: i64,
+    real: f64,
+    text: []u8,
+    blob: []u8,
+
+    pub fn deinit(self: *Value, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .text => |s| gpa.free(s),
+            .blob => |b| gpa.free(b),
+            else => {},
+        }
+        self.* = .null;
+    }
+
+    pub fn clone(self: *const Value, gpa: std.mem.Allocator) !Value {
+        return switch (self.*) {
+            .null => .null,
+            .integer => |v| .{ .integer = v },
+            .real => |v| .{ .real = v },
+            .text => |s| .{ .text = try gpa.dupe(u8, s) },
+            .blob => |s| .{ .blob = try gpa.dupe(u8, s) },
+        };
+    }
+
+    pub fn isNull(self: *const Value) bool {
+        return self.* == .null;
+    }
+
+    pub fn eql(a: *const Value, b: *const Value) bool {
+        const ta = std.meta.activeTag(a.*);
+        const tb = std.meta.activeTag(b.*);
+        if (ta != tb) return false;
+        return switch (a.*) {
+            .null => true,
+            .integer => |x| x == b.integer,
+            .real => |x| x == b.real,
+            .text => |x| std.mem.eql(u8, x, b.text),
+            .blob => |x| std.mem.eql(u8, x, b.blob),
+        };
+    }
+
+    /// Canonical encoding for hashing (tag + fixed payload form).
+    pub fn hash(self: *const Value, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        switch (self.*) {
+            .null => try out.append(gpa, 0),
+            .integer => |v| {
+                try out.append(gpa, 1);
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(i64, &b, v, .big);
+                try out.appendSlice(gpa, &b);
+            },
+            .real => |v| {
+                try out.append(gpa, 2);
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b, @bitCast(v), .big);
+                try out.appendSlice(gpa, &b);
+            },
+            .text => |s| {
+                try out.append(gpa, 3);
+                try util.encodeUvarint(out, gpa, s.len);
+                try out.appendSlice(gpa, s);
+            },
+            .blob => |s| {
+                try out.append(gpa, 4);
+                try util.encodeUvarint(out, gpa, s.len);
+                try out.appendSlice(gpa, s);
+            },
+        }
+    }
+};
+
+/// Declared column type for result display.
+pub const OutType = enum {
+    integer,
+    real,
+    text,
+    blob,
+    null,
+    mixed,
+};
+
+pub const Column = struct {
+    name: []u8,
+    otype: OutType,
+
+    pub fn deinit(self: *Column, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+    }
+};
+
+/// Owned query result.
+pub const ResultSet = struct {
+    cols: []Column,
+    rows: [][]Value,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *ResultSet) void {
+        for (self.cols) |*c| c.deinit(self.allocator);
+        self.allocator.free(self.cols);
+        for (self.rows) |row| {
+            for (row) |*v| v.deinit(self.allocator);
+            self.allocator.free(row);
+        }
+        self.allocator.free(self.rows);
+        self.* = undefined;
+    }
+};
+
+pub const catalog_pfx: []const u8 = "\x00__sql__/c/";
+pub const data_pfx: []const u8 = "\x00__sql__/d/";
+
+/// In-memory schema (owned), secondary indexes included. Index defs ride
+/// the same encoding (and the same commit-time schema-bytes check), so
+/// concurrent index DDL vs row writes aborts instead of silently leaving
+/// an incomplete index behind.
+pub const TableSchema = struct {
+    name: []u8,
+    cols: []ColSchema,
+    pk_index: usize,
+    indexes: []IndexDef,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *TableSchema) void {
+        self.allocator.free(self.name);
+        for (self.cols) |*c| c.deinit(self.allocator);
+        self.allocator.free(self.cols);
+        for (self.indexes) |*ix| ix.deinit(self.allocator);
+        self.allocator.free(self.indexes);
+    }
+
+    pub fn colIndex(self: *const TableSchema, name: []const u8) ?usize {
+        for (self.cols, 0..) |*c, i| {
+            if (std.mem.eql(u8, c.name, name)) return i;
+        }
+        return null;
+    }
+};
+
+pub const ColSchema = struct {
+    name: []u8,
+    ctype: parse.ColType,
+    not_null: bool,
+    pk: bool,
+    default: ?Value,
+
+    pub fn deinit(self: *ColSchema, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        if (self.default) |*d| d.deinit(gpa);
+    }
+};
+
+/// Secondary index definition (owned). Uniqueness is Postgres-style: rows
+/// with any NULL indexed column occupy no entry and never conflict.
+pub const IndexDef = struct {
+    name: []u8, // globally unique
+    cols: [][]u8, // >= 1, no duplicates
+    unique: bool,
+
+    pub fn deinit(self: *IndexDef, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        for (self.cols) |c| gpa.free(c);
+        gpa.free(self.cols);
+    }
+
+    pub fn colIndex(self: *const IndexDef, col: []const u8) ?usize {
+        for (self.cols, 0..) |c, i| {
+            if (std.mem.eql(u8, c, col)) return i;
+        }
+        return null;
+    }
+};
+
+// ---- value codec (tag + payload) ----
+
+pub const Tag = enum(u8) {
+    null = 0,
+    integer = 1,
+    real = 2,
+    text = 3,
+    blob = 4,
+};
+
+pub fn encodeValue(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
+    switch (v.*) {
+        .null => try list.append(gpa, @intFromEnum(Tag.null)),
+        .integer => |x| {
+            try list.append(gpa, @intFromEnum(Tag.integer));
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(i64, &b, x, .little);
+            try list.appendSlice(gpa, &b);
+        },
+        .real => |x| {
+            try list.append(gpa, @intFromEnum(Tag.real));
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, @bitCast(x), .little);
+            try list.appendSlice(gpa, &b);
+        },
+        .text => |s| {
+            try list.append(gpa, @intFromEnum(Tag.text));
+            try util.encodeUvarint(list, gpa, s.len);
+            try list.appendSlice(gpa, s);
+        },
+        .blob => |s| {
+            try list.append(gpa, @intFromEnum(Tag.blob));
+            try util.encodeUvarint(list, gpa, s.len);
+            try list.appendSlice(gpa, s);
+        },
+    }
+}
+
+pub fn decodeValue(gpa: std.mem.Allocator, buf: []const u8, pos: *usize) !Value {
+    if (pos.* >= buf.len) return error.Corruption;
+    const tag = buf[pos.*];
+    pos.* += 1;
+    switch (tag) {
+        0 => return .null,
+        1 => {
+            if (pos.* + 8 > buf.len) return error.Corruption;
+            const v = std.mem.readInt(i64, buf[pos.*..][0..8], .little);
+            pos.* += 8;
+            return .{ .integer = v };
+        },
+        2 => {
+            if (pos.* + 8 > buf.len) return error.Corruption;
+            const u = std.mem.readInt(u64, buf[pos.*..][0..8], .little);
+            pos.* += 8;
+            return .{ .real = @bitCast(u) };
+        },
+        3, 4 => {
+            const ln = try util.decodeUvarint(buf[pos.*..]);
+            pos.* += ln.len;
+            const s = try util.checkedSlice(buf, pos.*, ln.value);
+            pos.* += s.len;
+            const duped = try gpa.dupe(u8, s);
+            return if (tag == 3) .{ .text = duped } else .{ .blob = duped };
+        },
+        else => return error.Corruption,
+    }
+}
+
+// ---- primary-key order-preserving encoding ----
+
+/// Order-preserving body encoding shared by PKs and index columns.
+pub fn encodeOrdered(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
+    switch (v.*) {
+        .integer => |x| {
+            const u: u64 = @as(u64, @bitCast(x)) ^ (@as(u64, 1) << 63);
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, u, .big);
+            try list.appendSlice(gpa, &b);
+        },
+        .real => |x| {
+            if (!std.math.isFinite(x)) return error.NonFinite;
+            var u: u64 = @bitCast(x);
+            if (u >> 63 == 1) {
+                u = ~u;
+            } else {
+                u ^= @as(u64, 1) << 63;
+            }
+            var b: [8]u8 = undefined;
+            std.mem.writeInt(u64, &b, u, .big);
+            try list.appendSlice(gpa, &b);
+        },
+        .text => |s| {
+            try util.encodeUvarint(list, gpa, s.len);
+            try list.appendSlice(gpa, s);
+        },
+        .blob => |s| {
+            try util.encodeUvarint(list, gpa, s.len);
+            try list.appendSlice(gpa, s);
+        },
+        .null => return error.NullPk,
+    }
+}
+
+/// Encode a PK value so byte order == value order (for prefix scans).
+pub fn encodePk(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
+    return encodeOrdered(list, gpa, v);
+}
+
+pub const index_pfx: []const u8 = "\x00__sql__/x/";
+
+/// Tagged column-value bytes shared by full keys and prefixes: NULL is
+/// tag 0x00 alone (sorts first); non-null is 0x01 + ordered body.
+pub fn encodeIndexCols(list: *std.ArrayList(u8), gpa: std.mem.Allocator, colvals: []const Value) !void {
+    for (colvals) |*v| {
+        if (v.* == .null) {
+            try list.append(gpa, 0x00);
+        } else {
+            try list.append(gpa, 0x01);
+            try encodeOrdered(list, gpa, v);
+        }
+    }
+}
+
+/// Index entry key: `x/<table>/<iname>/<tagged col vals>/<pkenc>`.
+/// The trailing pk encoding disambiguates non-unique duplicates. The entry
+/// VALUE carries the full row key, so readers never parse entry keys.
+pub fn indexEntryKey(
+    gpa: std.mem.Allocator,
+    table: []const u8,
+    def: *const IndexDef,
+    colvals: []const Value,
+    pkenc: []const u8,
+) ![]u8 {
+    std.debug.assert(colvals.len == def.cols.len);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, def.name);
+    try out.append(gpa, '/');
+    try encodeIndexCols(&out, gpa, colvals);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, pkenc);
+    return out.toOwnedSlice(gpa);
+}
+
+/// Prefix for leading indexed columns (planner seeks). NULL has no
+/// equality matches (three-valued logic), so planner-side values are
+/// always non-null; the error is defense in depth.
+pub fn indexPrefix(
+    gpa: std.mem.Allocator,
+    table: []const u8,
+    def: *const IndexDef,
+    colvals: []const Value,
+) ![]u8 {
+    std.debug.assert(colvals.len <= def.cols.len);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, def.name);
+    try out.append(gpa, '/');
+    for (colvals) |*v| {
+        if (v.* == .null) return error.NullInPrefix;
+        try out.append(gpa, 0x01);
+        try encodeOrdered(&out, gpa, v);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn indexRowPrefix(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    return out.toOwnedSlice(gpa);
+}
+
+/// Whether this row occupies an entry under `def`: always, except UNIQUE
+/// rows with any NULL indexed column (Postgres NULLs-distinct rule).
+pub fn indexHasEntry(def: *const IndexDef, colvals: []const Value) bool {
+    if (!def.unique) return true;
+    for (colvals) |*v| {
+        if (v.* == .null) return false;
+    }
+    return true;
+}
+
+/// Gather a row's values for an index's columns (schema order -> def order).
+pub fn indexColVals(gpa: std.mem.Allocator, schema: *const TableSchema, def: *const IndexDef, row: []const Value) ![]Value {
+    const out = try gpa.alloc(Value, def.cols.len);
+    errdefer gpa.free(out);
+    for (def.cols, 0..) |c, i| {
+        const ci = schema.colIndex(c) orelse return error.Corruption;
+        out[i] = try row[ci].clone(gpa);
+    }
+    return out;
+}
+
+/// Built index entry: full key, row key (entry value), and the colenc
+/// prefix length inside the key (for prefix scans and dup detection).
+pub const BuiltEntry = struct {
+    key: []u8,
+    rowkey: []u8,
+    pfxlen: usize,
+
+    pub fn deinit(self: *BuiltEntry, gpa: std.mem.Allocator) void {
+        gpa.free(self.key);
+        gpa.free(self.rowkey);
+    }
+};
+
+/// Build one row's entry under one def, or null for UNIQUE-skipped NULLs.
+/// Deterministic: insert and delete paths share it, so entries can never
+/// strand (same row + def = same key, always).
+pub fn buildIndexEntry(
+    gpa: std.mem.Allocator,
+    table: []const u8,
+    schema: *const TableSchema,
+    def: *const IndexDef,
+    row: []const Value,
+) !?BuiltEntry {
+    const cvals = try indexColVals(gpa, schema, def, row);
+    defer freeValues(gpa, cvals);
+    if (!indexHasEntry(def, cvals)) return null;
+    const rowkey = try rowKey(gpa, table, &row[schema.pk_index]);
+    errdefer gpa.free(rowkey);
+    // pkenc starts after "data_pfx + table + '/' " (rowKey's own format).
+    const pkenc = rowkey[data_pfx.len + table.len + 1 ..];
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, index_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, def.name);
+    try out.append(gpa, '/');
+    try encodeIndexCols(&out, gpa, cvals);
+    const pfxlen = out.items.len;
+    try out.append(gpa, '/');
+    try out.appendSlice(gpa, pkenc);
+    return .{ .key = try out.toOwnedSlice(gpa), .rowkey = rowkey, .pfxlen = pfxlen };
+}
+pub fn freeValues(gpa: std.mem.Allocator, vals: []Value) void {
+    for (vals) |*v| v.deinit(gpa);
+    gpa.free(vals);
+}
+
+pub fn rowKey(gpa: std.mem.Allocator, table: []const u8, pk: *const Value) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, data_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    try encodePk(&out, gpa, pk);
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn rowPrefix(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, data_pfx);
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, '/');
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn catalogKey(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, catalog_pfx);
+    try out.appendSlice(gpa, table);
+    return out.toOwnedSlice(gpa);
+}
+
+// ---- schema codec ----
+
+pub fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try util.encodeUvarint(&out, gpa, s.cols.len);
+    for (s.cols) |*c| {
+        try util.encodeUvarint(&out, gpa, c.name.len);
+        try out.appendSlice(gpa, c.name);
+        const ct: u8 = switch (c.ctype) {
+            .integer => 1,
+            .real => 2,
+            .text => 3,
+            .blob => 4,
+        };
+        try out.append(gpa, ct);
+        var flags: u8 = 0;
+        if (c.not_null) flags |= 1;
+        if (c.pk) flags |= 2;
+        try out.append(gpa, flags);
+        if (c.default) |*d| {
+            try out.append(gpa, 1);
+            try encodeValue(&out, gpa, d);
+        } else {
+            try out.append(gpa, 0);
+        }
+    }
+    // Trailing index section (absent in pre-index databases, which decode
+    // as zero indexes below — backward compatible by construction).
+    try util.encodeUvarint(&out, gpa, s.indexes.len);
+    for (s.indexes) |*ix| {
+        try util.encodeUvarint(&out, gpa, ix.name.len);
+        try out.appendSlice(gpa, ix.name);
+        try out.append(gpa, if (ix.unique) 1 else 0);
+        try util.encodeUvarint(&out, gpa, ix.cols.len);
+        for (ix.cols) |c| {
+            try util.encodeUvarint(&out, gpa, c.len);
+            try out.appendSlice(gpa, c);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) !TableSchema {
+    var pos: usize = 0;
+    const n = try util.decodeUvarint(buf);
+    pos += n.len;
+    var cols: std.ArrayList(ColSchema) = .empty;
+    errdefer {
+        for (cols.items) |*c| c.deinit(gpa);
+        cols.deinit(gpa);
+    }
+    var pk_index: ?usize = null;
+    var i: usize = 0;
+    while (i < n.value) : (i += 1) {
+        const nl = try util.decodeUvarint(buf[pos..]);
+        pos += nl.len;
+        const nm = try util.checkedSlice(buf, pos, nl.value);
+        pos += nm.len;
+        if (pos + 3 > buf.len) return error.Corruption;
+        const ct = buf[pos];
+        pos += 1;
+        const flags = buf[pos];
+        pos += 1;
+        const has_def = buf[pos];
+        pos += 1;
+        const ctype: parse.ColType = switch (ct) {
+            1 => .integer,
+            2 => .real,
+            3 => .text,
+            4 => .blob,
+            else => return error.Corruption,
+        };
+        var def: ?Value = null;
+        if (has_def == 1) {
+            def = try decodeValue(gpa, buf, &pos);
+        } else if (has_def != 0) {
+            return error.Corruption;
+        }
+        const pk = (flags & 2) != 0;
+        if (pk) {
+            if (pk_index != null) return error.Corruption;
+            pk_index = cols.items.len;
+        }
+        const name = try gpa.dupe(u8, nm);
+        errdefer gpa.free(name);
+        try cols.append(gpa, .{
+            .name = name,
+            .ctype = ctype,
+            .not_null = (flags & 1) != 0,
+            .pk = pk,
+            .default = def,
+        });
+    }
+    // Optional trailing index section (missing = zero indexes).
+    var indexes: std.ArrayList(IndexDef) = .empty;
+    errdefer {
+        for (indexes.items) |*ix| ix.deinit(gpa);
+        indexes.deinit(gpa);
+    }
+    if (pos != buf.len) {
+        const ni = try util.decodeUvarint(buf[pos..]);
+        pos += ni.len;
+        var ii: usize = 0;
+        while (ii < ni.value) : (ii += 1) {
+            const nl = try util.decodeUvarint(buf[pos..]);
+            pos += nl.len;
+            const nm = try util.checkedSlice(buf, pos, nl.value);
+            pos += nm.len;
+            if (pos + 1 > buf.len) return error.Corruption;
+            if (buf[pos] != 0 and buf[pos] != 1) return error.Corruption;
+            const unique = buf[pos] == 1;
+            pos += 1;
+            const nc = try util.decodeUvarint(buf[pos..]);
+            pos += nc.len;
+            if (nc.value == 0 or nc.value > 32) return error.Corruption;
+            var icols: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (icols.items) |c| gpa.free(c);
+                icols.deinit(gpa);
+            }
+            var ci: usize = 0;
+            while (ci < nc.value) : (ci += 1) {
+                const cl = try util.decodeUvarint(buf[pos..]);
+                pos += cl.len;
+                const cn = try util.checkedSlice(buf, pos, cl.value);
+                pos += cn.len;
+                if (cn.len == 0) return error.Corruption;
+                try icols.append(gpa, try gpa.dupe(u8, cn));
+            }
+            // Duplicate columns inside one hostile index: reject.
+            var a: usize = 0;
+            while (a < icols.items.len) : (a += 1) {
+                var bb: usize = a + 1;
+                while (bb < icols.items.len) : (bb += 1) {
+                    if (std.mem.eql(u8, icols.items[a], icols.items[bb])) return error.Corruption;
+                }
+            }
+            try indexes.append(gpa, .{
+                .name = try gpa.dupe(u8, nm),
+                .cols = try icols.toOwnedSlice(gpa),
+                .unique = unique,
+            });
+        }
+        if (pos != buf.len) return error.Corruption;
+    }
+    // Duplicate index names in hostile data: reject.
+    var di: usize = 0;
+    while (di < indexes.items.len) : (di += 1) {
+        var dj: usize = di + 1;
+        while (dj < indexes.items.len) : (dj += 1) {
+            if (std.mem.eql(u8, indexes.items[di].name, indexes.items[dj].name)) return error.Corruption;
+        }
+    }
+    return .{
+        .name = try gpa.dupe(u8, table),
+        .cols = try cols.toOwnedSlice(gpa),
+        .pk_index = pk_index orelse return error.Corruption,
+        .indexes = try indexes.toOwnedSlice(gpa),
+        .allocator = gpa,
+    };
+}
+
+test "value codec roundtrips every variant" {
+    const gpa = std.testing.allocator;
+    var t = Value{ .text = try gpa.dupe(u8, "hello") };
+    defer t.deinit(gpa);
+    var b = Value{ .blob = try gpa.dupe(u8, "\x00\xff") };
+    defer b.deinit(gpa);
+    const cases = [_]Value{ .null, .{ .integer = -42 }, .{ .real = 2.5 }, t, b };
+    for (&cases) |*c| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try encodeValue(&buf, gpa, c);
+        var pos: usize = 0;
+        var back = try decodeValue(gpa, buf.items, &pos);
+        defer back.deinit(gpa);
+        try std.testing.expectEqual(pos, buf.items.len);
+        try std.testing.expect(c.eql(&back));
+    }
+}
+
+test "order-preserving pk encoding sorts like the values" {
+    const gpa = std.testing.allocator;
+    const vals = [_]Value{ .{ .integer = -5 }, .{ .integer = 0 }, .{ .integer = 7 } };
+    var enc: [3][]u8 = undefined;
+    defer for (enc) |e| gpa.free(e);
+    for (&vals, 0..) |*v, i| {
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(gpa);
+        try encodePk(&list, gpa, v);
+        enc[i] = try list.toOwnedSlice(gpa);
+    }
+    try std.testing.expect(std.mem.order(u8, enc[0], enc[1]) == .lt);
+    try std.testing.expect(std.mem.order(u8, enc[1], enc[2]) == .lt);
+}
