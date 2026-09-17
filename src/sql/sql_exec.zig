@@ -243,7 +243,7 @@ pub const SQL = struct {
                 self.poison(e);
                 return e;
             },
-            .explain => |s| self.execExplain(gpa, s),
+            .explain => |e| self.execExplain(gpa, &e),
             else => error.NotAQuery,
         };
     }
@@ -282,7 +282,7 @@ pub const SQL = struct {
                 };
                 rs.deinit();
             } else if (parsed.stmt == .explain) {
-                var rs = try self.execExplain(gpa, parsed.stmt.explain);
+                var rs = try self.execExplain(gpa, &parsed.stmt.explain);
                 rs.deinit();
             } else {
                 total += self.execStmt(gpa, &parsed.stmt) catch |e| {
@@ -1809,11 +1809,31 @@ pub const SQL = struct {
     /// EXPLAIN: one TEXT column ("plan") describing the access path per
     /// table. Shares the real planner, so the description cannot drift
     /// from execution.
-    fn execExplain(self: *SQL, gpa: std.mem.Allocator, sel: *parse.Select) !ResultSet {
+    fn execExplain(self: *SQL, gpa: std.mem.Allocator, ex: *const parse.Explain) !ResultSet {
+        const sel = ex.sel;
         var lines: std.ArrayList([]u8) = .empty;
         errdefer {
             for (lines.items) |l| gpa.free(l);
             lines.deinit(gpa);
+        }
+        // ANALYZE executes the SELECT first (read-only by grammar; a
+        // FOR UPDATE inside a transaction locks like a normal SELECT).
+        // Execution errors propagate without any plan lines: actuals only
+        // exist when the query actually ran.
+        var actual_rows: usize = 0;
+        var actual_us: i128 = 0;
+        var vec_scans0: u64 = 0;
+        var vec_cand0: u64 = 0;
+        if (ex.analyze) {
+            const m0 = self.db.getMetrics();
+            vec_scans0 = m0.vec_index_scans;
+            vec_cand0 = m0.vec_candidates;
+            const t0 = self.db.nowNs();
+            var rs = try self.execSelect(gpa, sel);
+            defer rs.deinit();
+            const t1 = self.db.nowNs();
+            actual_rows = rs.rows.len;
+            actual_us = @divTrunc(t1 - t0, 1000);
         }
         if (sel.from.len == 0) {
             try lines.append(gpa, try gpa.dupe(u8, "Result"));
@@ -1885,6 +1905,19 @@ pub const SQL = struct {
                 try buf.appendSlice(gpa, "  Nested Loop Join ");
                 try buf.appendSlice(gpa, j.alias orelse j.table);
                 try lines.append(gpa, try buf.toOwnedSlice(gpa));
+            }
+        }
+        if (ex.analyze) {
+            var sb: std.ArrayList(u8) = .empty;
+            errdefer sb.deinit(gpa);
+            try sb.print(gpa, "Execution: {d} rows in {d}us", .{ actual_rows, actual_us });
+            try lines.append(gpa, try sb.toOwnedSlice(gpa));
+            const m1 = self.db.getMetrics();
+            if (m1.vec_index_scans > vec_scans0) {
+                var vb: std.ArrayList(u8) = .empty;
+                errdefer vb.deinit(gpa);
+                try vb.print(gpa, "Vector: {d} candidates in {d} scans", .{ m1.vec_candidates - vec_cand0, m1.vec_index_scans - vec_scans0 });
+                try lines.append(gpa, try vb.toOwnedSlice(gpa));
             }
         }
         var cols = try gpa.alloc(Column, 1);

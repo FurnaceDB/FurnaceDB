@@ -2164,6 +2164,12 @@ pub const DB = struct {
         self.metrics.vec_candidates += @as(u64, @intCast(candidates));
     }
 
+    /// Wall-clock nanoseconds (for EXPLAIN ANALYZE and CLI timing).
+    /// Narrow accessor so upper layers never touch the raw Io handle.
+    pub fn nowNs(self: *const DB) i128 {
+        return std.Io.Clock.awake.now(self.io).nanoseconds;
+    }
+
     pub fn getMetrics(self: *const DB) Metrics {
         var m = self.metrics;
         m.live_sst_files = @intCast(self.version.numFiles());

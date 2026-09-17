@@ -229,6 +229,12 @@ pub const DropIndex = struct {
     if_exists: bool,
 };
 
+/// EXPLAIN target: planned SELECT plus whether to actually execute it.
+pub const Explain = struct {
+    sel: *Select,
+    analyze: bool,
+};
+
 /// IVF vector index definition (single vector column; never unique).
 pub const CreateVectorIndex = struct {
     name: []u8,
@@ -254,7 +260,7 @@ pub const Stmt = union(enum) {
     drop_index: DropIndex,
     create_vector_index: CreateVectorIndex,
     reindex: Reindex,
-    explain: *Select,
+    explain: Explain,
     insert: Insert,
     update: Update,
     delete: Delete,
@@ -413,10 +419,17 @@ fn parseStmt(p: *Parser) !Stmt {
         },
         .kw_explain => {
             _ = p.next();
+            // Optional contextual ANALYZE (not a keyword: `EXPLAIN ANALYZE
+            // SELECT ...` executes the query and reports actuals).
+            var analyze = false;
+            if (p.peek().kind == .ident and !p.peek().quoted and std.ascii.eqlIgnoreCase(p.peek().span, "analyze")) {
+                _ = p.next();
+                analyze = true;
+            }
             const s = try parseSelect(p);
             const sp = try p.al.create(Select);
             sp.* = s;
-            return .{ .explain = sp };
+            return .{ .explain = .{ .sel = sp, .analyze = analyze } };
         },
         .kw_release => {
             _ = p.next();
@@ -1272,7 +1285,12 @@ test "parse index ddl and explain" {
     try std.testing.expect(d.stmt.drop_index.if_exists);
     var e = try parse(gpa, "EXPLAIN SELECT a FROM t WHERE a = 1;");
     defer e.deinit();
-    try std.testing.expect(e.stmt.explain.items.len == 1);
+    try std.testing.expect(e.stmt.explain.sel.items.len == 1);
+    try std.testing.expect(!e.stmt.explain.analyze);
+    var e2 = try parse(gpa, "explain analyze SELECT a FROM t;");
+    defer e2.deinit();
+    try std.testing.expect(e2.stmt.explain.analyze);
+    try std.testing.expect(e2.stmt.explain.sel.items.len == 1);
     // Duplicate index columns rejected at parse time.
     var bad = parse(gpa, "CREATE INDEX i ON t (a, a);") catch null;
     if (bad) |*x| {

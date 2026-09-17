@@ -1122,3 +1122,45 @@ test "vector quantize sq8 end to end" {
     try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "2" });
     try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[30, 40]') LIMIT 1;", &.{"4"});
 }
+
+test "explain analyze reports actuals" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-analyze-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-analyze-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]'), (3, '[0, 4]');", 3);
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;", 0);
+    // Plan-only shape is unchanged (no Execution line).
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;", &.{"Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)"});
+    // ANALYZE: plan + actual rows + vector candidates.
+    const rs = try s.query(gpa, "EXPLAIN ANALYZE SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;");
+    defer {
+        var r = rs;
+        r.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 3), rs.rows.len);
+    var plan: ?[]const u8 = null;
+    var exec_line: ?[]const u8 = null;
+    var vec_line: ?[]const u8 = null;
+    for (rs.rows) |row| {
+        const t = row[0].text;
+        if (std.mem.startsWith(u8, t, "Vector IVF")) plan = t;
+        if (std.mem.startsWith(u8, t, "Execution: ")) exec_line = t;
+        if (std.mem.startsWith(u8, t, "Vector: ")) vec_line = t;
+    }
+    try std.testing.expect(plan != null);
+    try std.testing.expect(exec_line != null);
+    // "Execution: 2 rows in <N>us" — tail must parse as "<int>us".
+    try std.testing.expect(std.mem.startsWith(u8, exec_line.?, "Execution: 2 rows in "));
+    const tail = exec_line.?["Execution: 2 rows in ".len..];
+    try std.testing.expect(std.mem.endsWith(u8, tail, "us"));
+    _ = try std.fmt.parseInt(i128, tail[0 .. tail.len - 2], 10);
+    try std.testing.expect(vec_line != null);
+    // Failing queries propagate the error, not a partial plan.
+    try std.testing.expectError(error.DimensionMismatch, s.query(gpa, "EXPLAIN ANALYZE SELECT id FROM docs ORDER BY l2_distance(emb, '[1,2,3]');"));
+}
