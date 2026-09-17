@@ -2212,6 +2212,14 @@ pub const DB = struct {
     }
 
     /// Snapshot of counters with live gauges filled in.
+    /// Record one accelerated IVF scan (candidate row count); SQL calls
+    /// this from the vector branch of scanTable. Plain counters, no
+    /// locking: the engine is single-threaded.
+    pub fn noteVectorScan(self: *DB, candidates: usize) void {
+        self.metrics.vec_index_scans += 1;
+        self.metrics.vec_candidates += @as(u64, @intCast(candidates));
+    }
+
     pub fn getMetrics(self: *const DB) Metrics {
         var m = self.metrics;
         m.live_sst_files = @intCast(self.version.numFiles());

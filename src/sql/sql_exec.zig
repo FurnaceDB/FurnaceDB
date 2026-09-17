@@ -1194,6 +1194,9 @@ pub const SQL = struct {
                     try out.append(gpa, try decodeScope(gpa, schema, raw));
                 }
             }
+            // Profiling hook: how many candidates did this accelerated
+            // scan fetch for how many output rows (see vec_candidates).
+            self.db.noteVectorScan(out.items.len);
             return out;
         }
         const pfx = try rowPrefix(gpa, schema.name);
@@ -2124,20 +2127,34 @@ pub const SQL = struct {
                 }
                 w.order = try kv.toOwnedSlice(gpa);
             }
-            const Ctx = struct {
-                keys: []OrderKey,
-                descs: []bool,
-                pub fn lessThan(ctx: @This(), a: WorkRow, b: WorkRow) bool {
-                    for (0..ctx.keys.len) |i| {
-                        const c = compareValues(&a.order[i], &b.order[i]);
-                        if (c == .eq) continue;
-                        if (ctx.descs[i]) return c == .gt;
-                        return c == .lt;
-                    }
-                    return false;
+            const ctx = OrderCtx{ .keys = out.order_keys, .descs = out.order_descs };
+            // LIMIT window for the Top-K gate (same values the slicer below
+            // recomputes; hoisted so the gate sees them before sorting).
+            const w_offset = sel.offset orelse 0;
+            const w_end: usize = w_end_blk: {
+                if (w_offset < 0) break :w_end_blk out.rows.len;
+                const st: usize = @intCast(w_offset);
+                if (st >= out.rows.len) break :w_end_blk out.rows.len;
+                if (sel.limit) |l| {
+                    if (l < 0) break :w_end_blk out.rows.len;
+                    break :w_end_blk @min(out.rows.len, st +| @as(usize, @intCast(l)));
                 }
+                break :w_end_blk out.rows.len;
             };
-            std.mem.sort(WorkRow, out.rows, Ctx{ .keys = out.order_keys, .descs = out.order_descs }, Ctx.lessThan);
+            // Bounded Top-K: when the wanted window is at most a quarter of
+            // the rows, heap-select O(n log k) instead of full-sorting
+            // O(n log n) — the KNN case (small LIMIT, big table). The first
+            // w_end rows end up in final order; the tail is unspecified
+            // (the slicer only reads [start, end)).
+            // Tie caveat: equal keys order by input position here, while the
+            // full-sort path leaves ties in pdqsort order — both orders are
+            // unspecified, but they are NOT identical. Ordered-output tests
+            // must avoid ties (they do); tie-free data sorts identically.
+            if (w_end > 0 and w_end <= out.rows.len / 4) {
+                try topKSelect(gpa, out.rows, ctx, w_end);
+            } else {
+                std.mem.sort(WorkRow, out.rows, ctx, OrderCtx.lessThan);
+            }
             for (out.rows) |*w| {
                 for (w.order) |*v| v.deinit(gpa);
                 gpa.free(w.order);
@@ -2368,6 +2385,108 @@ const OrderKey = union(enum) {
     scope: *parse.Expr, // evaluated on WorkRow.scope (plain mode only)
     // Direction travels in the parallel `order_descs` array.
 };
+
+/// ORDER BY comparison context (shared by full sort and Top-K selection so
+/// the two paths cannot drift apart).
+const OrderCtx = struct {
+    keys: []OrderKey,
+    descs: []bool,
+
+    pub fn lessThan(ctx: @This(), a: WorkRow, b: WorkRow) bool {
+        for (0..ctx.keys.len) |i| {
+            const c = compareValues(&a.order[i], &b.order[i]);
+            if (c == .eq) continue;
+            if (ctx.descs[i]) return c == .gt;
+            return c == .lt;
+        }
+        return false;
+    }
+
+    /// Index-level comparison with deterministic input-position tiebreak.
+    /// Used ONLY by topKSelect (the full sort keeps its historical
+    /// tie behavior); see the call-site caveat.
+    pub fn lessIdx(self: @This(), rows: []WorkRow, a: usize, b: usize) bool {
+        std.debug.assert(rows[a].order.len == self.keys.len);
+        std.debug.assert(rows[b].order.len == self.keys.len);
+        const ra = &rows[a];
+        const rb = &rows[b];
+        for (0..self.keys.len) |i| {
+            const c = compareValues(&ra.order[i], &rb.order[i]);
+            if (c == .eq) continue;
+            if (self.descs[i]) return c == .gt;
+            return c == .lt;
+        }
+        return a < b;
+    }
+};
+
+/// Bounded Top-K selection over precomputed `order` keys: permutes `rows`
+/// so the first `k` hold the smallest elements in final order; the tail is
+/// left unspecified. O(n log k) time, O(n) scratch. Requires
+/// 0 < k < rows.len (the caller gates this: full sort wins otherwise).
+fn topKSelect(gpa: std.mem.Allocator, rows: []WorkRow, ctx: OrderCtx, k: usize) !void {
+    std.debug.assert(k > 0 and k < rows.len);
+    const n = rows.len;
+    // Max-heap of k indices, root = current worst.
+    var heap = try gpa.alloc(usize, k);
+    defer gpa.free(heap);
+    for (heap, 0..) |*h, i| h.* = i;
+    var i = k / 2;
+    while (i > 0) {
+        i -= 1;
+        siftDownIdx(ctx, rows, heap, i);
+    }
+    var j = k;
+    while (j < n) : (j += 1) {
+        if (ctx.lessIdx(rows, j, heap[0])) {
+            heap[0] = j;
+            siftDownIdx(ctx, rows, heap, 0);
+        }
+    }
+    // Winners ascending, then leftovers in original order (deterministic).
+    const TKSort = struct {
+        ctx: OrderCtx,
+        rows: []WorkRow,
+        pub fn lt(self: @This(), a: usize, b: usize) bool {
+            return self.ctx.lessIdx(self.rows, a, b);
+        }
+    };
+    std.mem.sort(usize, heap, TKSort{ .ctx = ctx, .rows = rows }, TKSort.lt);
+    var taken = try gpa.alloc(bool, n);
+    defer gpa.free(taken);
+    @memset(taken, false);
+    for (heap) |si| taken[si] = true;
+    var tmp = try gpa.alloc(WorkRow, n);
+    defer gpa.free(tmp);
+    var pos: usize = 0;
+    for (heap) |si| {
+        tmp[pos] = rows[si];
+        pos += 1;
+    }
+    for (rows, 0..) |*r, si| {
+        if (!taken[si]) {
+            tmp[pos] = r.*;
+            pos += 1;
+        }
+    }
+    std.debug.assert(pos == n);
+    @memcpy(rows, tmp);
+}
+
+/// Sift-down for the topKSelect max-heap ("max" = sorts last).
+fn siftDownIdx(ctx: OrderCtx, rows: []WorkRow, heap: []usize, root: usize) void {
+    var i = root;
+    while (true) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        var worst = i;
+        if (l < heap.len and ctx.lessIdx(rows, heap[worst], heap[l])) worst = l;
+        if (r < heap.len and ctx.lessIdx(rows, heap[worst], heap[r])) worst = r;
+        if (worst == i) break;
+        std.mem.swap(usize, &heap[i], &heap[worst]);
+        i = worst;
+    }
+}
 
 const WorkOut = struct {
     names: [][]u8, // owned

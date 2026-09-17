@@ -206,6 +206,11 @@ pub const Metrics = struct {
     log_data_bytes: u64 = 0,
     write_conflicts: u64 = 0,
     pinned_snapshots: u64 = 0,
+    /// Accelerated IVF scans (planner took the vector path).
+    vec_index_scans: u64 = 0,
+    /// Candidate rows fetched from posting lists (recall/cost profiling:
+    /// compare against result size and against exact-scan row counts).
+    vec_candidates: u64 = 0,
 };
 
 /// Pinned read timestamp; release with `DB.releaseSnapshot`.

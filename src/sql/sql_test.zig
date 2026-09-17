@@ -1002,3 +1002,54 @@ test "vector drop index and drop table clean postings" {
     // Old row 1's posting is gone: only the new row matches.
     try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[9, 9]');", &.{"2"});
 }
+
+test "topk heap matches full sort on tie-free data" {
+    // Invariant: heap path (small LIMIT) and full-sort path (huge LIMIT)
+    // return byte-identical order on tie-free keys. Random vectors make
+    // distance ties measure-zero; the test would flake otherwise.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-topk-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-topk-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(3));", 0);
+    var stmt: std.ArrayList(u8) = .empty;
+    defer stmt.deinit(gpa);
+    try stmt.appendSlice(gpa, "INSERT INTO docs VALUES ");
+    var prng = std.Random.DefaultPrng.init(0x70A1);
+    var rnd = prng.random();
+    var i: u32 = 0;
+    while (i < 40) : (i += 1) {
+        if (i > 0) try stmt.appendSlice(gpa, ", ");
+        try stmt.print(gpa, "({d}, '[{d}, {d}, {d}]')", .{ i, rnd.intRangeAtMost(i32, -500, 500), rnd.intRangeAtMost(i32, -500, 500), rnd.intRangeAtMost(i32, -500, 500) });
+    }
+    try stmt.append(gpa, ';');
+    try expectExec(gpa, &s, stmt.items, 40);
+    // LIMIT 5 of 40 rows: 5 <= 40/4, heap path. LIMIT 40: full sort.
+    const heap = try s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[7, -3, 11]') LIMIT 5;");
+    defer {
+        var h = heap;
+        h.deinit();
+    }
+    const full = try s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[7, -3, 11]') LIMIT 40;");
+    defer {
+        var f = full;
+        f.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 5), heap.rows.len);
+    for (heap.rows, 0..) |h, k| {
+        try std.testing.expectEqual(full.rows[k][0].integer, h[0].integer);
+    }
+    // OFFSET also routes through the heap window correctly.
+    const off = try s.query(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '[7, -3, 11]') LIMIT 3 OFFSET 2;");
+    defer {
+        var o = off;
+        o.deinit();
+    }
+    for (off.rows, 0..) |o, k| {
+        try std.testing.expectEqual(full.rows[k + 2][0].integer, o[0].integer);
+    }
+}
