@@ -68,6 +68,15 @@ pub const Config = struct {
     /// (never torn), always sending at least one to guarantee progress.
     /// Must be >= max_command_bytes (validated at open).
     max_append_bytes: usize = 32 << 20,
+    /// Per-peer send-queue depth (envelopes). The pump never blocks on a
+    /// socket: it encodes and enqueues, a per-peer sender thread drains.
+    /// Full queues drop OLDEST first (Raft-tolerant: newer appends
+    /// supersede, heartbeats are periodic) and count `Peer.dropped`.
+    send_queue_items: usize = 1024,
+    /// Per-peer send-queue byte cap (same drop-oldest policy). Always keeps
+    /// at least one envelope (a single snapshot image may exceed the cap;
+    /// it still ships — transiently).
+    send_queue_bytes: usize = 64 << 20,
 };
 
 /// State machine boundary (vtable style, like `Comparer`).

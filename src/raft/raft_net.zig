@@ -11,10 +11,10 @@
 //! driver thread (`pump`): sockets talk to a mutex inbox queue, never to
 //! the node directly — thread-safety by construction, not by auditing.
 //!
-//! Out of scope v1 (documented, not hidden): TLS, dynamic membership,
-//! snapshot chunking (oversize envelopes travel as 0xFF chunk frames),
-//! backpressure (bounded per-peer queues drop oldest... no: sends are
-//! synchronous from pump; a slow peer stalls its own sends only).
+//! Out of scope v1 (documented, not hidden): TLS, dynamic membership.
+//! Send backpressure IS handled: pump encodes + enqueues (bounded per-peer
+//! queue, drop-oldest + counters), a per-peer sender thread drains to the
+//! socket — a slow peer stalls only itself, never pump or other peers.
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -93,8 +93,110 @@ const Peer = struct {
     /// the backoff schedule above.
     dial_fails: u32 = 0,
     next_dial_ms: i64 = 0, // 0 = dial immediately (first attempt, no wait)
+    /// Outbound queue drained by this peer's sender thread (see below).
+    /// Lets the pump stay nonblocking: slow peers stall only their own
+    /// sender, never heartbeats to everyone else.
+    queue: SendQueue = .{},
+    sender_thread: ?std.Thread = null,
     sent: u64 = 0,
     dropped: u64 = 0,
+};
+
+/// Bounded per-peer send queue: pump encodes + enqueues (fast, no I/O
+/// under any lock), a dedicated sender thread drains to the socket.
+///
+/// Semantics: FIFO (chunk runs stay contiguous, like the old
+/// hold-the-lock bulk send); full (by count OR bytes, always keeping >= 1)
+/// drops OLDEST first and reports how many — safe because every message
+/// class here is retried at the Raft level (appends/heartbeats regenerate;
+/// client answers ride client timeouts + dedup). Closed queues free input
+/// and report it dropped, so pump-after-stop cannot leak.
+const SendQueue = struct {
+    mu: std.atomic.Mutex = .unlocked,
+    wake: std.Io.Semaphore = .{},
+    items: std.ArrayList([]u8) = .empty, // owned encoded envelopes
+    bytes: usize = 0,
+    closed: bool = false,
+    max_items: usize = 1024,
+    max_bytes: usize = 64 << 20,
+
+    fn init(max_items: usize, max_bytes: usize) SendQueue {
+        return .{ .max_items = max_items, .max_bytes = max_bytes };
+    }
+
+    /// Enqueue owned bytes; ALWAYS consumes them (frees on closed/OOM).
+    /// Returns the number of older items dropped to make room.
+    fn push(self: *SendQueue, gpa: std.mem.Allocator, io: Io, bytes: []u8) usize {
+        var dropped: usize = 0;
+        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        defer self.mu.unlock();
+        if (self.closed) {
+            gpa.free(bytes);
+            return 1;
+        }
+        self.items.append(gpa, bytes) catch {
+            // OOM enqueueing: free the input (ownership always transfers)
+            // and count it dropped, like any other loss.
+            gpa.free(bytes);
+            return 1;
+        };
+        self.bytes += bytes.len;
+        // Shed oldest while over either cap, always keeping the newcomer:
+        // the newest heartbeat/append supersedes whatever fell off.
+        while ((self.items.items.len > self.max_items or self.bytes > self.max_bytes) and self.items.items.len > 1) {
+            const old = self.items.orderedRemove(0);
+            self.bytes -= old.len;
+            gpa.free(old);
+            dropped += 1;
+        }
+        self.wake.post(io);
+        return dropped;
+    }
+
+    /// Blocking pop; null iff closed AND drained (sender exits). Locking:
+    /// never holds `mu` across the wait (wakeup-only semaphore, no missed
+    /// wakeups: every push and close posts exactly once per transition).
+    fn pop(self: *SendQueue, gpa: std.mem.Allocator, io: Io) ?[]u8 {
+        _ = gpa;
+        while (true) {
+            self.wake.waitUncancelable(io);
+            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+            if (self.items.items.len > 0) {
+                const out = self.items.orderedRemove(0);
+                self.bytes -= out.len;
+                self.mu.unlock();
+                return out;
+            }
+            const done = self.closed;
+            self.mu.unlock();
+            if (done) return null;
+            // Spurious wakeup (drops consumed permits without items — see
+            // push): loop back to wait. No missed wakeup is possible:
+            // empty can only become non-empty via push (which posts).
+        }
+    }
+
+    /// Idempotent: wakes all waiters; waiters drain then exit.
+    fn close(self: *SendQueue, io: Io) void {
+        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        self.closed = true;
+        self.mu.unlock();
+        self.wake.post(io);
+    }
+
+    /// Free everything still queued (stop/close paths; idempotent).
+    fn drain(self: *SendQueue, gpa: std.mem.Allocator) void {
+        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        defer self.mu.unlock();
+        for (self.items.items) |b| gpa.free(b);
+        self.items.clearRetainingCapacity();
+        self.bytes = 0;
+    }
+
+    fn deinit(self: *SendQueue, gpa: std.mem.Allocator) void {
+        std.debug.assert(self.items.items.len == 0);
+        self.items.deinit(gpa);
+    }
 };
 
 /// Decoded arrivals waiting for the driver thread.
@@ -158,6 +260,9 @@ pub const NetNode = struct {
     store: *store_mod.FurnaceStateMachine,
     db: *db_mod.DB,
     dirname: []u8,
+    /// Own copy of the node config (transport knobs like queue caps must
+    /// survive here: peers can be added at runtime, long after open).
+    config: Config,
     peers: std.AutoHashMapUnmanaged(NodeID, *Peer),
     inbox: Inbox,
     running: std.atomic.Value(bool),
@@ -197,6 +302,7 @@ pub const NetNode = struct {
             .store = undefined,
             .db = undefined,
             .dirname = try gpa.dupe(u8, dirname),
+            .config = config,
             .peers = .empty,
             .inbox = .{},
             .running = std.atomic.Value(bool).init(false),
@@ -227,6 +333,9 @@ pub const NetNode = struct {
             const p = try gpa.create(Peer);
             errdefer gpa.destroy(p);
             p.* = .{ .id = kv.key_ptr.*, .addr = kv.value_ptr.* };
+            // Queue caps come from config (same values a runtime-added
+            // peer would get — no privileged first generation).
+            p.queue = SendQueue.init(config.send_queue_items, config.send_queue_bytes);
             try self.peers.put(gpa, kv.key_ptr.*, p);
         }
         errdefer {
@@ -263,6 +372,35 @@ pub const NetNode = struct {
             self.listener_thread = null;
         }
         self.dialer_thread = try std.Thread.spawn(.{}, dialLoop, .{self});
+        // One sender per peer (started with the node; runtime-added peers
+        // spawn their own in addPeer). Spawn failures unwind the ones
+        // already started so start() stays all-or-nothing. The null check
+        // is load-bearing, not defensive: two writers on one socket would
+        // interleave chunk runs and corrupt reassembly.
+        errdefer self.stopSenders();
+        var sit = self.peers.valueIterator();
+        while (sit.next()) |pp| {
+            const p = pp.*;
+            if (p.sender_thread == null) {
+                p.sender_thread = try std.Thread.spawn(.{}, senderLoop, .{ self, p });
+            }
+        }
+    }
+
+    /// Stop all sender threads (idempotent): close queues so waiters drain
+    /// and exit, then join. Called by stop() before socket teardown and by
+    /// start()'s unwind path.
+    fn stopSenders(self: *NetNode) void {
+        var it = self.peers.valueIterator();
+        while (it.next()) |pp| pp.*.queue.close(self.io);
+        var jt = self.peers.valueIterator();
+        while (jt.next()) |pp| {
+            const p = pp.*;
+            if (p.sender_thread) |t| {
+                t.join();
+                p.sender_thread = null;
+            }
+        }
     }
 
     /// Stop threads and close sockets/DB (directory kept for restart).
@@ -282,6 +420,12 @@ pub const NetNode = struct {
             l.deinit(self.io);
             self.listener = null;
         }
+        // Senders first: close queues (waiters drain and exit), join them,
+        // drop anything left queued — all Raft-tolerant — BEFORE touching
+        // sockets, so no writer races the sweep below.
+        self.stopSenders();
+        var qit = self.peers.valueIterator();
+        while (qit.next()) |pp| pp.*.queue.drain(self.allocator);
         var it = self.peers.valueIterator();
         while (it.next()) |pp| {
             const p = pp.*;
@@ -340,7 +484,13 @@ pub const NetNode = struct {
         self.store.close();
         self.db.close();
         var it = self.peers.valueIterator();
-        while (it.next()) |pp| gpa.destroy(pp.*);
+        while (it.next()) |pp| {
+            // Queues are drained by stop(); deinit storage here. No sender
+            // thread may exist past stop (joined there) — assert it.
+            std.debug.assert(pp.*.sender_thread == null);
+            pp.*.queue.deinit(gpa);
+            gpa.destroy(pp.*);
+        }
         self.peers.deinit(gpa);
         // Post-stop these hold no live threads/sockets (stop joins and
         // clears both lists); deinit the backing arrays only.
@@ -404,6 +554,83 @@ pub const NetNode = struct {
             };
             self.tmu.unlock();
         }
+    }
+
+    /// Per-peer sender: the ONLY writer of `peer.stream`. Drains the queue
+    /// FIFO (chunk runs stay contiguous, preserving the old atomic-bulk
+    /// guarantee for reassembly) and owns exactly-once close discipline
+    /// with the dialer and stop sweep (see below). Pump never blocks here:
+    /// a stalled socket parks THIS thread, never heartbeats to others.
+    fn senderLoop(self: *NetNode, peer: *Peer) void {
+        const gpa = self.allocator;
+        while (true) {
+            const bytes = peer.queue.pop(gpa, self.io) orelse break; // closed + drained
+            defer gpa.free(bytes);
+            while (!peer.mu.tryLock()) std.atomic.spinLoopHint();
+            const s = peer.stream orelse {
+                // Between connections (dialer redialing): drop, count it.
+                // Raft regenerates every class carried here.
+                peer.dropped += 1;
+                peer.mu.unlock();
+                continue;
+            };
+            peer.mu.unlock();
+            if (bytes.len > max_frame_bytes) {
+                const chunks = codec.chunkEncode(gpa, bytes, codec.chunk_bytes) catch {
+                    self.countDrop(peer);
+                    continue;
+                };
+                defer {
+                    for (chunks) |ch| gpa.free(ch);
+                    gpa.free(chunks);
+                }
+                var ok = true;
+                var c = s;
+                for (chunks) |ch| {
+                    writeFrame(self.io, &c, ch) catch {
+                        ok = false;
+                        break;
+                    };
+                }
+                if (!ok) {
+                    self.replaceStream(peer, &c);
+                    self.countDrop(peer);
+                    continue;
+                }
+            } else {
+                var c = s;
+                writeFrame(self.io, &c, bytes) catch {
+                    self.replaceStream(peer, &c);
+                    self.countDrop(peer);
+                    continue;
+                };
+            }
+            while (!peer.mu.tryLock()) std.atomic.spinLoopHint();
+            peer.sent += 1;
+            peer.mu.unlock();
+        }
+    }
+
+    /// Socket-error path shared by sender outcomes: close + null the stream
+    /// ONLY if it is still the one that failed (a redial may already have
+    /// replaced it — never null a healthy successor).
+    fn replaceStream(self: *NetNode, peer: *Peer, failed: *Net.Stream) void {
+        while (!peer.mu.tryLock()) std.atomic.spinLoopHint();
+        defer peer.mu.unlock();
+        if (peer.stream) |*cur| {
+            if (cur.socket.handle == failed.socket.handle) {
+                var c = cur.*;
+                c.close(self.io);
+                peer.stream = null;
+            }
+        }
+    }
+
+    fn countDrop(self: *NetNode, peer: *Peer) void {
+        _ = self;
+        while (!peer.mu.tryLock()) std.atomic.spinLoopHint();
+        defer peer.mu.unlock();
+        peer.dropped += 1;
     }
 
     fn dialLoop(self: *NetNode) void {
@@ -517,87 +744,38 @@ pub const NetNode = struct {
         }
     }
 
+    /// Pump-side send: encode + enqueue, never touching a socket. All
+    /// framing, chunking and writes happen in the peer's sender thread, so
+    /// a slow peer can never stall heartbeats to others (the pre-queue
+    /// design held the peer lock across bulk writes). Unknown peers and
+    /// encode failures drop + count, exactly like before.
     fn send(self: *NetNode, env: *message.Envelope) void {
         const gpa = self.allocator;
-        const p = self.peers.get(env.to) orelse {
+        const peer = self.peers.get(env.to) orelse {
             var m = env.*;
             m.deinit(gpa);
             return;
         };
         const bytes = codec.encode(gpa, env) catch {
-            // Encode fails only on OOM (no size check inside; oversize is
-            // handled by the chunk path below). Count it like any other
-            // drop so stalls are visible in metrics instead of silent.
-            while (!p.mu.tryLock()) std.atomic.spinLoopHint();
-            p.dropped += 1;
-            p.mu.unlock();
+            // OOM only (no size check inside); count it so stalls are
+            // visible instead of silent.
+            while (!peer.mu.tryLock()) std.atomic.spinLoopHint();
+            peer.dropped += 1;
+            peer.mu.unlock();
             var m = env.*;
             m.deinit(gpa);
             return;
         };
-        defer gpa.free(bytes);
-        while (!p.mu.tryLock()) std.atomic.spinLoopHint();
-        defer p.mu.unlock();
-        if (bytes.len > max_frame_bytes) {
-            // Oversize (big snapshot): chunk frames back-to-back under one
-            // lock hold, so no other frame can interleave mid-transfer and
-            // the receiver reassembles with per-reader stack state only.
-            // Cost: heartbeats to this peer wait out the transfer (loopback
-            // only; Raft timeouts tolerate it, and loss would too).
-            const chunks = codec.chunkEncode(gpa, bytes, codec.chunk_bytes) catch {
-                var m = env.*;
-                m.deinit(gpa);
-                p.dropped += 1;
-                return;
-            };
-            defer {
-                for (chunks) |ch| gpa.free(ch);
-                gpa.free(chunks);
-            }
-            const s = p.stream orelse {
-                var m = env.*;
-                m.deinit(gpa);
-                p.dropped += 1;
-                return;
-            };
-            for (chunks) |ch| {
-                writeFrame(self.io, &s, ch) catch {
-                    s.close(self.io);
-                    p.stream = null;
-                    var m = env.*;
-                    m.deinit(gpa);
-                    p.dropped += 1;
-                    return;
-                };
-            }
-            var m = env.*;
-            m.deinit(gpa);
-            p.sent += 1;
-            return;
+        // push() always consumes bytes (frees on closed/OOM) and reports
+        // shed load; the envelope shell is ours either way (encode duped).
+        const shed = peer.queue.push(gpa, self.io, bytes);
+        if (shed > 0) {
+            while (!peer.mu.tryLock()) std.atomic.spinLoopHint();
+            peer.dropped += shed;
+            peer.mu.unlock();
         }
-        const s = p.stream orelse {
-            // No connection yet (dialer working on it): drop, will retry
-            // at the Raft level (heartbeats/appends are periodic).
-            var m = env.*;
-            m.deinit(gpa);
-            p.dropped += 1;
-            return;
-        };
-        writeFrame(self.io, &s, bytes) catch {
-            // Dead connection: close under lock; dialer redials. Message
-            // dropped (Raft-tolerant loss).
-            s.close(self.io);
-            p.stream = null;
-            var m = env.*;
-            m.deinit(gpa);
-            p.dropped += 1;
-            return;
-        };
-        // Envelope ownership transfers into bytes above; free the shell.
-        // (encode duped everything, so just deinit the envelope.)
         var m = env.*;
         m.deinit(gpa);
-        p.sent += 1;
     }
 };
 
@@ -966,4 +1144,51 @@ test "dial backoff schedule is exponential and capped" {
     }
     // Zero-rand edge: sleep 0 is legal (immediate retry, still correct).
     try std.testing.expectEqual(@as(u64, 0), dialSleepMs(0, 0));
+}
+
+test "send queue fifo, drop-oldest, close semantics" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var q = SendQueue.init(3, 1 << 20);
+    defer q.deinit(gpa);
+    // FIFO order.
+    for ([_][]const u8{ "a", "bb", "ccc" }) |s| {
+        try std.testing.expectEqual(@as(usize, 0), q.push(gpa, io, try gpa.dupe(u8, s)));
+    }
+    // Full by count: oldest ("a") shed, newcomer kept.
+    try std.testing.expectEqual(@as(usize, 1), q.push(gpa, io, try gpa.dupe(u8, "dddd")));
+    q.close(io); // pop drains, then reports null (never blocks on empty)
+    var got: std.ArrayList([]const u8) = .empty;
+    defer got.deinit(gpa);
+    while (q.pop(gpa, io)) |b| {
+        try got.append(gpa, b);
+    }
+    defer {
+        for (got.items) |b| gpa.free(b);
+    }
+    try std.testing.expectEqual(@as(usize, 3), got.items.len);
+    try std.testing.expectEqualStrings("bb", got.items[0]);
+    try std.testing.expectEqualStrings("ccc", got.items[1]);
+    try std.testing.expectEqualStrings("dddd", got.items[2]);
+    // Closed queue frees input, reports dropped, then pops null.
+    try std.testing.expectEqual(@as(usize, 1), q.push(gpa, io, try gpa.dupe(u8, "x")));
+    q.close(io);
+    q.close(io); // idempotent
+    try std.testing.expect(q.pop(gpa, io) == null);
+    q.drain(gpa); // idempotent, empty
+}
+
+test "send queue byte cap sheds oldest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var q = SendQueue.init(1024, 10);
+    defer q.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), q.push(gpa, io, try gpa.dupe(u8, "12345")));
+    // 5 + 8 > 10 bytes: oldest shed even though count allows more.
+    try std.testing.expectEqual(@as(usize, 1), q.push(gpa, io, try gpa.dupe(u8, "12345678")));
+    const first = q.pop(gpa, io).?;
+    defer gpa.free(first);
+    try std.testing.expectEqualStrings("12345678", first);
+    q.close(io);
+    try std.testing.expect(q.pop(gpa, io) == null);
 }
