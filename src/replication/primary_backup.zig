@@ -238,9 +238,20 @@ pub const PBCluster = struct {
         try self.down.put(self.allocator, id, {});
     }
 
-    /// Failover: promote the live backup with the highest applied seq.
-    /// Preserves every acked write under a single failure (see header).
-    pub fn failover(self: *PBCluster) !NodeID {
+    /// Failover: promote the live backup with the highest applied seq,
+    /// fencing the generation forward first. Preserves every acked write
+    /// under a single failure (see header). `new_epoch` plays the same
+    /// role as in `ChainCluster.reconfigure`: superseded-generation writes
+    /// from the ex-primary are rejected, not merged.
+    pub fn failover(self: *PBCluster, new_epoch: u64) !NodeID {
+        try self.journal.bumpEpoch(new_epoch);
+        // Fence live members to the new generation (same reasoning as
+        // ChainCluster.reconfigure: monotonicity over atomicity).
+        var fit = self.dbs.iterator();
+        while (fit.next()) |kv| {
+            if (self.down.contains(kv.key_ptr.*)) continue;
+            try core.writeEpoch(kv_mod.fromDb(kv.value_ptr.*), self.allocator, new_epoch);
+        }
         var best: ?NodeID = null;
         var best_applied: Seq = 0;
         var id: NodeID = 1;
@@ -259,7 +270,10 @@ pub const PBCluster = struct {
         return winner;
     }
 
-    /// Rejoin a killed node: reopen and replay the missed suffix in order.
+    /// Rejoin a killed node: reopen and replay the missed suffix in order
+    /// (same EpochRegression guard as the chain path: moved disks fail
+    /// loudly instead of merging; no pre-set — per-op monotonic adoption
+    /// converges cross-generation suffixes).
     pub fn rejoin(self: *PBCluster, id: NodeID) !void {
         if (self.dbs.contains(id)) return error.AlreadyUp;
         _ = self.down.fetchRemove(id);
@@ -269,8 +283,11 @@ pub const PBCluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const from = try core.readApplied(kv_mod.fromDb(db), gpa);
-        try core.replay(kv_mod.fromDb(db), &self.journal, from, gpa);
+        const kvstore = kv_mod.fromDb(db);
+        const from = try core.readApplied(kvstore, gpa);
+        const stored_epoch = try core.readEpoch(kvstore, gpa);
+        if (stored_epoch > self.journal.epoch) return error.EpochRegression;
+        try core.replay(kvstore, &self.journal, from, gpa);
     }
 };
 
@@ -363,7 +380,7 @@ test "pb majority survives one failure, failover keeps acked writes" {
     // write survives (single-failure argument in the header).
     try c.kill(1);
     try std.testing.expect(c.livePrimary() == null);
-    const p1 = try c.failover();
+    const p1 = try c.failover(2);
     try std.testing.expect(p1 == 2); // node 2 saw everything
     var j: usize = 0;
     while (j < 7) : (j += 1) {
@@ -446,9 +463,10 @@ test "pb chaos: receipts survive faults under majority" {
             down_count = 0;
             continue;
         }
-        // Two deterministic failovers; receipts must survive.
+        // Two deterministic failovers; receipts must survive. Generations
+        // strictly increase (same-epoch repeats are operator bugs).
         if (round == 30 or round == 65) {
-            if (c.livePrimary() != null) _ = try c.failover();
+            if (c.livePrimary() != null) _ = try c.failover(if (round == 30) 2 else 3);
         }
         const op = rng.below(100);
         if (op < 40) {
@@ -549,4 +567,33 @@ test "pb chaos: receipts survive faults under majority" {
             }
         }
     }
+}
+
+test "pb failover fences the generation forward" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-pb-epoch-001";
+    var c = try openTestPB(gpa, io, base, .majority);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.write("k", "v1");
+    try c.kill(1);
+    const p = try c.failover(2);
+    try std.testing.expect(p == 2 or p == 3);
+    // Every live member adopted the fenced generation.
+    var id: NodeID = 1;
+    while (id <= 3) : (id += 1) {
+        if (c.down.contains(id)) continue;
+        const db = c.dbs.get(id).?;
+        try std.testing.expectEqual(@as(u64, 2), try core.readEpoch(kv_mod.fromDb(db), gpa));
+    }
+    // ...and replication still flows under the fenced generation
+    // (adopt-forward converges; exact fork rejection is covered in
+    // repl_core with a coincidentally-right seq).
+    _ = try c.write("k", "v2");
+    const back = try c.read("k");
+    defer if (back) |x| gpa.free(x);
+    try std.testing.expectEqualStrings("v2", back.?);
 }

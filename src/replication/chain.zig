@@ -197,7 +197,26 @@ pub const ChainCluster = struct {
     /// Excise down members from the chain (head/tail move as needed).
     /// Acked writes are preserved: every survivor already applied them
     /// (receipts require full-chain application).
-    pub fn reconfigure(self: *ChainCluster) !void {
+    ///
+    /// `new_epoch` MUST exceed the journal's current generation
+    /// (`core.Journal.bumpEpoch` enforces): it fences the excised members'
+    /// future writes — any same-seq divergent op they still propagate is
+    /// rejected as `StaleEpoch` instead of forking survivors. Picking the
+    /// epoch is an operator decision (it must be unique across failovers;
+    /// a timestamp or a monotonically increasing generation counter both
+    /// work — the journal only demands strict increase).
+    pub fn reconfigure(self: *ChainCluster, new_epoch: u64) !void {
+        try self.journal.bumpEpoch(new_epoch);
+        // Fence live members up front (atomicity across members is NOT
+        // required: a member with the old epoch applies old-generation ops
+        // fine and adopts the new one on first contact — monotonicity is
+        // what matters, and every path here only moves forward).
+        var it = self.dbs.iterator();
+        while (it.next()) |kv| {
+            if (self.down.contains(kv.key_ptr.*)) continue;
+            const kvstore = kv_mod.fromDb(kv.value_ptr.*);
+            try core.writeEpoch(kvstore, self.allocator, new_epoch);
+        }
         var i: usize = 0;
         while (i < self.order.items.len) {
             if (self.down.contains(self.order.items[i])) {
@@ -208,7 +227,13 @@ pub const ChainCluster = struct {
     }
 
     /// Rejoin a killed node at the tail: reopen its DB and replay the
-    /// journal suffix it missed, in order. Requires quiescence (no
+    /// journal suffix it missed, in order. A node from a NEWER generation
+    /// than the journal (moved disks between clusters — operator error) is
+    /// rejected with `EpochRegression` instead of being silently merged.
+    /// No explicit adoption here: the missed suffix may span generations
+    /// (pre-failover ops first), and per-op monotonic adoption in `applyOp`
+    /// converges it in order. Pre-setting the journal epoch would reject
+    /// those legitimate older-generation ops. Requires quiescence (no
     /// concurrent writes) — guaranteed by the single-threaded harness.
     pub fn rejoin(self: *ChainCluster, id: NodeID) !void {
         if (self.dbs.contains(id)) return error.AlreadyUp;
@@ -219,8 +244,11 @@ pub const ChainCluster = struct {
         errdefer db.close();
         try self.dbs.put(gpa, id, db);
         errdefer _ = self.dbs.fetchRemove(id);
-        const from = try core.readApplied(kv_mod.fromDb(db), gpa);
-        try core.replay(kv_mod.fromDb(db), &self.journal, from, gpa);
+        const kvstore = kv_mod.fromDb(db);
+        const from = try core.readApplied(kvstore, gpa);
+        const stored_epoch = try core.readEpoch(kvstore, gpa);
+        if (stored_epoch > self.journal.epoch) return error.EpochRegression;
+        try core.replay(kvstore, &self.journal, from, gpa);
         try self.order.append(gpa, id);
     }
 };
@@ -288,7 +316,7 @@ test "chain down member blocks writes until reconfigure" {
     try std.testing.expectEqualStrings("v1", h.?);
     try std.testing.expect(!c.isMember(2));
     // Excise node 2: chain is [1,3], writes resume, acked data intact.
-    try c.reconfigure();
+    try c.reconfigure(2);
     try std.testing.expectEqual(@as(usize, 2), c.order.items.len);
     _ = try c.write("k", "v2");
     const got = try c.read("k");
@@ -315,15 +343,17 @@ test "chain head and tail failover" {
     _ = try c.write("b", "2");
     // Kill the head: reconfigure promotes node 2, acked writes intact.
     try c.kill(1);
-    try c.reconfigure();
+    try c.reconfigure(2);
     try std.testing.expectEqual(@as(?NodeID, 2), c.head());
     const a = try c.read("a");
     defer if (a) |x| gpa.free(x);
     try std.testing.expectEqualStrings("1", a.?);
     _ = try c.write("c", "3");
     // Kill the tail: reads move to the new tail with full history.
+    // Second failover needs a HIGHER generation (same-epoch repeats are
+    // operator bugs, rejected by bumpEpoch).
     try c.kill(3);
-    try c.reconfigure();
+    try c.reconfigure(3);
     try std.testing.expectEqual(@as(?NodeID, 2), c.tail());
     const cc = try c.read("c");
     defer if (cc) |x| gpa.free(x);
@@ -335,4 +365,55 @@ test "chain head and tail failover" {
     const b = try c.readStale(3, "b");
     defer if (b) |x| gpa.free(x);
     try std.testing.expectEqualStrings("2", b.?);
+}
+
+test "chain rejoin converges across generations" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-chain-epoch-001";
+    var c = try openTestChain(gpa, io, base, 3);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.write("k", "v1");
+    try c.kill(3);
+    // Failover fences forward: survivors adopt generation 2.
+    try c.reconfigure(2);
+    _ = try c.write("k", "v2");
+    // Rejoin replays across the generation boundary (epoch-1 prefix +
+    // epoch-2 suffix) and adopts the current generation.
+    try c.rejoin(3);
+    const back = try c.readStale(3, "k");
+    defer if (back) |x| gpa.free(x);
+    try std.testing.expectEqualStrings("v2", back.?);
+    const db3 = c.dbs.get(3).?;
+    try std.testing.expectEqual(@as(u64, 2), try core.readEpoch(kv_mod.fromDb(db3), gpa));
+    try std.testing.expectEqual(@as(u64, 2), c.journal.epoch);
+    // Regressing the generation is an operator bug: loud.
+    try std.testing.expectError(error.EpochRegression, c.reconfigure(2));
+    try std.testing.expectError(error.EpochRegression, c.reconfigure(1));
+}
+
+test "chain rejoin rejects future-generation disks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-chain-epoch-002";
+    var c = try openTestChain(gpa, io, base, 3);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.write("k", "v1");
+    try c.kill(3);
+    // Simulate moved disks / operator error: the dead node's store claims
+    // a generation from the future.
+    const dirname = try c.nodeDirName(3);
+    defer gpa.free(dirname);
+    {
+        var db = try db_mod.DB.open(gpa, io, dirname, db_mod.Options.forTests());
+        defer db.close();
+        try core.writeEpoch(kv_mod.fromDb(db), gpa, 99);
+    }
+    try std.testing.expectError(error.EpochRegression, c.rejoin(3));
 }

@@ -12,6 +12,23 @@
 //! Network partitions need fencing (epochs/terms); Raft (`raft_*`) owns
 //! that problem — these protocols assume a stable membership view and say
 //! so loudly in their docs.
+//!
+//! Generation fencing (epochs): every op carries the journal generation it
+//! was appended in, and every store persists the generation it has adopted.
+//! Rules, enforced loudly: a generation only moves forward (`bumpEpoch`,
+//! `writeEpoch`); an op from an older generation than the store is rejected
+//! (`StaleEpoch`) instead of forking state — this is what stops a zombie
+//! ex-primary's same-seq divergent writes from merging silently. A newer
+//! generation is adopted atomically with the op (this is what lets rejoin
+//! replay converge across generations). Failover entry points
+//! (`reconfigure`/`failover`) take the new generation explicitly: picking
+//! it is an operator decision (unique per failover), and regressing it is
+//! an operator bug (`EpochRegression`).
+//!
+//! What epochs do NOT do: stop a partitioned ex-primary from serving its
+//! own stale reads/writes locally (only killing it, or leases, can do
+//! that). They stop it from POISONING others. Partitions remain out of
+//! model — use Raft there.
 
 const std = @import("std");
 const kv_mod = @import("../kv/kv.zig");
@@ -26,12 +43,15 @@ pub const OpKind = enum(u8) {
 };
 
 /// One totally-ordered op. `seq` starts at 1 per cluster; `value` is empty
-/// for deletes. All slices owned.
+/// for deletes. `epoch` is the fencing generation stamped at append: ops
+/// never change generation in flight, and generations only move forward.
+/// All slices owned.
 pub const Op = struct {
     seq: Seq,
     kind: OpKind,
     key: []u8,
     value: []u8, // empty for del
+    epoch: u64, // fencing generation (no default: must be stamped)
 
     pub fn deinit(self: *Op, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
@@ -44,9 +64,14 @@ pub const Op = struct {
 /// Bounded by test sizes; production would truncate via checkpoint (the
 /// same role Raft snapshots play). Never truncate silently: `truncate`
 /// is explicit and asserts the prefix is durable elsewhere.
+///
+/// `epoch` is the current fencing generation: every appended op is stamped
+/// with it. Generations move forward only (`bumpEpoch`); per-op checks in
+/// `applyOp` reject superseded generations instead of silently forking.
 pub const Journal = struct {
     allocator: std.mem.Allocator,
     ops: std.ArrayList(Op), // ops[i].seq == i + 1
+    epoch: u64 = 1, // starts fenced at 1; 0 is only "never initialized"
 
     pub fn init(allocator: std.mem.Allocator) Journal {
         return .{ .allocator = allocator, .ops = .empty };
@@ -69,6 +94,7 @@ pub const Journal = struct {
         const o: Op = .{
             .seq = seq,
             .kind = .set,
+            .epoch = self.epoch, // stamped: never mutated afterwards
             .key = try self.allocator.dupe(u8, key),
             .value = try self.allocator.dupe(u8, value),
         };
@@ -86,6 +112,7 @@ pub const Journal = struct {
         const o: Op = .{
             .seq = seq,
             .kind = .del,
+            .epoch = self.epoch,
             .key = try self.allocator.dupe(u8, key),
             .value = try self.allocator.alloc(u8, 0),
         };
@@ -95,6 +122,15 @@ pub const Journal = struct {
         }
         try self.ops.append(self.allocator, o);
         return &self.ops.items[self.ops.items.len - 1];
+    }
+
+    /// Move to a fencing generation strictly ahead of the current one.
+    /// Operator-driven (failover): callers must persist the new epoch on
+    /// live members (see chain.reconfigure / primary_backup.failover).
+    /// Regressing or repeating a generation is an operator bug: loud.
+    pub fn bumpEpoch(self: *Journal, next: u64) !void {
+        if (next <= self.epoch) return error.EpochRegression;
+        self.epoch = next;
     }
 
     /// Borrowed op by seq (1-based), or null when beyond the tail.
@@ -115,6 +151,42 @@ fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Fencing-generation key (u64 LE). Absent (fresh DB) reads as 0 =
+/// "never fenced", which the first applied op adopts.
+fn epochKey(gpa: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, applied_prefix);
+    try out.appendSlice(gpa, "epoch");
+    return out.toOwnedSlice(gpa);
+}
+
+/// Persisted fencing generation (0 when never fenced).
+pub fn readEpoch(store: kv_mod.KvStore, gpa: std.mem.Allocator) !u64 {
+    const k = try epochKey(gpa);
+    defer gpa.free(k);
+    const v = try store.get(gpa, k);
+    defer if (v) |x| gpa.free(x);
+    const val = v orelse return 0;
+    if (val.len != 8) return error.Corruption;
+    return std.mem.readInt(u64, val[0..8], .little);
+}
+
+/// Persist a fencing generation (monotonic: regressing is an operator bug).
+/// Admin paths only (failover bumps); per-op adoption rides inside
+/// `applyOp`'s atomic batch instead.
+pub fn writeEpoch(store: kv_mod.KvStore, gpa: std.mem.Allocator, epoch: u64) !void {
+    if (epoch == 0) return error.InvalidEpoch;
+    const cur = try readEpoch(store, gpa);
+    if (epoch < cur) return error.EpochRegression;
+    if (epoch == cur) return;
+    const k = try epochKey(gpa);
+    defer gpa.free(k);
+    var eb: [8]u8 = undefined;
+    std.mem.writeInt(u64, &eb, epoch, .little);
+    try store.put(k, &eb);
+}
+
 /// Applied seq persisted in `store` (0 when never applied).
 /// Takes the `KvStore` interface (not `*db.DB`) so replication logic is
 /// testable against `MemStore` without a disk; production passes
@@ -133,16 +205,44 @@ pub fn readApplied(store: kv_mod.KvStore, gpa: std.mem.Allocator) !Seq {
 /// the persisted applied index atomically in the same batch (the same
 /// pattern `FurnaceStateMachine.applyEntry` uses). Out-of-order apply is a
 /// protocol bug: rejected loudly, never silently reordered.
+///
+/// Generation fencing rides along: an op from an OLDER generation than the
+/// store's is a superseded-generation write (same-seq divergent fork from
+/// a zombie ex-primary) and is rejected with `StaleEpoch` instead of being
+/// applied. A NEWER generation is adopted forward atomically in the same
+/// batch (this is what makes cross-generation rejoin replay converge).
+/// A fresh store (epoch 0) adopts whatever it first applies.
 pub fn applyOp(store: kv_mod.KvStore, op: *const Op, gpa: std.mem.Allocator) !void {
     const cur = try readApplied(store, gpa);
     if (op.seq != cur + 1) return error.OutOfOrder;
+    const ce = try readEpoch(store, gpa);
+    if (op.epoch < ce) return error.StaleEpoch;
     const ak = try appliedKey(gpa);
     defer gpa.free(ak);
     var ab: [8]u8 = undefined;
     std.mem.writeInt(u64, &ab, op.seq, .little);
+    const ek = try epochKey(gpa);
+    defer gpa.free(ek);
+    var eb: [8]u8 = undefined;
+    std.mem.writeInt(u64, &eb, op.epoch, .little);
+    // Epoch write included only when adopting forward (same atomic batch:
+    // seq and generation move together or not at all).
+    const adopt = op.epoch > ce;
     switch (op.kind) {
-        .set => try store.apply(&.{ .{ .key = op.key, .value = op.value }, .{ .key = ak, .value = &ab } }),
-        .del => try store.apply(&.{ .{ .key = op.key, .value = null }, .{ .key = ak, .value = &ab } }),
+        .set => {
+            if (adopt) {
+                try store.apply(&.{ .{ .key = op.key, .value = op.value }, .{ .key = ak, .value = &ab }, .{ .key = ek, .value = &eb } });
+            } else {
+                try store.apply(&.{ .{ .key = op.key, .value = op.value }, .{ .key = ak, .value = &ab } });
+            }
+        },
+        .del => {
+            if (adopt) {
+                try store.apply(&.{ .{ .key = op.key, .value = null }, .{ .key = ak, .value = &ab }, .{ .key = ek, .value = &eb } });
+            } else {
+                try store.apply(&.{ .{ .key = op.key, .value = null }, .{ .key = ak, .value = &ab } });
+            }
+        },
     }
 }
 
@@ -269,4 +369,56 @@ test "protocol tryParse is strict" {
     try std.testing.expectEqual(Protocol.chain, Protocol.tryParse("repl.ChainReplication").?);
     try std.testing.expect(Protocol.tryParse("bogus") == null);
     try std.testing.expect(Protocol.tryParse("") == null);
+}
+
+test "stale generation ops are rejected, never merged" {
+    // The fork scenario: member adopted generation 2, then a superseded
+    // generation-1 op arrives with the coincidentally-right next seq.
+    // Seq-gating alone would ACCEPT it (same seq!); the epoch check must
+    // reject it, leaving the converged value intact.
+    const gpa = std.testing.allocator;
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
+    var j = Journal.init(gpa);
+    defer j.deinit();
+    const a = try j.appendSet("k", "v1");
+    try applyOp(store, a, gpa);
+    try j.bumpEpoch(2);
+    const b = try j.appendSet("k", "v2");
+    try applyOp(store, b, gpa);
+    // Forged zombie op: right next seq (3), wrong (old) generation.
+    const fk = try gpa.dupe(u8, "k");
+    defer gpa.free(fk);
+    const fv = try gpa.dupe(u8, "evil");
+    defer gpa.free(fv);
+    const zombie = Op{ .seq = 3, .kind = .set, .key = fk, .value = fv, .epoch = 1 };
+    try std.testing.expectError(error.StaleEpoch, applyOp(store, &zombie, gpa));
+    // No fork: converged value untouched, positions unmoved.
+    const v = (try readLocal(store, gpa, "k")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v2", v);
+    try std.testing.expectEqual(@as(Seq, 2), try readApplied(store, gpa));
+    try std.testing.expectEqual(@as(u64, 2), try readEpoch(store, gpa));
+}
+
+test "epoch generations only move forward" {
+    const gpa = std.testing.allocator;
+    var mem = kv_mod.MemStore.init(gpa);
+    defer mem.deinit();
+    const store = mem.store();
+    var j = Journal.init(gpa);
+    defer j.deinit();
+    try std.testing.expectEqual(@as(u64, 1), j.epoch);
+    try std.testing.expectError(error.EpochRegression, j.bumpEpoch(1));
+    try std.testing.expectError(error.EpochRegression, j.bumpEpoch(0));
+    try j.bumpEpoch(2);
+    try std.testing.expectEqual(@as(u64, 2), j.epoch);
+    // Admin write path is monotonic too (fresh store adopts implicitly,
+    // regressing an adopted store is loud).
+    try writeEpoch(store, gpa, 2);
+    try std.testing.expectError(error.EpochRegression, writeEpoch(store, gpa, 1));
+    try std.testing.expectError(error.InvalidEpoch, writeEpoch(store, gpa, 0));
+    // ...while per-op adoption still converges a fresh store forward.
+    try std.testing.expectEqual(@as(u64, 2), try readEpoch(store, gpa));
 }
