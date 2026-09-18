@@ -21,6 +21,7 @@ const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
 const node_mod = @import("raft_node.zig");
 const store_mod = @import("raft_store.zig");
+const persist = @import("raft_persist.zig");
 const kv_mod = @import("../kv/kv.zig");
 const db_mod = @import("../kv/db.zig");
 const util = @import("../kv/util.zig");
@@ -264,6 +265,17 @@ pub const NetNode = struct {
     /// survive here: peers can be added at runtime, long after open).
     config: Config,
     peers: std.AutoHashMapUnmanaged(NodeID, *Peer),
+    /// Guards the PEERS MAP STRUCTURE only (peer contents have their own
+    /// mu): the dialer holds it for a whole round, pump-side membership
+    /// sync tryLocks it (a contended lock skips the sync — retried next
+    /// pump — so pump never blocks behind a wedged dial round).
+    peers_mu: std.atomic.Mutex = .unlocked,
+    /// Last membership version reconciled (null = never). Membership is
+    /// versioned by Node.voters_index, so syncs run only on change.
+    synced_voters: ?u64 = null,
+    /// Conf addrs that failed to parse (un-dialable peers). Counted, not
+    /// silent: the operator sees the warn + this counter.
+    addr_rejects: u64 = 0,
     inbox: Inbox,
     running: std.atomic.Value(bool),
     listener: ?Net.Server = null,
@@ -641,6 +653,9 @@ pub const NetNode = struct {
         var rng: u64 = @as(u64, self.id) *% 0x9E3779B97F4A7C15 ^ @as(u64, @bitCast(nowMs(self.io)));
         if (rng == 0) rng = 0x853C49E6748FEA9B;
         while (self.running.load(.acquire)) {
+            // Whole-round map stability: pump-side membership removal waits
+            // on this lock (it tryLocks and defers instead of blocking).
+            while (!self.peers_mu.tryLock()) std.atomic.spinLoopHint();
             var it = self.peers.valueIterator();
             while (it.next()) |pp| {
                 if (!self.running.load(.acquire)) break;
@@ -679,6 +694,7 @@ pub const NetNode = struct {
                     p.mu.unlock();
                 }
             }
+            self.peers_mu.unlock();
             sleepMs(self.io, 50);
         }
     }
@@ -737,11 +753,90 @@ pub const NetNode = struct {
             };
         }
         try self.node.tick(nowMs(self.io));
+        // Membership AFTER tick (commits move voters_index), BEFORE the
+        // outbox drains (first messages to a new voter must route).
+        try self.syncMembership();
         var out = self.node.takeOutbox();
         defer out.deinit(self.allocator);
         for (out.items) |*e| {
             self.send(e);
         }
+    }
+
+    /// Parse a conf-change addr into a dialable socket address. Format is
+    /// `host:port` (last colon separates; host is IPv4 dotted or
+    /// unbracketed IPv6, parsed by the stdlib). Anything else is a loud
+    /// operator error (rejected + counted at sync time, never a stall).
+    fn parsePeerAddr(text: []const u8) !Net.IpAddress {
+        const ci = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.InvalidPeerAddr;
+        if (ci == 0 or ci + 1 >= text.len) return error.InvalidPeerAddr;
+        const port = std.fmt.parseInt(u16, text[ci + 1 ..], 10) catch return error.InvalidPeerAddr;
+        return Net.IpAddress.parse(text[0..ci], port) catch return error.InvalidPeerAddr;
+    }
+
+    /// Reconcile transport peers with the node's membership table. Runs in
+    /// pump (the only node-touching context), after tick (which moves
+    /// voters_index) and before the outbox drains (so first messages to a
+    /// new voter route immediately). New voters gain a Peer + sender
+    /// thread (dialLoop picks them up next round); removed voters lose
+    /// sender, socket and map slot, in stop()'s teardown order. A wedged
+    /// dial round only DEFERS the sync (tryLock skip, retried next pump);
+    /// OOM/spawn failures propagate loudly and also retry (synced_voters
+    /// advances only on full success).
+    fn syncMembership(self: *NetNode) !void {
+        const n = self.node;
+        if (self.synced_voters != null and self.synced_voters.? == n.voters_index) return;
+        if (!self.peers_mu.tryLock()) return; // dialer mid-round; retry next pump
+        defer self.peers_mu.unlock();
+        const gpa = self.allocator;
+        // Add voters we have no transport for (never self).
+        var it = n.voter_addrs.iterator();
+        while (it.next()) |kv| {
+            const id = kv.key_ptr.*;
+            if (id == self.id) continue;
+            if (self.peers.contains(id)) continue;
+            const addr = parsePeerAddr(kv.value_ptr.*) catch {
+                self.addr_rejects += 1;
+                std.log.warn("node {d}: unparsable conf addr for voter {d}, peer not added", .{ self.id, id });
+                continue;
+            };
+            const p = try gpa.create(Peer);
+            errdefer gpa.destroy(p);
+            p.* = .{ .id = id, .addr = addr };
+            p.queue = SendQueue.init(self.config.send_queue_items, self.config.send_queue_bytes);
+            try self.peers.put(gpa, id, p);
+            errdefer _ = self.peers.remove(id);
+            p.sender_thread = try std.Thread.spawn(.{}, senderLoop, .{ self, p });
+        }
+        // Drop transport for removed voters. Sender joined before socket
+        // teardown (no writer races the close); the dialer is excluded by
+        // peers_mu, the sender doesn't touch the map — no thread can hold
+        // this pointer afterwards, so destroy is immediate.
+        var drop: std.ArrayList(NodeID) = .empty;
+        defer drop.deinit(gpa);
+        var pit = self.peers.keyIterator();
+        while (pit.next()) |pid| {
+            if (!n.voter_addrs.contains(pid.*)) try drop.append(gpa, pid.*);
+        }
+        for (drop.items) |pid| {
+            const p = self.peers.fetchRemove(pid).?.value;
+            p.queue.close(self.io);
+            if (p.sender_thread) |t| {
+                t.join();
+                p.sender_thread = null;
+            }
+            while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+            if (p.stream) |*s| {
+                s.shutdown(self.io, .both) catch {};
+                s.close(self.io);
+                p.stream = null;
+            }
+            p.mu.unlock();
+            p.queue.drain(gpa);
+            p.queue.deinit(gpa);
+            gpa.destroy(p);
+        }
+        self.synced_voters = n.voters_index;
     }
 
     /// Pump-side send: encode + enqueue, never touching a socket. All
@@ -950,26 +1045,110 @@ pub const NetCluster = struct {
         return error.Timeout;
     }
 
-    /// Poll until every live node applied `index`.
+    /// Poll until a quorum of the leader's CURRENT config applied `index`
+    /// (membership-aware: removed nodes stop receiving and joining nodes
+    /// are not yet voters — see Cluster.waitApplied for the rationale).
     pub fn waitApplied(self: *NetCluster, index: Index, deadline_ms: u64) !void {
         const end = nowMs(self.io) + @as(i64, @intCast(deadline_ms));
         while (nowMs(self.io) < end) {
-            var checked: usize = 0;
-            var done = true;
-            var it = self.nodes.iterator();
-            while (it.next()) |kv| {
-                if (!self.isUp(kv.key_ptr.*)) continue;
-                checked += 1;
-                if (kv.value_ptr.*.node.applied_index < index) done = false;
+            if (self.leader()) |leader_id| {
+                const ldr = self.nodes.get(leader_id).?;
+                const quorum = ldr.node.clusterSize() / 2 + 1;
+                var checked: usize = 0;
+                var done = true;
+                var it = self.nodes.iterator();
+                while (it.next()) |kv| {
+                    const id = kv.key_ptr.*;
+                    if (!self.isUp(id)) continue;
+                    if (!ldr.node.voter_addrs.contains(id)) continue;
+                    checked += 1;
+                    if (kv.value_ptr.*.node.applied_index < index) done = false;
+                }
+                if (checked >= quorum and done) return;
             }
-            // Same soundness rule as the simulator (see Cluster.waitApplied):
-            // quorum-checked, never vacuous.
-            const quorum = self.size / 2 + 1;
-            if (checked >= quorum and done) return;
             try self.pumpAll();
             sleepMs(self.io, 2);
         }
         return error.Timeout;
+    }
+
+    /// Result of a membership proposal (named: anonymous struct returns are
+    /// distinct types and cannot unify across wrappers).
+    pub const ConfResult = struct { leader: NodeID, index: Index };
+
+    /// Propose a single-step voter add on the current leader (wire the new
+    /// node's transport first — see `joinNode`).
+    pub fn proposeConfAdd(self: *NetCluster, node: NodeID, addr: []const u8) !ConfResult {
+        return self.proposeConf(.add, node, addr);
+    }
+
+    /// Propose a single-step voter remove on the current leader.
+    pub fn proposeConfRemove(self: *NetCluster, node: NodeID) !ConfResult {
+        return self.proposeConf(.remove, node, "");
+    }
+
+    fn proposeConf(self: *NetCluster, op: types.ConfOp, node: NodeID, addr: []const u8) !ConfResult {
+        const lid = self.leader() orelse return error.NoLeader;
+        const ldr = self.nodes.get(lid).?;
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+        const idx = ldr.node.proposeConfChange(op, node, addr, types.local_client, id) catch |err| switch (err) {
+            error.NotLeader => return error.NoLeader,
+            else => |e| return e,
+        };
+        return .{ .leader = lid, .index = idx };
+    }
+
+    /// Snapshot of the current leader's voter list (owned).
+    pub fn currentVoters(self: *NetCluster, gpa: std.mem.Allocator) ![]types.Voter {
+        const lid = self.leader() orelse return error.NoLeader;
+        return self.nodes.get(lid).?.node.voters(gpa);
+    }
+
+    /// Open a transport node as a NON-VOTER seeded with `initial_voters`
+    /// (the live config), on port `port_base + id`. It follows passively
+    /// until a committed conf change admits it; the current voters then
+    /// dial the addr carried by that entry (Node.syncMembership).
+    pub fn joinNode(self: *NetCluster, id: NodeID, initial_voters: []const types.Voter) !void {
+        if (self.nodes.contains(id)) return error.AlreadyUp;
+        _ = self.down.fetchRemove(id);
+        const gpa = self.allocator;
+        const dir = Io.Dir.cwd();
+        const dirname = try self.nodeDirName(id);
+        errdefer gpa.free(dirname);
+        dir.createDirPath(self.io, dirname) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        try self.dirs.put(gpa, id, dirname);
+        errdefer _ = self.dirs.fetchRemove(id);
+        // Seed the voter table on disk first: Node.open prefers persisted
+        // voters over its transport args, so it opens WITHOUT a self-vote.
+        {
+            const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
+            defer db.close();
+            try persist.saveVoters(kv_mod.fromDb(db), gpa, 0, initial_voters);
+        }
+        var addrs = std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress){};
+        defer addrs.deinit(gpa);
+        {
+            var it = self.nodes.iterator();
+            while (it.next()) |kv| {
+                try addrs.put(gpa, kv.key_ptr.*, .{ .ip4 = .loopback(self.port_base + @as(u16, @intCast(kv.key_ptr.*))) });
+            }
+        }
+        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), &addrs, self.config, self.seed + id);
+        errdefer node.close();
+        try self.nodes.put(gpa, id, node);
+        errdefer _ = self.nodes.fetchRemove(id);
+        try node.start();
+    }
+
+    /// Direct (possibly stale) read from one node's state machine.
+    pub fn readLocal(self: *NetCluster, id: NodeID, command: []const u8) ![]u8 {
+        const n = self.nodes.get(id) orelse return error.UnknownNode;
+        var sm = n.store.stateMachine();
+        return sm.read(sm.ctx, command);
     }
 
     /// Full linearizable read from the current leader.
@@ -1038,6 +1217,8 @@ const net_test_config: Config = .{
     .heartbeat_interval_ms = 10,
     .max_append_entries = 100,
     .snapshot_threshold = 0,
+    // Wall clock here: keep snapshot resends well inside test deadlines.
+    .snapshot_retry_ms = 200,
 };
 
 fn openNetCluster(gpa: std.mem.Allocator, io: Io, base: []const u8, n: usize, port_base: u16) !*NetCluster {
@@ -1104,6 +1285,103 @@ test "net leader kill fails over without losing committed writes" {
     try c.restart(p0);
     const p2 = try c.runUntilLeader(30000);
     try std.testing.expect(p2 == p1);
+}
+
+test "net conf change adds a voter over the wire" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-n3-001";
+    const port_base = test_port_base + 201;
+    var c = try openNetCluster(gpa, io, base, 3, port_base);
+    defer {
+        c.close();
+        Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(30000);
+    const op = try store_mod.encodeSet(gpa, "mk", "mv");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    try c.waitCommitted(p.index, 30000);
+    try c.waitApplied(p.index, 30000);
+    // Node 4 joins as a non-voter seeded with the live config.
+    const voters = try c.currentVoters(gpa);
+    defer node_mod.Node.freeVoters(gpa, voters);
+    try c.joinNode(4, voters);
+    const joiner = c.nodes.get(4).?;
+    try std.testing.expect(!joiner.node.isVoter());
+    // Add it through Raft: the conf entry carries its dial address; the
+    // leader picks it up via syncMembership and replicates the log.
+    var ab: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&ab, "127.0.0.1:{d}", .{port_base + 4});
+    const add = try c.proposeConfAdd(4, addr);
+    try c.waitCommitted(add.index, 30000);
+    const end = nowMs(io) + 30000;
+    while (!joiner.node.isVoter() and nowMs(io) < end) {
+        try c.pumpAll();
+        sleepMs(io, 2);
+    }
+    try std.testing.expect(joiner.node.isVoter());
+    // Fresh writes reach the new voter; it serves reads from its own state.
+    const op2 = try store_mod.encodeSet(gpa, "mk2", "mv2");
+    defer gpa.free(op2);
+    const p2 = try c.propose(op2);
+    try c.waitCommitted(p2.index, 30000);
+    try c.waitApplied(p2.index, 30000);
+    const q = try store_mod.encodeGet(gpa, "mk2");
+    defer gpa.free(q);
+    const got = try c.readLocal(4, q);
+    defer gpa.free(got);
+    try std.testing.expect(got.len > 0 and got[0] == 1);
+    // Membership survives a restart of the new node (persisted voters win).
+    try c.kill(4);
+    try c.restart(4);
+    _ = try c.runUntilLeader(30000);
+    try std.testing.expect(c.nodes.get(4).?.node.isVoter());
+}
+
+test "net conf change removes a voter and tears down its transport" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-n4-001";
+    var c = try openNetCluster(gpa, io, base, 3, test_port_base + 221);
+    defer {
+        c.close();
+        Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(30000);
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    const rm = try c.proposeConfRemove(fid);
+    try c.waitCommitted(rm.index, 30000);
+    try c.waitApplied(rm.index, 30000);
+    // Pump-side membership sync drops the removed peer's transport (socket
+    // + sender thread) on the survivors; the leader stops tracking it.
+    const end = nowMs(io) + 30000;
+    while (nowMs(io) < end) {
+        const ldr = c.nodes.get(c.leader() orelse return error.NoLeader).?;
+        while (!ldr.peers_mu.tryLock()) std.atomic.spinLoopHint();
+        const still_there = ldr.peers.contains(fid);
+        ldr.peers_mu.unlock();
+        if (!still_there) break;
+        try c.pumpAll();
+        sleepMs(io, 2);
+    }
+    const ldr = c.nodes.get(c.leader().?) orelse return error.NoLeader;
+    while (!ldr.peers_mu.tryLock()) std.atomic.spinLoopHint();
+    const still_there = ldr.peers.contains(fid);
+    ldr.peers_mu.unlock();
+    try std.testing.expect(!still_there);
+    // The remaining pair still commits.
+    const op = try store_mod.encodeSet(gpa, "rk", "rv");
+    defer gpa.free(op);
+    const p = try c.propose(op);
+    try c.waitCommitted(p.index, 30000);
+    try c.waitApplied(p.index, 30000);
+    // Operator decommissions the removed node.
+    try c.kill(fid);
+    try std.testing.expect(c.leader() != null);
 }
 
 test "net node lifecycle starts pumps stops cleanly" {

@@ -11,6 +11,7 @@ const types = @import("raft_types.zig");
 const message = @import("raft_message.zig");
 const node_mod = @import("raft_node.zig");
 const store_mod = @import("raft_store.zig");
+const persist = @import("raft_persist.zig");
 const kv_mod = @import("../kv/kv.zig");
 const db_mod = @import("../kv/db.zig");
 const util = @import("../kv/util.zig");
@@ -267,6 +268,79 @@ pub const Cluster = struct {
         return .{ .leader = lid, .index = idx, .id = id };
     }
 
+    /// Result of a membership proposal (named: anonymous struct returns are
+    /// distinct types and cannot unify across wrappers).
+    pub const ConfResult = struct { leader: NodeID, index: Index };
+
+    /// Propose a single-step voter add on the current leader (link the new
+    /// node's transport first — see `joinNode`).
+    pub fn proposeConfAdd(self: *Cluster, node: NodeID, addr: []const u8) !ConfResult {
+        return self.proposeConf(.add, node, addr);
+    }
+
+    /// Propose a single-step voter remove on the current leader.
+    pub fn proposeConfRemove(self: *Cluster, node: NodeID) !ConfResult {
+        return self.proposeConf(.remove, node, "");
+    }
+
+    fn proposeConf(self: *Cluster, op: types.ConfOp, node: NodeID, addr: []const u8) !ConfResult {
+        const lid = self.leader() orelse return error.NoLeader;
+        const ldr = self.nodes.get(lid).?;
+        const id = self.next_req_id;
+        self.next_req_id += 1;
+        const idx = ldr.proposeConfChange(op, node, addr, types.local_client, id) catch |err| switch (err) {
+            error.NotLeader => return error.NoLeader,
+            else => |e| return e,
+        };
+        return .{ .leader = lid, .index = idx };
+    }
+
+    /// Add a node to the cluster transport as a NON-VOTER, persisting
+    /// `initial_voters` (the current membership) as its config: it follows
+    /// the log passively — never campaigns — until a committed conf change
+    /// adds it. This mirrors production join semantics (the fresh node
+    /// must not invent a self-vote for a cluster that has not admitted it).
+    pub fn joinNode(self: *Cluster, id: NodeID, initial_voters: []const types.Voter) !void {
+        if (self.nodes.contains(id)) return error.AlreadyUp;
+        _ = self.down.fetchRemove(id);
+        const gpa = self.allocator;
+        const dir = std.Io.Dir.cwd();
+        const dirname = try self.nodeDirName(id);
+        errdefer gpa.free(dirname);
+        dir.createDirPath(self.io, dirname) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        try self.dirs.put(gpa, id, dirname);
+        errdefer _ = self.dirs.fetchRemove(id);
+        // Seed the voter table on disk first: Node.open prefers persisted
+        // voters over its args, so the node opens WITHOUT a self-vote.
+        {
+            const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
+            defer db.close();
+            try persist.saveVoters(kv_mod.fromDb(db), gpa, 0, initial_voters);
+        }
+        const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
+        errdefer db.close();
+        try self.dbs.put(gpa, id, db);
+        errdefer _ = self.dbs.fetchRemove(id);
+        const store = try store_mod.FurnaceStateMachine.open(gpa, kv_mod.fromDb(db));
+        errdefer store.close();
+        try self.stores.put(gpa, id, store);
+        errdefer _ = self.stores.fetchRemove(id);
+        const peers = try self.peerList(id);
+        defer gpa.free(peers);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id, self.now_ms);
+        errdefer node.close();
+        try self.nodes.put(gpa, id, node);
+    }
+
+    /// Snapshot of the current leader's voter list (owned; sorted).
+    pub fn currentVoters(self: *Cluster, gpa: std.mem.Allocator) ![]types.Voter {
+        const lid = self.leader() orelse return error.NoLeader;
+        return self.nodes.get(lid).?.voters(gpa);
+    }
+
     /// Tick until some live node has committed `index`.
     pub fn waitCommitted(self: *Cluster, index: Index, max_rounds: usize) !void {
         var i: usize = 0;
@@ -281,27 +355,35 @@ pub const Cluster = struct {
         return error.Timeout;
     }
 
-    /// Tick until every reachable live node applied `index`.
+    /// Tick until every voter of the leader's CURRENT config applied
+    /// `index` (bounded).
+    ///
+    /// Membership-aware on purpose: after a conf change, removed nodes no
+    /// longer receive entries (their applied_index freezes) and joining
+    /// nodes are still catching up, so "every live node" is both too
+    /// strict (removed laggards time it out) and too loose (a joining
+    /// non-voter could satisfy the quorum count). The leader is the
+    /// authority on the committed config; a quorum of IT must have applied.
     pub fn waitApplied(self: *Cluster, index: Index, max_rounds: usize) !void {
         var i: usize = 0;
         while (i < max_rounds) : (i += 1) {
-            var checked: usize = 0;
-            var done = true;
-            var it = self.nodes.iterator();
-            while (it.next()) |kv| {
-                if (!self.isUp(kv.key_ptr.*)) continue;
-                if (self.isolated.contains(kv.key_ptr.*)) continue;
-                checked += 1;
-                if (kv.value_ptr.*.applied_index < index) done = false;
+            const lid = self.leader();
+            if (lid) |leader_id| {
+                const ldr = self.nodes.get(leader_id).?;
+                const quorum = ldr.clusterSize() / 2 + 1;
+                var checked: usize = 0;
+                var done = true;
+                var it = self.nodes.iterator();
+                while (it.next()) |kv| {
+                    const id = kv.key_ptr.*;
+                    if (!self.isUp(id)) continue;
+                    if (self.isolated.contains(id)) continue;
+                    if (!ldr.voter_addrs.contains(id)) continue;
+                    checked += 1;
+                    if (kv.value_ptr.*.applied_index < index) done = false;
+                }
+                if (checked >= quorum and done) return;
             }
-            // Soundness: "acked" must mean a QUORUM applied. Applied implies
-            // committed on that node, and a quorum-backed commit can never
-            // be truncated — so an acked write is truly durable. The old
-            // shape (all-non-skipped) succeeded VACUOUSLY with zero checked
-            // (all down/isolated) and unsoundly with one: callers recorded
-            // exact expectations for writes that later vanished.
-            const quorum = self.size / 2 + 1;
-            if (checked >= quorum and done) return;
             try self.tick();
         }
         return error.Timeout;
@@ -420,6 +502,9 @@ const test_config: Config = .{
     .heartbeat_interval_ms = 10,
     .max_append_entries = 100,
     .snapshot_threshold = 0, // disabled unless a test opts in
+    // Snapshot resends need to fit inside test deadlines (production
+    // default is tens of seconds); logical clock here, so 200ms = 20 ticks.
+    .snapshot_retry_ms = 200,
 };
 
 fn openTestCluster(gpa: std.mem.Allocator, io: std.Io, base_dir: []const u8, n: usize, seed: u64) !*Cluster {
@@ -706,6 +791,142 @@ test "cluster snapshot transfers to lagging follower" {
         defer gpa.free(v);
         try std.testing.expectEqualStrings("v44", v);
     }
+}
+
+test "cluster conf change adds a voter end-to-end" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cadd-001";
+    var c = try openTestCluster(gpa, io, base, 3, 31);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 3);
+    // A joining node starts as a NON-voter seeded with the live config: it
+    // follows passively and never campaigns for a cluster it is not in.
+    const voters = try c.currentVoters(gpa);
+    defer Node.freeVoters(gpa, voters);
+    try c.joinNode(4, voters);
+    const joined = c.nodes.get(4).?;
+    try std.testing.expect(!joined.isVoter());
+    // Single-step add commits and activates everywhere.
+    const add = try c.proposeConfAdd(4, "10.0.0.4:9004");
+    try c.waitCommitted(add.index, 300);
+    try c.waitApplied(add.index, 300);
+    // waitApplied may return on the OLD config before node 4 has the entry
+    // (the leader starts replicating only after applying the add itself):
+    // tick until the new voter has applied its own admission.
+    var spins: usize = 0;
+    while (!joined.isVoter() and spins < 300) : (spins += 1) try c.tick();
+    try std.testing.expect(joined.isVoter());
+    try std.testing.expectEqual(@as(usize, 4), c.nodes.get(c.leader().?).?.clusterSize());
+    // The new voter replicates and serves reads.
+    try writeKeys(c, gpa, 3, 3);
+    const v = (try readKey(c, gpa, 4, "k005")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v5", v);
+    // Membership (with the conf addr) survives a restart: persisted voters
+    // win over boot-time peer args.
+    try c.kill(4);
+    try c.restart(4);
+    try c.tickN(60);
+    const rebooted = c.nodes.get(4).?;
+    try std.testing.expect(rebooted.isVoter());
+    const v2 = (try readKey(c, gpa, 4, "k005")).?;
+    defer gpa.free(v2);
+    try std.testing.expectEqualStrings("v5", v2);
+}
+
+test "cluster conf change removes a follower and it stays out" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-crm-001";
+    var c = try openTestCluster(gpa, io, base, 3, 41);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 3);
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    const rm = try c.proposeConfRemove(fid);
+    try c.waitCommitted(rm.index, 300);
+    try c.waitApplied(rm.index, 300);
+    try std.testing.expectEqual(@as(usize, 2), c.nodes.get(lid).?.clusterSize());
+    try std.testing.expect(!c.nodes.get(lid).?.voter_addrs.contains(fid));
+    // The removed node stops receiving as soon as the removal commits on
+    // the leader (commit info only flows to current voters), so it may
+    // never learn about its own removal — standard Raft leaves it running
+    // but toothless: the up-to-dateness rule denies it every vote (any
+    // voter that committed the removal has a longer log), so it can only
+    // bump terms, never win. Operators decommission it; do that here.
+    try c.kill(fid);
+    try c.tickN(120);
+    try std.testing.expect(c.leader() != null);
+    // The surviving pair still commits.
+    try writeKeys(c, gpa, 3, 2);
+}
+
+test "cluster leader removing itself hands off to the survivors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cself-001";
+    var c = try openTestCluster(gpa, io, base, 3, 51);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 3);
+    const rm = try c.proposeConfRemove(lid);
+    try c.waitCommitted(rm.index, 300);
+    // It steps down on apply (client abort visible); survivors elect.
+    try c.tickN(120);
+    const old = c.nodes.get(lid).?;
+    try std.testing.expect(!old.isLeader());
+    try std.testing.expect(!old.isVoter());
+    const lid2 = try c.runUntilLeader(300);
+    try std.testing.expect(lid2 != lid);
+    try std.testing.expectEqual(@as(usize, 2), c.nodes.get(lid2).?.clusterSize());
+    try writeKeys(c, gpa, 3, 2);
+}
+
+test "cluster snapshot install carries membership to a new voter" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-csnapmem-001";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    defer dir.deleteTree(io, base) catch {};
+    var cfg = test_config;
+    cfg.snapshot_threshold = 8;
+    var c = try Cluster.open(gpa, io, base, 3, cfg, 61);
+    defer c.close();
+    _ = try c.runUntilLeader(100);
+    try writeKeys(c, gpa, 0, 3);
+    const voters = try c.currentVoters(gpa);
+    defer Node.freeVoters(gpa, voters);
+    try c.joinNode(4, voters);
+    const add = try c.proposeConfAdd(4, "10.0.0.4:9004");
+    try c.waitCommitted(add.index, 300);
+    try c.waitApplied(add.index, 300);
+    // Kill the new voter while the majority compacts past its position.
+    try c.kill(4);
+    try writeKeys(c, gpa, 3, 40);
+    const leader = c.nodes.get(c.leader().?).?;
+    try std.testing.expect(leader.log.base_index > add.index);
+    try c.restart(4);
+    try c.tickN(600);
+    const joiner = c.nodes.get(4).?;
+    try std.testing.expect(joiner.isVoter());
+    const v = (try readKey(c, gpa, 4, "k042")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("v42", v);
 }
 
 test "cluster linearizable reads see committed writes" {

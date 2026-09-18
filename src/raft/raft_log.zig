@@ -69,6 +69,20 @@ pub const RaftLog = struct {
         return idx;
     }
 
+    /// Append a membership-change entry, TAKING ownership of `conf.addr`
+    /// (already-owned buffer, no re-dupe). The entry is validated on encode;
+    /// callers validate shape up front (see Node.proposeConfChange).
+    pub fn appendConf(self: *RaftLog, term: Term, conf: types.ConfChange) !Index {
+        std.debug.assert(term > 0);
+        const idx = self.lastIndex() + 1;
+        errdefer {
+            var m = conf;
+            m.deinit(self.allocator);
+        }
+        try self.entries.append(self.allocator, .{ .index = idx, .term = term, .command = null, .conf = conf });
+        return idx;
+    }
+
     /// Advance the commit index (never regresses; entry must exist).
     pub fn commit(self: *RaftLog, index: Index) void {
         std.debug.assert(index > 0);
@@ -95,6 +109,7 @@ pub const RaftLog = struct {
                 const a = existing.command orelse &.{};
                 const b = new_entries[start].command orelse &.{};
                 std.debug.assert(std.mem.eql(u8, a, b));
+                std.debug.assert((existing.conf == null) == (new_entries[start].conf == null));
             }
             start += 1;
         }
@@ -108,9 +123,13 @@ pub const RaftLog = struct {
         }
         // Append the divergent suffix (duped; caller retains ownership).
         for (new_entries[start..]) |*e| {
-            const cmd = if (e.command) |c| try self.allocator.dupe(u8, c) else null;
-            errdefer if (cmd) |c| self.allocator.free(c);
-            try self.entries.append(self.allocator, .{ .index = e.index, .term = e.term, .command = cmd });
+            // Deep clone EVERY payload arm (command or conf): copying only
+            // `command` silently turned replicated membership entries into
+            // noops on the follower — the leader applied the config, the
+            // follower never did (found by the conf-change cluster test).
+            var cloned = try e.clone(self.allocator);
+            errdefer cloned.deinit(self.allocator);
+            try self.entries.append(self.allocator, cloned);
         }
     }
 
@@ -174,6 +193,38 @@ test "log splice replaces divergent tail" {
     try std.testing.expect(log.get(4).?.command == null);
     // Committed entry untouched.
     try std.testing.expectEqualStrings("a", log.get(1).?.command.?);
+}
+
+test "log splice deep-copies conf entries" {
+    const gpa = std.testing.allocator;
+    var log = RaftLog.init(gpa);
+    defer log.deinit();
+    _ = try log.append(1, null);
+    // A replicated membership entry must keep its conf arm through the
+    // copy (a command-only copy silently downgraded it to a noop).
+    {
+        var incoming = [_]Entry{
+            .{ .index = 2, .term = 1, .command = null, .conf = .{ .op = .add, .node = 7, .addr = try gpa.dupe(u8, "10.0.0.7:1") } },
+        };
+        defer for (&incoming) |*e| e.deinit(gpa);
+        try log.splice(2, &incoming);
+    }
+    // Reading after the source was freed proves the deep copy.
+    const stored = log.get(2).?;
+    try std.testing.expect(stored.conf != null);
+    try std.testing.expectEqual(types.ConfOp.add, stored.conf.?.op);
+    try std.testing.expectEqual(@as(types.NodeID, 7), stored.conf.?.node);
+    try std.testing.expectEqualStrings("10.0.0.7:1", stored.conf.?.addr);
+    try std.testing.expect(stored.command == null);
+    // Redundant re-splice is a no-op, not a double free.
+    {
+        var again = [_]Entry{
+            .{ .index = 2, .term = 1, .command = null, .conf = .{ .op = .add, .node = 7, .addr = try gpa.dupe(u8, "10.0.0.7:1") } },
+        };
+        defer for (&again) |*e| e.deinit(gpa);
+        try log.splice(2, &again);
+    }
+    try std.testing.expectEqual(@as(Index, 2), log.lastIndex());
 }
 
 test "log compact advances base" {

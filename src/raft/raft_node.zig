@@ -56,6 +56,12 @@ pub const Config = struct {
     max_append_entries: usize = 100,
     /// Auto-snapshot once entries beyond the snapshot reach this; 0 disables.
     snapshot_threshold: usize = 1024,
+    /// Re-send cadence for a snapshot whose response never arrived (a
+    /// dropped image would otherwise wedge the lagging peer forever: the
+    /// inflight marker only clears on a response). Receivers treat a
+    /// duplicate install as idempotent (already-covered snapshots ack
+    /// immediately). Must be positive.
+    snapshot_retry_ms: u32 = 30000,
     /// Largest single client command admitted (loud `error.CommandTooLarge`
     /// at propose time). Must fit comfortably inside one transport frame
     /// with envelope overhead; batches of commands are separately bounded
@@ -125,11 +131,18 @@ const PendingRead = struct {
     command: []u8, // owned
 };
 
+/// In-flight snapshot bookkeeping for one peer: the image's last index
+/// (what match advances to on ack) and when it was sent (retry cadence).
+const SnapshotInflight = struct {
+    last_index: Index,
+    sent_ms: i64,
+};
+
 const Leader = struct {
     progress: std.AutoHashMapUnmanaged(NodeID, Progress),
     pending_writes: std.AutoHashMapUnmanaged(Index, PendingWrite),
     pending_reads: std.ArrayList(PendingRead),
-    snapshot_inflight: std.AutoHashMapUnmanaged(NodeID, Index),
+    snapshot_inflight: std.AutoHashMapUnmanaged(NodeID, SnapshotInflight),
     read_seq: ReadSequence,
     /// Wall-clock ms of the last heartbeat broadcast.
     last_heartbeat_ms: i64,
@@ -173,7 +186,17 @@ pub const Role = union(enum) {
 pub const Node = struct {
     allocator: std.mem.Allocator,
     id: NodeID,
-    peers: []NodeID, // owned, excludes self
+    peers: []NodeID, // owned, excludes self; rebuilt from voter_addrs on conf apply
+    /// Voter id -> dial address (owned values, opaque `ip:port` text for
+    /// the driver). Includes self (with an empty address — the node never
+    /// dials itself) while a voter; self-removal drops the self entry.
+    /// Single source of truth for membership: `peers` and `isVoter`
+    /// derive from this table, never the reverse.
+    voter_addrs: std.AutoHashMapUnmanaged(NodeID, []u8) = .empty,
+    /// Log index that produced the current voter set (0 = initial/static).
+    /// Carried on snapshots so reinstalling followers adopt config newer
+    /// than their compacted-away conf entries.
+    voters_index: Index = 0,
     config: Config,
     role: Role,
     term: Term,
@@ -220,14 +243,58 @@ pub const Node = struct {
         // progress (every batch would exceed it); fail the operator loudly
         // instead of stalling replication at runtime.
         if (config.max_append_bytes < config.max_command_bytes) return error.InvalidConfig;
+        if (config.snapshot_retry_ms == 0) return error.InvalidConfig;
         const self = try allocator.create(Node);
         errdefer allocator.destroy(self);
-        const peer_list = try allocator.dupe(NodeID, peers);
-        errdefer allocator.free(peer_list);
+        // Membership sources, in precedence order:
+        // 1. persisted voters (a restart after conf changes resumes the
+        //    CURRENT set — regressing to boot-time args would fork the
+        //    cluster, so persisted wins silently-but-loudly (documented));
+        // 2. static open args (fresh cluster).
+        // Ownership: maddrs/mpeers locals own until the literal moves them
+        // into self; their errdefers are the post-move cleanup on error
+        // paths (self is destroyed raw there) — exactly-once by construction.
+        var maddrs = std.AutoHashMapUnmanaged(NodeID, []u8){};
+        errdefer {
+            var mit = maddrs.iterator();
+            while (mit.next()) |kv| allocator.free(kv.value_ptr.*);
+            maddrs.deinit(allocator);
+        }
+        var mpeers: std.ArrayList(NodeID) = .empty;
+        errdefer mpeers.deinit(allocator);
+        var init_voters_index: Index = 0;
+        if (try persist.loadVoters(store, allocator)) |vs| {
+            defer persist.freeVoters(allocator, vs.voters);
+            init_voters_index = vs.voters_index;
+            for (vs.voters) |*v| {
+                // Duplicate ids in hostile data: first wins (rebuilds from
+                // map keys self-heal the set everywhere downstream).
+                if (!maddrs.contains(v.id)) {
+                    try maddrs.put(allocator, v.id, try allocator.dupe(u8, v.addr));
+                }
+            }
+        } else {
+            try maddrs.put(allocator, id, try allocator.dupe(u8, ""));
+            for (peers) |p| {
+                if (!maddrs.contains(p)) try maddrs.put(allocator, p, try allocator.dupe(u8, ""));
+            }
+        }
+        var ait = maddrs.keyIterator();
+        while (ait.next()) |pid| {
+            if (pid.* == id) continue;
+            try mpeers.append(allocator, pid.*);
+        }
+        std.mem.sort(NodeID, mpeers.items, {}, struct {
+            fn lt(_: void, a: NodeID, b: NodeID) bool {
+                return a < b;
+            }
+        }.lt);
         self.* = .{
             .allocator = allocator,
             .id = id,
-            .peers = peer_list,
+            .peers = try mpeers.toOwnedSlice(allocator),
+            .voter_addrs = maddrs,
+            .voters_index = init_voters_index,
             .config = config,
             .role = undefined,
             .term = 0,
@@ -260,14 +327,17 @@ pub const Node = struct {
         }
         var loaded = try persist.loadLogEntries(store, allocator, self.log.base_index + 1);
         defer {
-            for (loaded.items) |*e| if (e.command) |c| allocator.free(c);
+            for (loaded.items) |*e| e.deinit(allocator);
             loaded.deinit(allocator);
         }
         errdefer self.log.deinit();
         for (loaded.items) |*e| {
-            const cmd = if (e.command) |c| try allocator.dupe(u8, c) else null;
-            errdefer if (cmd) |c| allocator.free(c);
-            try self.log.entries.append(allocator, .{ .index = e.index, .term = e.term, .command = cmd });
+            // Deep clone (conf included): a command-only copy dropped
+            // replayed membership entries on restart — leaving the node on
+            // a stale config while also leaking the decoded conf.
+            var cloned = try e.clone(allocator);
+            errdefer cloned.deinit(allocator);
+            try self.log.entries.append(allocator, cloned);
         }
         const commit = try persist.loadCommit(store, allocator);
         const last = self.log.lastIndex();
@@ -296,9 +366,84 @@ pub const Node = struct {
         self.deinitRole();
         self.log.deinit();
         self.allocator.free(self.peers);
+        var ait = self.voter_addrs.iterator();
+        while (ait.next()) |kv| self.allocator.free(kv.value_ptr.*);
+        self.voter_addrs.deinit(self.allocator);
         const alloc = self.allocator;
         self.* = undefined;
         alloc.destroy(self);
+    }
+
+    /// Current voter set including self (fully owned: every addr duped).
+    pub fn voters(self: *const Node, gpa: std.mem.Allocator) ![]types.Voter {
+        var out: std.ArrayList(types.Voter) = .empty;
+        errdefer {
+            for (out.items) |*v| v.deinit(gpa);
+            out.deinit(gpa);
+        }
+        var it = self.voter_addrs.iterator();
+        while (it.next()) |kv| {
+            try out.append(gpa, .{ .id = kv.key_ptr.*, .addr = try gpa.dupe(u8, kv.value_ptr.*) });
+        }
+        std.mem.sort(types.Voter, out.items, {}, struct {
+            fn lt(_: void, a: types.Voter, b: types.Voter) bool {
+                return a.id < b.id;
+            }
+        }.lt);
+        return out.toOwnedSlice(gpa);
+    }
+
+    pub fn freeVoters(gpa: std.mem.Allocator, vs: []types.Voter) void {
+        for (vs) |*v| v.deinit(gpa);
+        gpa.free(vs);
+    }
+
+    /// Deep-dupe a voter list (fully owned result). Used when a message
+    /// must own voters sourced from a borrowed snapshot image.
+    fn dupeVoters(gpa: std.mem.Allocator, src: []const types.Voter) ![]types.Voter {
+        var out: std.ArrayList(types.Voter) = .empty;
+        errdefer {
+            for (out.items) |*v| v.deinit(gpa);
+            out.deinit(gpa);
+        }
+        for (src) |*v| {
+            try out.append(gpa, .{ .id = v.id, .addr = try gpa.dupe(u8, v.addr) });
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Am I currently a voter? Derived from the membership table (single
+    /// source of truth): false only after this node's own removal was
+    /// committed and applied. Non-voters never campaign and never grant
+    /// votes — a removed node that kept voting could be elected by stale
+    /// peers and resume leading, the exact catastrophe this prevents.
+    /// A removed node may never LEARN its removal (commit info only flows
+    /// to current voters once the leader drops it), so operators must
+    /// decommission it: a live leftover is toothless (the up-to-dateness
+    /// rule denies it every vote once any voter applied the removal, since
+    /// that voter's log is strictly longer) but bumps terms while it runs.
+    pub fn isVoter(self: *const Node) bool {
+        return self.voter_addrs.contains(self.id);
+    }
+
+    /// Rebuild `peers` (sorted, excludes self) from the membership table.
+    /// The ONLY writer of `peers` after open.
+    fn rebuildPeers(self: *Node) !void {
+        var list: std.ArrayList(NodeID) = .empty;
+        errdefer list.deinit(self.allocator);
+        var it = self.voter_addrs.keyIterator();
+        while (it.next()) |id| {
+            if (id.* == self.id) continue;
+            try list.append(self.allocator, id.*);
+        }
+        std.mem.sort(NodeID, list.items, {}, struct {
+            fn lt(_: void, a: NodeID, b: NodeID) bool {
+                return a < b;
+            }
+        }.lt);
+        const next = try list.toOwnedSlice(self.allocator);
+        self.allocator.free(self.peers);
+        self.peers = next;
     }
 
     fn deinitRole(self: *Node) void {
@@ -332,8 +477,11 @@ pub const Node = struct {
         };
     }
 
+    /// Voter count of THIS node's current config. Self counts only while
+    /// it is actually a voter: a removed/joining node must not inflate the
+    /// majority it computes (or the cluster-size reference helpers use).
     pub fn clusterSize(self: *const Node) usize {
-        return self.peers.len + 1;
+        return self.peers.len + @intFromBool(self.voter_addrs.contains(self.id));
     }
 
     fn majority(self: *const Node) usize {
@@ -420,11 +568,28 @@ pub const Node = struct {
         switch (self.role) {
             .follower => {
                 const f = &self.role.follower;
-                if (now_ms >= f.election_deadline_ms) try self.startElection();
+                // Removed nodes never campaign (see isVoter): redraw the
+                // deadline instead of starting elections that can only churn.
+                if (now_ms >= f.election_deadline_ms) {
+                    if (!self.isVoter()) {
+                        self.resetElectionTimer();
+                    } else {
+                        try self.startElection();
+                    }
+                }
             },
             .candidate => {
                 const c = &self.role.candidate;
-                if (now_ms >= c.election_deadline_ms) try self.startElection();
+                if (now_ms >= c.election_deadline_ms) {
+                    // Removed mid-candidacy (conf entry applied while
+                    // campaigning): campaigns would only bump terms and
+                    // disrupt the cluster this node no longer belongs to.
+                    if (!self.isVoter()) {
+                        try self.stepDownSameTerm();
+                    } else {
+                        try self.startElection();
+                    }
+                }
             },
             .leader => {
                 const l = &self.role.leader;
@@ -526,6 +691,11 @@ pub const Node = struct {
             .candidate => |*c| c.votes.count(),
             else => return,
         };
+        // A removed candidate must never win on stale votes (peers that
+        // have not yet applied the removal may still have voted): the win
+        // gate checks current membership, not just the tally. Votes stay
+        // cleared and tick() reverts it to follower.
+        if (!self.isVoter()) return;
         if (votes >= self.majority()) try self.becomeLeader();
     }
 
@@ -554,6 +724,7 @@ pub const Node = struct {
         };
         // Commit a noop in the new term (§5.4.2) and announce immediately.
         _ = try self.appendAndReplicate(null);
+        try self.advanceCommit();
         try self.broadcastHeartbeat();
         // Just announced: next heartbeat due a full interval from now.
         self.role.leader.last_heartbeat_ms = self.now_ms;
@@ -581,10 +752,111 @@ pub const Node = struct {
         const stored = self.log.get(idx).?;
         try persist.writeLogEntry(self.store, self.allocator, stored);
         for (self.peers) |p| try self.replicateTo(p);
-        // Single-node clusters (and already-quorate appends) commit here;
-        // otherwise the acks drive advancement.
-        try self.advanceCommit();
+        // Deliberately does NOT advance the commit index: callers must
+        // register pending client state FIRST, because a single-node (or
+        // already-quorate) commit applies synchronously inside
+        // advanceCommit — and applying can step the leader down (its own
+        // removal committed). Register-then-advance keeps every client
+        // answered on exactly the path that completed it.
         return idx;
+    }
+
+    /// Apply a COMMITTED conf entry: mutate membership, persist it, fix up
+    /// leader tracking. Runs on every node (leader and followers) at the
+    /// same log position, so configs converge deterministically. Never
+    /// touches the user state machine (config is Raft-level state).
+    fn applyConfChange(self: *Node, index: Index, cf: *const types.ConfChange) !void {
+        // Monotonicity guard: a snapshot may already have carried a NEWER
+        // config than this entry (adopted at install with a higher
+        // voters_index); replaying the older entry afterwards must not
+        // regress membership (e.g. re-removing a re-added node). Applies
+        // are otherwise strictly forward, so this only fires on that
+        // snapshot-mixing path — and makes re-application a safe no-op.
+        if (index <= self.voters_index) return;
+        switch (cf.op) {
+            .add => {
+                const gop = try self.voter_addrs.getOrPut(self.allocator, cf.node);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = try self.allocator.dupe(u8, cf.addr);
+                } else {
+                    // Unreachable past the monotonicity guard (the leader
+                    // rejects AlreadyVoter, same-index replays skip above) —
+                    // refresh idempotently rather than erroring, so a future
+                    // caller relaxing either check stays total.
+                    self.allocator.free(gop.value_ptr.*);
+                    gop.value_ptr.* = try self.allocator.dupe(u8, cf.addr);
+                }
+            },
+            .remove => {
+                if (self.voter_addrs.fetchRemove(cf.node)) |kv| {
+                    self.allocator.free(kv.value);
+                }
+                // Idempotent for the same replay reason (a remove this node
+                // already applied is a no-op, not corruption).
+            },
+        }
+        try self.rebuildPeers();
+        self.voters_index = index;
+        // Persist BEFORE fixing leader tracking: a crash between the two
+        // recovers the voters (authoritative) and rebuilds the rest.
+        {
+            const vs = try self.voters(self.allocator);
+            defer freeVoters(self.allocator, vs);
+            try persist.saveVoters(self.store, self.allocator, index, vs);
+        }
+        // Candidate votes were cast under the old config: drop them all
+        // (a removed node's leftover vote must never elect anyone, and a
+        // fresh majority must be re-proven). Leaders don't hold votes.
+        if (self.role == .candidate) {
+            var c = &self.role.candidate;
+            c.votes.clearRetainingCapacity();
+        }
+        if (self.role == .leader) {
+            const l = &self.role.leader;
+            // Drop tracking for removed peers (their responses, if any
+            // still arrive, are ignored via getPtr-miss — same as unknown).
+            var it = l.progress.keyIterator();
+            var drop: std.ArrayList(NodeID) = .empty;
+            defer drop.deinit(self.allocator);
+            while (it.next()) |pid| {
+                if (!self.voter_addrs.contains(pid.*)) try drop.append(self.allocator, pid.*);
+            }
+            for (drop.items) |pid| {
+                _ = l.progress.remove(pid);
+                _ = l.snapshot_inflight.remove(pid);
+            }
+            // Seed tracking for fresh voters (never replicated to before):
+            // start at the log base so they receive FULL history — via
+            // snapshot when the prefix compacted away (replicateTo takes
+            // the snapshot branch for next <= base), via entries otherwise
+            // (base 0 anchors at index 1; next 0 would trip the snapshot
+            // branch with no image and Corruption-fail the replication).
+            // Existing peers keep their progress (never reset: that would
+            // resend the whole log and stall the commit median).
+            const fresh_next: Index = if (self.log.base_index == 0) 1 else self.log.base_index;
+            for (self.peers) |p| {
+                if (!l.progress.contains(p)) {
+                    try l.progress.put(self.allocator, p, .{
+                        .match_index = 0,
+                        .next_index = fresh_next,
+                        .read_ack = 0,
+                    });
+                }
+            }
+            // A leader that just removed ITSELF steps down immediately: it
+            // is no longer a voter and must not lead (or campaign) again.
+            // Remaining client work is aborted client-visibly (the entry
+            // that completed this removal was fetched out by applyCommitted
+            // BEFORE this call, so its proposer still gets its success).
+            if (!self.isVoter()) {
+                try self.abortPending();
+                self.deinitRole();
+                self.role = .{
+                    .follower = .{ .leader = null, .election_deadline_ms = 0, .forwarded = .empty },
+                };
+                self.resetElectionTimer();
+            }
+        }
     }
 
     /// Client write entrypoint (local). Non-leaders refuse; the harness routes.
@@ -592,6 +864,95 @@ pub const Node = struct {
         if (self.role != .leader) return error.NotLeader;
         const idx = try self.appendAndReplicate(command);
         try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
+        try self.advanceCommit();
+        return idx;
+    }
+
+    /// Membership-change entrypoint (leader only): append exactly one
+    /// voter add/remove as a replicated log entry. Single-step discipline
+    /// (etcd-style): at most one UNAPPLIED conf entry may exist anywhere —
+    /// overlapping majorities could otherwise elect two leaders. All other
+    /// rejections are loud client-visible errors (never silent divergence):
+    /// - NotLeader / NotVoter (leader removed itself mid-flight is still
+    ///   leader until the removal commits — allowed to propose meanwhile)
+    /// - AlreadyVoter / NotVoter(target) / LastVoter / InvalidNode
+    /// - ConfChangeInFlight (a previous conf entry not yet applied)
+    /// The entry commits like any other (old majority first — consecutive
+    /// single-step configs always overlap, so progress is guaranteed),
+    /// then activates in `applyConfChange`.
+    pub fn proposeConfChange(self: *Node, op: types.ConfOp, node: NodeID, addr: []const u8, reply_to: NodeID, id: RequestID) !Index {
+        if (self.role != .leader) return error.NotLeader;
+        if (node == 0) return error.InvalidNode;
+        if (addr.len > types.max_conf_addr) return error.InvalidNode;
+        const member = node == self.id or self.isVoterMember(node);
+        switch (op) {
+            .add => {
+                if (member) return error.AlreadyVoter;
+                if (addr.len == 0) return error.InvalidNode;
+            },
+            .remove => {
+                if (!member) return error.NotVoter;
+                if (addr.len != 0) return error.InvalidNode;
+                // The last voter cannot be removed (a zero-voter cluster
+                // could never elect again — teardown is manual).
+                if (self.voterCount() <= 1) return error.LastVoter;
+            },
+        }
+        if (try self.unappliedConf()) |_| return error.ConfChangeInFlight;
+        // Ownership of `addr` transfers into the log inside appendConfEntry
+        // on success (freed by the callee chain on failure) — so, like
+        // there, NO errdefer here: every path owns exactly once.
+        const cf = types.ConfChange{
+            .op = op,
+            .node = node,
+            .addr = try self.allocator.dupe(u8, addr),
+        };
+        const idx = try self.appendConfEntry(cf);
+        try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
+        // May apply synchronously (already-quorate): if this change removed
+        // us, applyConfChange stepped down and aborted our pending write —
+        // the proposer gets a visible abort, never a silent hang.
+        try self.advanceCommit();
+        return idx;
+    }
+
+    /// True iff `node` is currently a voter (self counts).
+    fn isVoterMember(self: *const Node, node: NodeID) bool {
+        if (node == self.id) return self.isVoter();
+        for (self.peers) |p| {
+            if (p == node) return true;
+        }
+        return false;
+    }
+
+    /// Current voter count (self included iff voter).
+    fn voterCount(self: *const Node) usize {
+        return self.voter_addrs.count();
+    }
+
+    /// Index of the oldest unapplied conf entry, if any (single-flight
+    /// check for proposeConfChange).
+    fn unappliedConf(self: *Node) !?Index {
+        var idx = self.applied_index + 1;
+        const last = self.log.lastIndex();
+        while (idx <= last) : (idx += 1) {
+            const e = self.log.get(idx) orelse return error.Corruption;
+            if (e.conf != null) return idx;
+        }
+        return null;
+    }
+
+    /// Append a conf entry at the current term (admission twin of
+    /// appendAndReplicate for the config path). Ownership transfers into
+    /// the log on success; on failure the callee frees everything itself —
+    /// so NO caller errdefer here (it would double-free). Shape already
+    /// validated by the caller and re-validated at encode time.
+    fn appendConfEntry(self: *Node, cf: types.ConfChange) !Index {
+        std.debug.assert(self.role == .leader);
+        const idx = try self.log.appendConf(self.term, cf);
+        const stored = self.log.get(idx).?;
+        try persist.writeLogEntry(self.store, self.allocator, stored);
+        for (self.peers) |p| try self.replicateTo(p);
         return idx;
     }
 
@@ -641,13 +1002,40 @@ pub const Node = struct {
         const caught_up = prog.next_index == self.log.lastIndex() + 1 and prog.match_index == self.log.lastIndex();
         if (caught_up) return;
         if (prog.next_index <= self.log.base_index) {
-            if (l.snapshot_inflight.contains(peer)) return;
+            // Retry stale inflight snapshots: the marker only clears on a
+            // response, so a dropped image would wedge this peer forever.
+            // A live transfer is left alone (no duplicate floods).
+            if (l.snapshot_inflight.get(peer)) |inflight| {
+                if (self.now_ms - inflight.sent_ms < self.config.snapshot_retry_ms) return;
+            }
             var snap = (try persist.loadSnapshot(self.store, self.allocator)) orelse return error.Corruption;
             defer snap.deinit(self.allocator);
-            try l.snapshot_inflight.put(self.allocator, peer, snap.last_index);
+            try l.snapshot_inflight.put(self.allocator, peer, .{ .last_index = snap.last_index, .sent_ms = self.now_ms });
             const data = try self.allocator.dupe(u8, snap.data);
             errdefer self.allocator.free(data);
-            try self.send(peer, .{ .snapshot = .{ .last_index = snap.last_index, .last_term = snap.last_term, .data = data } });
+            // Membership rides along: prefer the image's own voters
+            // (produced at voters_index <= snap.last — exactly the config
+            // that generated this state); a pre-membership image carries
+            // none, so fall back to the leader's current set rather than
+            // stranding the follower on an empty config.
+            const send_voters: []types.Voter = if (snap.voters.len > 0)
+                try dupeVoters(self.allocator, snap.voters)
+            else blk: {
+                const vs = try self.voters(self.allocator);
+                break :blk vs;
+            };
+            errdefer {
+                for (send_voters) |*v| v.deinit(self.allocator);
+                self.allocator.free(send_voters);
+            }
+            const send_voters_index: Index = if (snap.voters.len > 0) snap.voters_index else self.voters_index;
+            try self.send(peer, .{ .snapshot = .{
+                .last_index = snap.last_index,
+                .last_term = snap.last_term,
+                .data = data,
+                .voters = send_voters,
+                .voters_index = send_voters_index,
+            } });
             self.metrics.snapshots_sent += 1;
             return;
         }
@@ -720,6 +1108,31 @@ pub const Node = struct {
         while (self.applied_index < self.log.commit_index) {
             const next = self.applied_index + 1;
             const e = self.log.get(next) orelse break; // compacted away; snapshot covers it
+            // Membership changes apply to the node itself, never to the
+            // user state machine (and complete the proposer's write with
+            // the applied-index result, like ordinary writes).
+            if (e.conf) |*cf| {
+                try e.validate();
+                // Fetch the pending write BEFORE applying: a leader that
+                // removes ITSELF steps down inside applyConfChange, tearing
+                // the leader role (and its pending map) down — its own
+                // proposer must still get the committed-index success.
+                const own = if (self.role == .leader)
+                    self.role.leader.pending_writes.fetchRemove(next)
+                else
+                    null;
+                try self.applyConfChange(next, cf);
+                self.applied_index = next;
+                self.metrics.entries_applied += 1;
+                if (own) |kv| {
+                    var out: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &out, next, .little);
+                    const res = try self.allocator.dupe(u8, &out);
+                    errdefer self.allocator.free(res);
+                    try self.respond(kv.value.reply_to, kv.value.id, .{ .write = res });
+                }
+                continue;
+            }
             const res = self.sm.apply(self.sm.ctx, e) catch |err| {
                 // Deterministic machines must not fail; a failure still counts
                 // as applied (toydb) and aborts the client (defensive).
@@ -806,6 +1219,14 @@ pub const Node = struct {
         else
             return; // compacted concurrently; retry later
         var snap = persist.Snapshot{ .last_index = self.applied_index, .last_term = term_at, .data = data };
+        // The image carries the CURRENT voters (produced at voters_index,
+        // always <= applied == snap.last here): a rejoining follower whose
+        // conf entries compacted away still converges on a live config
+        // instead of churning on a stale one (see install path).
+        // saveSnapshot encodes synchronously and retains nothing.
+        snap.voters = try self.voters(self.allocator);
+        defer persist.freeVoters(self.allocator, snap.voters);
+        snap.voters_index = self.voters_index;
         try persist.saveSnapshot(self.store, self.allocator, &snap);
         const old_base = self.log.base_index;
         self.log.compact(self.applied_index, term_at);
@@ -818,7 +1239,10 @@ pub const Node = struct {
         const f = &self.role.follower;
         switch (env.message) {
             .campaign => |c| {
-                const grant = (self.voted_for == null or self.voted_for.? == env.from) and
+                // Removed nodes never grant votes (a stale peer could
+                // otherwise elect them back into leadership). Deny fast
+                // without touching hard state (denials persist nothing).
+                const grant = self.isVoter() and (self.voted_for == null or self.voted_for.? == env.from) and
                     (c.last_term > self.log.lastTerm() or
                         (c.last_term == self.log.lastTerm() and c.last_index >= self.log.lastIndex()));
                 if (grant) {
@@ -904,6 +1328,29 @@ pub const Node = struct {
                 try persist.deleteLogRange(self.store, self.allocator, old_base + 1, s.last_index);
                 try self.sm.installSnapshot(self.sm.ctx, s.data);
                 self.applied_index = s.last_index;
+                // Adopt the snapshot's membership iff it is live and at
+                // least as new as ours: installing an older config would
+                // regress (and re-elect churn); an empty list means a
+                // pre-membership image — keep our own set (never adopt an
+                // empty config: a zero-voter node could never vote again).
+                // Newer locally-committed configs arriving afterwards as log
+                // entries still apply in order (monotonicity guard aside,
+                // same-index replays skip harmlessly).
+                if (s.voters.len > 0 and s.voters_index >= self.voters_index) {
+                    var it = self.voter_addrs.iterator();
+                    while (it.next()) |kv| self.allocator.free(kv.value_ptr.*);
+                    self.voter_addrs.clearRetainingCapacity();
+                    for (s.voters) |*v| {
+                        if (!self.voter_addrs.contains(v.id)) {
+                            try self.voter_addrs.put(self.allocator, v.id, try self.allocator.dupe(u8, v.addr));
+                        }
+                    }
+                    try self.rebuildPeers();
+                    self.voters_index = s.voters_index;
+                    const vs = try self.voters(self.allocator);
+                    defer freeVoters(self.allocator, vs);
+                    try persist.saveVoters(self.store, self.allocator, s.voters_index, vs);
+                }
                 self.metrics.snapshots_installed += 1;
                 try self.send(env.from, .{ .snapshot_response = .{ .ok = true } });
             },
@@ -986,6 +1433,7 @@ pub const Node = struct {
                     if (prog.next_index < h.match_index + 1) prog.next_index = h.match_index + 1;
                 }
                 try self.advanceCommit();
+                if (self.role != .leader) return; // applied our own removal
                 try self.advanceReads();
                 try self.replicateTo(env.from);
             },
@@ -996,6 +1444,7 @@ pub const Node = struct {
                     if (r.match_index > prog.match_index) prog.match_index = r.match_index;
                     if (prog.next_index < r.match_index + 1) prog.next_index = r.match_index + 1;
                     try self.advanceCommit();
+                    if (self.role != .leader) return; // applied our own removal
                     try self.advanceReads();
                     try self.replicateTo(env.from);
                 } else if (r.reject_index > 0 and r.reject_index > prog.match_index) {
@@ -1014,9 +1463,10 @@ pub const Node = struct {
                 const l = &self.role.leader;
                 const inflight = (l.snapshot_inflight.fetchRemove(env.from) orelse return).value;
                 const prog = l.progress.getPtr(env.from) orelse return;
-                prog.match_index = inflight;
-                prog.next_index = inflight + 1;
+                prog.match_index = inflight.last_index;
+                prog.next_index = inflight.last_index + 1;
                 try self.advanceCommit();
+                if (self.role != .leader) return; // applied our own removal
                 try self.advanceReads();
                 try self.replicateTo(env.from);
             },
@@ -1036,6 +1486,7 @@ pub const Node = struct {
             .write => |cmd| {
                 const idx = try self.appendAndReplicate(cmd);
                 try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
+                try self.advanceCommit();
             },
             .read => |cmd| {
                 const l = &self.role.leader;

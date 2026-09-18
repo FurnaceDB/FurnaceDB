@@ -146,11 +146,18 @@ pub const Message = union(enum) {
     read_response: struct {
         seq: ReadSequence,
     },
-    /// Snapshot install for followers missing compacted prefix.
+    /// Snapshot install for followers missing compacted prefix. `voters`
+    /// + `voters_index` carry the membership as of `last_index`: a follower
+    /// installing this snapshot adopts them iff newer than its own (see
+    /// Node install path) — otherwise a rejoining node would keep a stale
+    /// config forever (its conf entries compacted away) and campaign/vote
+    /// its way into permanent churn.
     snapshot: struct {
         last_index: Index,
         last_term: Term,
         data: []u8, // owned opaque state bytes
+        voters: []types.Voter, // owned voter list (addrs owned)
+        voters_index: Index, // log index that produced `voters` (0 = initial)
     },
     /// Snapshot install outcome.
     snapshot_response: struct {
@@ -175,7 +182,11 @@ pub const Message = union(enum) {
                 for (a.entries) |*e| e.deinit(allocator);
                 allocator.free(a.entries);
             },
-            .snapshot => |*s| allocator.free(s.data),
+            .snapshot => |*s| {
+                allocator.free(s.data);
+                for (s.voters) |*v| v.deinit(allocator);
+                allocator.free(s.voters);
+            },
             .client_request => |*c| c.request.deinit(allocator),
             .client_response => |*c| c.response.deinit(allocator),
             .campaign, .campaign_response, .heartbeat, .heartbeat_response, .read, .read_response, .append_response, .snapshot_response => {},

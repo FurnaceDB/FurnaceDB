@@ -2,7 +2,7 @@
 //!
 //! Format v1 (all integers little-endian; lengths are uvarints):
 //! ```text
-//! envelope := version:u8(=1) from:u64 to:u64 term:u64 message
+//! envelope := version:u8(=2) from:u64 to:u64 term:u64 message
 //! message  := tag:u8 body
 //! ```
 //! Tags 1..12 mirror `Message` variants in declaration order; scalars are
@@ -11,6 +11,12 @@
 //! bytes after one envelope are also corruption (framing is the
 //! transport's job — see `raft_net` length prefixes — so any surplus here
 //! means a framing bug, and failing loudly is the point).
+//!
+//! v1 -> v2 wire break (membership changes): entry `has` tag gains `2`
+//! (conf payload) and `snapshot` gains voters. Old binaries reject v2
+//! envelopes wholesale and loudly — mixed-version clusters are unsupported;
+//! upgrade by restarting the whole cluster on the new binary (the only
+//! upgrade path: persisted formats evolve the same way).
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -23,7 +29,7 @@ pub const Request = message.Request;
 pub const Response = message.Response;
 pub const Entry = types.Entry;
 
-pub const version: u8 = 1;
+pub const version: u8 = 2;
 
 /// Frame payload cap enforced by the transport (64MB); documented here so
 /// both sides share the constant. Envelopes that encode larger (big
@@ -143,6 +149,15 @@ const W = struct {
         try util.encodeUvarint(&self.list, self.gpa, b.len);
         try self.list.appendSlice(self.gpa, b);
     }
+
+    fn pcount(self: *W, n: usize) !void {
+        var x = n;
+        while (x >= 0x80) {
+            try self.list.append(self.gpa, @as(u8, @truncate(x & 0x7f)) | 0x80);
+            x >>= 7;
+        }
+        try self.list.append(self.gpa, @truncate(x));
+    }
 };
 
 const R = struct {
@@ -166,12 +181,64 @@ const R = struct {
         self.pos += s.len;
         return s;
     }
+
+    fn gcount(self: *R) !usize {
+        const ln = try util.decodeUvarint(self.buf[self.pos..]);
+        self.pos += ln.len;
+        const n: usize = std.math.cast(usize, ln.value) orelse return error.Corruption;
+        return n;
+    }
 };
+
+/// Voter list encoding shared by snapshots and persisted voters state:
+/// count uvarint ++ per voter {id u64 LE, addrlen uvarint, addr}.
+/// Strict both ways (empty addrs and id 0 fail closed).
+fn encodeVoters(w: *W, voters: []const types.Voter) !void {
+    try w.pcount(voters.len);
+    for (voters) |*v| {
+        if (v.id == 0) return error.Corruption;
+        if (v.addr.len > types.max_conf_addr) return error.Corruption;
+        try w.p64(v.id);
+        try w.pbytes(v.addr);
+    }
+}
+
+/// Free a decoded voter list (elements + shell).
+fn freeVoters(gpa: std.mem.Allocator, voters: []types.Voter) void {
+    for (voters) |*v| v.deinit(gpa);
+    gpa.free(voters);
+}
+
+fn decodeVoters(gpa: std.mem.Allocator, r: *R) ![]types.Voter {
+    const n = try r.gcount();
+    if (n > 4096) return error.Corruption; // membership sanity bound
+    var out: std.ArrayList(types.Voter) = .empty;
+    errdefer {
+        for (out.items) |*v| v.deinit(gpa);
+        out.deinit(gpa);
+    }
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const id = try r.g64();
+        if (id == 0) return error.Corruption;
+        const addr = try gpa.dupe(u8, try r.gbytes());
+        errdefer gpa.free(addr);
+        if (addr.len > types.max_conf_addr) return error.Corruption;
+        try out.append(gpa, .{ .id = id, .addr = addr });
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 fn encodeEntry(w: *W, e: *const Entry) !void {
     try w.p64(e.index);
     try w.p64(e.term);
-    if (e.command) |c| {
+    if (e.conf) |*cf| {
+        if (e.command != null) return error.Corruption;
+        try w.p8(2);
+        const payload = try cf.encode(w.gpa);
+        defer w.gpa.free(payload);
+        try w.pbytes(payload);
+    } else if (e.command) |c| {
         try w.p8(1);
         try w.pbytes(c);
     } else {
@@ -184,8 +251,12 @@ fn decodeEntry(gpa: std.mem.Allocator, r: *R) !Entry {
     const term = try r.g64();
     const has = try r.g8();
     if (has == 0) return .{ .index = index, .term = term, .command = null };
-    if (has != 1) return error.Corruption;
-    return .{ .index = index, .term = term, .command = try gpa.dupe(u8, try r.gbytes()) };
+    if (has == 1) return .{ .index = index, .term = term, .command = try gpa.dupe(u8, try r.gbytes()) };
+    if (has != 2) return error.Corruption;
+    const payload = try r.gbytes();
+    var cf = try types.ConfChange.decode(gpa, payload);
+    errdefer cf.deinit(gpa);
+    return .{ .index = index, .term = term, .command = null, .conf = cf };
 }
 
 fn encodeRequest(w: *W, q: *const Request) !void {
@@ -304,6 +375,8 @@ fn encodeMessage(w: *W, m: *const Message) !void {
             try w.p64(s.last_index);
             try w.p64(s.last_term);
             try w.pbytes(s.data);
+            try encodeVoters(w, s.voters);
+            try w.p64(s.voters_index);
         },
         .snapshot_response => |s| {
             try w.p8(10);
@@ -355,11 +428,22 @@ fn decodeMessage(gpa: std.mem.Allocator, r: *R) !Message {
         6 => .{ .append_response = .{ .match_index = try r.g64(), .reject_index = try r.g64() } },
         7 => .{ .read = .{ .seq = try r.g64() } },
         8 => .{ .read_response = .{ .seq = try r.g64() } },
-        9 => .{ .snapshot = .{
-            .last_index = try r.g64(),
-            .last_term = try r.g64(),
-            .data = try gpa.dupe(u8, try r.gbytes()),
-        } },
+        9 => blk: {
+            const last_index = try r.g64();
+            const last_term = try r.g64();
+            const data = try gpa.dupe(u8, try r.gbytes());
+            errdefer gpa.free(data);
+            const voters = try decodeVoters(gpa, r);
+            errdefer freeVoters(gpa, voters);
+            const voters_index = try r.g64();
+            break :blk .{ .snapshot = .{
+                .last_index = last_index,
+                .last_term = last_term,
+                .data = data,
+                .voters = voters,
+                .voters_index = voters_index,
+            } };
+        },
         10 => .{ .snapshot_response = .{ .ok = (try r.g8()) != 0 } },
         11 => {
             const reply_to = try r.g64();
@@ -418,7 +502,7 @@ test "chunk frames reassemble byte-exact" {
     const snap = try gpa.alloc(u8, 9000);
     defer gpa.free(snap);
     for (snap, 0..) |*b, i| b.* = @intCast(i * 31 % 251);
-    const env = Envelope{ .from = 1, .to = 2, .term = 4, .message = .{ .snapshot = .{ .last_index = 5, .last_term = 3, .data = snap } } };
+    const env = Envelope{ .from = 1, .to = 2, .term = 4, .message = .{ .snapshot = .{ .last_index = 5, .last_term = 3, .data = snap, .voters = &.{}, .voters_index = 5 } } };
     const bytes = try encode(gpa, &env);
     defer gpa.free(bytes);
     const frames = try chunkEncode(gpa, bytes, 1000);
@@ -468,7 +552,7 @@ test "codec roundtrips every variant" {
         .{ .from = 2, .to = 1, .term = 4, .message = .{ .append_response = .{ .match_index = 9, .reject_index = 0 } } },
         .{ .from = 1, .to = 2, .term = 4, .message = .{ .read = .{ .seq = 11 } } },
         .{ .from = 2, .to = 1, .term = 4, .message = .{ .read_response = .{ .seq = 11 } } },
-        .{ .from = 1, .to = 2, .term = 4, .message = .{ .snapshot = .{ .last_index = 5, .last_term = 3, .data = snap } } },
+        .{ .from = 1, .to = 2, .term = 4, .message = .{ .snapshot = .{ .last_index = 5, .last_term = 3, .data = snap, .voters = &.{}, .voters_index = 5 } } },
         .{ .from = 2, .to = 1, .term = 4, .message = .{ .snapshot_response = .{ .ok = true } } },
         .{ .from = 0, .to = 1, .term = 4, .message = .{ .client_request = .{ .reply_to = 0, .id = 77, .request = .{ .write = cmd } } } },
         .{ .from = 1, .to = 0, .term = 4, .message = .{ .client_response = .{ .reply_to = 0, .id = 77, .response = .{ .err = .not_leader } } } },
