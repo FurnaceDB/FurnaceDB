@@ -9,11 +9,12 @@
 //! by them):
 //! * `c/<table>/<iname>`                         centroids image
 //! * `p/<table>/<iname>/<list BE u32>/<pkenc>`    posting -> rowkey bytes
+//!   (list `0xFFFFFFFF` is the reserved NULL-vector list)
 //!
-//! Centroids image: nlists uvarint ++ dims u16 LE ++ lists x (dims x f32 LE).
-//! Centroids are immutable after CREATE (no REINDEX yet): posting keys stay
-//! valid forever, and delete/update maintenance recomputes the identical
-//! key from the row alone.
+//! Centroids image: nlists uvarint ++ dims u16 LE ++ quant u8 ++ payload.
+//! Centroids change only via REINDEX (atomic swap with rebuilt postings);
+//! delete/update maintenance recomputes the identical key from the row
+//! alone, so posting keys stay valid between rebuilds.
 //!
 //! Training is seeded-deterministic (SplitMix64, fixed seed): same data +
 //! same params = same centroids on every machine, every run. Empty tables
@@ -25,6 +26,14 @@ const vec_codec = @import("vec_codec.zig");
 
 /// Reserved prefix isolating vector internals from all other keyspaces.
 pub const vec_pfx: []const u8 = "\x00__vec__/";
+
+/// Posting list reserved for NULL-vector rows. NULLs have no distance, but
+/// the engine sorts NULL first in ORDER BY — so an IVF candidate scan must
+/// include them, or indexed queries would silently drop rows the exact path
+/// returns first (not a recall tradeoff: a wrong-row bug). The null list is
+/// scanned alongside the nprobe lists on every accelerated query; ORDER BY
+/// placement stays exact because candidates are always re-sorted.
+pub const null_list: u32 = std.math.maxInt(u32);
 
 /// Fixed training seed: determinism beats randomness here (reproducible
 /// indexes, reproducible tests, reproducible bugs).
@@ -261,9 +270,11 @@ pub fn assign(metric: vec_codec.Metric, centroids: []const []const f32, vec: []c
     var best_d: f64 = std.math.inf(f64);
     for (centroids, 0..) |c, i| {
         if (c.len != vec.len) return error.DimensionMismatch;
-        // metricDist's only possible error is ZeroNorm (l2/ip are
-        // infallible by signature), so a bare catch is exact, not sloppy.
-        const d = metricDist(metric, c, vec) catch std.math.inf(f64);
+        // Exhaustive (not bare): if a future metric adds an error
+        // variant, this switch fails to compile until routing is decided.
+        const d = metricDist(metric, c, vec) catch |e| switch (e) {
+            error.ZeroNorm => std.math.inf(f64),
+        };
         if (d < best_d) {
             best_d = d;
             best = @intCast(i);
@@ -292,9 +303,11 @@ pub fn nearestLists(
     defer scored.deinit(gpa);
     for (centroids, 0..) |c, i| {
         if (c.len != query.len) return error.DimensionMismatch;
-        // Zero-norm cosine -> +inf (same routing rule as assign; the bare
-        // catch is exact — see assign).
-        const d = metricDist(metric, c, query) catch std.math.inf(f64);
+        // Zero-norm cosine -> +inf (same routing rule as assign;
+        // exhaustive switch, see assign).
+        const d = metricDist(metric, c, query) catch |e| switch (e) {
+            error.ZeroNorm => std.math.inf(f64),
+        };
         try scored.append(gpa, .{ .d = d, .i = @intCast(i) });
     }
     std.mem.sort(Scored, scored.items, {}, struct {
@@ -376,7 +389,9 @@ pub fn train(
         for (rows.items) |r| {
             var best: f64 = std.math.inf(f64);
             for (cents.items) |c| {
-                const d = metricDist(metric, c, r) catch std.math.inf(f64);
+                const d = metricDist(metric, c, r) catch |e| switch (e) {
+                    error.ZeroNorm => std.math.inf(f64),
+                };
                 if (d < best) best = d;
             }
             total += best * best;
@@ -387,7 +402,9 @@ pub fn train(
             for (rows.items) |r| {
                 var best: f64 = std.math.inf(f64);
                 for (cents.items) |c| {
-                    const d = metricDist(metric, c, r) catch std.math.inf(f64);
+                    const d = metricDist(metric, c, r) catch |e| switch (e) {
+                        error.ZeroNorm => std.math.inf(f64),
+                    };
                     if (d < best) best = d;
                 }
                 target -= best * best;

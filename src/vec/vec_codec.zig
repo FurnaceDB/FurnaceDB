@@ -77,6 +77,9 @@ pub fn parseText(gpa: std.mem.Allocator, text: []const u8, expect_dims: ?u16) ![
     if (inner.len > 0) {
         var it = std.mem.splitScalar(u8, inner, ',');
         while (it.next()) |part| {
+            // Cap parts up front: a megabyte-long literal must fail fast,
+            // not after materializing millions of floats.
+            if (vals.items.len >= max_dims) return error.BadVector;
             const p = std.mem.trim(u8, part, " \t\n\r");
             if (p.len == 0) return error.BadVector;
             const x = std.fmt.parseFloat(f32, p) catch return error.BadVector;

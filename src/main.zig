@@ -289,10 +289,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             }
             const t1 = std.Io.Clock.awake.now(io).nanoseconds;
             _ = try sqldb.exec(gpa, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 8;");
-            // Round 2: IVF; recall vs baseline.
+            // Round 2: IVF; recall vs baseline. Denominator honors short
+            // tables (n < k): recall divides by what exact search returned,
+            // not by k — otherwise small-n runs can never reach 1.0.
             var hits: usize = 0;
+            var denom: usize = 0;
             const t2 = std.Io.Clock.awake.now(io).nanoseconds;
             for (probes.items, 0..) |p, qi| {
+                denom += @min(k, baseline.items[qi].len);
                 var qb: std.ArrayList(u8) = .empty;
                 defer qb.deinit(gpa);
                 try qb.print(gpa, "SELECT id FROM docs ORDER BY l2_distance(emb, '{s}') LIMIT {d};", .{ p, k });
@@ -321,7 +325,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 lists,
                 k,
                 nq,
-                @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(nq * k)),
+                @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(@max(denom, 1))),
                 exact_us,
                 ivf_us,
                 m.vec_candidates / @as(u64, @intCast(@max(m.vec_index_scans, 1))),

@@ -1182,3 +1182,33 @@ test "sql_indexes view exposes vector params" {
     // Vector params: NULL where not applicable.
     try expectQuery(gpa, &s, "SELECT name, kind, vmetric, vlists, vnprobe, vquant FROM sql_indexes ORDER BY name;", &.{ "iv|ivf|cosine|4|2|sq8", "ux|btree|NULL|NULL|NULL|NULL" });
 }
+
+test "vector index matches exact path with nulls present" {
+    // Regression: NULL vectors sort first in ORDER BY distance, so an IVF
+    // candidate scan must include them — otherwise indexed queries silently
+    // drop rows the exact path returns first (wrong rows, not recall loss).
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var db = try openDb(gpa, io, "test-sql-vidx-null-001");
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io, "test-sql-vidx-null-001") catch {};
+    }
+    var s = sql.SQL.init(db);
+    try expectExec(gpa, &s, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));", 0);
+    try expectExec(gpa, &s, "INSERT INTO docs VALUES (1, '[0, 0]'), (2, NULL), (3, '[3, 0]'), (4, NULL);", 4);
+    // Exact baseline (no index yet): nulls first, then by distance.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "2", "4", "1", "3" });
+    try expectExec(gpa, &s, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2;", 0);
+    // Indexed path must return the identical rows in the identical order.
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "2", "4", "1", "3" });
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 3;", &.{ "2", "4", "1" });
+    try expectQuery(gpa, &s, "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 1;", &.{"Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)"});
+    // NULL transitions maintain the null list both ways.
+    try expectExec(gpa, &s, "UPDATE docs SET emb = '[0.5, 0]' WHERE id = 2;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "4", "1" });
+    try expectExec(gpa, &s, "UPDATE docs SET emb = NULL WHERE id = 1;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]') LIMIT 2;", &.{ "1", "4" });
+    try expectExec(gpa, &s, "DELETE FROM docs WHERE id = 4;", 1);
+    try expectQuery(gpa, &s, "SELECT id FROM docs ORDER BY l2_distance(emb, '[0, 0]');", &.{ "1", "2", "3" });
+}
