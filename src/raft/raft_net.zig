@@ -239,7 +239,7 @@ pub const NetNode = struct {
         var it2 = self.peers.iterator();
         while (it2.next()) |kv| try peer_ids.append(gpa, kv.key_ptr.*);
         // Node.open dupes the peer list internally (same as the simulator).
-        const node = try Node.open(gpa, id, peer_ids.items, config, store.stateMachine(), kv_mod.fromDb(db), seed);
+        const node = try Node.open(gpa, id, peer_ids.items, config, store.stateMachine(), kv_mod.fromDb(db), seed, nowMs(self.io));
         errdefer node.close();
         self.node = node;
         return self;
@@ -493,6 +493,11 @@ pub const NetNode = struct {
 
     /// Driver-side pump: network inbox -> node, node tick, outbox -> net.
     /// The ONLY place the node is touched (thread-safety by construction).
+    /// Timing contract: whoever drives this loop must call it at least
+    /// every `Config.tick_ms` (wall clock here) — election/heartbeat
+    /// deadlines are wall-ms, so a slower pump stretches every timeout by
+    /// the gap (liveness degrades, safety holds). The test driver below
+    /// pumps in a tight loop (far faster than any deadline).
     pub fn pump(self: *NetNode) !void {
         var arrived = self.inbox.drain();
         defer arrived.deinit(self.allocator);
@@ -504,7 +509,7 @@ pub const NetNode = struct {
                 m.deinit(self.allocator);
             };
         }
-        try self.node.tick();
+        try self.node.tick(nowMs(self.io));
         var out = self.node.takeOutbox();
         defer out.deinit(self.allocator);
         for (out.items) |*e| {
@@ -771,13 +776,18 @@ pub const NetCluster = struct {
     pub fn waitApplied(self: *NetCluster, index: Index, deadline_ms: u64) !void {
         const end = nowMs(self.io) + @as(i64, @intCast(deadline_ms));
         while (nowMs(self.io) < end) {
+            var checked: usize = 0;
             var done = true;
             var it = self.nodes.iterator();
             while (it.next()) |kv| {
                 if (!self.isUp(kv.key_ptr.*)) continue;
+                checked += 1;
                 if (kv.value_ptr.*.node.applied_index < index) done = false;
             }
-            if (done) return;
+            // Same soundness rule as the simulator (see Cluster.waitApplied):
+            // quorum-checked, never vacuous.
+            const quorum = self.size / 2 + 1;
+            if (checked >= quorum and done) return;
             try self.pumpAll();
             sleepMs(self.io, 2);
         }
@@ -845,9 +855,9 @@ pub const NetCluster = struct {
 };
 
 const net_test_config: Config = .{
-    .election_timeout_min = 10,
-    .election_timeout_max = 20,
-    .heartbeat_interval = 4,
+    .election_timeout_min_ms = 40,
+    .election_timeout_max_ms = 80,
+    .heartbeat_interval_ms = 10,
     .max_append_entries = 100,
     .snapshot_threshold = 0,
 };

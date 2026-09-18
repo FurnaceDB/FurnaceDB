@@ -40,9 +40,19 @@ pub const ClientResponse = message.ClientResponse;
 pub const RaftLog = rlog.RaftLog;
 
 pub const Config = struct {
-    election_timeout_min: u32 = 10,
-    election_timeout_max: u32 = 20, // exclusive upper bound
-    heartbeat_interval: u32 = 4,
+    /// All timeouts are WALL-CLOCK MILLISECONDS (not ticks): the node
+    /// compares them against the `now_ms` passed to every `tick()` call.
+    /// The simulator passes a logical clock (deterministic); the TCP driver
+    /// passes wall time. Production must pump at least every `tick_ms`
+    /// (see below) or timeouts effectively stretch by the pump gap.
+    election_timeout_min_ms: u32 = 150,
+    election_timeout_max_ms: u32 = 300, // exclusive upper bound
+    heartbeat_interval_ms: u32 = 30,
+    /// Logical step per simulator tick AND the maximum production pump
+    /// interval: pump slower than this and every deadline slips by the
+    /// difference (liveness degrades, safety never does — Raft timeouts
+    /// are liveness-only).
+    tick_ms: u32 = 10,
     max_append_entries: usize = 100,
     /// Auto-snapshot once entries beyond the snapshot reach this; 0 disables.
     snapshot_threshold: usize = 1024,
@@ -75,16 +85,17 @@ pub const StateMachine = struct {
 
 const Follower = struct {
     leader: ?NodeID,
-    leader_seen: u32,
-    election_timeout: u32,
+    /// Wall-clock deadline for the next election start (redrawn on every
+    /// heartbeat/vote/role change). Compared against `Node.now_ms`.
+    election_deadline_ms: i64,
     /// Locally-injected requests forwarded to the leader (for aborts).
     forwarded: std.AutoHashMapUnmanaged(RequestID, void),
 };
 
 const Candidate = struct {
     votes: std.AutoHashMapUnmanaged(NodeID, void),
-    elapsed: u32,
-    timeout: u32,
+    /// Wall-clock deadline for the next election retry.
+    election_deadline_ms: i64,
 };
 
 const Progress = struct {
@@ -111,7 +122,8 @@ const Leader = struct {
     pending_reads: std.ArrayList(PendingRead),
     snapshot_inflight: std.AutoHashMapUnmanaged(NodeID, Index),
     read_seq: ReadSequence,
-    heartbeat_elapsed: u32,
+    /// Wall-clock ms of the last heartbeat broadcast.
+    last_heartbeat_ms: i64,
 };
 
 /// Cumulative per-node Raft counters (best-effort observability, like
@@ -161,6 +173,10 @@ pub const Node = struct {
     commit_index: Index,
     applied_index: Index,
     rng: u64,
+    /// Current time in ms, set by every `tick()` before any work. Message
+    /// handlers read this instead of taking their own clock: one timestamp
+    /// per tick keeps decisions within a tick consistent.
+    now_ms: i64,
     inbox: std.ArrayList(Envelope),
     outbox: std.ArrayList(Envelope),
     responses: std.ArrayList(ClientResponse),
@@ -169,9 +185,11 @@ pub const Node = struct {
     metrics: RaftMetrics,
 
     /// Open a node, recovering durable state (term/vote/log/commit/snapshot).
-    /// `peers` must exclude `id`. The backend and state machine stay owned by
-    /// the caller; `close` frees only node-internal state. Production passes
-    /// `kv.fromDb(db)`; tests can pass a memory store.
+    /// `peers` must exclude `id`. `now_ms` seeds the initial election
+    /// deadline (simulator logical clock, wall clock on TCP). The backend
+    /// and state machine stay owned by the caller; `close` frees only
+    /// node-internal state. Production passes `kv.fromDb(db)`; tests can
+    /// pass a memory store.
     pub fn open(
         allocator: std.mem.Allocator,
         id: NodeID,
@@ -180,9 +198,15 @@ pub const Node = struct {
         sm: StateMachine,
         store: kv_mod.KvStore,
         seed: u64,
+        now_ms: i64,
     ) !*Node {
-        std.debug.assert(config.election_timeout_max > config.election_timeout_min);
         for (peers) |p| std.debug.assert(p != id);
+        // Operator-facing validation is loud (not assert): a bad timing or
+        // size config must fail at startup, never stall at runtime. Timing
+        // rule: several heartbeats must fit inside the shortest election
+        // timeout, or followers campaign mid-leadership (see Config).
+        if (config.election_timeout_max_ms <= config.election_timeout_min_ms) return error.InvalidConfig;
+        if (config.election_timeout_min_ms < 3 * config.heartbeat_interval_ms) return error.InvalidConfig;
         // A byte budget smaller than one max-size command could never make
         // progress (every batch would exceed it); fail the operator loudly
         // instead of stalling replication at runtime.
@@ -205,6 +229,7 @@ pub const Node = struct {
             // NOTE: never fold the seed (e.g. `| 1`): adjacent seeds must
             // yield distinct streams or elections lockstep forever.
             .rng = if (seed == 0) 0x9E3779B97F4A7C15 else seed,
+            .now_ms = now_ms,
             .inbox = .empty,
             .outbox = .empty,
             .responses = .empty,
@@ -244,12 +269,11 @@ pub const Node = struct {
         self.role = .{
             .follower = .{
                 .leader = null,
-                .leader_seen = 0,
-                .election_timeout = 0, // drawn below
+                .election_deadline_ms = 0, // drawn below, relative to now_ms
                 .forwarded = .empty,
             },
         };
-        self.role.follower.election_timeout = self.drawElectionTimeout();
+        self.resetElectionTimer();
         return self;
     }
 
@@ -319,19 +343,17 @@ pub const Node = struct {
     }
 
     fn drawElectionTimeout(self: *Node) u32 {
-        const span = self.config.election_timeout_max - self.config.election_timeout_min;
-        return self.config.election_timeout_min + self.randBelow(span);
+        const span = self.config.election_timeout_max_ms - self.config.election_timeout_min_ms;
+        return self.config.election_timeout_min_ms + self.randBelow(span);
     }
 
     fn resetElectionTimer(self: *Node) void {
         switch (self.role) {
             .follower => |*f| {
-                f.leader_seen = 0;
-                f.election_timeout = self.drawElectionTimeout();
+                f.election_deadline_ms = self.now_ms + @as(i64, self.drawElectionTimeout());
             },
             .candidate => |*c| {
-                c.elapsed = 0;
-                c.timeout = self.drawElectionTimeout();
+                c.election_deadline_ms = self.now_ms + @as(i64, self.drawElectionTimeout());
             },
             .leader => {},
         }
@@ -374,7 +396,13 @@ pub const Node = struct {
     }
 
     /// One deterministic step: drain the inbox, then run role timers.
-    pub fn tick(self: *Node) !void {
+    /// Advance one step at wall/logical time `now_ms` (monotonic per
+    /// caller: simulator logical clock, TCP driver wall clock). All
+    /// election/heartbeat decisions compare against this — never against a
+    /// tick counter — so production timing depends only on pump cadence
+    /// meeting `Config.tick_ms`, never on loop speed.
+    pub fn tick(self: *Node, now_ms: i64) !void {
+        self.now_ms = now_ms;
         while (self.inbox.items.len > 0) {
             var env = self.inbox.orderedRemove(0);
             defer env.deinit(self.allocator);
@@ -383,21 +411,16 @@ pub const Node = struct {
         switch (self.role) {
             .follower => {
                 const f = &self.role.follower;
-                f.leader_seen += 1;
-                const timeout = f.election_timeout;
-                if (f.leader_seen >= timeout) try self.startElection();
+                if (now_ms >= f.election_deadline_ms) try self.startElection();
             },
             .candidate => {
                 const c = &self.role.candidate;
-                c.elapsed += 1;
-                const timeout = c.timeout;
-                if (c.elapsed >= timeout) try self.startElection();
+                if (now_ms >= c.election_deadline_ms) try self.startElection();
             },
             .leader => {
                 const l = &self.role.leader;
-                l.heartbeat_elapsed += 1;
-                if (l.heartbeat_elapsed >= self.config.heartbeat_interval) {
-                    l.heartbeat_elapsed = 0;
+                if (now_ms - l.last_heartbeat_ms >= self.config.heartbeat_interval_ms) {
+                    l.last_heartbeat_ms = now_ms;
                     try self.broadcastHeartbeat();
                 }
             },
@@ -424,7 +447,7 @@ pub const Node = struct {
         try self.abortPending();
         self.deinitRole();
         self.role = .{
-            .follower = .{ .leader = null, .leader_seen = 0, .election_timeout = 0, .forwarded = .empty },
+            .follower = .{ .leader = null, .election_deadline_ms = 0, .forwarded = .empty },
         };
         self.resetElectionTimer();
     }
@@ -435,7 +458,7 @@ pub const Node = struct {
         try self.abortPending();
         self.deinitRole();
         self.role = .{
-            .follower = .{ .leader = null, .leader_seen = 0, .election_timeout = 0, .forwarded = .empty },
+            .follower = .{ .leader = null, .election_deadline_ms = 0, .forwarded = .empty },
         };
         self.resetElectionTimer();
     }
@@ -479,7 +502,7 @@ pub const Node = struct {
         try persist.saveHardState(self.store, self.allocator, self.term, self.id);
         self.deinitRole();
         self.role = .{
-            .candidate = .{ .votes = .empty, .elapsed = 0, .timeout = 0 },
+            .candidate = .{ .votes = .empty, .election_deadline_ms = 0 },
         };
         try self.role.candidate.votes.put(self.allocator, self.id, {});
         self.resetElectionTimer();
@@ -517,12 +540,14 @@ pub const Node = struct {
                 .pending_reads = .empty,
                 .snapshot_inflight = .empty,
                 .read_seq = 0,
-                .heartbeat_elapsed = 0,
+                .last_heartbeat_ms = 0,
             },
         };
         // Commit a noop in the new term (§5.4.2) and announce immediately.
         _ = try self.appendAndReplicate(null);
         try self.broadcastHeartbeat();
+        // Just announced: next heartbeat due a full interval from now.
+        self.role.leader.last_heartbeat_ms = self.now_ms;
     }
 
     /// Append one entry at the current term, persist it, and eagerly push it
@@ -802,7 +827,7 @@ pub const Node = struct {
                 } else {
                     f.leader = env.from;
                 }
-                f.leader_seen = 0;
+                self.resetElectionTimer();
                 if (!self.log.has(h.last_index, self.term)) {
                     // Divergent or lagging: report no match (leader will catch us up).
                     try self.send(env.from, .{ .heartbeat_response = .{ .match_index = 0, .read_seq = h.read_seq } });
@@ -822,7 +847,7 @@ pub const Node = struct {
                 } else {
                     f.leader = env.from;
                 }
-                f.leader_seen = 0;
+                self.resetElectionTimer();
                 if (a.base_index != 0 and !self.log.has(a.base_index, a.base_term)) {
                     const reject = @min(a.base_index, self.log.lastIndex() + 1);
                     try self.send(env.from, .{ .append_response = .{ .match_index = 0, .reject_index = reject } });
@@ -850,7 +875,7 @@ pub const Node = struct {
                 } else {
                     f.leader = env.from;
                 }
-                f.leader_seen = 0;
+                self.resetElectionTimer();
                 if (s.last_index <= self.log.commit_index) {
                     try self.send(env.from, .{ .snapshot_response = .{ .ok = true } });
                     return;

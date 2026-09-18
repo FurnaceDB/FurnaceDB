@@ -34,6 +34,10 @@ pub const Cluster = struct {
     down: std.AutoHashMapUnmanaged(NodeID, void),
     isolated: std.AutoHashMapUnmanaged(NodeID, void),
     next_req_id: u64,
+    /// Deterministic logical clock (ms): every `tick()` advances all live
+    /// nodes by exactly `config.tick_ms`. Same code path as wall time on
+    /// TCP — the simulator IS the timing oracle for production.
+    now_ms: i64 = 0,
 
     /// Create `n` nodes (`1..=n`) with identical config under `base_dir`.
     pub fn open(
@@ -127,7 +131,7 @@ pub const Cluster = struct {
         errdefer _ = self.stores.fetchRemove(id);
         const peers = try self.peerList(id);
         defer gpa.free(peers);
-        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id, self.now_ms);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
     }
@@ -161,13 +165,15 @@ pub const Cluster = struct {
         return self.nodes.contains(id) and !self.down.contains(id);
     }
 
-    /// One deterministic round: every live node ticks, then all outboxes are
-    /// delivered subject to down/isolated drops.
+    /// One deterministic round: advance the logical clock, tick every live
+    /// node at the new time, then deliver all outboxes subject to
+    /// down/isolated drops.
     pub fn tick(self: *Cluster) !void {
+        self.now_ms += @as(i64, self.config.tick_ms);
         var it = self.nodes.iterator();
-        while (it.next()) |kv| {
+        while (it.next()) |*kv| {
             if (!self.isUp(kv.key_ptr.*)) continue;
-            try kv.value_ptr.*.tick();
+            try kv.value_ptr.*.tick(self.now_ms);
         }
         var it2 = self.nodes.iterator();
         while (it2.next()) |kv| {
@@ -279,14 +285,23 @@ pub const Cluster = struct {
     pub fn waitApplied(self: *Cluster, index: Index, max_rounds: usize) !void {
         var i: usize = 0;
         while (i < max_rounds) : (i += 1) {
+            var checked: usize = 0;
             var done = true;
             var it = self.nodes.iterator();
             while (it.next()) |kv| {
                 if (!self.isUp(kv.key_ptr.*)) continue;
                 if (self.isolated.contains(kv.key_ptr.*)) continue;
+                checked += 1;
                 if (kv.value_ptr.*.applied_index < index) done = false;
             }
-            if (done) return;
+            // Soundness: "acked" must mean a QUORUM applied. Applied implies
+            // committed on that node, and a quorum-backed commit can never
+            // be truncated — so an acked write is truly durable. The old
+            // shape (all-non-skipped) succeeded VACUOUSLY with zero checked
+            // (all down/isolated) and unsoundly with one: callers recorded
+            // exact expectations for writes that later vanished.
+            const quorum = self.size / 2 + 1;
+            if (checked >= quorum and done) return;
             try self.tick();
         }
         return error.Timeout;
@@ -367,7 +382,7 @@ pub const Cluster = struct {
         errdefer _ = self.stores.fetchRemove(id);
         const peers = try self.peerList(id);
         defer gpa.free(peers);
-        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id);
+        const node = try Node.open(gpa, id, peers, self.config, store.stateMachine(), kv_mod.fromDb(db), self.seed + id, self.now_ms);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
     }
@@ -396,10 +411,13 @@ pub const Cluster = struct {
     }
 };
 
+// Loopback-fast timing (NOT production): same wall-clock behavior as the
+// old 10/20/4-tick config at ~2ms pumps. Production defaults in Config
+// stay WAN-sane; the simulator is timing-agnostic either way.
 const test_config: Config = .{
-    .election_timeout_min = 10,
-    .election_timeout_max = 20,
-    .heartbeat_interval = 4,
+    .election_timeout_min_ms = 40,
+    .election_timeout_max_ms = 80,
+    .heartbeat_interval_ms = 10,
     .max_append_entries = 100,
     .snapshot_threshold = 0, // disabled unless a test opts in
 };
@@ -997,6 +1015,52 @@ test "cluster chaos converges with metrics" {
         }
     }
     _ = try c.runUntilLeader(300);
+    // Phase 2.5: deterministic snapshot drill. Isolate one follower for
+    // 30 acked writes (> snapshot threshold 16), then heal it: its
+    // next_index ends up behind the leader's compacted base, forcing a
+    // real snapshot transfer on catch-up. Without this, fast timing heals
+    // every lag via AppendEntries and the snapshot counters below stay
+    // zero — the drill keeps the "chaos exercises snapshots" proof
+    // deterministic instead of timing-lucky.
+    {
+        // Precondition (established by phase 3 just above): all nodes up,
+        // one real quorum-backed leader. Isolate a follower for 30 acked
+        // writes while the other two keep committing.
+        const lid = c.leader() orelse return error.NoLeader;
+        var lagger: NodeID = 0;
+        var id: NodeID = 1;
+        while (id <= 3) : (id += 1) {
+            if (id != lid) {
+                lagger = id;
+                break;
+            }
+        }
+        try std.testing.expect(lagger != 0);
+        try c.isolate(lagger);
+        isolated[lagger - 1] = true;
+        var w: usize = 0;
+        while (w < 30) : (w += 1) {
+            ver += 1;
+            var kb: [32]u8 = undefined;
+            var vb: [32]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kb, "ck{d:0>3}", .{200 + w});
+            const v = try std.fmt.bufPrint(&vb, "v{d}", .{ver});
+            const op = try store_mod.encodeSet(gpa, k, v);
+            defer gpa.free(op);
+            try noteTouched(gpa, &touched, k);
+            const p = try c.propose(op);
+            try c.waitCommitted(p.index, 300);
+            try c.waitApplied(p.index, 300);
+            if (expected.fetchRemove(k)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+            }
+            try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, v));
+        }
+        c.heal(lagger);
+        isolated[lagger - 1] = false;
+        try c.tickN(5);
+    }
     var f: usize = 0;
     while (f < 5) : (f += 1) {
         ver += 1;
@@ -1029,25 +1093,63 @@ test "cluster chaos converges with metrics" {
         }
         try c.waitApplied(max_applied, 300);
     }
-    // Full convergence over every touched key: all nodes agree (whatever
-    // the value — timed-out writes may legitimately have committed later).
+    // Settle: "all >= max" is NOT enough — the leader can apply beyond max
+    // while followers catch up, and reads taken in that window diverge on
+    // a healthy cluster. Wait until applied indexes stop moving entirely.
     {
+        var quiet: usize = 0;
+        var rounds: usize = 0;
+        var prev = [_]u64{ 0, 0, 0 };
+        var first = true;
+        while (quiet < 3 and rounds < 200) : (rounds += 1) {
+            try c.tickN(10);
+            var cur = [_]u64{ 0, 0, 0 };
+            var it = c.nodes.iterator();
+            while (it.next()) |kv| {
+                const i = kv.key_ptr.* - 1;
+                if (i < 3) cur[i] = kv.value_ptr.*.applied_index;
+            }
+            if (!first and std.mem.eql(u64, &prev, &cur)) {
+                quiet += 1;
+            } else {
+                quiet = 0;
+            }
+            prev = cur;
+            first = false;
+        }
+        try std.testing.expect(quiet == 3);
+    }
+    // Full convergence over every touched key: AUDIT all mismatches
+    // first (deterministic forensic record), assert after.
+    {
+        var mismatches: usize = 0;
         var tit = touched.iterator();
         while (tit.next()) |kv| {
-            const first = try readKey(c, gpa, 1, kv.key_ptr.*);
-            defer if (first) |x| gpa.free(x);
-            var id: NodeID = 2;
-            while (id <= 3) : (id += 1) {
-                const got = try readKey(c, gpa, id, kv.key_ptr.*);
-                defer if (got) |x| gpa.free(x);
-                if (first) |v0| {
-                    try std.testing.expect(got != null);
-                    try std.testing.expectEqualStrings(v0, got.?);
-                } else {
-                    try std.testing.expect(got == null);
-                }
+            const vals = [_]?[]u8{
+                if (readKey(c, gpa, 1, kv.key_ptr.*)) |v| v else |_| null,
+                if (readKey(c, gpa, 2, kv.key_ptr.*)) |v| v else |_| null,
+                if (readKey(c, gpa, 3, kv.key_ptr.*)) |v| v else |_| null,
+            };
+            defer for (vals) |v| if (v) |x| gpa.free(x);
+            const s0: ?[]const u8 = vals[0];
+            const s1: ?[]const u8 = vals[1];
+            const s2: ?[]const u8 = vals[2];
+            const eq01 = if (s0 == null and s1 == null) true else if (s0 != null and s1 != null) std.mem.eql(u8, s0.?, s1.?) else false;
+            const eq02 = if (s0 == null and s2 == null) true else if (s0 != null and s2 != null) std.mem.eql(u8, s0.?, s2.?) else false;
+            if (!eq01 or !eq02) {
+                mismatches += 1;
+                std.debug.print("MISMATCH key={s} n1={?s} n2={?s} n3={?s} applied={d},{d},{d}\n", .{
+                    kv.key_ptr.*,
+                    s0,
+                    s1,
+                    s2,
+                    c.nodes.get(1).?.applied_index,
+                    c.nodes.get(2).?.applied_index,
+                    c.nodes.get(3).?.applied_index,
+                });
             }
         }
+        try std.testing.expectEqual(@as(usize, 0), mismatches);
     }
     // Exact values only for acked writes.
     {
@@ -1055,6 +1157,7 @@ test "cluster chaos converges with metrics" {
         while (eit.next()) |kv| {
             const got = try readKey(c, gpa, 1, kv.key_ptr.*);
             defer if (got) |x| gpa.free(x);
+
             try std.testing.expect(got != null);
             try std.testing.expectEqualStrings(kv.value_ptr.*, got.?);
         }

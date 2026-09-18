@@ -209,9 +209,9 @@ fn decodeRead(gpa: std.mem.Allocator, raw: []u8) !?[]u8 {
 }
 
 const repl_config: cluster_mod.Config = .{
-    .election_timeout_min = 10,
-    .election_timeout_max = 20,
-    .heartbeat_interval = 4,
+    .election_timeout_min_ms = 40,
+    .election_timeout_max_ms = 80,
+    .heartbeat_interval_ms = 10,
     .max_append_entries = 100,
     .snapshot_threshold = 0, // disabled: these tests exercise the log path
 };
