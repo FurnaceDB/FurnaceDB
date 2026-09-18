@@ -205,8 +205,10 @@ pub const NetNode = struct {
             .rx_chunk_drops = std.atomic.Value(u64).init(0),
         };
         errdefer {
+            // dirname only: peers is still empty here (the loop below has
+            // its own cleanup), and deiniting it again there would double
+            // free the backing array.
             gpa.free(self.dirname);
-            self.peers.deinit(gpa);
         }
         const dir = Io.Dir.cwd();
         dir.createDirPath(io, dirname) catch |err| switch (err) {
@@ -518,6 +520,12 @@ pub const NetNode = struct {
             return;
         };
         const bytes = codec.encode(gpa, env) catch {
+            // Encode fails only on OOM (no size check inside; oversize is
+            // handled by the chunk path below). Count it like any other
+            // drop so stalls are visible in metrics instead of silent.
+            while (!p.mu.tryLock()) std.atomic.spinLoopHint();
+            p.dropped += 1;
+            p.mu.unlock();
             var m = env.*;
             m.deinit(gpa);
             return;

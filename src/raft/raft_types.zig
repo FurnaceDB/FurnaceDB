@@ -24,6 +24,13 @@ pub const ReadSequence = u64;
 /// a cluster-wide counter is enough for deterministic simulation).
 pub const RequestID = u64;
 
+/// Reserved first byte for client-submitted commands. The persisted Raft
+/// log uses this prefix for internal records (membership changes); a
+/// client command starting with it would be misread after a restart, so
+/// `Node.appendAndReplicate` rejects such commands loudly at admission.
+/// Never valid in user traffic (the KV codecs emit leading kinds 0/1/2).
+pub const reserved_cmd_byte: u8 = 0xFF;
+
 /// One replicated log entry. `command == null` is the leader-election noop.
 pub const Entry = struct {
     index: Index,

@@ -46,6 +46,18 @@ pub const Config = struct {
     max_append_entries: usize = 100,
     /// Auto-snapshot once entries beyond the snapshot reach this; 0 disables.
     snapshot_threshold: usize = 1024,
+    /// Largest single client command admitted (loud `error.CommandTooLarge`
+    /// at propose time). Must fit comfortably inside one transport frame
+    /// with envelope overhead; batches of commands are separately bounded
+    /// below, so this only caps the atomic unit.
+    max_command_bytes: usize = 8 << 20,
+    /// Byte budget per AppendEntries message (on top of the count cap).
+    /// Without it, 100 large-but-legal commands encode past the 64MB frame
+    /// cap, fail transport encode, and get retried forever — the follower
+    /// stalls and the commit never advances. Splitting is by whole entries
+    /// (never torn), always sending at least one to guarantee progress.
+    /// Must be >= max_command_bytes (validated at open).
+    max_append_bytes: usize = 32 << 20,
 };
 
 /// State machine boundary (vtable style, like `Comparer`).
@@ -171,6 +183,10 @@ pub const Node = struct {
     ) !*Node {
         std.debug.assert(config.election_timeout_max > config.election_timeout_min);
         for (peers) |p| std.debug.assert(p != id);
+        // A byte budget smaller than one max-size command could never make
+        // progress (every batch would exceed it); fail the operator loudly
+        // instead of stalling replication at runtime.
+        if (config.max_append_bytes < config.max_command_bytes) return error.InvalidConfig;
         const self = try allocator.create(Node);
         errdefer allocator.destroy(self);
         const peer_list = try allocator.dupe(NodeID, peers);
@@ -511,8 +527,22 @@ pub const Node = struct {
 
     /// Append one entry at the current term, persist it, and eagerly push it
     /// to every peer. Returns the entry index.
+    ///
+    /// Admission control (the single choke point for all client writes —
+    /// direct propose and forwarded requests converge here): oversized or
+    /// reserved-prefix commands are rejected LOUDLY before anything is
+    /// appended or persisted. The alternative — appending then failing to
+    /// replicate — stalls the commit index forever with no client-visible
+    /// error.
     fn appendAndReplicate(self: *Node, command: ?[]const u8) !Index {
         std.debug.assert(self.role == .leader);
+        if (command) |c| {
+            if (c.len > self.config.max_command_bytes) return error.CommandTooLarge;
+            // First byte reserved for internal log records (membership).
+            // A forged prefix would be misread after a restart, so reject
+            // at the only door user bytes enter through.
+            if (c.len > 0 and c[0] == types.reserved_cmd_byte) return error.ReservedCommand;
+        }
         const idx = try self.log.append(self.term, command);
         const stored = self.log.get(idx).?;
         try persist.writeLogEntry(self.store, self.allocator, stored);
@@ -602,9 +632,20 @@ pub const Node = struct {
             for (entries.items) |*e| e.deinit(self.allocator);
             entries.deinit(self.allocator);
         }
+        // Byte budget alongside the count cap (see Config): estimated as
+        // payload + fixed per-entry overhead (index/term/tag/lengths). The
+        // first entry always ships even over budget — admission control
+        // guarantees it fits a frame alone, and progress must never stall.
+        // (Exact encoded size is only known after encoding; the estimate is
+        // deliberately conservative so real frames stay under the cap.)
+        const entry_overhead: usize = 64;
+        var budgeted: usize = 0;
         var idx = prog.next_index;
         while (idx < end) : (idx += 1) {
             const e = self.log.get(idx) orelse return error.Corruption;
+            const e_size = (if (e.command) |c| c.len else 0) + entry_overhead;
+            if (idx > prog.next_index and budgeted + e_size > self.config.max_append_bytes) break;
+            budgeted += e_size;
             try entries.append(self.allocator, try e.clone(self.allocator));
         }
         try self.send(peer, .{ .append = .{
@@ -613,7 +654,9 @@ pub const Node = struct {
             .entries = try entries.toOwnedSlice(self.allocator),
         } });
         self.metrics.appends_sent += 1;
-        prog.next_index = end; // optimistic bump; regresses on reject
+        // Optimistic bump to what was ACTUALLY sent (idx, not the count
+        // cap end: byte-budget splits send fewer); regresses on reject.
+        prog.next_index = idx;
     }
 
     /// Advance the commit index to the majority median (current-term only).

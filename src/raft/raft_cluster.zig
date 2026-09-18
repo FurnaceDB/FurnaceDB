@@ -45,12 +45,18 @@ pub const Cluster = struct {
         seed: u64,
     ) !*Cluster {
         std.debug.assert(n >= 1);
-        const self = try allocator.create(Cluster);
-        errdefer allocator.destroy(self);
+        // Own every allocation before create so a single cleanup point
+        // suffices: two overlapping errdefers here used to double-destroy
+        // on open failure (latent until a failing-open test existed).
+        const base = try allocator.dupe(u8, base_dir);
+        const self = allocator.create(Cluster) catch |e| {
+            allocator.free(base);
+            return e;
+        };
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .base_dir = try allocator.dupe(u8, base_dir),
+            .base_dir = base,
             .seed = seed,
             .config = config,
             .size = n,
@@ -107,6 +113,9 @@ pub const Cluster = struct {
             else => |e| return e,
         };
         try self.dirs.put(gpa, id, dirname);
+        // Paired with the `free(dirname)` errdefer above: unlink first,
+        // then the outer errdefer frees the buffer exactly once (it runs
+        // on every failure path, whether or not the put succeeded).
         errdefer _ = self.dirs.fetchRemove(id);
         const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
         errdefer db.close();
@@ -1061,4 +1070,119 @@ test "cluster chaos converges with metrics" {
         try std.testing.expect(m.reads_served >= 1);
         try std.testing.expect(m.snapshots_sent + m.snapshots_installed >= 1);
     }
+}
+
+test "cluster splits batches by byte budget and converges" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-splitsend-001";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    var cfg = test_config;
+    cfg.max_append_entries = 100; // count cap never binds here...
+    cfg.max_command_bytes = 256; // ...single ~209B commands fit...
+    cfg.max_append_bytes = 300; // ...but two never fit (273B each est.)
+    var c = try Cluster.open(gpa, io, base, 3, cfg, 92);
+    defer {
+        c.close();
+        dir.deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(100);
+    // Ten ~209B commands: each replication round carries exactly one, so
+    // convergence needs several rounds — all must still arrive, in order.
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        var kb: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "bk{d:0>3}", .{i});
+        var vb: [200]u8 = undefined;
+        @memset(&vb, @truncate('a' + i));
+        const op = try store_mod.encodeSet(gpa, k, &vb);
+        defer gpa.free(op);
+        const p = try c.propose(op);
+        try c.waitCommitted(p.index, 500);
+        try c.waitApplied(p.index, 500);
+    }
+    var id: NodeID = 1;
+    while (id <= 3) : (id += 1) {
+        const v = (try readKey(c, gpa, id, "bk009")).?;
+        defer gpa.free(v);
+        try std.testing.expectEqual(@as(usize, 200), v.len);
+    }
+}
+
+test "node open rejects incoherent size config" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-badcfg-001";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    defer dir.deleteTree(io, base) catch {};
+    var cfg = test_config;
+    cfg.max_command_bytes = 1 << 20;
+    cfg.max_append_bytes = 1 << 10; // budget < cap: can never make progress
+    try std.testing.expectError(error.InvalidConfig, Cluster.open(gpa, io, base, 1, cfg, 93));
+}
+
+test "cluster rejects oversized and reserved commands at admission" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-admit-001";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    // Small custom cap: rejection paths don't need megabytes to prove.
+    var cfg = test_config;
+    cfg.max_command_bytes = 1024;
+    var c = try Cluster.open(gpa, io, base, 3, cfg, 91);
+    defer {
+        c.close();
+        dir.deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(100);
+    // Oversized: nothing appended, log untouched, loud error.
+    const big = try gpa.alloc(u8, 1025);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    try std.testing.expectError(error.CommandTooLarge, c.propose(big));
+    // Reserved first byte (persist-magic guard): loud, never appended.
+    const forged = [_]u8{ types.reserved_cmd_byte, 1, 2, 3 };
+    try std.testing.expectError(error.ReservedCommand, c.propose(&forged));
+    // Cluster healthy afterwards: normal writes flow.
+    try writeKeys(c, gpa, 0, 3);
+}
+
+test "cluster admits exactly-at-cap commands with default config" {
+    // Boundary proof at the real 8MB default, on a single node (one copy
+    // in memory instead of three — same admission code path). The command
+    // is a VALID KV write sized to exactly the cap: encodeSet framing is
+    // 1 (kind) + 1 + key + L + value with L = uvarint length of the value
+    // length, so value_len = cap - 3 - key.len - L. Deliberately NOT raw
+    // bytes: those would fail in the state machine and log a warn, and
+    // warn-level output fails `zig build test` by runner policy.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-admit-002";
+    const dir = std.Io.Dir.cwd();
+    dir.deleteTree(io, base) catch {};
+    var c = try Cluster.open(gpa, io, base, 1, test_config, 94);
+    defer {
+        c.close();
+        dir.deleteTree(io, base) catch {};
+    }
+    _ = try c.runUntilLeader(100);
+    const cap = test_config.max_command_bytes;
+    const key = "edge";
+    const value_len = cap - 2 - key.len - 4; // 1 kind + 1 keylen + key + L(==4) + value == cap
+    const val = try gpa.alloc(u8, value_len);
+    defer gpa.free(val);
+    @memset(val, 'y');
+    const op = try store_mod.encodeSet(gpa, key, val);
+    defer gpa.free(op);
+    try std.testing.expectEqual(cap, op.len);
+    const lid = c.leader().?;
+    const idx = try c.nodes.get(lid).?.propose(op, types.local_client, 9001);
+    try c.waitCommitted(idx, 200);
+    try c.waitApplied(idx, 200);
+    const back = (try readKey(c, gpa, 1, key)).?;
+    defer gpa.free(back);
+    try std.testing.expectEqual(value_len, back.len);
 }
