@@ -50,6 +50,21 @@ pub const VTable = struct {
     /// Backends without native iteration may materialize the whole match set;
     /// callers needing bounded reads should narrow the prefix.
     scan: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror![]KV,
+    /// Paged prefix scan: up to `limit` entries with `prefix`, strictly
+    /// greater than `start_after`, ascending, owned (free with `freeKVs`).
+    /// Bounds the RETURNED slice plus pacing/resume granularity for
+    /// multi-page drivers — not transient scan memory: the DB iterator
+    /// currently materializes retained files up front (see `DB.newIter`),
+    /// so namespace sharding (narrow prefixes, ring partitions) remains
+    /// the memory bound. The day the iterator goes lazy, this signature
+    /// becomes truly bounded with zero API change.
+    scanPage: *const fn (
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        prefix: []const u8,
+        start_after: ?[]const u8,
+        limit: usize,
+    ) anyerror![]KV,
 };
 
 /// Type-erased handle to any key-value backend. Copyable (two words);
@@ -80,6 +95,18 @@ pub const KvStore = struct {
     pub fn scan(self: KvStore, gpa: std.mem.Allocator, prefix: []const u8) ![]KV {
         return self.vtable.scan(self.ptr, gpa, prefix);
     }
+
+    /// Paged prefix scan (owned, free with `freeKVs`). `limit == 0` is a
+    /// caller bug (`error.BadLimit`); an empty result means exhaustion.
+    pub fn scanPage(
+        self: KvStore,
+        gpa: std.mem.Allocator,
+        prefix: []const u8,
+        start_after: ?[]const u8,
+        limit: usize,
+    ) ![]KV {
+        return self.vtable.scanPage(self.ptr, gpa, prefix, start_after, limit);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -105,7 +132,7 @@ fn dbApply(ptr: *anyopaque, writes: []const Write) anyerror!void {
     try db.apply(&b);
 }
 
-const db_vtable: VTable = .{ .get = dbGet, .apply = dbApply, .scan = dbScan };
+const db_vtable: VTable = .{ .get = dbGet, .apply = dbApply, .scan = dbScan, .scanPage = dbScanPage };
 
 fn dbScan(ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror![]KV {
     const db: *db_mod.DB = @ptrCast(@alignCast(ptr));
@@ -121,6 +148,44 @@ fn dbScan(ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror!
     defer it.deinit();
     it.seekToFirst();
     while (it.valid()) : (it.next()) {
+        try out.append(gpa, .{
+            .key = try gpa.dupe(u8, it.key()),
+            .value = try gpa.dupe(u8, it.value()),
+        });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Paged scan over the DB: seek past `start_after`, then take up to
+/// `limit` duped entries. The iterator still resolves retained files up
+/// front (see `DB.newIter`), so this pages the *returned* slice and the
+/// apply-batch that follows — not transient iterator memory.
+fn dbScanPage(
+    ptr: *anyopaque,
+    gpa: std.mem.Allocator,
+    prefix: []const u8,
+    start_after: ?[]const u8,
+    limit: usize,
+) anyerror![]KV {
+    if (limit == 0) return error.BadLimit;
+    const db: *db_mod.DB = @ptrCast(@alignCast(ptr));
+    var out: std.ArrayList(KV) = .empty;
+    errdefer {
+        for (out.items) |*kv| {
+            gpa.free(kv.key);
+            gpa.free(kv.value);
+        }
+        out.deinit(gpa);
+    }
+    var it = try db.newIter(.{ .prefix = prefix });
+    defer it.deinit();
+    if (start_after) |s| {
+        it.seekGE(s);
+        if (it.valid() and std.mem.eql(u8, it.key(), s)) it.next();
+    } else {
+        it.seekToFirst();
+    }
+    while (it.valid() and out.items.len < limit) : (it.next()) {
         try out.append(gpa, .{
             .key = try gpa.dupe(u8, it.key()),
             .value = try gpa.dupe(u8, it.value()),
@@ -196,7 +261,7 @@ pub const MemStore = struct {
         }
     }
 
-    const mem_vtable: VTable = .{ .get = memGet, .apply = memApply, .scan = memScan };
+    const mem_vtable: VTable = .{ .get = memGet, .apply = memApply, .scan = memScan, .scanPage = memScanPage };
 
     fn memScan(ptr: *anyopaque, gpa: std.mem.Allocator, prefix: []const u8) anyerror![]KV {
         const self: *MemStore = @ptrCast(@alignCast(ptr));
@@ -222,6 +287,47 @@ pub const MemStore = struct {
                 return std.mem.order(u8, a.key, b.key) == .lt;
             }
         }.lt);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Paged scan over the memory fake: same ascending order as `memScan`,
+    /// sliced to (`start_after`, `start_after` + `limit`]. The fake has no
+    /// lazy iteration, so this pages logically (same items, sliced) while
+    /// the DB path seeks physically — identical observable behavior, which
+    /// is what the contract promises.
+    fn memScanPage(
+        ptr: *anyopaque,
+        gpa: std.mem.Allocator,
+        prefix: []const u8,
+        start_after: ?[]const u8,
+        limit: usize,
+    ) anyerror![]KV {
+        if (limit == 0) return error.BadLimit;
+        const all = try memScan(ptr, gpa, prefix);
+        var start: usize = 0;
+        if (start_after) |s| {
+            while (start < all.len and std.mem.order(u8, all[start].key, s) != .gt) : (start += 1) {}
+        }
+        const end = @min(start + limit, all.len);
+        var out: std.ArrayList(KV) = .empty;
+        errdefer {
+            for (out.items) |*kv| {
+                gpa.free(kv.key);
+                gpa.free(kv.value);
+            }
+            out.deinit(gpa);
+        }
+        for (all[start..end]) |kv| try out.append(gpa, kv);
+        // Free the unscanned shell plus every entry we did NOT take.
+        for (all[0..start]) |*kv| {
+            gpa.free(kv.key);
+            gpa.free(kv.value);
+        }
+        for (all[end..]) |*kv| {
+            gpa.free(kv.key);
+            gpa.free(kv.value);
+        }
+        gpa.free(all);
         return out.toOwnedSlice(gpa);
     }
 };
@@ -252,6 +358,36 @@ test "memstore apply is multi-write atomic in effect" {
     defer gpa.free(b);
     try std.testing.expectEqualStrings("1", a);
     try std.testing.expectEqualStrings("2", b);
+}
+
+test "scanPage pages in ascending order on both backends" {
+    const gpa = std.testing.allocator;
+    var m = MemStore.init(gpa);
+    defer m.deinit();
+    const s = m.store();
+    try s.put("b/2", "v2");
+    try s.put("a/1", "v1");
+    try s.put("b/1", "v0");
+    try s.put("b/3", "v3");
+    try s.put("other", "x");
+    // Full pages in order, then exhaustion.
+    const p1 = try s.scanPage(gpa, "b/", null, 2);
+    defer freeKVs(gpa, p1);
+    try std.testing.expectEqual(@as(usize, 2), p1.len);
+    try std.testing.expectEqualStrings("b/1", p1[0].key);
+    try std.testing.expectEqualStrings("b/2", p1[1].key);
+    const p2 = try s.scanPage(gpa, "b/", p1[1].key, 2);
+    defer freeKVs(gpa, p2);
+    try std.testing.expectEqual(@as(usize, 1), p2.len);
+    try std.testing.expectEqualStrings("b/3", p2[0].key);
+    const p3 = try s.scanPage(gpa, "b/", p2[0].key, 2);
+    defer freeKVs(gpa, p3);
+    try std.testing.expectEqual(@as(usize, 0), p3.len);
+    // start_after outside the prefix still bounds correctly.
+    const p4 = try s.scanPage(gpa, "b/", "a/1", 10);
+    defer freeKVs(gpa, p4);
+    try std.testing.expectEqual(@as(usize, 3), p4.len);
+    try std.testing.expectError(error.BadLimit, s.scanPage(gpa, "b/", null, 0));
 }
 
 test "memstore scan filters by prefix in ascending order" {
@@ -293,6 +429,15 @@ test "db adapter mirrors memstore behavior" {
     defer freeKVs(gpa, scanned);
     try std.testing.expectEqual(@as(usize, 2), scanned.len);
     try std.testing.expectEqualStrings("k", scanned[0].key);
+    // Same paging contract as the memory fake.
+    const pg = try s.scanPage(gpa, "", null, 1);
+    defer freeKVs(gpa, pg);
+    try std.testing.expectEqual(@as(usize, 1), pg.len);
+    try std.testing.expectEqualStrings("k", pg[0].key);
+    const pg2 = try s.scanPage(gpa, "", pg[0].key, 5);
+    defer freeKVs(gpa, pg2);
+    try std.testing.expectEqual(@as(usize, 1), pg2.len);
+    try std.testing.expectEqualStrings("k2", pg2[0].key);
     try s.del("k");
     try s.del("k2");
     try std.testing.expect(try s.get(gpa, "k") == null);

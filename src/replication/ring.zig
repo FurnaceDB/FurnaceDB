@@ -12,8 +12,10 @@
 //!
 //! Data movement is explicit two-phase copy/verify/delete over a
 //! caller-chosen key namespace (`collectHandoffKeys`, `applyHandoffKeys`,
-//! `verifyHandoffKeys`, `deleteHandoffKeys`). There is no cross-store
-//! atomic move — the API forces the safe order instead of pretending.
+//! `verifyHandoffKeys`, `deleteHandoffKeys`), or streaming page-by-page
+//! (`collectHandoffKeysPaged`, `migrateHandoffPaged`) with key+byte budgets
+//! and resume cursors. There is no cross-store atomic move — the API forces
+//! the safe order instead of pretending.
 //! Reserved control keys (`0x00` prefix: Raft/replication metadata) are
 //! never migrated; they are counted (`skipped_reserved`), never silently
 //! skipped.
@@ -519,6 +521,100 @@ pub fn acksMet(acks: usize, need: usize) bool {
     return acks >= need;
 }
 
+/// Per-namespace quorum overrides (riak bucket-properties idea, minus the
+/// buckets): hot keys get strong settings, cold data cheaper ones. Lookup
+/// is longest-prefix match, falling back to `default`. Prefixes are owned;
+/// empty prefixes are rejected (that spelling is `default`).
+pub const QuorumPolicy = struct {
+    allocator: std.mem.Allocator,
+    default: Quorum,
+    overrides: std.ArrayList(QuorumOverride),
+
+    pub const QuorumOverride = struct {
+        prefix: []u8, // owned
+        quorum: Quorum,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, default: Quorum) QuorumPolicy {
+        return .{ .allocator = allocator, .default = default, .overrides = .empty };
+    }
+
+    pub fn deinit(self: *QuorumPolicy) void {
+        for (self.overrides.items) |*o| self.allocator.free(o.prefix);
+        self.overrides.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Set (or replace) the quorum for `prefix`. The `Quorum` value arrives
+    /// pre-validated (`Quorum.init` is the only constructor), so this
+    /// cannot install a weak setting by accident.
+    pub fn set(self: *QuorumPolicy, prefix: []const u8, quorum: Quorum) !void {
+        if (prefix.len == 0) return error.BadPrefix;
+        for (self.overrides.items) |*o| {
+            if (std.mem.eql(u8, o.prefix, prefix)) {
+                o.quorum = quorum;
+                return;
+            }
+        }
+        const owned = try self.allocator.dupe(u8, prefix);
+        errdefer self.allocator.free(owned);
+        try self.overrides.append(self.allocator, .{ .prefix = owned, .quorum = quorum });
+    }
+
+    /// Longest-prefix match, else `default`. Ties cannot happen (exact
+    /// prefix keys are unique in the list).
+    pub fn forKey(self: *const QuorumPolicy, key: []const u8) Quorum {
+        var best: ?Quorum = null;
+        var best_len: usize = 0;
+        for (self.overrides.items) |*o| {
+            if (o.prefix.len > best_len and std.mem.startsWith(u8, key, o.prefix)) {
+                best = o.quorum;
+                best_len = o.prefix.len;
+            }
+        }
+        return best orelse self.default;
+    }
+};
+
+/// Fold over the whole ring in coverage order (map-reduce without the
+/// framework): `f` sees every `(partition, owner)` exactly once, threading
+/// an accumulator. The caller owns whatever the callback needs (e.g. a
+/// map of owner -> store); this function only guarantees the visitation
+/// contract. Errors abort the fold loudly with whatever prefix completed.
+pub fn foldRing(
+    comptime Ctx: type,
+    ring: *const Ring,
+    start: Partition,
+    ctx: Ctx,
+    f: *const fn (Ctx, Partition, NodeID) anyerror!Ctx,
+) !Ctx {
+    if (start >= ring.partitions) return error.BadPartition;
+    var cov = Ring.Coverage.init(ring.partitions, start);
+    var acc = ctx;
+    while (cov.next()) |p| {
+        acc = try f(acc, p, try ring.owner(p));
+    }
+    return acc;
+}
+
+/// Whole-ring fingerprint over a namespace: XOR of every partition digest.
+/// A cheap inequality pre-check before the per-partition
+/// `divergentPartitions` walk — equal fingerprints mean converged (up to
+/// XOR's limits, documented on `partitionDigest`), different means repair.
+pub fn ringFingerprint(
+    store: kv_mod.KvStore,
+    gpa: std.mem.Allocator,
+    ring: *const Ring,
+    prefix: []const u8,
+) !u64 {
+    var acc: u64 = 0;
+    var p: Partition = 0;
+    while (p < ring.partitions) : (p += 1) {
+        acc ^= try partitionDigest(store, gpa, ring, p, prefix);
+    }
+    return acc;
+}
+
 /// Reserved control-key prefix (`0x00...`): Raft metadata, replication
 /// applied-index/epoch keys. Placement covers every key, but migration
 /// never moves control state — it is counted, never silently skipped.
@@ -533,8 +629,8 @@ pub const HandoffStats = struct {
 };
 
 /// Owned key set for one handoff destination: keys under `prefix` whose
-/// current owner is `new_owner`. Backed by scan output with non-matching
-/// entries freed inline, so failure paths own exactly what they must.
+/// current owner is `new_owner`. Collection copies out of the scan (the
+/// scan shell is freed whole), so failure paths are trivially exact.
 pub const HandoffBatch = struct {
     keys: []kv_mod.KV,
     stats: HandoffStats,
@@ -557,7 +653,18 @@ pub fn collectHandoffKeys(
     prefix: []const u8,
 ) !HandoffBatch {
     if (!ring.containsOwner(new_owner)) return error.UnknownOwner;
+    // Copy (never move) out of the scan: the scan shell owns every entry,
+    // so ANY failure path frees the scan whole — no per-entry ownership
+    // bookkeeping to get wrong. One memcpy per migrated key; handoff is
+    // rare, correctness is not the place to save it.
     const all = try source.scan(gpa, prefix);
+    defer {
+        for (all) |*e| {
+            gpa.free(e.key);
+            gpa.free(e.value);
+        }
+        gpa.free(all);
+    }
     var out: std.ArrayList(kv_mod.KV) = .empty;
     errdefer {
         kv_mod.freeKVs(gpa, out.items);
@@ -567,19 +674,16 @@ pub fn collectHandoffKeys(
     for (all) |kv| {
         if (isReserved(kv.key)) {
             stats.skipped_reserved += 1;
-            gpa.free(kv.key);
-            gpa.free(kv.value);
             continue;
         }
-        if (ring.ownerForKey(kv.key) != new_owner) {
-            gpa.free(kv.key);
-            gpa.free(kv.value);
-            continue;
-        }
-        try out.append(gpa, kv);
+        if (ring.ownerForKey(kv.key) != new_owner) continue;
+        const k = try gpa.dupe(u8, kv.key);
+        errdefer gpa.free(k);
+        const v = try gpa.dupe(u8, kv.value);
+        errdefer gpa.free(v);
+        try out.append(gpa, .{ .key = k, .value = v });
         stats.collected += 1;
     }
-    gpa.free(all);
     return .{ .keys = try out.toOwnedSlice(gpa), .stats = stats };
 }
 
@@ -620,6 +724,13 @@ pub fn collectPartitionKeys(
 ) !HandoffBatch {
     if (partition >= ring.partitions) return error.BadPartition;
     const all = try source.scan(gpa, prefix);
+    defer {
+        for (all) |*e| {
+            gpa.free(e.key);
+            gpa.free(e.value);
+        }
+        gpa.free(all);
+    }
     var out: std.ArrayList(kv_mod.KV) = .empty;
     errdefer {
         kv_mod.freeKVs(gpa, out.items);
@@ -629,19 +740,16 @@ pub fn collectPartitionKeys(
     for (all) |kv| {
         if (isReserved(kv.key)) {
             stats.skipped_reserved += 1;
-            gpa.free(kv.key);
-            gpa.free(kv.value);
             continue;
         }
-        if (partitionForKey(kv.key, ring.partitions) != partition) {
-            gpa.free(kv.key);
-            gpa.free(kv.value);
-            continue;
-        }
-        try out.append(gpa, kv);
+        if (partitionForKey(kv.key, ring.partitions) != partition) continue;
+        const k = try gpa.dupe(u8, kv.key);
+        errdefer gpa.free(k);
+        const v = try gpa.dupe(u8, kv.value);
+        errdefer gpa.free(v);
+        try out.append(gpa, .{ .key = k, .value = v });
         stats.collected += 1;
     }
-    gpa.free(all);
     return .{ .keys = try out.toOwnedSlice(gpa), .stats = stats };
 }
 
@@ -703,6 +811,167 @@ pub fn deleteHandoffKeys(source: kv_mod.KvStore, gpa: std.mem.Allocator, batch: 
         writes[i] = .{ .key = kv.key, .value = null };
     }
     try source.apply(writes);
+}
+
+/// Per-page budget for streaming migration: at most `max_keys` collected
+/// keys, and (when `max_bytes > 0`) at most that many key+value bytes.
+/// `max_keys == 0` is a caller bug (`error.BadLimit`, like `scanPage`).
+/// Budgets bound apply-batch size, pacing granularity, and resume points —
+/// they ride on `scanPage`, whose transient-memory note applies here too.
+pub const PageLimit = struct {
+    max_keys: usize,
+    max_bytes: usize = 0, // 0 = no byte cap
+
+    pub fn validate(self: PageLimit) !void {
+        if (self.max_keys == 0) return error.BadLimit;
+    }
+};
+
+/// One streaming-migration page: a batch plus the resume cursor. `next`
+/// is the last TAKEN key when the page took any (unexamined tail is
+/// revisited next page), else the page end (a fully-filtered page is
+/// skipped whole); null means the stream is exhausted. Either way the
+/// cursor only moves forward, so pagination always terminates.
+pub const PagedBatch = struct {
+    batch: HandoffBatch,
+    next: ?[]u8,
+
+    pub fn deinit(self: *PagedBatch, gpa: std.mem.Allocator) void {
+        self.batch.deinit(gpa);
+        if (self.next) |n| gpa.free(n);
+        self.* = undefined;
+    }
+};
+
+/// Collect one page of `new_owner`'s keys under `prefix`, resuming after
+/// `start_after`. Same ownership/filter rules as `collectHandoffKeys`,
+/// plus `PageLimit` caps. Unknown owners and empty limits fail loudly.
+pub fn collectHandoffKeysPaged(
+    gpa: std.mem.Allocator,
+    source: kv_mod.KvStore,
+    ring: *const Ring,
+    new_owner: NodeID,
+    prefix: []const u8,
+    start_after: ?[]const u8,
+    limit: PageLimit,
+) !PagedBatch {
+    if (!ring.containsOwner(new_owner)) return error.UnknownOwner;
+    try limit.validate();
+    var after: ?[]u8 = if (start_after) |s| try gpa.dupe(u8, s) else null;
+    defer if (after) |x| gpa.free(x);
+    var out: std.ArrayList(kv_mod.KV) = .empty;
+    errdefer {
+        kv_mod.freeKVs(gpa, out.items);
+        out.deinit(gpa);
+    }
+    var stats = HandoffStats{};
+    var bytes: usize = 0;
+    var next: ?[]u8 = null;
+    errdefer if (next) |x| gpa.free(x);
+    // Cursor rule (correctness-critical): resume past the last TAKEN key
+    // when this page took any, else past the page end. Resuming past the
+    // last EXAMINED key would skip matching keys that a limit cut off
+    // mid-page (found by the paged-migration test: 8 wanted, 3 moved).
+    while (out.items.len < limit.max_keys and
+        (limit.max_bytes == 0 or bytes < limit.max_bytes))
+    {
+        const page = try source.scanPage(gpa, prefix, after, @max(limit.max_keys, 64));
+        if (page.len == 0) {
+            gpa.free(page);
+            break;
+        }
+        // The scan shell owns every entry; entries are COPIED out (never
+        // moved), so this defer frees the page whole on every path and no
+        // per-entry bookkeeping can go wrong.
+        defer {
+            for (page) |*e| {
+                gpa.free(e.key);
+                gpa.free(e.value);
+            }
+            gpa.free(page);
+        }
+        var took_any = false;
+        var last_taken: ?[]const u8 = null;
+        for (page) |kv| {
+            if (isReserved(kv.key)) {
+                stats.skipped_reserved += 1;
+                continue;
+            }
+            if (ring.ownerForKey(kv.key) != new_owner) continue;
+            if (out.items.len >= limit.max_keys or
+                (limit.max_bytes > 0 and bytes >= limit.max_bytes))
+            {
+                break; // limit hit: unexamined tail is revisited next page
+            }
+            const k = try gpa.dupe(u8, kv.key);
+            errdefer gpa.free(k);
+            const v = try gpa.dupe(u8, kv.value);
+            errdefer gpa.free(v);
+            try out.append(gpa, .{ .key = k, .value = v });
+            bytes += k.len + v.len;
+            stats.collected += 1;
+            took_any = true;
+            last_taken = k; // owned by `out`; duped below before use
+        }
+        stats.scanned += page.len;
+        const cursor_src = last_taken orelse page[page.len - 1].key;
+        const new_after = try gpa.dupe(u8, cursor_src);
+        if (after) |x| gpa.free(x);
+        after = new_after;
+        if (!took_any) continue; // whole page filtered: keep scanning
+        if (out.items.len >= limit.max_keys or
+            (limit.max_bytes > 0 and bytes >= limit.max_bytes))
+        {
+            next = try gpa.dupe(u8, after.?);
+            break;
+        }
+    }
+    return .{
+        .batch = .{ .keys = try out.toOwnedSlice(gpa), .stats = stats },
+        .next = next,
+    };
+}
+
+/// Totals across a streaming migration (pages, keys, key+value bytes).
+pub const MigrateStats = struct {
+    pages: usize = 0,
+    keys: usize = 0,
+    bytes: usize = 0,
+};
+
+/// Migrate a whole namespace in bounded pages: per page, copy, verify,
+/// then delete (the same safe order as the one-shot path, but resumable:
+/// a crash between pages loses nothing — completed pages are verified
+/// replicas, the cursor restarts from `start_after`). Returns when a page
+/// reports exhaustion. Any verification failure aborts loudly with the
+/// source intact for the failed page.
+pub fn migrateHandoffPaged(
+    dest: kv_mod.KvStore,
+    source: kv_mod.KvStore,
+    gpa: std.mem.Allocator,
+    ring: *const Ring,
+    new_owner: NodeID,
+    prefix: []const u8,
+    limit: PageLimit,
+) !MigrateStats {
+    var stats = MigrateStats{};
+    var after: ?[]u8 = null;
+    defer if (after) |x| gpa.free(x);
+    while (true) {
+        var page = try collectHandoffKeysPaged(gpa, source, ring, new_owner, prefix, after, limit);
+        defer page.deinit(gpa);
+        for (page.batch.keys) |*kv| stats.bytes += kv.key.len + kv.value.len;
+        stats.keys += page.batch.keys.len;
+        stats.pages += 1;
+        try applyHandoffKeys(dest, gpa, &page.batch);
+        try verifyHandoffKeys(dest, gpa, &page.batch);
+        try deleteHandoffKeys(source, gpa, &page.batch);
+        if (page.next) |n| {
+            if (after) |x| gpa.free(x);
+            after = try gpa.dupe(u8, n);
+        } else break;
+    }
+    return stats;
 }
 
 test "ring rejects hostile shapes" {
@@ -918,6 +1187,56 @@ test "quorum parameters reject weak and malformed settings" {
     try std.testing.expectError(error.WeakQuorum, Quorum.init(2, 1, 1));
 }
 
+test "quorum policy matches longest prefix, else default" {
+    const gpa = std.testing.allocator;
+    var pol = QuorumPolicy.init(gpa, try Quorum.init(3, 2, 2));
+    defer pol.deinit();
+    try std.testing.expectEqual(@as(u8, 2), pol.forKey("cold/k").r);
+    try pol.set("hot/", try Quorum.init(5, 3, 3));
+    try pol.set("hot/vip/", try Quorum.init(5, 4, 4));
+    try std.testing.expectEqual(@as(u8, 3), pol.forKey("hot/k").w);
+    try std.testing.expectEqual(@as(u8, 4), pol.forKey("hot/vip/k").r);
+    try std.testing.expectEqual(@as(u8, 2), pol.forKey("cold/k").w);
+    // Replace, don't duplicate.
+    try pol.set("hot/", try Quorum.init(3, 2, 2));
+    try std.testing.expectEqual(@as(u8, 2), pol.forKey("hot/k").w);
+    try std.testing.expectEqual(@as(usize, 2), pol.overrides.items.len);
+    try std.testing.expectError(error.BadPrefix, pol.set("", try Quorum.init(3, 2, 2)));
+}
+
+test "foldRing visits every partition once; fingerprint agrees iff converged" {
+    const gpa = std.testing.allocator;
+    var ring = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2 });
+    defer ring.deinit();
+    const Ctx = struct {
+        count: usize,
+        owners_ok: bool,
+    };
+    const visit = struct {
+        fn f(ctx: Ctx, p: Partition, o: NodeID) anyerror!Ctx {
+            return .{
+                .count = ctx.count + 1,
+                .owners_ok = ctx.owners_ok and (o == 1 or o == 2) and p < 8,
+            };
+        }
+    }.f;
+    const done = try foldRing(Ctx, &ring, 3, .{ .count = 0, .owners_ok = true }, &visit);
+    try std.testing.expectEqual(@as(usize, 8), done.count);
+    try std.testing.expect(done.owners_ok);
+    try std.testing.expectError(error.BadPartition, foldRing(Ctx, &ring, 8, .{ .count = 0, .owners_ok = true }, &visit));
+    var ma = kv_mod.MemStore.init(gpa);
+    defer ma.deinit();
+    var mb = kv_mod.MemStore.init(gpa);
+    defer mb.deinit();
+    const a = ma.store();
+    const b = mb.store();
+    try a.put("u/k1", "v1");
+    try b.put("u/k1", "v1");
+    try std.testing.expectEqual(try ringFingerprint(a, gpa, &ring, "u/"), try ringFingerprint(b, gpa, &ring, "u/"));
+    try b.put("u/k1", "evil");
+    try std.testing.expect(try ringFingerprint(a, gpa, &ring, "u/") != try ringFingerprint(b, gpa, &ring, "u/"));
+}
+
 test "coverage visits every partition exactly once" {
     var c = Ring.Coverage.init(8, 5);
     var seen: [8]bool = .{false} ** 8;
@@ -929,6 +1248,55 @@ test "coverage visits every partition exactly once" {
     }
     try std.testing.expectEqual(@as(usize, 8), count);
     for (seen) |s| try std.testing.expect(s);
+}
+
+test "paged migration moves a namespace in bounded chunks with resume" {
+    const gpa = std.testing.allocator;
+    var ring = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2, 3 });
+    defer ring.deinit();
+    var src_mem = kv_mod.MemStore.init(gpa);
+    defer src_mem.deinit();
+    var dst_mem = kv_mod.MemStore.init(gpa);
+    defer dst_mem.deinit();
+    const src = src_mem.store();
+    const dst = dst_mem.store();
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "u/k{d:0>2}", .{i});
+        var vb: [16]u8 = undefined;
+        const v = try std.fmt.bufPrint(&vb, "v{d:0>2}", .{i});
+        try src.put(k, v);
+    }
+    // One manual page first: bounded take plus a resume cursor.
+    var first = try collectHandoffKeysPaged(gpa, src, &ring, 2, "u/", null, .{ .max_keys = 3 });
+    defer first.deinit(gpa);
+    try std.testing.expect(first.batch.keys.len <= 3);
+    try std.testing.expect(first.next != null); // more keys remain
+    for (first.batch.keys) |*kv| {
+        try std.testing.expectEqual(@as(NodeID, 2), ring.ownerForKey(kv.key));
+    }
+    // Full driver run from scratch: every key owned by 2 moves exactly
+    // once, in bounded pages, and the source keeps nothing of 2's.
+    const stats = try migrateHandoffPaged(dst, src, gpa, &ring, 2, "u/", .{ .max_keys = 3 });
+    try std.testing.expect(stats.pages >= 1);
+    var want: usize = 0;
+    var j: usize = 0;
+    while (j < 20) : (j += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "u/k{d:0>2}", .{j});
+        if (ring.ownerForKey(k) == 2) want += 1;
+    }
+    try std.testing.expectEqual(want, stats.keys);
+    try std.testing.expect(want > 0);
+    const rest = try src.scan(gpa, "u/");
+    defer kv_mod.freeKVs(gpa, rest);
+    for (rest) |*kv| {
+        try std.testing.expect(ring.ownerForKey(kv.key) != 2);
+    }
+    // Hostile limits fail loudly.
+    try std.testing.expectError(error.BadLimit, collectHandoffKeysPaged(gpa, src, &ring, 2, "u/", null, .{ .max_keys = 0 }));
+    try std.testing.expectError(error.UnknownOwner, collectHandoffKeysPaged(gpa, src, &ring, 9, "u/", null, .{ .max_keys = 3 }));
 }
 
 test "anti-entropy finds exactly the divergent partitions and repairs them" {
