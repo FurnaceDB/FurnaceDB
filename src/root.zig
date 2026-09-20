@@ -54,6 +54,7 @@ pub const sql_value = @import("sql/sql_value.zig");
 pub const sql_exec = @import("sql/sql_exec.zig");
 pub const txn = @import("txn/txn.zig");
 pub const repl_core = @import("replication/repl_core.zig");
+pub const ring = @import("replication/ring.zig");
 pub const chain = @import("replication/chain.zig");
 pub const primary_backup = @import("replication/primary_backup.zig");
 // Vector search (embeddings + ANN): codec/distances leaf.
@@ -128,6 +129,7 @@ test {
     _ = @import("sql/sql_exec.zig");
     _ = @import("sql/sql_test.zig");
     _ = @import("replication/repl_core.zig");
+    _ = @import("replication/ring.zig");
     _ = @import("vec/vec_codec.zig");
     _ = @import("vec/vec_index.zig");
     _ = @import("replication/chain.zig");
