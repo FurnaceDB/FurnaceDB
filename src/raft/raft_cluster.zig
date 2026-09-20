@@ -929,6 +929,96 @@ test "cluster snapshot install carries membership to a new voter" {
     try std.testing.expectEqualStrings("v42", v);
 }
 
+test "cluster dedups retried client writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cdedup-001";
+    var c = try openTestCluster(gpa, io, base, 3, 71);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    const leader = c.nodes.get(lid).?;
+    const op = try store_mod.encodeSet(gpa, "dk", "dv");
+    defer gpa.free(op);
+    const idx = try leader.propose(op, types.local_client, 9001);
+    // Retry while in flight: refused loudly, not appended.
+    try std.testing.expectError(error.RequestInFlight, leader.propose(op, types.local_client, 9001));
+    try c.waitCommitted(idx, 200);
+    try c.waitApplied(idx, 200);
+    // Discard the answer (simulates a shed/lost client response).
+    {
+        var lost = leader.takeResponses();
+        defer lost.deinit(gpa);
+        for (lost.items) |*r| r.deinit(gpa);
+    }
+    // A retry with the SAME id but a DIFFERENT command replays the cached
+    // outcome: same index, zero new log entries, nothing re-applied.
+    const op2 = try store_mod.encodeSet(gpa, "dk2", "nope");
+    defer gpa.free(op2);
+    const last_before = leader.log.lastIndex();
+    const idx2 = try leader.propose(op2, types.local_client, 9001);
+    try std.testing.expectEqual(idx, idx2);
+    try std.testing.expectEqual(last_before, leader.log.lastIndex());
+    var resps = leader.takeResponses();
+    defer resps.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), resps.items.len);
+    try std.testing.expectEqual(@as(u64, 9001), resps.items[0].id);
+    try std.testing.expect(resps.items[0].response == .write);
+    for (resps.items) |*r| r.deinit(gpa);
+    try std.testing.expect(leader.metrics.requests_deduped >= 2);
+}
+
+test "cluster dedups retried forwarded requests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-cfwd-001";
+    var c = try openTestCluster(gpa, io, base, 3, 81);
+    defer {
+        c.close();
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(100);
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    const follower = c.nodes.get(fid).?;
+    const leader = c.nodes.get(lid).?;
+    const last_before = leader.log.lastIndex();
+    // Inject the same client request twice before any tick: the follower
+    // forwards once (the in-window retry is presumed in flight) and the
+    // leader's dedup backstops any duplicate — one log entry, one answer.
+    var copies: usize = 0;
+    while (copies < 2) : (copies += 1) {
+        const env = message.Envelope{
+            .from = types.local_client,
+            .to = fid,
+            .term = follower.term,
+            .message = .{ .client_request = .{
+                .reply_to = types.local_client,
+                .id = 777,
+                .request = .{ .write = try store_mod.encodeSet(gpa, "fk", "fv") },
+            } },
+        };
+        try follower.receive(env);
+    }
+    try c.tickN(300);
+    try std.testing.expectEqual(last_before + 1, leader.log.lastIndex());
+    var resps = follower.takeResponses();
+    defer resps.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), resps.items.len);
+    try std.testing.expectEqual(@as(u64, 777), resps.items[0].id);
+    for (resps.items) |*r| r.deinit(gpa);
+    // The leader deduped the in-flight duplicate (the follower may also
+    // have suppressed it). At least one node saw a duplicate.
+    try std.testing.expect(leader.metrics.requests_deduped + follower.metrics.requests_deduped >= 1);
+    const v = (try readKey(c, gpa, fid, "fk")).?;
+    defer gpa.free(v);
+    try std.testing.expectEqualStrings("fv", v);
+}
+
 test "cluster linearizable reads see committed writes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

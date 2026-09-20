@@ -89,6 +89,16 @@ pub const Response = union(enum) {
         }
         self.* = undefined;
     }
+
+    /// Deep copy (for dedup caches that own their own response copy).
+    pub fn clone(self: *const Response, allocator: std.mem.Allocator) !Response {
+        return switch (self.*) {
+            .read => |c| .{ .read = try allocator.dupe(u8, c) },
+            .write => |c| .{ .write = try allocator.dupe(u8, c) },
+            .status => |s| .{ .status = s },
+            .err => |e| .{ .err = e },
+        };
+    }
 };
 
 /// Completed client request routed back to `reply_to`.

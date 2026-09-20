@@ -252,6 +252,87 @@ fn writeFrame(io: Io, stream: *const Net.Stream, payload: []const u8) !void {
     try w.interface.flush();
 }
 
+// -- client-port protocol -------------------------------------------------
+//
+// A client is NOT a Raft node: it speaks a tiny dedicated frame protocol on
+// the node's client port (never the peer port) and may connect to ANY node
+// (followers forward through Raft, exactly like in-process requests).
+//
+//   request:  tag(1)=0xC1 | id u64LE | kind(1) | len u32LE | body
+//   response: tag(1)=0xC2 | id u64LE | result(1) | len u32LE | body
+//
+// kind:   0=read, 1=write, 2=status
+// result: 0=ok (body = state machine bytes / index / status), 1=err
+//         (body = 1-byte ClientError code)
+//
+// Frames reuse the peer framing (u32 length prefix via readFrame/writeFrame)
+// so max_frame_bytes bounds them too. One request gets exactly one response;
+// a handler timeout answers abort so the client can retry the SAME id —
+// dedup then makes the retry at-most-once (see Node.dedupBegin).
+const client_req_tag: u8 = 0xC1;
+const client_resp_tag: u8 = 0xC2;
+const client_header_len: usize = 1 + 8 + 1 + 4;
+
+const ClientKind = enum(u8) { read = 0, write = 1, status = 2, _ };
+
+const ErrCode = enum(u8) {
+    abort = 1,
+    not_leader = 2,
+    invalid = 3, // malformed/unsupported request
+
+    fn from(e: message.ClientError) ErrCode {
+        return switch (e) {
+            .abort => .abort,
+            .not_leader => .not_leader,
+        };
+    }
+};
+
+const ClientRequestFrame = struct {
+    id: u64,
+    kind: u8,
+    body: []const u8, // borrowed from the frame
+};
+
+fn parseClientRequest(frame: []const u8) ?ClientRequestFrame {
+    if (frame.len < client_header_len) return null;
+    if (frame[0] != client_req_tag) return null;
+    const id = std.mem.readInt(u64, frame[1..9], .little);
+    const kind = frame[9];
+    if (kind > @intFromEnum(ClientKind.status)) return null;
+    const len = std.mem.readInt(u32, frame[10..14], .little);
+    if (len != frame.len - client_header_len) return null;
+    return .{ .id = id, .kind = kind, .body = frame[client_header_len..] };
+}
+
+/// Build an owned response frame.
+fn clientResponseFrame(gpa: std.mem.Allocator, id: u64, result: u8, body: []const u8) ![]u8 {
+    if (body.len > codec.max_frame_bytes - client_header_len) return error.Corruption;
+    const out = try gpa.alloc(u8, client_header_len + body.len);
+    errdefer gpa.free(out);
+    out[0] = client_resp_tag;
+    std.mem.writeInt(u64, out[1..9], id, .little);
+    out[9] = result;
+    std.mem.writeInt(u32, out[10..14], @intCast(body.len), .little);
+    @memcpy(out[client_header_len..], body);
+    return out;
+}
+
+/// A connected client's response slot, stack-owned by its handler thread
+/// and published in `client_waiters` for the pump. `frame` ownership moves
+/// to the handler once `has` is set (pump writes both under `client_mu`).
+const ClientSlot = struct {
+    req_id: u64,
+    has: bool = false,
+    frame: []u8 = &.{},
+};
+
+const PendingClient = struct {
+    id: u64,
+    kind: u8,
+    body: []u8, // owned until the pump moves it into a Request
+};
+
 pub const NetNode = struct {
     id: NodeID,
     allocator: std.mem.Allocator,
@@ -281,6 +362,19 @@ pub const NetNode = struct {
     listener: ?Net.Server = null,
     listener_thread: ?std.Thread = null,
     dialer_thread: ?std.Thread = null,
+    /// Client-port listener (0 disables the whole client path).
+    client_port: u16,
+    client_listener: ?Net.Server = null,
+    client_thread: ?std.Thread = null,
+    /// Client requests parsed by handler threads, drained by pump.
+    client_inbox: std.ArrayListUnmanaged(PendingClient) = .empty,
+    /// Guards `client_inbox` + `client_waiters` + slot contents. Never held
+    /// across I/O or sleeps (handlers poll).
+    client_mu: std.atomic.Mutex = .unlocked,
+    /// In-flight TCP client request id -> the handler's slot. One
+    /// outstanding request per connection; a duplicate live id from
+    /// another connection is refused.
+    client_waiters: std.AutoHashMapUnmanaged(u64, *ClientSlot) = .empty,
     /// Accepted-connection lifecycle (one mutex for both lists): every
     /// accepted socket is tracked until its reader exits, and every reader
     /// thread is joined in `stop`. Without this, readers outlive node
@@ -299,6 +393,7 @@ pub const NetNode = struct {
         id: NodeID,
         dirname: []const u8,
         port: u16,
+        client_port: u16,
         peer_addrs: *const std.AutoHashMapUnmanaged(NodeID, Net.IpAddress),
         config: Config,
         seed: u64,
@@ -310,6 +405,7 @@ pub const NetNode = struct {
             .allocator = gpa,
             .io = io,
             .port = port,
+            .client_port = client_port,
             .node = undefined,
             .store = undefined,
             .db = undefined,
@@ -384,6 +480,15 @@ pub const NetNode = struct {
             self.listener_thread = null;
         }
         self.dialer_thread = try std.Thread.spawn(.{}, dialLoop, .{self});
+        if (self.client_port != 0) {
+            var caddr = Net.IpAddress{ .ip4 = .loopback(self.client_port) };
+            self.client_listener = try Net.IpAddress.listen(&caddr, self.io, .{ .reuse_address = true });
+            errdefer {
+                if (self.client_listener) |*l| l.deinit(self.io);
+                self.client_listener = null;
+            }
+            self.client_thread = try std.Thread.spawn(.{}, clientListenLoop, .{self});
+        }
         // One sender per peer (started with the node; runtime-added peers
         // spawn their own in addPeer). Spawn failures unwind the ones
         // already started so start() stays all-or-nothing. The null check
@@ -432,6 +537,20 @@ pub const NetNode = struct {
             l.deinit(self.io);
             self.listener = null;
         }
+        // Client port: same wake trick (a real connection event), then
+        // deinit the listener and join the accept loop. Live handlers park
+        // on readFrame: the conns sweep below closes their sockets, which
+        // is what makes them exit; they poll `running` between requests.
+        if (self.client_port != 0) {
+            var caddr = Net.IpAddress{ .ip4 = .loopback(self.client_port) };
+            if (Net.IpAddress.connect(&caddr, self.io, .{ .mode = .stream })) |*c| {
+                c.close(self.io);
+            } else |_| {}
+            if (self.client_listener) |*l| {
+                l.deinit(self.io);
+                self.client_listener = null;
+            }
+        }
         // Senders first: close queues (waiters drain and exit), join them,
         // drop anything left queued — all Raft-tolerant — BEFORE touching
         // sockets, so no writer races the sweep below.
@@ -456,6 +575,10 @@ pub const NetNode = struct {
         if (self.dialer_thread) |t| {
             t.join();
             self.dialer_thread = null;
+        }
+        if (self.client_thread) |t| {
+            t.join();
+            self.client_thread = null;
         }
         // Drain accepted sockets + readers until quiescent. The listen
         // protocol above guarantees no new tracks appear once observed, so
@@ -487,6 +610,12 @@ pub const NetNode = struct {
         var left = self.inbox.drain();
         defer left.deinit(self.allocator);
         for (left.items) |*e| e.deinit(self.allocator);
+        // Client requests that never reached the pump: free their bodies.
+        // (Handler slots above are gone: the sweep joined every handler,
+        // and each handler unregisters itself before exiting.)
+        var pending = self.takeClientRequests();
+        defer pending.deinit(self.allocator);
+        for (pending.items) |*p| self.allocator.free(p.body);
     }
 
     pub fn close(self: *NetNode) void {
@@ -504,6 +633,8 @@ pub const NetNode = struct {
             gpa.destroy(pp.*);
         }
         self.peers.deinit(gpa);
+        self.client_inbox.deinit(gpa);
+        self.client_waiters.deinit(gpa);
         // Post-stop these hold no live threads/sockets (stop joins and
         // clears both lists); deinit the backing arrays only.
         std.debug.assert(self.conns.items.len == 0);
@@ -565,6 +696,210 @@ pub const NetNode = struct {
                 continue;
             };
             self.tmu.unlock();
+        }
+    }
+
+    /// Accept loop for the client port. Same track-before-spawn discipline
+    /// as the peer listener (stop's sweep shutdowns every tracked socket, so
+    /// a handler can never outlive teardown).
+    fn clientListenLoop(self: *NetNode) void {
+        while (self.running.load(.acquire)) {
+            var srv = self.client_listener orelse break;
+            const conn = srv.accept(self.io) catch break;
+            while (!self.tmu.tryLock()) std.atomic.spinLoopHint();
+            if (!self.running.load(.acquire)) {
+                self.tmu.unlock();
+                var c = conn;
+                c.close(self.io);
+                break;
+            }
+            self.conns.append(self.allocator, conn) catch {
+                self.tmu.unlock();
+                var c = conn;
+                c.close(self.io);
+                continue;
+            };
+            const t = std.Thread.spawn(.{}, clientConnection, .{ self, conn }) catch {
+                _ = self.conns.pop();
+                self.tmu.unlock();
+                var c = conn;
+                c.close(self.io);
+                continue;
+            };
+            self.readers.append(self.allocator, t) catch {
+                self.tmu.unlock();
+                t.detach();
+                continue;
+            };
+            self.tmu.unlock();
+        }
+    }
+
+    /// One client connection: strictly request -> wait -> response, one
+    /// outstanding request at a time. The handler never touches the node
+    /// (pump-only discipline): it registers a slot, queues the request, and
+    /// polls. Timeouts answer abort so the client retries the SAME id
+    /// (dedup-safe). The socket sweep on stop closes the stream, which is
+    /// what unblocks readFrame.
+    fn clientConnection(self: *NetNode, conn0: Net.Stream) void {
+        const gpa = self.allocator;
+        var conn = conn0;
+        defer if (self.untrackConn(&conn)) conn.close(self.io);
+        while (self.running.load(.acquire)) {
+            const frame = readFrame(gpa, self.io, &conn) catch break;
+            defer gpa.free(frame);
+            const req = parseClientRequest(frame) orelse break;
+            const body = gpa.dupe(u8, req.body) catch break;
+            var slot = ClientSlot{ .req_id = req.id };
+            // Register + enqueue under one critical section: the pump must
+            // never see a request whose response has nowhere to go.
+            var accepted = true;
+            while (!self.client_mu.tryLock()) std.atomic.spinLoopHint();
+            if (self.client_waiters.contains(req.id)) {
+                accepted = false; // client bug: id already live elsewhere
+            } else {
+                self.client_waiters.put(gpa, req.id, &slot) catch {
+                    accepted = false;
+                };
+                if (accepted) {
+                    self.client_inbox.append(gpa, .{ .id = req.id, .kind = req.kind, .body = body }) catch {
+                        _ = self.client_waiters.remove(req.id);
+                        accepted = false;
+                    };
+                }
+            }
+            self.client_mu.unlock();
+            if (!accepted) {
+                gpa.free(body);
+                const bad = clientResponseFrame(gpa, req.id, 1, &.{@intFromEnum(ErrCode.invalid)}) catch break;
+                defer gpa.free(bad);
+                writeFrame(self.io, &conn, bad) catch break;
+                continue;
+            }
+            // Wait for the pump's encoded answer (bounded; poll instead of
+            // a condvar so stop() needs no extra wakeup protocol).
+            const deadline = nowMs(self.io) + @as(i64, @intCast(self.config.client_timeout_ms));
+            var answer: ?[]u8 = null;
+            while (self.running.load(.acquire)) {
+                while (!self.client_mu.tryLock()) std.atomic.spinLoopHint();
+                if (slot.has) {
+                    answer = slot.frame;
+                    slot.frame = &.{};
+                    self.client_mu.unlock();
+                    break;
+                }
+                self.client_mu.unlock();
+                if (nowMs(self.io) >= deadline) break;
+                sleepMs(self.io, 2);
+            }
+            if (answer == null) {
+                // Timeout or stop: unregister unless the pump won the race.
+                while (!self.client_mu.tryLock()) std.atomic.spinLoopHint();
+                if (slot.has) {
+                    answer = slot.frame;
+                    slot.frame = &.{};
+                } else {
+                    _ = self.client_waiters.remove(req.id);
+                }
+                self.client_mu.unlock();
+            }
+            if (answer) |resp| {
+                defer gpa.free(resp);
+                writeFrame(self.io, &conn, resp) catch break;
+            } else {
+                const late = clientResponseFrame(gpa, req.id, 1, &.{@intFromEnum(ErrCode.abort)}) catch break;
+                defer gpa.free(late);
+                writeFrame(self.io, &conn, late) catch break;
+            }
+        }
+    }
+
+    /// Atomically steal the queued client requests (pump side).
+    fn takeClientRequests(self: *NetNode) std.ArrayList(PendingClient) {
+        while (!self.client_mu.tryLock()) std.atomic.spinLoopHint();
+        const out = self.client_inbox;
+        self.client_inbox = .empty;
+        self.client_mu.unlock();
+        return out;
+    }
+
+    /// Inject queued client requests into the node (pump thread only). A
+    /// request whose delivery fails gets an immediate client-visible abort.
+    fn pumpClientRequests(self: *NetNode) void {
+        var pending = self.takeClientRequests();
+        defer pending.deinit(self.allocator);
+        for (pending.items) |*p| {
+            var req = switch (p.kind) {
+                @intFromEnum(ClientKind.read) => message.Request{ .read = p.body },
+                @intFromEnum(ClientKind.write) => message.Request{ .write = p.body },
+                @intFromEnum(ClientKind.status) => message.Request{ .status = {} },
+                else => {
+                    // parseClientRequest already rejects these; defensive.
+                    self.allocator.free(p.body);
+                    self.node.abortClient(p.id) catch {};
+                    p.body = &.{};
+                    continue;
+                },
+            };
+            defer req.deinit(self.allocator);
+            self.node.localClientRequest(p.id, &req) catch {
+                self.node.abortClient(p.id) catch {};
+            };
+        }
+    }
+
+    /// Encode a node response for the wire (result + body), or fail.
+    fn encodeClientResponse(gpa: std.mem.Allocator, id: u64, response: *const message.Response) ![]u8 {
+        var scratch: [32]u8 = undefined;
+        return switch (response.*) {
+            .read => |b| clientResponseFrame(gpa, id, 0, b),
+            .write => |b| clientResponseFrame(gpa, id, 0, b),
+            .status => |st| blk: {
+                std.mem.writeInt(u64, scratch[0..8], st.leader, .little);
+                std.mem.writeInt(u64, scratch[8..16], st.term, .little);
+                std.mem.writeInt(u64, scratch[16..24], st.commit_index, .little);
+                std.mem.writeInt(u64, scratch[24..32], st.applied_index, .little);
+                break :blk clientResponseFrame(gpa, id, 0, &scratch);
+            },
+            .err => |e| blk: {
+                scratch[0] = @intFromEnum(ErrCode.from(e));
+                break :blk clientResponseFrame(gpa, id, 1, scratch[0..1]);
+            },
+        };
+    }
+
+    /// Match completed responses to waiting connections. Requests that no
+    /// TCP client is waiting for (in-process harness callers) are put back
+    /// on the node's response list unchanged.
+    fn deliverClientResponses(self: *NetNode) void {
+        var resps = self.node.takeResponses();
+        defer resps.deinit(self.allocator);
+        for (resps.items) |*r| {
+            // Encode BEFORE taking the waiter slot: the handover under the
+            // lock must be complete (frame + flag) in one critical section,
+            // so a polling handler can never observe has=true without a
+            // frame.
+            const frame = encodeClientResponse(self.allocator, r.id, &r.response) catch null;
+            while (!self.client_mu.tryLock()) std.atomic.spinLoopHint();
+            const waiter = self.client_waiters.fetchRemove(r.id);
+            if (waiter) |kv| {
+                if (frame) |f| {
+                    kv.value.frame = f;
+                    kv.value.has = true;
+                }
+                // Encoding failed (OOM): the handler times out and answers
+                // abort; the client retries and the dedup cache replays the
+                // real answer. Nothing to hand over here.
+                self.client_mu.unlock();
+                r.response.deinit(self.allocator);
+                continue;
+            }
+            self.client_mu.unlock();
+            if (frame) |f| self.allocator.free(f);
+            // Not a client-port request: restore for the in-process harness.
+            self.node.responses.append(self.allocator, r.*) catch {
+                r.response.deinit(self.allocator);
+            };
         }
     }
 
@@ -752,6 +1087,10 @@ pub const NetNode = struct {
                 m.deinit(self.allocator);
             };
         }
+        // TCP client requests enter the node exactly like network ones
+        // (leader serves, follower forwards) BEFORE the tick so their
+        // effects and answers land in this same pump round.
+        self.pumpClientRequests();
         try self.node.tick(nowMs(self.io));
         // Membership AFTER tick (commits move voters_index), BEFORE the
         // outbox drains (first messages to a new voter must route).
@@ -761,6 +1100,9 @@ pub const NetNode = struct {
         for (out.items) |*e| {
             self.send(e);
         }
+        // Hand completed answers to waiting client connections; in-process
+        // harness responses are restored to the node untouched.
+        self.deliverClientResponses();
     }
 
     /// Parse a conf-change addr into a dialable socket address. Format is
@@ -874,6 +1216,153 @@ pub const NetNode = struct {
     }
 };
 
+fn clientRequestFrame(gpa: std.mem.Allocator, id: u64, kind: u8, body: []const u8) ![]u8 {
+    if (body.len > max_frame_bytes - client_header_len) return error.Corruption;
+    const out = try gpa.alloc(u8, client_header_len + body.len);
+    errdefer gpa.free(out);
+    out[0] = client_req_tag;
+    std.mem.writeInt(u64, out[1..9], id, .little);
+    out[9] = kind;
+    std.mem.writeInt(u32, out[10..14], @intCast(body.len), .little);
+    @memcpy(out[client_header_len..], body);
+    return out;
+}
+
+const ClientResponseFrame = struct {
+    id: u64,
+    result: u8,
+    body: []const u8, // borrowed from the frame
+};
+
+fn parseClientResponse(frame: []const u8) ?ClientResponseFrame {
+    if (frame.len < client_header_len) return null;
+    if (frame[0] != client_resp_tag) return null;
+    const id = std.mem.readInt(u64, frame[1..9], .little);
+    const result = frame[9];
+    if (result > 1) return null;
+    const len = std.mem.readInt(u32, frame[10..14], .little);
+    if (len != frame.len - client_header_len) return null;
+    return .{ .id = id, .result = result, .body = frame[client_header_len..] };
+}
+
+/// TCP client for the client-port protocol. Connect to ANY node; followers
+/// forward through Raft. On transport failure or an `abort` answer the
+/// caller retries (see `request`), always with the SAME request id — the
+/// leader dedup cache makes retries at-most-once. Value type: `deinit`.
+pub const Client = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    addr: Net.IpAddress,
+    stream: ?Net.Stream = null,
+    next_id: u64,
+
+    /// `id_base` must be unique per client SESSION: ids are the dedup key,
+    /// so two clients sharing one collide in the leader's cache and can be
+    /// served each other's answers. Distinct bases (or a random u64) keep
+    /// sessions apart; wall-clock seeding alone collides for clients opened
+    /// in the same millisecond.
+    pub fn open(allocator: std.mem.Allocator, io: Io, addr: Net.IpAddress, id_base: u64) !Client {
+        std.debug.assert(id_base != 0);
+        return .{ .allocator = allocator, .io = io, .addr = addr, .next_id = id_base *% 0x9E3779B97F4A7C15 | 1 };
+    }
+
+    pub fn deinit(self: *Client) void {
+        self.drop();
+        self.* = undefined;
+    }
+
+    fn drop(self: *Client) void {
+        if (self.stream) |*s| {
+            s.shutdown(self.io, .both) catch {};
+            s.close(self.io);
+            self.stream = null;
+        }
+    }
+
+    /// One request over a fresh-or-reused connection, retrying with the
+    /// SAME id up to `attempts` rounds (reconnect included) and returning
+    /// the owned decoded response. `abort` answers count as retryable:
+    /// nothing was applied or the dedup cache has the outcome.
+    pub fn request(self: *Client, kind: ClientKind, body: []const u8, attempts: usize) !message.Response {
+        std.debug.assert(attempts > 0);
+        const id = self.next_id;
+        self.next_id +%= 2; // odd stride: ids never collide with ourselves
+        var attempt: usize = 0;
+        while (attempt < attempts) : (attempt += 1) {
+            if (self.stream == null) {
+                self.stream = Net.IpAddress.connect(&self.addr, self.io, .{ .mode = .stream }) catch continue;
+            }
+            const frame = try clientRequestFrame(self.allocator, id, @intFromEnum(kind), body);
+            defer self.allocator.free(frame);
+            var s = self.stream.?;
+            writeFrame(self.io, &s, frame) catch {
+                self.drop();
+                continue;
+            };
+            const rframe = readFrame(self.allocator, self.io, &s) catch {
+                self.drop();
+                continue;
+            };
+            defer self.allocator.free(rframe);
+            const parsed = parseClientResponse(rframe) orelse {
+                self.drop();
+                continue;
+            };
+            if (parsed.id != id) {
+                self.drop();
+                continue;
+            }
+            const resp = self.decode(kind, parsed) catch {
+                self.drop();
+                continue;
+            };
+            if (resp == .err and resp.err == .abort and attempt + 1 < attempts) {
+                // Back off a touch: the original may still be executing and
+                // an instant re-ask just earns another abort.
+                sleepMs(self.io, 10);
+                continue;
+            }
+            return resp;
+        }
+        return error.ClientExhausted;
+    }
+
+    /// Decode according to the kind WE asked (the wire carries no kind on
+    /// responses; a client always knows what it sent).
+    fn decode(self: *Client, kind: ClientKind, f: ClientResponseFrame) !message.Response {
+        if (f.result == 1) {
+            if (f.body.len != 1) return error.Corruption;
+            const e: message.ClientError = switch (f.body[0]) {
+                1 => .abort,
+                2 => .not_leader,
+                else => return error.Corruption,
+            };
+            return .{ .err = e };
+        }
+        if (f.result != 0) return error.Corruption;
+        return switch (kind) {
+            .read => .{ .read = try self.allocator.dupe(u8, f.body) }, // caller deinits
+            .write => .{ .write = try self.allocator.dupe(u8, f.body) },
+            .status => blk: {
+                if (f.body.len != 32) return error.Corruption;
+                break :blk .{ .status = .{
+                    .leader = std.mem.readInt(u64, f.body[0..8], .little),
+                    .term = std.mem.readInt(u64, f.body[8..16], .little),
+                    .commit_index = std.mem.readInt(u64, f.body[16..24], .little),
+                    .applied_index = std.mem.readInt(u64, f.body[24..32], .little),
+                } };
+            },
+            _ => error.Corruption,
+        };
+    }
+};
+
+/// Index embedded in a `.write` response body (applied entry index).
+pub fn writeResponseIndex(response: *const message.Response) ?Index {
+    if (response.* != .write or response.write.len < 8) return null;
+    return std.mem.readInt(u64, response.write[0..8], .little);
+}
+
 /// Wall-clock-driven cluster over loopback TCP: same scenarios as the
 /// deterministic simulator, with real sockets, threads and timeouts.
 /// Flakiness budget: generous deadlines (tens of seconds), sequential
@@ -890,8 +1379,26 @@ pub const NetCluster = struct {
     dirs: std.AutoHashMapUnmanaged(NodeID, []u8),
     down: std.AutoHashMapUnmanaged(NodeID, void),
     next_req_id: u64,
+    /// Dedicated pump thread for pure client-port tests (the test thread
+    /// blocks in socket I/O). EXCLUSIVE with harness mutators (propose,
+    /// kill, restart, runUntilLeader): those share the pump thread's
+    /// node-touching contract. Start it after leader election; stop it
+    /// before anything else.
+    pump_thread: ?std.Thread = null,
+    pump_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     /// Open `n` nodes (`1..=n`) on `port_base+1..=port_base+n`.
+    /// Client port for node `id` (peer port + offset; disjoint range).
+    pub const client_port_offset: u16 = 500;
+
+    pub fn clientPort(self: *const NetCluster, id: NodeID) u16 {
+        return self.port_base + client_port_offset + @as(u16, @intCast(id));
+    }
+
+    pub fn clientAddr(self: *const NetCluster, id: NodeID) Net.IpAddress {
+        return .{ .ip4 = .loopback(self.clientPort(id)) };
+    }
+
     pub fn open(
         allocator: std.mem.Allocator,
         io: Io,
@@ -956,14 +1463,36 @@ pub const NetCluster = struct {
         errdefer gpa.free(dirname);
         try self.dirs.put(gpa, id, dirname);
         errdefer _ = self.dirs.fetchRemove(id);
-        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), addrs, self.config, self.seed + id);
+        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), self.clientPort(id), addrs, self.config, self.seed + id);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
         errdefer _ = self.nodes.fetchRemove(id);
         try node.start();
     }
 
+    /// Start the dedicated pump loop (see `pump_thread`).
+    pub fn startPumps(self: *NetCluster) !void {
+        self.pump_stop.store(false, .release);
+        self.pump_thread = try std.Thread.spawn(.{}, pumpLoop, .{self});
+    }
+
+    pub fn stopPumps(self: *NetCluster) void {
+        self.pump_stop.store(true, .release);
+        if (self.pump_thread) |t| {
+            t.join();
+            self.pump_thread = null;
+        }
+    }
+
+    fn pumpLoop(self: *NetCluster) void {
+        while (!self.pump_stop.load(.acquire)) {
+            self.pumpAll() catch break;
+            sleepMs(self.io, 2);
+        }
+    }
+
     fn closeParts(self: *NetCluster) void {
+        self.stopPumps();
         var nit = self.nodes.valueIterator();
         while (nit.next()) |np| np.*.close();
         self.nodes.deinit(self.allocator);
@@ -1137,7 +1666,7 @@ pub const NetCluster = struct {
                 try addrs.put(gpa, kv.key_ptr.*, .{ .ip4 = .loopback(self.port_base + @as(u16, @intCast(kv.key_ptr.*))) });
             }
         }
-        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), &addrs, self.config, self.seed + id);
+        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), self.clientPort(id), &addrs, self.config, self.seed + id);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
         errdefer _ = self.nodes.fetchRemove(id);
@@ -1203,7 +1732,7 @@ pub const NetCluster = struct {
             try addrs.put(gpa, pid, .{ .ip4 = .loopback(self.port_base + @as(u16, @intCast(pid))) });
         }
         const dirname = self.dirs.get(id) orelse return error.UnknownNode;
-        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), &addrs, self.config, self.seed + id);
+        const node = try NetNode.open(gpa, self.io, id, dirname, self.port_base + @as(u16, @intCast(id)), self.clientPort(id), &addrs, self.config, self.seed + id);
         errdefer node.close();
         try self.nodes.put(gpa, id, node);
         errdefer _ = self.nodes.fetchRemove(id);
@@ -1219,6 +1748,8 @@ const net_test_config: Config = .{
     .snapshot_threshold = 0,
     // Wall clock here: keep snapshot resends well inside test deadlines.
     .snapshot_retry_ms = 200,
+    // Client handlers answer abort after this long (fast test failures).
+    .client_timeout_ms = 500,
 };
 
 fn openNetCluster(gpa: std.mem.Allocator, io: Io, base: []const u8, n: usize, port_base: u16) !*NetCluster {
@@ -1393,13 +1924,64 @@ test "net node lifecycle starts pumps stops cleanly" {
     defer dir.deleteTree(io, base) catch {};
     var addrs = std.AutoHashMapUnmanaged(NodeID, Io.net.IpAddress){};
     defer addrs.deinit(gpa);
-    var n = try NetNode.open(gpa, io, 1, "test-raft-ndebug-001/n1", test_port_base + 191, &addrs, net_test_config, 777);
+    var n = try NetNode.open(gpa, io, 1, "test-raft-ndebug-001/n1", test_port_base + 191, 0, &addrs, net_test_config, 777);
     defer n.close();
     try n.start();
     var i: usize = 0;
     while (i < 50) : (i += 1) {
         try n.pump();
     }
+}
+
+test "net client port serves writes, reads and status with forwarding" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const base = "test-raft-nc1-001";
+    var c = try openNetCluster(gpa, io, base, 3, test_port_base + 241);
+    defer {
+        c.close();
+        Io.Dir.cwd().deleteTree(io, base) catch {};
+    }
+    const lid = try c.runUntilLeader(30000);
+    // The test thread blocks in client I/O, so a pump thread drives the
+    // cluster from here on (exclusive with harness mutators).
+    try c.startPumps();
+    defer c.stopPumps();
+    var lead_cli = try Client.open(gpa, io, c.clientAddr(lid), @as(u64, @intCast(nowMs(io))));
+    defer lead_cli.deinit();
+    const set = try store_mod.encodeSet(gpa, "ck", "cv");
+    defer gpa.free(set);
+    var w = try lead_cli.request(.write, set, 200);
+    defer w.deinit(gpa);
+    try std.testing.expect(writeResponseIndex(&w).? > 0);
+    const getq = try store_mod.encodeGet(gpa, "ck");
+    defer gpa.free(getq);
+    var r = try lead_cli.request(.read, getq, 200);
+    defer r.deinit(gpa);
+    try std.testing.expect(r == .read);
+    try std.testing.expect(r.read.len > 0 and r.read[0] == 1);
+    var st = try lead_cli.request(.status, "", 200);
+    defer st.deinit(gpa);
+    try std.testing.expect(st == .status);
+    try std.testing.expectEqual(lid, st.status.leader);
+    // A follower's client port forwards through Raft.
+    var fid: NodeID = 1;
+    while (fid <= 3) : (fid += 1) {
+        if (fid != lid) break;
+    }
+    var fcli = try Client.open(gpa, io, c.clientAddr(fid), @as(u64, @intCast(nowMs(io))) ^ 0xA5A5_A5A5_A5A5_A5A5);
+    defer fcli.deinit();
+    const set2 = try store_mod.encodeSet(gpa, "fk2", "fv2");
+    defer gpa.free(set2);
+    var w2 = try fcli.request(.write, set2, 200);
+    defer w2.deinit(gpa);
+    try std.testing.expect(writeResponseIndex(&w2) != null);
+    const q2 = try store_mod.encodeGet(gpa, "fk2");
+    defer gpa.free(q2);
+    var r2 = try fcli.request(.read, q2, 200);
+    defer r2.deinit(gpa);
+    try std.testing.expect(r2 == .read);
+    try std.testing.expect(r2.read.len > 0 and r2.read[0] == 1);
 }
 
 test "dial backoff schedule is exponential and capped" {

@@ -62,6 +62,16 @@ pub const Config = struct {
     /// duplicate install as idempotent (already-covered snapshots ack
     /// immediately). Must be positive.
     snapshot_retry_ms: u32 = 30000,
+    /// Client-request dedup cache size (FIFO): retries carrying a known
+    /// RequestID are answered from the cache instead of being applied
+    /// twice. Bounds memory; eviction skips in-flight entries. Must be
+    /// positive and comfortably larger than concurrent in-flight requests.
+    dedup_capacity: usize = 4096,
+    /// TCP client-port: how long a connection handler waits for the pump to
+    /// produce an answer before replying abort (the client retries with the
+    /// same id; dedup makes that safe). Transport knob, lives here like the
+    /// send-queue caps. Must be positive.
+    client_timeout_ms: u32 = 10000,
     /// Largest single client command admitted (loud `error.CommandTooLarge`
     /// at propose time). Must fit comfortably inside one transport frame
     /// with envelope overhead; batches of commands are separately bounded
@@ -103,8 +113,12 @@ const Follower = struct {
     /// Wall-clock deadline for the next election start (redrawn on every
     /// heartbeat/vote/role change). Compared against `Node.now_ms`.
     election_deadline_ms: i64,
-    /// Locally-injected requests forwarded to the leader (for aborts).
-    forwarded: std.AutoHashMapUnmanaged(RequestID, void),
+    /// Locally-injected requests forwarded to the leader: id -> the ms of
+    /// the last forward. Doubles as the abort set and as the re-forward
+    /// window (a retry inside `client_timeout_ms` is presumed in flight;
+    /// after that the forward may have been lost, so it is sent again —
+    /// the leader's dedup is the only authority on applied-or-not).
+    forwarded: std.AutoHashMapUnmanaged(RequestID, i64),
 };
 
 const Candidate = struct {
@@ -129,6 +143,44 @@ const PendingRead = struct {
     reply_to: NodeID,
     id: RequestID,
     command: []u8, // owned
+};
+
+/// One dedup cache slot: a request still executing, or its final outcome
+/// (owned response, replayed to retries).
+const DedupEntry = union(enum) {
+    in_flight,
+    done: Response,
+};
+
+/// Bounded FIFO cache of client-request outcomes. In-flight duplicate
+/// retries are DROPPED (the original completion answers the requester);
+/// completed ones are replayed byte-identically to retries. Eviction skips
+/// in-flight entries — evicting one would let a late retry re-apply.
+/// Leader-local, in-memory: a leadership change loses the cache, so a
+/// retry that spans a failover may still apply twice. Replicated client
+/// sessions (the full fix) are a follow-up; see the design note.
+const Dedup = struct {
+    map: std.AutoHashMapUnmanaged(RequestID, DedupEntry) = .empty,
+    order: std.ArrayListUnmanaged(RequestID) = .empty, // insertion order
+    capacity: usize = 0,
+
+    fn deinit(self: *Dedup, gpa: std.mem.Allocator) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |e| switch (e.*) {
+            .in_flight => {},
+            .done => |*r| r.deinit(gpa),
+        };
+        self.map.deinit(gpa);
+        self.order.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+/// Classification of an incoming client request id (see Node.dedupBegin).
+const DedupOutcome = union(enum) {
+    fresh,
+    in_flight,
+    done: Response, // owned by the caller
 };
 
 /// In-flight snapshot bookkeeping for one peer: the image's last index
@@ -161,6 +213,7 @@ pub const RaftMetrics = struct {
     entries_applied: u64 = 0,
     reads_served: u64 = 0,
     client_aborts: u64 = 0,
+    requests_deduped: u64 = 0,
 
     pub fn addInto(self: *const RaftMetrics, acc: *RaftMetrics) void {
         acc.elections_started += self.elections_started;
@@ -172,6 +225,7 @@ pub const RaftMetrics = struct {
         acc.entries_applied += self.entries_applied;
         acc.reads_served += self.reads_served;
         acc.client_aborts += self.client_aborts;
+        acc.requests_deduped += self.requests_deduped;
     }
 };
 
@@ -197,6 +251,10 @@ pub const Node = struct {
     /// Carried on snapshots so reinstalling followers adopt config newer
     /// than their compacted-away conf entries.
     voters_index: Index = 0,
+    /// Client-request dedup cache (see Dedup). Lives outside the role:
+    /// a follower forwarding requests needs it too, and completions may
+    /// arrive after a role change.
+    dedup: Dedup = .{},
     config: Config,
     role: Role,
     term: Term,
@@ -244,6 +302,8 @@ pub const Node = struct {
         // instead of stalling replication at runtime.
         if (config.max_append_bytes < config.max_command_bytes) return error.InvalidConfig;
         if (config.snapshot_retry_ms == 0) return error.InvalidConfig;
+        if (config.dedup_capacity == 0) return error.InvalidConfig;
+        if (config.client_timeout_ms == 0) return error.InvalidConfig;
         const self = try allocator.create(Node);
         errdefer allocator.destroy(self);
         // Membership sources, in precedence order:
@@ -295,6 +355,7 @@ pub const Node = struct {
             .peers = try mpeers.toOwnedSlice(allocator),
             .voter_addrs = maddrs,
             .voters_index = init_voters_index,
+            .dedup = .{ .capacity = config.dedup_capacity },
             .config = config,
             .role = undefined,
             .term = 0,
@@ -369,6 +430,7 @@ pub const Node = struct {
         var ait = self.voter_addrs.iterator();
         while (ait.next()) |kv| self.allocator.free(kv.value_ptr.*);
         self.voter_addrs.deinit(self.allocator);
+        self.dedup.deinit(self.allocator);
         const alloc = self.allocator;
         self.* = undefined;
         alloc.destroy(self);
@@ -396,6 +458,97 @@ pub const Node = struct {
     pub fn freeVoters(gpa: std.mem.Allocator, vs: []types.Voter) void {
         for (vs) |*v| v.deinit(gpa);
         gpa.free(vs);
+    }
+
+    /// Classify an incoming client request id.
+    /// - `.fresh`: no entry existed; an in-flight marker is inserted and the
+    ///   caller MUST resolve it (dedupFinish on completion, dedupCancel if
+    ///   the request was refused synchronously).
+    /// - `.in_flight`: someone is already executing it; the caller drops the
+    ///   duplicate (the original completion answers the requester).
+    /// - `.done`: the cached outcome (owned by the caller) — replay it.
+    fn dedupBegin(self: *Node, id: RequestID) !DedupOutcome {
+        if (self.dedup.map.getPtr(id)) |e| {
+            self.metrics.requests_deduped += 1;
+            return switch (e.*) {
+                .in_flight => .in_flight,
+                .done => |*r| .{ .done = try r.clone(self.allocator) },
+            };
+        }
+        if (self.dedup.map.count() >= self.dedup.capacity) {
+            var i: usize = 0;
+            var evicted = false;
+            while (i < self.dedup.order.items.len) : (i += 1) {
+                const victim = self.dedup.order.items[i];
+                const e = self.dedup.map.getPtr(victim) orelse continue;
+                switch (e.*) {
+                    .in_flight => continue, // never evict a live request
+                    .done => |*r| {
+                        r.deinit(self.allocator);
+                        _ = self.dedup.map.remove(victim);
+                        _ = self.dedup.order.orderedRemove(i);
+                        evicted = true;
+                    },
+                }
+                break;
+            }
+            // All slots in flight: more concurrent distinct requests than
+            // the operator sized for. Loud, never silently double-apply.
+            if (!evicted) return error.TooManyPendingRequests;
+        }
+        try self.dedup.map.put(self.allocator, id, .in_flight);
+        errdefer _ = self.dedup.map.remove(id);
+        try self.dedup.order.append(self.allocator, id);
+        return .fresh;
+    }
+
+    /// Resolve an in-flight id with its final outcome (takes ownership).
+    /// The entry must exist (dedupBegin inserted it) and becomes `.done`.
+    fn dedupFinish(self: *Node, id: RequestID, response: Response) !void {
+        const e = self.dedup.map.getPtr(id).?;
+        switch (e.*) {
+            .in_flight => {},
+            .done => |*old| old.deinit(self.allocator),
+        }
+        e.* = .{ .done = response };
+    }
+
+    /// Drop an in-flight marker after a synchronous refusal: the caller
+    /// answered the client with an error, so nothing may be cached and a
+    /// retry must be free to try again.
+    fn dedupCancel(self: *Node, id: RequestID) void {
+        if (self.dedup.map.fetchRemove(id)) |kv| {
+            var e = kv.value;
+            switch (e) {
+                .in_flight => {},
+                .done => |*r| r.deinit(self.allocator),
+            }
+        }
+        for (self.dedup.order.items, 0..) |oid, i| {
+            if (oid == id) {
+                _ = self.dedup.order.orderedRemove(i);
+                return;
+            }
+        }
+    }
+
+    /// Complete one client request: cache the outcome for retries, then
+    /// answer this caller. Ownership of `response` moves here (same as
+    /// `respond`).
+    ///
+    /// ABORTS ARE NEVER CACHED: an abort means that attempt died (term
+    /// change, self-removal) and a retry must be free to execute again —
+    /// caching it would poison the id and hand every retry an instant
+    /// abort forever (found by the client-port test under seed 6, where
+    /// a leadership flap between connect and propose did exactly that).
+    fn completeClient(self: *Node, reply_to: NodeID, id: RequestID, response: Response) !void {
+        if (self.dedup.map.contains(id)) {
+            switch (response) {
+                .err => self.dedupCancel(id),
+                else => try self.dedupFinish(id, try response.clone(self.allocator)),
+            }
+        }
+        try self.respond(reply_to, id, response);
     }
 
     /// Deep-dupe a voter list (fully owned result). Used when a message
@@ -602,8 +755,19 @@ pub const Node = struct {
     }
 
     fn onMessage(self: *Node, env: *Envelope) !void {
-        if (env.term < self.term) return; // stale: drop
-        if (env.term > self.term) try self.stepDown(env.term);
+        // Client traffic is an application-level relay, not a Raft term
+        // claim: a forwarder's stale term must never silently drop it (the
+        // original bug stranded forwarded requests until the client gave
+        // up), and a higher term on a relay must not depose the receiver.
+        // Role dispatch below still decides who answers; stale leaders
+        // cannot complete quorum work anyway (see advanceCommit/ReadIndex).
+        switch (env.message) {
+            .client_request, .client_response => {},
+            else => {
+                if (env.term < self.term) return; // stale: drop
+                if (env.term > self.term) try self.stepDown(env.term);
+            },
+        }
         switch (self.role) {
             .follower => try self.onFollowerMessage(env),
             .candidate => try self.onCandidateMessage(env),
@@ -643,7 +807,7 @@ pub const Node = struct {
             .follower => |*f| {
                 var it = f.forwarded.keyIterator();
                 while (it.next()) |id| {
-                    try self.respond(types.local_client, id.*, .{ .err = .abort });
+                    try self.completeClient(types.local_client, id.*, .{ .err = .abort });
                     self.metrics.client_aborts += 1;
                 }
                 f.forwarded.clearRetainingCapacity();
@@ -652,12 +816,12 @@ pub const Node = struct {
             .leader => |*l| {
                 var wit = l.pending_writes.iterator();
                 while (wit.next()) |kv| {
-                    try self.respond(kv.value_ptr.reply_to, kv.value_ptr.id, .{ .err = .abort });
+                    try self.completeClient(kv.value_ptr.reply_to, kv.value_ptr.id, .{ .err = .abort });
                     self.metrics.client_aborts += 1;
                 }
                 l.pending_writes.clearRetainingCapacity();
                 for (l.pending_reads.items) |*r| {
-                    try self.respond(r.reply_to, r.id, .{ .err = .abort });
+                    try self.completeClient(r.reply_to, r.id, .{ .err = .abort });
                     self.metrics.client_aborts += 1;
                     self.allocator.free(r.command);
                 }
@@ -859,9 +1023,38 @@ pub const Node = struct {
         }
     }
 
-    /// Client write entrypoint (local). Non-leaders refuse; the harness routes.
+    /// Client write entrypoint (local). Non-leaders refuse; the harness
+    /// routes. Deduped by RequestID: a retry of a completed request replays
+    /// the cached result (same index) without appending; a retry while the
+    /// original is in flight is refused loudly (see `dedupBegin`).
     pub fn propose(self: *Node, command: []const u8, reply_to: NodeID, id: RequestID) !Index {
         if (self.role != .leader) return error.NotLeader;
+        switch (try self.dedupBegin(id)) {
+            .fresh => {},
+            .in_flight => return error.RequestInFlight,
+            .done => |r| {
+                switch (r) {
+                    .write => |b| {
+                        const idx: Index = if (b.len >= 8) std.mem.readInt(u64, b[0..8], .little) else 0;
+                        try self.respond(reply_to, id, r);
+                        return idx;
+                    },
+                    .err => |e| {
+                        try self.respond(reply_to, id, r);
+                        return switch (e) {
+                            .abort => error.Aborted,
+                            .not_leader => error.NotLeader,
+                        };
+                    },
+                    .read, .status => {
+                        var m = r;
+                        m.deinit(self.allocator);
+                        return error.RequestIdReused;
+                    },
+                }
+            },
+        }
+        errdefer self.dedupCancel(id);
         const idx = try self.appendAndReplicate(command);
         try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
         try self.advanceCommit();
@@ -957,8 +1150,18 @@ pub const Node = struct {
     }
 
     /// Client read entrypoint (local): ReadIndex flow. Non-leaders refuse.
+    /// Deduped like `propose` (a retried read replays its cached bytes).
     pub fn clientRead(self: *Node, command: []const u8, reply_to: NodeID, id: RequestID) !void {
         if (self.role != .leader) return error.NotLeader;
+        switch (try self.dedupBegin(id)) {
+            .fresh => {},
+            .in_flight => return error.RequestInFlight,
+            .done => |r| {
+                try self.respond(reply_to, id, r);
+                return;
+            },
+        }
+        errdefer self.dedupCancel(id);
         const l = &self.role.leader;
         l.read_seq += 1;
         const cmd = try self.allocator.dupe(u8, command);
@@ -1129,7 +1332,7 @@ pub const Node = struct {
                     std.mem.writeInt(u64, &out, next, .little);
                     const res = try self.allocator.dupe(u8, &out);
                     errdefer self.allocator.free(res);
-                    try self.respond(kv.value.reply_to, kv.value.id, .{ .write = res });
+                    try self.completeClient(kv.value.reply_to, kv.value.id, .{ .write = res });
                 }
                 continue;
             }
@@ -1141,7 +1344,7 @@ pub const Node = struct {
                 self.metrics.entries_applied += 1;
                 if (self.role == .leader) {
                     if (self.role.leader.pending_writes.fetchRemove(next)) |kv| {
-                        try self.respond(kv.value.reply_to, kv.value.id, .{ .err = .abort });
+                        try self.completeClient(kv.value.reply_to, kv.value.id, .{ .err = .abort });
                     }
                 }
                 continue;
@@ -1150,7 +1353,7 @@ pub const Node = struct {
             self.metrics.entries_applied += 1;
             if (self.role == .leader) {
                 if (self.role.leader.pending_writes.fetchRemove(next)) |kv| {
-                    try self.respond(kv.value.reply_to, kv.value.id, .{ .write = res });
+                    try self.completeClient(kv.value.reply_to, kv.value.id, .{ .write = res });
                 } else {
                     self.allocator.free(res);
                 }
@@ -1192,11 +1395,11 @@ pub const Node = struct {
             }
             const out = self.sm.read(self.sm.ctx, r.command) catch |err| {
                 std.log.warn("state machine read failed: {s}", .{@errorName(err)});
-                try self.respond(r.reply_to, r.id, .{ .err = .abort });
+                try self.completeClient(r.reply_to, r.id, .{ .err = .abort });
                 self.allocator.free(r.command);
                 continue;
             };
-            try self.respond(r.reply_to, r.id, .{ .read = out });
+            try self.completeClient(r.reply_to, r.id, .{ .read = out });
             self.metrics.reads_served += 1;
             self.allocator.free(r.command);
         }
@@ -1355,16 +1558,7 @@ pub const Node = struct {
                 try self.send(env.from, .{ .snapshot_response = .{ .ok = true } });
             },
             .client_request => |*c| {
-                if (f.leader) |leader| {
-                    // Rewrite reply_to to ourselves: the leader answers us and
-                    // we complete it locally (tracked in `forwarded`).
-                    var duped = try c.request.clone(self.allocator);
-                    errdefer duped.deinit(self.allocator);
-                    try self.send(leader, .{ .client_request = .{ .reply_to = self.id, .id = c.id, .request = duped } });
-                    try f.forwarded.put(self.allocator, c.id, {});
-                } else {
-                    try self.respond(c.reply_to, c.id, .{ .err = .abort });
-                }
+                try self.onClientRequest(c.reply_to, c.id, &c.request);
             },
             .client_response => |*c| {
                 // Complete only requests we actually forwarded (consuming the
@@ -1375,7 +1569,7 @@ pub const Node = struct {
                 if (f.forwarded.fetchRemove(c.id) != null) {
                     const moved = c.response;
                     c.response = .{ .err = .abort };
-                    try self.responses.append(self.allocator, .{ .id = c.id, .response = moved });
+                    try self.completeClient(types.local_client, c.id, moved);
                 }
             },
             .campaign_response, .heartbeat_response, .append_response, .read_response, .snapshot_response => {},
@@ -1401,8 +1595,7 @@ pub const Node = struct {
                 try self.onFollowerMessage(env);
             },
             .client_request => |*c| {
-                // No leader to serve or forward to while campaigning.
-                try self.respond(c.reply_to, c.id, .{ .err = .abort });
+                try self.onClientRequest(c.reply_to, c.id, &c.request);
             },
             // Candidates complete nothing: pre-candidacy forwards were
             // already aborted, and anything arriving now is stale.
@@ -1471,7 +1664,7 @@ pub const Node = struct {
                 try self.replicateTo(env.from);
             },
             .client_request => |*c| {
-                try self.serveClientRequest(c.reply_to, c.id, &c.request);
+                try self.onClientRequest(c.reply_to, c.id, &c.request);
             },
             // Leaders never receive legitimate responses (local completions
             // bypass messages; forwarded answers return to their forwarder).
@@ -1480,22 +1673,77 @@ pub const Node = struct {
         }
     }
 
+    /// Route one client request by role: the leader serves it, a follower
+    /// with a known leader forwards it (deduped at the forwarder so a retry
+    /// in flight never reaches the leader twice), everyone else aborts.
+    /// Shared by the network message path and the local client-port
+    /// injector so both behave identically.
+    fn onClientRequest(self: *Node, reply_to: NodeID, id: RequestID, request: *Request) !void {
+        switch (self.role) {
+            .leader => try self.serveClientRequest(reply_to, id, request),
+            .candidate => try self.completeClient(reply_to, id, .{ .err = .abort }),
+            .follower => |*f| {
+                const leader = f.leader orelse {
+                    try self.completeClient(reply_to, id, .{ .err = .abort });
+                    return;
+                };
+                // Relay, not a cache: a retry inside the forward window is
+                // presumed in flight and dropped (the first answer will
+                // come); after the window it is forwarded again, because
+                // the original may have been lost (stale term / dropped
+                // message) and the leader's dedup is the only authority on
+                // applied-or-not. Caching here instead would poison the id
+                // until a role change. Rewrite reply_to to ourselves: the
+                // leader answers us and we complete it locally.
+                if (f.forwarded.get(id)) |sent_ms| {
+                    if (self.now_ms - sent_ms < self.config.client_timeout_ms) {
+                        self.metrics.requests_deduped += 1; // in-flight retry
+                        return;
+                    }
+                }
+                var duped = try request.clone(self.allocator);
+                errdefer duped.deinit(self.allocator);
+                try self.send(leader, .{ .client_request = .{ .reply_to = self.id, .id = id, .request = duped } });
+                try f.forwarded.put(self.allocator, id, self.now_ms);
+            },
+        }
+    }
+
+    /// Local (in-process/TCP client port) entrypoint: behaves exactly like
+    /// a request received over the network from `reply_to` (local client).
+    pub fn localClientRequest(self: *Node, id: RequestID, request: *Request) !void {
+        try self.onClientRequest(types.local_client, id, request);
+    }
+
+    /// Fail a locally-injected request client-visibly (pump-side delivery
+    /// failure). The dedup cache marks it done, so a retry gets the abort
+    /// back immediately instead of hanging.
+    pub fn abortClient(self: *Node, id: RequestID) !void {
+        try self.completeClient(types.local_client, id, .{ .err = .abort });
+    }
+
     /// Serve one client request as leader, preserving the origin for replies.
+    /// Duplicate ids never reach the log twice: in-flight retries are
+    /// dropped silently (the original completion answers), completed ones
+    /// replay from the dedup cache.
     fn serveClientRequest(self: *Node, reply_to: NodeID, id: RequestID, request: *Request) !void {
         switch (request.*) {
             .write => |cmd| {
-                const idx = try self.appendAndReplicate(cmd);
-                try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
-                try self.advanceCommit();
+                _ = self.propose(cmd, reply_to, id) catch |err| switch (err) {
+                    // Duplicate while the original executes: answer a
+                    // retryable abort immediately (the client re-asks; the
+                    // dedup cache eventually replays the real outcome).
+                    // Silent dropping would strand a TCP handler until its
+                    // timeout for no reason.
+                    error.RequestInFlight => try self.respond(reply_to, id, .{ .err = .abort }),
+                    else => return err,
+                };
             },
             .read => |cmd| {
-                const l = &self.role.leader;
-                l.read_seq += 1;
-                const duped = try self.allocator.dupe(u8, cmd);
-                errdefer self.allocator.free(duped);
-                try l.pending_reads.append(self.allocator, .{ .seq = l.read_seq, .reply_to = reply_to, .id = id, .command = duped });
-                for (self.peers) |p| try self.send(p, .{ .read = .{ .seq = l.read_seq } });
-                if (self.peers.len == 0) try self.advanceReads();
+                self.clientRead(cmd, reply_to, id) catch |err| switch (err) {
+                    error.RequestInFlight => try self.respond(reply_to, id, .{ .err = .abort }),
+                    else => return err,
+                };
             },
             .status => {
                 try self.respond(reply_to, id, .{ .status = .{
