@@ -83,6 +83,8 @@ failover:    reconfigure/failover(new_epoch)，必须显式且严格更大
 - `dd23013` generation fencing…：Op.epoch 盖章 + 落盘代际 + `StaleEpoch/EpochRegression` + 多故障转移/跨代 rejoin 测试。
 - `3b8f473` raft membership…：Raft 侧成员变更（复制协议仍假设成员视图稳定，文档已声明边界）。
 - `c6d50a5` ring placement…：key 级归属层（`Ring/preflist/Quorum/HandoffBatch`），消费 Raft 已确认选民，不管成员发现；见算法篇 `ring-vnode.md` + 结构篇 `ring.md`。
+- `fb06d06` ring round two…：稳定认领 + 两阶段成员变更 + 反熵摘要与按格修复。
+- `db978fd` ring round three…：分页搬家（`scanPage` + 游标 + 预算）+ hinted handoff 暂存归还（`hints.zig`）+ 按前缀 quorum + 覆盖折叠。
 
 ## 6 动手玩（3 个实验）
 

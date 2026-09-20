@@ -21,7 +21,7 @@
 | 12 | `tcp-codec.md` 信封礼仪 | Envelope→u32 len+载荷（大包分片）；客户端接单 | 编解码 O(n)；64MB封顶；队列有界 | `src/raft/raft_codec.zig:encode/decode/chunkEncode` + `src/raft/raft_net.zig:NetNode/Client` | `1caac21, fd1e46e, 984b230, 3b8f473, ca2d80d` |
 | 13 | ★ `txn-si.md` 快照隔离 | 读写集→原子提交/abort | 冲突检查 O(写集) | `src/txn/txn.zig:Txn/savepoint` + `src/kv/db.zig:hasConflict/tryLock` | `ab7f6f0, a355461, 8b69c1e` |
 | 14 | `sql.md` 三段式 | SQL串→行；向量 KNN（精确/IVF） | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d)/候选窄化 | `src/sql/sql_lex/parse/exec/value/eval/scope.zig` + `src/vec/vec_codec/vec_index.zig` | `496680d, 9308f35, d3e9d10, 9b26bae, 53bc324, 58cf3b0` + `docs/21,24` |
-| 15 | `ring-vnode.md` 信箱墙与管家 | key→格主/preflist；成员变→搬家计划 | 查格 O(1)；搬家 O(P)；quorum O(1) | `src/replication/ring.zig:Ring/planHandoff/Quorum/Coverage` | `c6d50a5` |
+| 15 | `ring-vnode.md` 信箱墙与管家 | key→格主/preflist；成员变→搬家计划 | 查格 O(1)；搬家 O(P)；quorum O(1) | `src/replication/ring.zig:Ring/planHandoff/Quorum/Coverage` + `hints.zig` + `kv.zig:scanPage` | `c6d50a5, fb06d06, db978fd` |
 
 ★ 必会面试题（8 个）：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法论、SI 事务、WAL 恢复。
 
