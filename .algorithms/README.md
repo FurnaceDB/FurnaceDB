@@ -14,13 +14,13 @@
 | 5 | ★ `prefix-coding.md` 省纸术 | 有序key→shared/varint | 查 O(logR+16)；`restart=16` | `src/kv/sstable.zig:restart_interval` + `src/kv/util.zig:encodeUvarint/decodeUvarint` | `104d6f2, f74f507` |
 | 6 | `compression.md` 打包术 | 块→更小块 | Snappy快/LZ4中/Zstd最瘪；1GB封顶 | `src/kv/compression.zig` + `snappy/lz4/zstd.zig:encode/decode/dlopen` | `870ba01, 5e1dbca, 104d6f2` |
 | 7 | ★ `crc.md` 火漆印 | 数据→masked_crc；脏→Corruption | O(n) hash，可忽略 | `src/kv/util.zig:crc32c/maskCrc/checkedSlice` | `f74f507, 1caac21` |
-| 8 | ★ `raft.md` 选馆长抄书 | 命令→多数复制提交 | 写 1RTT多数派；读 ReadIndex | `src/raft/raft_node.zig:Node.tick/propose` + `src/raft/raft_cluster.zig:Cluster.tick` | `6dddbe5, dcdba66, f74f507, d5c22dd` |
-| 9 | ★ `chaos.md` 导演排练 | seed+故障→收敛+metrics | 秒~分钟；seed1..6矩阵 | `src/kv/util.zig:testSeed` + `Cluster.tick/tickN` | `d5c22dd, aab5739, 104d6f2` |
+| 8 | ★ `raft.md` 选馆长抄书 | 命令→多数复制提交；加/减分馆；客户端接单去重 | 写 1RTT多数派；读 ReadIndex；成员单步；重试查表 O(1) | `src/raft/raft_node.zig:Node.tick/propose/proposeConfChange/onClientRequest` + `src/raft/raft_net.zig:NetNode/Client` | `6dddbe5, dcdba66, f74f507, d5c22dd, fba38b9, 62ab5c5, 984b230, 3b8f473, ca2d80d` |
+| 9 | ★ `chaos.md` 导演排练 | seed+故障→收敛+metrics | 秒~分钟；seed1..6矩阵；逻辑毫秒钟 | `src/kv/util.zig:testSeed` + `Cluster.tick/tickN`（`tick(now_ms)`） | `d5c22dd, aab5739, 104d6f2, 62ab5c5` |
 | 10 | `hostile.md` 脏水 | 脏输入→Corruption（不panic） | 毫秒~秒；300轮变异 | `src/hostile_test.zig` + `decodeUvarint/open` | `104d6f2, 496680d` |
-| 11 | `replication-protocols.md` 送货选型 | 写→Receipt；读分级 | 主备1主/链O(链长)/同步双确认 | `src/replication/repl_core.zig:Journal` + `chain/replication/primary_backup` | `680e19e, 998307f` + `docs/18,19` |
-| 12 | `tcp-codec.md` 信封礼仪 | Envelope→u32 len+载荷 | 编解码 O(n)；64MB封顶 | `src/raft/raft_codec.zig:encode/decode` + `src/raft/raft_net.zig:NetCluster` | `1caac21, fd1e46e` |
+| 11 | `replication-protocols.md` 送货选型 | 写→Receipt；读分级；代际防僵尸 | 主备1主/链O(链长)/同步双确认；围栏查代际 O(1) | `src/replication/repl_core.zig:Journal/Op.epoch` + `chain/replication/primary_backup` | `680e19e, 998307f, dd23013` + `docs/18,19` |
+| 12 | `tcp-codec.md` 信封礼仪 | Envelope→u32 len+载荷（大包分片）；客户端接单 | 编解码 O(n)；64MB封顶；队列有界 | `src/raft/raft_codec.zig:encode/decode/chunkEncode` + `src/raft/raft_net.zig:NetNode/Client` | `1caac21, fd1e46e, 984b230, 3b8f473, ca2d80d` |
 | 13 | ★ `txn-si.md` 快照隔离 | 读写集→原子提交/abort | 冲突检查 O(写集) | `src/txn/txn.zig:Txn/savepoint` + `src/kv/db.zig:hasConflict/tryLock` | `ab7f6f0, a355461, 8b69c1e` |
-| 14 | `sql.md` 三段式 | SQL串→行 | 点查 O(log n)；JOIN O(n×m) | `src/sql_lex/parse/exec.zig` | `496680d, 9308f35` + `docs/21` |
+| 14 | `sql.md` 三段式 | SQL串→行；向量 KNN（精确/IVF） | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d)/候选窄化 | `src/sql/sql_lex/parse/exec/value/eval/scope.zig` + `src/vec/vec_codec/vec_index.zig` | `496680d, 9308f35, d3e9d10, 9b26bae, 53bc324, 58cf3b0` + `docs/21,24` |
 
 ★ 必会面试题（8 个）：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法论、SI 事务、WAL 恢复。
 

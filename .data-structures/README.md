@@ -18,8 +18,8 @@
 | 10 | [合并迭代器](merging-iterator.md) | 多路归并+快照+煮锅 | 构造 O(n log n) | `src/kv/iterator.zig: DBIterator/IterOptions` + `src/kv/merger.zig: Merger` | `e4c6e03, 870ba01, c8c1320, 9130462, 014ab8d` | 第 3 批 |
 | 11 | [写批](batch.md) | 原子提交组 | O(ops log n) | `src/kv/batch.zig: Batch` + `DB.apply` | `e4c6e03, ab92fea` | 第 3 批 |
 | 12 | [Blob](blob.md) | 大值分离+GC | 读写 O(val) | `src/kv/blob.zig: BlobHandle/handle_len=44` | `e4c6e03, 870ba01, 8b69c1e, 4db914b` | 第 3 批 |
-| 13 | [Raft 日志](raft-log.md) | 选主复制提交 | 消息 O(n) | `src/raft/raft_log.zig: RaftLog` + `src/raft/raft_node.zig: Node` | `6dddbe5, dcdba66, f74f507` | 第 4 批 |
-| 14 | [复制状态](replication.md) | 角色回执延迟故障转移 | 写 O(n) 消息 | `src/replication/replication.zig: Replication/Receipt` + `chain/primary_backup/repl_core` | `680e19e, aab5739, 998307f` | 随 Raft |
+| 13 | [Raft 日志](raft-log.md) | 选主复制提交 + 成员变更 + 客户端去重 | 消息 O(n)；conf 条目 O(1)；去重查表 O(1) | `src/raft/raft_log.zig: RaftLog` + `src/raft/raft_node.zig: Node` | `6dddbe5, dcdba66, f74f507, fba38b9, 62ab5c5, 3b8f473, ca2d80d` | 第 4 批 |
+| 14 | [复制状态](replication.md) | 角色回执延迟故障转移 + 代际围栏 | 写 O(n) 消息；围栏 O(1) | `src/replication/replication.zig: Replication/Receipt` + `chain/primary_backup/repl_core`（`Op.epoch`） | `680e19e, aab5739, 998307f, dd23013` | 随 Raft |
 | 15 | [MVCC 事务](mvcc-txn.md) | 快照隔离+UNIQUE 索引 | 提交 O(写集 log n) | `src/txn/txn.zig: Txn/Savepoint/SeenSchema` | `ab7f6f0, a355461, 8b69c1e, 9308f35` | 第 4 批 |
 
 ## 3 条学习路线
