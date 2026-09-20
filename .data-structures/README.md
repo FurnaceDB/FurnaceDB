@@ -1,4 +1,4 @@
-# 数据结构地图：15 种结构的索引与路线
+# 数据结构地图：16 种结构的索引与路线
 
 > 给学数据结构 / 数据库的学生：每篇独立可读，中文写作，ASCII 图 + 表格。行号漂移时以符号名为准，不编造（核实方式：`git show <hash> --stat` + 搜符号名）。
 
@@ -21,6 +21,7 @@
 | 13 | [Raft 日志](raft-log.md) | 选主复制提交 + 成员变更 + 客户端去重 | 消息 O(n)；conf 条目 O(1)；去重查表 O(1) | `src/raft/raft_log.zig: RaftLog` + `src/raft/raft_node.zig: Node` | `6dddbe5, dcdba66, f74f507, fba38b9, 62ab5c5, 3b8f473, ca2d80d` | 第 4 批 |
 | 14 | [复制状态](replication.md) | 角色回执延迟故障转移 + 代际围栏 | 写 O(n) 消息；围栏 O(1) | `src/replication/replication.zig: Replication/Receipt` + `chain/primary_backup/repl_core`（`Op.epoch`） | `680e19e, aab5739, 998307f, dd23013` | 随 Raft |
 | 15 | [MVCC 事务](mvcc-txn.md) | 快照隔离+UNIQUE 索引 | 提交 O(写集 log n) | `src/txn/txn.zig: Txn/Savepoint/SeenSchema` | `ab7f6f0, a355461, 8b69c1e, 9308f35` | 第 4 批 |
+| 16 | [一致性哈希环](ring.md) | 格号→主人；搬家三段式 | 查格 O(1)；搬家 O(P) | `src/replication/ring.zig:Ring/Move/HandoffBatch` | `c6d50a5` | 随 Raft |
 
 ## 3 条学习路线
 
@@ -28,7 +29,7 @@
 
 **路线 B——数据库进阶（1 周）**：A + Manifest → 合并迭代器 → 写批 → Blob → 布隆/缓存。每篇加看 §4 源码 + §6 实验；对照 `docs/01–08` 故事版；跑 `Lab3` 量压缩比与缓存命中。产出：能讲清 flush/compaction/GC/剪枝，能调 `block_cache_capacity`。
 
-**路线 C——分布式扩展（2 周）**：B + Raft 日志 → 复制状态 → MVCC 事务。每篇重点 §2（不用会怎样）+ §5 演进链；跑 `Lab4`（杀主/分区/重选）+ 双句柄隔离实验；读 `docs/09/13/18/19/22`。产出：能手推 failover，能解释 commit/apply、Receipt、WriteConflict。
+**路线 C——分布式扩展（2 周）**：B + Raft 日志 → 复制状态 → 一致性哈希环 → MVCC 事务。每篇重点 §2（不用会怎样）+ §5 演进链；跑 `Lab4`（杀主/分区/重选）+ 双句柄隔离实验；读 `docs/09/13/18/19/22`。产出：能手推 failover，能解释 commit/apply、Receipt、WriteConflict。
 
 ## 阅读约定
 
