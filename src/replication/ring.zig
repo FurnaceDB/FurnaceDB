@@ -58,18 +58,25 @@ fn sortIds(ids: []NodeID) void {
 
 /// Validate a voter set before it becomes placement truth: empty, zero,
 /// and duplicated ids are all operator/config bugs, rejected loudly.
-fn checkVoters(gpa: std.mem.Allocator, voters: []const NodeID) !void {
+/// Returns the owned, ascending-sorted ids for deterministic assignment.
+fn sortedVoters(gpa: std.mem.Allocator, voters: []const NodeID) ![]NodeID {
     if (voters.len == 0) return error.EmptyMembership;
-    for (voters) |id| {
+    const out = try gpa.dupe(NodeID, voters);
+    errdefer gpa.free(out);
+    for (out) |id| {
         if (id == 0) return error.BadNodeID;
     }
-    const sorted = try gpa.dupe(NodeID, voters);
-    defer gpa.free(sorted);
-    sortIds(sorted);
+    sortIds(out);
     var i: usize = 1;
-    while (i < sorted.len) : (i += 1) {
-        if (sorted[i] == sorted[i - 1]) return error.DuplicateNode;
+    while (i < out.len) : (i += 1) {
+        if (out[i] == out[i - 1]) return error.DuplicateNode;
     }
+    return out;
+}
+
+fn checkVoters(gpa: std.mem.Allocator, voters: []const NodeID) !void {
+    const sorted = try sortedVoters(gpa, voters);
+    gpa.free(sorted);
 }
 
 fn hashPartition(p: Partition) u64 {
@@ -93,6 +100,22 @@ pub const Move = struct {
     partition: Partition,
     from: NodeID,
     to: NodeID,
+};
+
+/// A proposed owner table plus the moves it implies, computed without
+/// touching the live ring. See `Ring.stageMembership`/`commitPlan`.
+pub const StagedPlan = struct {
+    partitions: u32,
+    owners: []NodeID, // len == partitions once staged (empty after commit)
+    moves: []Move, // ascending partitions (empty after commit)
+
+    pub fn deinit(self: *StagedPlan, gpa: std.mem.Allocator) void {
+        // Length guards: a committed plan holds `&.{} static empties,
+        // which must never be freed.
+        if (self.owners.len > 0) gpa.free(self.owners);
+        if (self.moves.len > 0) gpa.free(self.moves);
+        self.* = undefined;
+    }
 };
 
 /// The ring: placement truth plus explicit liveness marks. `owners` has
@@ -152,29 +175,72 @@ pub const Ring = struct {
         self.* = undefined;
     }
 
-    /// Replace the voter set (the Raft-membership entry point): rebuild
-    /// owners deterministically, prune down-marks for departed members,
-    /// and return the ownership moves the handoff path must execute.
-    /// `self` is untouched when this fails.
+    /// Replace the voter set (the Raft-membership entry point): stable
+    /// claim keeps every owner that remains a member, hands orphaned
+    /// partitions to the least-loaded members, and rebalances toward the
+    /// canonical balance; down-marks for departed members are pruned.
+    /// Returns the ownership moves the handoff path must execute.
+    /// `self` is untouched when this fails (`stage` then `commit`).
     pub fn syncMembership(self: *Ring, gpa: std.mem.Allocator, voters: []const NodeID) ![]Move {
-        var fresh = try Ring.build(gpa, self.partitions, voters);
-        errdefer fresh.deinit();
-        const moves = try planHandoff(gpa, self, &fresh);
-        errdefer gpa.free(moves);
-        gpa.free(self.owners);
-        self.owners = fresh.owners;
-        fresh.owners = &.{};
+        var staged = try self.stageMembership(gpa, voters);
+        errdefer staged.deinit(gpa);
+        return self.commitPlan(&staged);
+    }
+
+    /// Preview a membership change WITHOUT touching the live ring (riak
+    /// "cluster plan"): the proposed owner table plus the moves it implies,
+    /// both owned by the caller. Inspect, then `commitPlan` — or drop it.
+    pub fn stageMembership(self: *const Ring, gpa: std.mem.Allocator, voters: []const NodeID) !StagedPlan {
+        const members = try sortedVoters(gpa, voters);
+        defer gpa.free(members);
+        const owners = try claimOwners(gpa, self.partitions, self.owners, members);
+        errdefer gpa.free(owners);
+        var moves: std.ArrayList(Move) = .empty;
+        errdefer moves.deinit(gpa);
+        for (self.owners, 0..) |from, p| {
+            const to = owners[p];
+            if (from != to) try moves.append(gpa, .{
+                .partition = @intCast(p),
+                .from = from,
+                .to = to,
+            });
+        }
+        return .{
+            .partitions = self.partitions,
+            .owners = owners,
+            .moves = try moves.toOwnedSlice(gpa),
+        };
+    }
+
+    /// Adopt a staged plan (riak "cluster commit"): the live ring takes the
+    /// proposed owners, down-marks for departed members are pruned, and the
+    /// plan's moves are handed to the caller for the handoff path. The plan
+    /// is consumed (safe to `deinit` afterwards — it frees nothing twice).
+    /// Cannot fail: adoption is pointer swaps plus map removals only.
+    pub fn commitPlan(self: *Ring, plan: *StagedPlan) []Move {
+        std.debug.assert(plan.partitions == self.partitions);
+        std.debug.assert(plan.owners.len == self.partitions);
+        self.allocator.free(self.owners);
+        self.owners = plan.owners;
+        plan.owners = &.{};
         // Prune liveness marks for departed members: a stale "down" for a
         // node that no longer exists would otherwise poison every future
-        // alive-preflist that overlaps it.
-        var drop: std.ArrayList(NodeID) = .empty;
-        defer drop.deinit(gpa);
-        var it = self.down.keyIterator();
-        while (it.next()) |id| {
-            if (!self.containsOwner(id.*)) try drop.append(gpa, id.*);
+        // alive-preflist that overlaps it. Restart-after-remove keeps the
+        // iteration valid (no allocation, no failure).
+        var clean = false;
+        while (!clean) {
+            clean = true;
+            var it = self.down.keyIterator();
+            while (it.next()) |id| {
+                if (!self.containsOwner(id.*)) {
+                    _ = self.down.remove(id.*);
+                    clean = false;
+                    break;
+                }
+            }
         }
-        for (drop.items) |id| _ = self.down.remove(id);
-        fresh.down.deinit(gpa);
+        const moves = plan.moves;
+        plan.moves = &.{};
         return moves;
     }
 
@@ -352,6 +418,82 @@ pub fn planHandoff(gpa: std.mem.Allocator, old: *const Ring, new: *const Ring) !
     return out.toOwnedSlice(gpa);
 }
 
+/// Stable claim for a membership change: keep every owner that remains a
+/// member, hand orphaned partitions (whose owner left) to the least-loaded
+/// members, then rebalance toward the canonical balance (first
+/// `P % n` members hold one extra). Deterministic in every tie-break
+/// (ascending member id, ascending partition), so all nodes compute the
+/// identical table from the identical voter set — no gossip needed.
+///
+/// Minimal-move in the precise sense: no partition whose owner is still a
+/// member changes hands unless balance demands it. Each rebalance step
+/// moves one partition from an over-target member to an under-target one,
+/// shrinking total deviation by exactly 2, so the loop terminates.
+fn claimOwners(
+    gpa: std.mem.Allocator,
+    partitions: u32,
+    old_owners: []const NodeID,
+    members: []const NodeID, // sorted, validated, non-empty
+) ![]NodeID {
+    std.debug.assert(members.len > 0);
+    std.debug.assert(old_owners.len == partitions);
+    const n = members.len;
+    const np: usize = partitions;
+    const owners = try gpa.dupe(NodeID, old_owners);
+    errdefer gpa.free(owners);
+    // Orphan partitions whose owner left (0 is never a valid NodeID, so it
+    // is a safe "unclaimed" sentinel inside this function only).
+    for (owners) |*o| {
+        if (std.mem.indexOfScalar(NodeID, members, o.*) == null) o.* = 0;
+    }
+    const base: usize = np / n;
+    const rem: usize = np % n;
+    const counts = try gpa.alloc(usize, n);
+    defer gpa.free(counts);
+    @memset(counts, 0);
+    const targets = try gpa.alloc(usize, n);
+    defer gpa.free(targets);
+    for (0..n) |i| targets[i] = base + (if (i < rem) @as(usize, 1) else 0);
+    for (owners) |o| {
+        if (o == 0) continue;
+        counts[std.mem.indexOfScalar(NodeID, members, o).?] += 1;
+    }
+    // Orphans, ascending partition, to the least-loaded under-target
+    // member (tie: lowest member). An orphan implies total deficit, so a
+    // recipient always exists.
+    for (owners) |*o| {
+        if (o.* != 0) continue;
+        var best: ?usize = null;
+        for (members, 0..) |_, j| {
+            if (counts[j] >= targets[j]) continue;
+            if (best == null or counts[j] < counts[best.?]) best = j;
+        }
+        const j = best orelse unreachable; // deficit exists: see above
+        o.* = members[j];
+        counts[j] += 1;
+    }
+    // Rebalance over-target donors into under-target recipients. Donor and
+    // recipient are re-picked every step (counts move), ties go to the
+    // lowest member id, and the moved partition is always the donor's
+    // lowest-numbered one.
+    while (true) {
+        var donor: ?usize = null;
+        var recip: ?usize = null;
+        for (members, 0..) |_, j| {
+            if (counts[j] > targets[j] and (donor == null or counts[j] > counts[donor.?])) donor = j;
+            if (counts[j] < targets[j] and (recip == null or counts[j] < counts[recip.?])) recip = j;
+        }
+        const d = donor orelse break;
+        const r = recip orelse break;
+        var q: u32 = 0;
+        while (owners[q] != members[d]) : (q += 1) {}
+        owners[q] = members[r];
+        counts[d] -= 1;
+        counts[r] += 1;
+    }
+    return owners;
+}
+
 /// Quorum parameters (riak_core N/R/W): N replicas coordinate, W acks
 /// complete a write, R matching reads complete a read. `r + w > n` is
 /// required so every read quorum overlaps every write quorum
@@ -465,6 +607,92 @@ pub fn verifyHandoffKeys(dest: kv_mod.KvStore, gpa: std.mem.Allocator, batch: *c
     }
 }
 
+/// Collect one partition's keys under `prefix` (same ownership rules as
+/// `collectHandoffKeys`, including the reserved-key count). Repair uses
+/// this: unlike ownership handoff, repair keeps the source — copy plus
+/// verify, no delete.
+pub fn collectPartitionKeys(
+    gpa: std.mem.Allocator,
+    source: kv_mod.KvStore,
+    ring: *const Ring,
+    partition: Partition,
+    prefix: []const u8,
+) !HandoffBatch {
+    if (partition >= ring.partitions) return error.BadPartition;
+    const all = try source.scan(gpa, prefix);
+    var out: std.ArrayList(kv_mod.KV) = .empty;
+    errdefer {
+        kv_mod.freeKVs(gpa, out.items);
+        out.deinit(gpa);
+    }
+    var stats = HandoffStats{ .scanned = all.len };
+    for (all) |kv| {
+        if (isReserved(kv.key)) {
+            stats.skipped_reserved += 1;
+            gpa.free(kv.key);
+            gpa.free(kv.value);
+            continue;
+        }
+        if (partitionForKey(kv.key, ring.partitions) != partition) {
+            gpa.free(kv.key);
+            gpa.free(kv.value);
+            continue;
+        }
+        try out.append(gpa, kv);
+        stats.collected += 1;
+    }
+    gpa.free(all);
+    return .{ .keys = try out.toOwnedSlice(gpa), .stats = stats };
+}
+
+/// Order-free digest of one partition's live user keys under `prefix`:
+/// XOR of per-key hashes. Keys are unique per store, so each (key, value)
+/// contributes exactly once; equal live sets give equal digests,
+/// regardless of write order. Reserved keys are excluded (control plane
+/// has its own checks). Two stores that agree on every partition have
+/// converged over this namespace — that is the repair target.
+pub fn partitionDigest(
+    store: kv_mod.KvStore,
+    gpa: std.mem.Allocator,
+    ring: *const Ring,
+    partition: Partition,
+    prefix: []const u8,
+) !u64 {
+    if (partition >= ring.partitions) return error.BadPartition;
+    const all = try store.scan(gpa, prefix);
+    defer kv_mod.freeKVs(gpa, all);
+    var acc: u64 = 0;
+    for (all) |*kv| {
+        if (isReserved(kv.key)) continue;
+        if (partitionForKey(kv.key, ring.partitions) != partition) continue;
+        acc ^= std.hash.Wyhash.hash(0, kv.key) ^ std.hash.Wyhash.hash(0, kv.value);
+    }
+    return acc;
+}
+
+/// Partitions (ascending) whose digests differ between two stores: the
+/// repair set. Empty means converged over this namespace. Repair is
+/// `collectPartitionKeys` + `applyHandoffKeys` + `verifyHandoffKeys` per
+/// listed partition — the same tested path as ownership handoff, minus
+/// the delete.
+pub fn divergentPartitions(
+    gpa: std.mem.Allocator,
+    a: kv_mod.KvStore,
+    b: kv_mod.KvStore,
+    ring: *const Ring,
+    prefix: []const u8,
+) ![]Partition {
+    var out: std.ArrayList(Partition) = .empty;
+    errdefer out.deinit(gpa);
+    var p: Partition = 0;
+    while (p < ring.partitions) : (p += 1) {
+        const da = try partitionDigest(a, gpa, ring, p, prefix);
+        const db = try partitionDigest(b, gpa, ring, p, prefix);
+        if (da != db) try out.append(gpa, p);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// Delete a VERIFIED batch from the source in one backend batch. Callers
 /// must `verifyHandoffKeys` first: deleting an unverified batch could drop
 /// keys the destination never received.
@@ -547,54 +775,116 @@ test "placement is deterministic and preflists walk forward" {
     }
 }
 
-test "syncMembership plans every move exactly once and prunes down marks" {
+test "syncMembership is stable, balanced, complete, and prunes" {
+    const gpa = std.testing.allocator;
+    var ring = try Ring.build(gpa, 12, &[_]NodeID{ 1, 2, 3 });
+    defer ring.deinit();
+    const before = try gpa.dupe(NodeID, ring.owners);
+    defer gpa.free(before);
+    try ring.markDown(2);
+    // Join: existing members may shed AND (when the hash bootstrap left
+    // them under target) receive — balance is the goal, not "only the
+    // joiner moves". What must hold: moves stay inside the membership,
+    // sources match the pre-change owners, and the joiner gains to target.
+    const moves = try ring.syncMembership(gpa, &[_]NodeID{ 1, 2, 3, 4 });
+    defer gpa.free(moves);
+    try std.testing.expect(moves.len > 0);
+    for (moves) |m| {
+        try std.testing.expect(m.from != m.to);
+        try std.testing.expect(m.from == 1 or m.from == 2 or m.from == 3);
+        try std.testing.expect(m.to == 1 or m.to == 2 or m.to == 3 or m.to == 4);
+        try std.testing.expectEqual(before[m.partition], m.from);
+    }
+    // Determinism: the same change stages identically twice.
+    var staged = try ring.stageMembership(gpa, &[_]NodeID{ 1, 2, 3, 4 });
+    defer staged.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), staged.moves.len); // already applied: no-op
+    var counts = [_]usize{ 0, 0, 0, 0 };
+    for (ring.owners) |o| counts[o - 1] += 1;
+    // Canonical balance for 12/4: exactly 3 each.
+    for (counts) |c| try std.testing.expectEqual(@as(usize, 3), c);
+    // Completeness: the plan lists exactly the changed partitions.
+    var listed: usize = 0;
+    for (before, 0..) |o, p| {
+        if (o != ring.owners[p]) listed += 1;
+    }
+    try std.testing.expectEqual(moves.len, listed);
+    // Down marks for members survive; leave prunes the departed.
+    try std.testing.expect(ring.down.contains(2));
+    const mid = try gpa.dupe(NodeID, ring.owners);
+    defer gpa.free(mid);
+    const moves2 = try ring.syncMembership(gpa, &[_]NodeID{ 1, 2, 4 });
+    defer gpa.free(moves2);
+    // Leave: every orphan (previously owned by 3) moves exactly once
+    // with from == 3, and nothing ever targets the departed member.
+    var orphans: usize = 0;
+    for (mid, 0..) |o, p| {
+        if (o != 3) continue;
+        orphans += 1;
+        var found = false;
+        for (moves2) |m| {
+            if (m.partition == p) {
+                found = true;
+                try std.testing.expectEqual(@as(NodeID, 3), m.from);
+                try std.testing.expect(m.to != 3);
+            }
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(orphans > 0);
+    for (moves2) |m| {
+        try std.testing.expectEqual((try ring.owner(m.partition)), m.to);
+    }
+    try std.testing.expect(!ring.down.contains(3));
+    // Balance again for 12/3: exactly 4 each.
+    var counts2 = [_]usize{ 0, 0, 0, 0, 0 };
+    for (ring.owners) |o| counts2[o - 1] += 1;
+    try std.testing.expectEqual(@as(usize, 4), counts2[0]);
+    try std.testing.expectEqual(@as(usize, 4), counts2[1]);
+    try std.testing.expectEqual(@as(usize, 0), counts2[2]);
+    try std.testing.expectEqual(@as(usize, 4), counts2[3]);
+    // Mismatched shapes still fail loudly.
+    var other = try Ring.build(gpa, 16, &[_]NodeID{ 1, 2 });
+    defer other.deinit();
+    try std.testing.expectError(error.RingMismatch, planHandoff(gpa, &ring, &other));
+}
+
+test "stage previews without touching, commit adopts" {
     const gpa = std.testing.allocator;
     var ring = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2 });
     defer ring.deinit();
-    try ring.markDown(2);
-    try std.testing.expect(!ring.isUp(2));
-    const moves = try ring.syncMembership(gpa, &[_]NodeID{ 1, 2, 3 });
+    const before = try gpa.dupe(NodeID, ring.owners);
+    defer gpa.free(before);
+    var staged = try ring.stageMembership(gpa, &[_]NodeID{ 1, 2, 3 });
+    defer staged.deinit(gpa);
+    // Staging changed nothing live...
+    try std.testing.expectEqualSlices(NodeID, before, ring.owners);
+    try std.testing.expectEqual(@as(u32, 8), staged.partitions);
+    try std.testing.expectEqual(@as(usize, 8), staged.owners.len);
+    // ...but the preview already names real moves against this ring.
+    for (staged.moves) |m| {
+        try std.testing.expectEqual(before[m.partition], m.from);
+    }
+    // Commit adopts the preview verbatim and hands over the moves.
+    const want_moves = staged.moves.len;
+    const want_owners = try gpa.dupe(NodeID, staged.owners);
+    defer gpa.free(want_owners);
+    const moves = ring.commitPlan(&staged);
     defer gpa.free(moves);
-    // Every move is a real ownership change, sorted by partition, unique.
-    var last: ?Partition = null;
+    try std.testing.expectEqual(want_moves, moves.len);
+    try std.testing.expectEqualSlices(NodeID, want_owners, ring.owners);
     for (moves) |m| {
-        try std.testing.expect(m.from != m.to);
-        if (last) |l| try std.testing.expect(m.partition > l);
-        last = m.partition;
-        // The new ring agrees with the move's destination.
-        try std.testing.expectEqual(m.to, try ring.owner(m.partition));
+        try std.testing.expectEqual(ring.owners[m.partition], m.to);
     }
-    // Completeness: no changed partition is missing from the plan. (The
-    // fresh-build baseline is recomputed here; the plan itself came from
-    // syncMembership, so this checks coverage, not the implementation.)
-    var fresh = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2, 3 });
-    defer fresh.deinit();
-    var old = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2 });
-    defer old.deinit();
-    for (0..8) |p| {
-        const pp: Partition = @intCast(p);
-        const changed = (try old.owner(pp)) != (try fresh.owner(pp));
-        var listed = false;
-        for (moves) |m| {
-            if (m.partition == pp) {
-                listed = true;
-                try std.testing.expectEqual(try old.owner(pp), m.from);
-                try std.testing.expectEqual(try fresh.owner(pp), m.to);
-            }
-        }
-        try std.testing.expectEqual(changed, listed);
-    }
-    // A departed member's down mark does not survive reconfiguration...
-    var ring2 = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2, 3 });
-    defer ring2.deinit();
-    try ring2.markDown(3);
-    const moves2 = try ring2.syncMembership(gpa, &[_]NodeID{ 1, 2 });
-    defer gpa.free(moves2);
-    try std.testing.expect(!ring2.down.contains(3));
-    // ...but mismatched shapes fail loudly instead of planning garbage.
-    var other = try Ring.build(gpa, 16, &[_]NodeID{ 1, 2 });
-    defer other.deinit();
-    try std.testing.expectError(error.RingMismatch, planHandoff(gpa, &ring2, &other));
+    var staged2 = try ring.stageMembership(gpa, &[_]NodeID{ 1, 2, 3 });
+    defer staged2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), staged2.moves.len); // already there: no-op plan
+    // Hostile membership inputs fail at stage time, live ring untouched.
+    const steady = try gpa.dupe(NodeID, ring.owners);
+    defer gpa.free(steady);
+    try std.testing.expectError(error.EmptyMembership, ring.stageMembership(gpa, &.{}));
+    try std.testing.expectError(error.DuplicateNode, ring.stageMembership(gpa, &[_]NodeID{ 1, 1 }));
+    try std.testing.expectEqualSlices(NodeID, steady, ring.owners);
 }
 
 test "alive preflists skip down members and fail loudly when short" {
@@ -639,6 +929,63 @@ test "coverage visits every partition exactly once" {
     }
     try std.testing.expectEqual(@as(usize, 8), count);
     for (seen) |s| try std.testing.expect(s);
+}
+
+test "anti-entropy finds exactly the divergent partitions and repairs them" {
+    const gpa = std.testing.allocator;
+    var ring = try Ring.build(gpa, 8, &[_]NodeID{ 1, 2 });
+    defer ring.deinit();
+    var ma = kv_mod.MemStore.init(gpa);
+    defer ma.deinit();
+    var mb = kv_mod.MemStore.init(gpa);
+    defer mb.deinit();
+    const a = ma.store();
+    const b = mb.store();
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "u/k{d:0>2}", .{i});
+        var vb: [16]u8 = undefined;
+        const v = try std.fmt.bufPrint(&vb, "v{d:0>2}", .{i});
+        try a.put(k, v);
+        try b.put(k, v);
+    }
+    // Converged stores: empty repair set.
+    const clean = try divergentPartitions(gpa, a, b, &ring, "u/");
+    defer gpa.free(clean);
+    try std.testing.expectEqual(@as(usize, 0), clean.len);
+    // Tamper one key on b and drop another: exactly their partitions list.
+    try b.put("u/k03", "evil");
+    try b.del("u/k07");
+    const bad = try divergentPartitions(gpa, a, b, &ring, "u/");
+    defer gpa.free(bad);
+    // Exactly the tampered keys' partitions, in ascending order (the two
+    // keys must land apart; if a hash change ever collides them, this
+    // fails loudly and new keys get picked — never silently weakens).
+    const p3 = partitionForKey("u/k03", 8);
+    const p7 = partitionForKey("u/k07", 8);
+    try std.testing.expect(p3 != p7);
+    var want = [_]Partition{ p3, p7 };
+    std.mem.sort(Partition, &want, {}, struct {
+        fn lt(_: void, x: Partition, y: Partition) bool {
+            return x < y;
+        }
+    }.lt);
+    try std.testing.expectEqualSlices(Partition, &want, bad);
+    // Repair each listed partition from a (copy+verify, no delete) and
+    // converge. A delete on b is a divergence too: repair restores it.
+    for (bad) |p| {
+        var batch = try collectPartitionKeys(gpa, a, &ring, p, "u/");
+        defer batch.deinit(gpa);
+        try applyHandoffKeys(b, gpa, &batch);
+        try verifyHandoffKeys(b, gpa, &batch);
+    }
+    const clean2 = try divergentPartitions(gpa, a, b, &ring, "u/");
+    defer gpa.free(clean2);
+    try std.testing.expectEqual(@as(usize, 0), clean2.len);
+    // Hostile partition indexes fail loudly.
+    try std.testing.expectError(error.BadPartition, partitionDigest(a, gpa, &ring, 8, "u/"));
+    try std.testing.expectError(error.BadPartition, collectPartitionKeys(gpa, a, &ring, 99, "u/"));
 }
 
 test "ownership handoff copies, verifies, then deletes one namespace" {
