@@ -3,7 +3,7 @@
 > 对应提交 `bd9b388`。一句话：认真读完 930 行后，决定 txn **不**迁 `KvStore`，
 > 把“为什么不迁”写进代码注释，并补上最危险的资源泄漏类回归测试。
 
-## 1. 为什么做（以及为什么最后没迁）
+## 为什么做（以及为什么最后没迁）
 
 用户要“都要”（审计、拆 sql、迁 txn）。前两者落地后，txn 是最后一块直连
 `*db.DB` 的大模块。动手前先读透：Txn 需要 DB 的 15+ 个 MVCC 原语——快照读
@@ -11,7 +11,7 @@
 `noteWriteConflict`）、行锁（`tryLock`/`lockedByOther`）、事务注册表
 （`register/unregisterTxn`）、合并算子、批量提交。`KvStore` 只有 get/apply/scan。
 
-## 2. 方案是怎么选出来的
+## 方案是怎么选出来的
 
 - **备选 A：硬迁**——把接口撑到 15+ 方法，给 `MemStore` 配一个假 MVCC
   （版本号、seq、冲突表、锁、注册表）。毙掉的理由：等于再写一个数据库，
@@ -28,22 +28,22 @@
   前进，版本 GC  stall，静默且致命。新单测断言 commit/rollback/冲突 abort/
   deinit 代滚四条路径后 `pinned_snapshots` 归零。
 
-## 3. 关键机制
+## 关键机制
 
 无机制变化。测试用 `db.getMetrics().pinned_snapshots` 做观测（DB 侧现成的
  gauge，不用加新 API）。
 
-## 4. 过程中抓到的 bug
+## 过程中抓到的 bug
 
 无新 bug（最好的一种结果：纪律原本就是对的，测试只是把它钉住）。
 `rollbackTo` 里“锁在 savepoint 回滚后保留”是文档化的刻意选择（fail-safe
 超集），不是泄漏——读代码时差点误报，核对注释后确认。
 
-## 5. 验证矩阵
+## 验证矩阵
 
 - `zig build check` / `zig build test` / `zig fmt --check`：全过。
 
-## 6. 诚实声明
+## 诚实声明
 
 - 这是三个提交里唯一“没迁”的迁移动作——但“决定不迁并写下理由”本身就是
   维护性工作：三个月后的人不会重蹈“给 txn 套接口”的覆辙。

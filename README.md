@@ -201,11 +201,11 @@ snapshots exist. Picking between Raft / chain / primary-backup:
 
 - `junior-backend-guide.html` — 7-stage junior-backend roadmap (stages, labs,
   interview questions, graduation checklist), double-click to open.
-- `docs/` (29 files) — course-style handbook: internals, labs, Raft, SQL,
+- `docs/` (30 files) — course-style handbook: internals, labs, Raft, SQL,
   replication, crash forensics, FAQ.
-- `.commit/` (38 notes) — **one design note per commit**: why, rejected
+- `.commit/` (91 notes) — **one design note per commit**: why, rejected
   alternatives, mechanism, bugs caught, verification, honest limits.
-- `.data-structures/` + `.algorithms/` — 15+14 handbook pages with maps.
+- `.data-structures/` + `.algorithms/` — 22+18 handbook pages with maps.
 - `python3 scripts/serve-docs.py` — browsable site rendering every `.md`.
 
 Convention: every `git commit` gets a `.commit/<shorthash>-<slug>.md`

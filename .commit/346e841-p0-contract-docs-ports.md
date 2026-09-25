@@ -24,7 +24,15 @@
 3. **`test_port_base` 用还是删（选用）**：字面量端口散在三个测试里，
    改成 `test_port_base + 偏移`，端口分配方案终于有名有姓。
 
-## 过程中注意到的事（没动手，有原因）
+## 关键机制
+
+生活上像修三件小毛病：门锁没电时不该谎称“屋里没人”，该大声喊“锁坏了”（超长 key 恰遇内存不足即属此列）；说明书把客厅写成卧室，改两行字比砸墙改名便宜；三把钥匙原来各刻各的号，现在统一按基址加偏移编号，一眼看出是哪套房。都不动大梁，只把谎话换成实话。
+
+代码上分三线：`src/skiplist.zig:get` 与 `src/rbtree.zig:get` 连同 `src/skiplist.zig:userSeekKey` 一并改为可错，长键堆回退由静默空结果改为向上传错，`src/memtable.zig:isShadowed` 与两后端 `isShadowed` 同步改签名，调用方逐处补 `try`；文档侧两处中文注释把块缓存纠偏为只装 blob 镜像；`src/raft/raft_net.zig:test_port_base` 由死常量变为三处测试的端口基址，分配方案有名有姓。
+
+## 过程中抓到的 bug
+
+本提交无运行时 bug，记流程观察如下：
 
 - `get` 的 error 化只动了 memtable 两后端；`sstable` 的 `getChain` 早就是
   error union（解码本就会坏），`TableReader.get` 同理——三层语义对齐了，

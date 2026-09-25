@@ -3,7 +3,7 @@
 > 对应提交 `6d28f21`。一句话：Raft 的持久化与状态机不再认识具体的 DB，
 > 只认识“get + 原子写 + 前缀扫描”三个动作；接口 plus 一个原语，迁移三个模块。
 
-## 1. 为什么做
+## 为什么做
 
 上一轮（`5e6ecd3`）只迁了复制协议（`repl_core`），因为它恰好只用 point-get +
 原子多写。Raft 存储侧（`raft_persist` 硬状态、`raft_store` 状态机、`raft_node`
@@ -11,7 +11,7 @@
 `deleteLogRange`、`loadLogEntries`、`loadLastIndex`、快照的 take/install 全要迭代器。
 要么给接口加扫描，要么 Raft 永远直连 DB——前者显然对。
 
-## 2. 方案是怎么选出来的
+## 方案是怎么选出来的
 
 - **scan 返回什么？** 备选 A：vtable 里暴露 live 迭代器（valid/next/key/value +
   生命周期）——跨类型擦除的迭代器要处理 backend 活多久、是否可重入，适配器和
@@ -29,7 +29,7 @@
   毙掉 A 的理由：走 KvStore 的全是 Raft/复制路径（非热读路径），一次拷贝换
   “所有输出一律 gpa-owned、同 gpa 释放”的统一规则，防 bug 价值远大于开销。
 
-## 3. 关键机制
+## 关键机制
 
 比喻：上一轮给复制部门装了前台总机（get/apply），这次给总机加了第三个分机号
 “按前缀查花名册”（scan），Raft 三个部门（持久化、状态机、节点）一起搬过去；
@@ -56,7 +56,7 @@
   包 `kv_mod.fromDb(...)`（cluster/net 里恰好有局部变量叫 `kv`，import 命名
   `kv_mod` 避让）。
 
-## 4. 过程中抓到的 bug
+## 过程中抓到的 bug
 
 - **机械替换误伤**：`self.db,` → `self.store, self.allocator,` 的 replaceAll 把
   `loadSnapshot(self.db, self.allocator)` 变成三参数，`zig build check` 秒抓。
@@ -68,7 +68,7 @@
   发现老代码 `apply` 在校验之后，并无此 bug——设计手记不写没验证的指控，
   注释已改成准确表述（两遍校验只是错误前置，语义等价）。
 
-## 5. 验证矩阵
+## 验证矩阵
 
 - `zig build check`：通过（含一次真实拦截，见上）。
 - `zig build test`：全通过（264 + 新增 scan/坏镜像用例；raft_persist/raft_store
@@ -76,7 +76,7 @@
 - `FURNACE_SEED=5 zig build test`：通过。
 - `zig build` + `zig fmt --check src/ build.zig`：干净。
 
-## 6. 诚实声明
+## 诚实声明
 
 - **没做的**：`txn`、`sql_exec` 仍直连 `*db.DB`——它们要快照隔离、冲突索引、
   表扫描，当前三原语不够宽。硬塞只会把接口撑成第二个 DB。下一次按需长原语

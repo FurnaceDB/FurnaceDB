@@ -339,10 +339,10 @@ def file_title(path):
 
 TEXT_EXTS = {".zig", ".sh", ".zon", ".txt", ".json", ".yml", ".yaml", ".toml", ".c", ".h"}
 LIB_SECTIONS = [
-    ("docs", "docs/", "课程文档（28 篇）：从导学到 Raft、SQL、真网络"),
-    (".commit", ".commit/", "提交手记：每个 commit 的设计思考"),
-    (".data-structures", ".data-structures/", "数据结构手册：15 种结构"),
-    (".algorithms", ".algorithms/", "算法手册：14 种机制"),
+    ("docs", "docs/", "课程文档：从导学到 Raft、SQL、真网络（篇数现算）"),
+    (".commit", ".commit/", "提交手记：每个 commit 的设计思考（篇数现算）"),
+    (".data-structures", ".data-structures/", "数据结构手册：从跳表到 MVCC 事务（篇数现算）"),
+    (".algorithms", ".algorithms/", "算法手册：从读写路径到 SQL 执行（篇数现算）"),
 ]
 
 

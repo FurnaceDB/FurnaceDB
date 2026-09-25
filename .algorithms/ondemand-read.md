@@ -22,7 +22,7 @@
 点查：
 
 ```
-open(file_data) → 只解 footer/index/filter（O(索引))
+open(file_data) → 只解 footer/index/filter（O(索引)）
 get(k): 二分块索引 → 命中块? scratch 有? 复用 : 解一块进 scratch[curso^=1]
   → 块内二分 → 返回可见版
 ```

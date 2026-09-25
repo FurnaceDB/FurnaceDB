@@ -85,3 +85,5 @@
 2. 空表建索引再灌数据，查询可能发生什么？拿什么修？（伪质心→召回差→REINDEX）
 3. `DROP TABLE` 后同名重建，为什么必须清向量前缀？（陈旧帖子复活）
 4. 构造一个 WHERE+IVF 结果正确但召回打折的例子。（候选窄化在过滤前）
+
+手册对照：`.data-structures/vector-index.md`（键布局与训练）、`.algorithms/vector-search.md`（精确 vs 近似的规划器决策）。

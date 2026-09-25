@@ -1,4 +1,4 @@
-# 算法地图：15 种算法/机制索引（初学者友好）
+# 算法地图：18 种算法/机制索引（初学者友好）
 
 > 中文，比喻开场、技术收尾，每篇独立可读。行号漂移时一律以符号名为准。
 > 风格对齐 `docs/README.md`、`docs/00-总览-七层图书馆.md`、`.commit/README.md`。
@@ -22,6 +22,9 @@
 | 13 | ★ `txn-si.md` 快照隔离 | 读写集→原子提交/abort | 冲突检查 O(写集) | `src/txn/txn.zig:Txn/savepoint` + `src/kv/db.zig:hasConflict/tryLock` | `ab7f6f0, a355461, 8b69c1e` |
 | 14 | `sql.md` 三段式 | SQL串→行；向量 KNN（精确/IVF） | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d)/候选窄化 | `src/sql/sql_lex/parse/exec/value/eval/scope.zig` + `src/vec/vec_codec/vec_index.zig` | `496680d, 9308f35, d3e9d10, 9b26bae, 53bc324, 58cf3b0` + `docs/21,24` |
 | 15 | `ring-vnode.md` 信箱墙与管家 | key→格主/preflist；成员变→搬家计划 | 查格 O(1)；搬家 O(P)；quorum O(1) | `src/replication/ring.zig:Ring/planHandoff/Quorum/Coverage` + `hints.zig` + `kv.zig:scanPage` | `c6d50a5, fb06d06, db978fd` |
+| 16 | `vector-search.md` 近似检索 | 表+距离ORDER+LIMIT→Top-K | 精确 O(n×d)；IVF O(候选×dims) | `src/sql/sql_exec.zig:planVectorUse/topKSelect` + `src/vec/vec_index.zig:nearestLists` | `55a3dbe, 9b26bae, 779f1ce, 9633121` + `docs/24` |
+| 17 | `topk-select.md` 有界堆 | n行+ORDER+LIMIT k→前k有序 | O(n log k) 时间 O(k) 堆 | `src/sql/sql_exec.zig:topKSelect/siftDownIdx` | `779f1ce, 58cf3b0` |
+| 18 | `raft-aux.md` 去重准入背压 | 重试→去重回放；超大→拒绝；满队→丢老保新 | 查表 O(1)；队列 O(1) | `src/raft/raft_node.zig:dedupBegin/appendAndReplicate` + `src/raft/raft_net.zig:SendQueue` | `fba38b9, 984b230, ca2d80d` |
 
 ★ 必会面试题（8 个）：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法论、SI 事务、WAL 恢复。
 
@@ -30,7 +33,7 @@
 ### A. 单机引擎（第 1–2 周：数据结构+OS）
 
 ```
-lsm-path → wal-recovery → crc → prefix-coding → ondemand-read → compression → compaction
+lsm-path → wal-recovery → crc → prefix-coding → ondemand-read → compression → compaction → sql → topk-select
 ```
 
 - 产出：能画 put/get 全路径，能讲 flush/compaction 区别，能算读写放大。
@@ -40,7 +43,7 @@ lsm-path → wal-recovery → crc → prefix-coding → ondemand-read → compre
 ### B. 分布式（第 4 周：分布式系统）
 
 ```
-raft → tcp-codec → replication-protocols → ring-vnode → chaos → wal-recovery（前缀性回看）
+raft → raft-aux → tcp-codec → replication-protocols → ring-vnode → chaos → wal-recovery（前缀性回看）
 ```
 
 - 产出：能讲多数派/任期/ReadIndex，能选主备vs链式，能画 key→格主→preflist，能用 seed 复现分区。

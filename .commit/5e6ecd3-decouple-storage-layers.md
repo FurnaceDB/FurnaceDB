@@ -2,7 +2,7 @@
 
 > 对应提交 `5e6ecd3`。一句话：存储层从“人人都认识具体的 DB”变成“只认识窄接口和叶子类型”， typo 类配置 bug 从静默变成 loud。
 
-## 1. 为什么做
+## 为什么做
 
 三个症状同时出现，说明不是风格问题而是结构问题：
 
@@ -17,7 +17,7 @@
 路线：先切无争议的叶子依赖和纯函数抽取（零行为变化），再引入最小存储接口并
 迁移最匹配的消费者（复制协议只需要 point-get + 原子多写），Raft/SQL/txn 留给以后。
 
-## 2. 方案是怎么选出来的
+## 方案是怎么选出来的
 
 - **MemtableBackend 放哪？** 备选 A：搬进 `memtable.zig`、让 `options` 反向依赖它——
   配置依赖底层具体类型，方向对但 `options` 本就臃肿，不想再加。备选 B（采用）：
@@ -36,7 +36,7 @@
   `Write{key, value?}` 一句话表达 set/del。毙掉 A 的理由：接口应该由消费者需求长出来，
   不是把 DB 照抄一遍。
 
-## 3. 关键机制
+## 关键机制
 
 比喻：以前是“每个部门都直拨总经理手机”（`@import("db.zig")`），现在复制部门只认
 前台总机（`KvStore` 两字指针 + vtable），总经理（DB）和试用期员工（MemStore）都
@@ -60,7 +60,7 @@
   `chain.zig`/`primary_backup.zig` 调用点包 `kv_mod.fromDb(db)`（`kill` 里局部变量
   恰好也叫 `kv`，import 命名为 `kv_mod` 避开 shadowing）。
 
-## 4. 过程中抓到的 bug
+## 过程中抓到的 bug
 
 - **现象**：新 `MemStore` 四个单测全 crash，`Segmentation fault at 0xaaaaaaaa`
  （debug 未初始化填充）。
@@ -76,7 +76,7 @@
 另顺手修：`sstable.zig` 单测直引 `zstd.zig` 做 skip 判断，改为走
 `compression.Compression.zstd.isSupported()` 门面，生产代码本就只依赖门面。
 
-## 5. 验证矩阵
+## 验证矩阵
 
 - `zig build check`：通过。
 - `zig build test`：264/264 通过（含新增：merger resolve、assembleDefault、options
@@ -85,7 +85,7 @@
 - `FURNACE_SEED=3 zig build test`：通过（种子相关路径无 flake）。
 - `zig build`：产物正常；`zig fmt --check src/ build.zig`：干净。
 
-## 6. 诚实声明
+## 诚实声明
 
 - **没做的**：`raft_*`（6 文件）、`txn`、`sql_exec` 仍直连 `*db.DB`。`txn` 要快照和
   冲突索引、`sql_exec` 要 schema 扫描，`KvStore` 当前宽度不够——故意不硬塞，等下一次

@@ -132,9 +132,9 @@
   <a href="#s5">6. 第五阶段：SQL 与事务</a>
   <a href="#s6">7. 第六阶段：分布式共识与复制</a>
   <a href="#s7">8. 第七阶段：工程质量</a>
-  <a href="#chron">附录 A. Commit 编年史（39 个）</a>
-  <a href="#idx-ds">附录 B. 数据结构索引（15）</a>
-  <a href="#idx-al">附录 C. 算法索引（14）</a>
+  <a href="#chron">附录 A. Commit 编年史（102 个）</a>
+  <a href="#idx-ds">附录 B. 数据结构索引（22）</a>
+  <a href="#idx-al">附录 C. 算法索引（18）</a>
   <a href="#interview">附录 D. 必会面试题</a>
   <a href="#graduate">附录 E. 出师标准与下一步</a>
 </nav>
@@ -143,7 +143,7 @@
 <header class="hero">
   <h1>从零到初级后端：furnacedb 实战学习指南</h1>
   <p>以一个真实的 Zig 语言 KV 存储引擎为教材：从跳表/红黑树到 SSTable，从 SQL 到 Raft，一条路走完后端核心功课。</p>
-  <p>综合仓库全部 39 个提交、15 种数据结构、14 种算法、28 篇 docs 编写，每一步都能在源码里找到对应位置。</p>
+  <p>综合仓库全部 102 个提交、22 种数据结构、18 种算法、29 篇 docs 编写，每一步都能在源码里找到对应位置。</p>
   <p style="font-size:13.5px">右下角 ◐ 可切换暗夜模式（自动跟随系统，也可手动锁定）；代码块右上角可一键复制；勾选框进度自动保存。</p>
   <div class="meta-row">
     <span>读者：有任意一门语言基础的初学者</span>
@@ -523,7 +523,7 @@ for s in 1 2 3 4 5 6; do FURNACE_SEED=$s zig test src/raft/raft_cluster.zig; don
 </section>
 
 <section class="card" id="chron">
-  <h2>附录 A. Commit 编年史：39 个提交一句话</h2>
+  <h2>附录 A. Commit 编年史：102 个提交一句话</h2>
   <p>按时间从旧到新。每个 hash 链接到它的设计手记（“为什么这样改”），先看标题混脸熟，学到对应阶段再精读。</p>
   <table>
     <tr><th>#</th><th>提交</th><th>一句话学什么</th><th>所属阶段</th></tr>
@@ -565,51 +565,125 @@ for s in 1 2 3 4 5 6; do FURNACE_SEED=$s zig test src/raft/raft_cluster.zig; don
     <tr><td>36</td><td><a href=".commit/c641ba8-backfill-32-notes.md">c641ba8</a></td><td>回填：32 篇历史手记一次补齐</td><td>一</td></tr>
     <tr><td>37</td><td><a href=".commit/ae13e16-data-structures.md">ae13e16</a></td><td>数据结构手册：14 种结构一房一卡</td><td>二三</td></tr>
     <tr><td>38</td><td><a href=".commit/90abf60-algorithms.md">90abf60</a></td><td>算法手册：14 种机制一法一卡</td><td>四五六七</td></tr>
-    <tr><td>39</td><td>4b285d6</td><td>手记的手记：给上面三个提交补卡（暂无单独成篇，见本表）</td><td>一</td></tr>
+    <tr><td>39</td><td><a href=".commit/4b285d6-round-notes.md">4b285d6</a></td><td>手记的手记：给上面三个提交补卡（暂无单独成篇，见本表）</td><td>一</td></tr>
+    <tr><td>40</td><td><a href=".commit/5d05e49-study-guide.md">5d05e49</a></td><td>学习指南：7 阶段路线一次摆齐</td><td>一</td></tr>
+    <tr><td>41</td><td><a href=".commit/504ccce-docs-server.md">504ccce</a></td><td>文档服务器：标准库 523 行裸写</td><td>一</td></tr>
+    <tr><td>42</td><td><a href=".commit/f5f3745-readme-rewrite.md">f5f3745</a></td><td>门面重写：README 追上现在的库</td><td>一</td></tr>
+    <tr><td>43</td><td><a href=".commit/0e05a49-seed-var-fix.md">0e05a49</a></td><td>一字补丁：种子变量名写错了</td><td>一</td></tr>
+    <tr><td>44</td><td><a href=".commit/b52363b-crash-loop-group-kill.md">b52363b</a></td><td>崩溃循环整组带走 + open 泄漏双分支释放</td><td>七</td></tr>
+    <tr><td>45</td><td><a href=".commit/c14b034-crash-loop-fix-note.md">c14b034</a></td><td>补卡：给崩溃循环修法补设计手记</td><td>一</td></tr>
+    <tr><td>46</td><td><a href=".commit/1626c68-rbtree-memtable-backend.md">1626c68</a></td><td>红黑树后端：MemTable 可切换有序索引</td><td>二</td></tr>
+    <tr><td>47</td><td><a href=".commit/fa4a1e5-rbtree-docs-integration.md">fa4a1e5</a></td><td>文档同步：红黑树进手册/课程/指南</td><td>二</td></tr>
+    <tr><td>48</td><td><a href=".commit/9d6c86c-rbtree-round-notes.md">9d6c86c</a></td><td>双提交记：代码与文档同步为何拆两篇</td><td>一</td></tr>
+    <tr><td>49</td><td><a href=".commit/346e841-p0-contract-docs-ports.md">346e841</a></td><td>P0 三件套：可错上浮/缓存纠偏/具名端口</td><td>一</td></tr>
+    <tr><td>50</td><td><a href=".commit/7ae7571-p0-fixes-note.md">7ae7571</a></td><td>补卡：P0 评审三件套的取舍</td><td>一</td></tr>
+    <tr><td>51</td><td><a href=".commit/168b876-zstd-level.md">168b876</a></td><td>zstd 档位旋钮：level 1..22 钳制</td><td>四</td></tr>
+    <tr><td>52</td><td><a href=".commit/73d4248-zstd-level-note.md">73d4248</a></td><td>便条：先钉住旋钮事实再补正式手记</td><td>一</td></tr>
+    <tr><td>53</td><td><a href=".commit/aab1ed0-snapshot-chunking.md">aab1ed0</a></td><td>快照分片：0xFF 帧 over 回环 TCP</td><td>六</td></tr>
+    <tr><td>54</td><td><a href=".commit/60b671d-snapshot-chunking-note.md">60b671d</a></td><td>便条：分片占位事实先行</td><td>一</td></tr>
+    <tr><td>55</td><td><a href=".commit/5b55f01-furnacedb-rename.md">5b55f01</a></td><td>改名：pebble-zig 成为 FurnaceDB（不兼容声明）</td><td>一</td></tr>
+    <tr><td>56</td><td><a href=".commit/c21fae8-furnacedb-rename-note.md">c21fae8</a></td><td>补卡：六十二文件改名的存证</td><td>一</td></tr>
+    <tr><td>57</td><td><a href=".commit/5e6ecd3-decouple-storage-layers.md">5e6ecd3</a></td><td>解耦：KvStore 接缝 + Options.validate</td><td>一</td></tr>
+    <tr><td>58</td><td><a href=".commit/2e1893a-decouple-storage-note.md">2e1893a</a></td><td>补卡：存储解耦的施工图</td><td>一</td></tr>
+    <tr><td>59</td><td><a href=".commit/6d28f21-raft-kvstore-scan.md">6d28f21</a></td><td>共识切接口：raft 三模块迁 KvStore + scan</td><td>六</td></tr>
+    <tr><td>60</td><td><a href=".commit/21152a1-raft-kvstore-scan-note.md">21152a1</a></td><td>补卡：共识切接口的续集存证</td><td>一</td></tr>
+    <tr><td>61</td><td><a href=".commit/80b1f50-feature-folders.md">80b1f50</a></td><td>搬家：src 按特性分块（零逻辑改动）</td><td>一</td></tr>
+    <tr><td>62</td><td><a href=".commit/beef113-feature-folders-note.md">beef113</a></td><td>补卡：四十八文件纯移动的施工记录</td><td>一</td></tr>
+    <tr><td>63</td><td><a href=".commit/84b5cb4-audit-silent-failures.md">84b5cb4</a></td><td>审计堵洞：OOM/聚合丢弃/日志跳键</td><td>七</td></tr>
+    <tr><td>64</td><td><a href=".commit/489cb5d-sql-value-leaf.md">489cb5d</a></td><td>瘦身：sql_value 叶子原样搬出 exec</td><td>五</td></tr>
+    <tr><td>65</td><td><a href=".commit/bd9b388-txn-no-migrate-note.md">bd9b388</a></td><td>事务止步：Txn 保留具体 DB 的原因</td><td>五</td></tr>
+    <tr><td>66</td><td><a href=".commit/32bef74-audit-trio-notes.md">32bef74</a></td><td>一记三账：审计/瘦身/止步合记</td><td>一</td></tr>
+    <tr><td>67</td><td><a href=".commit/d3e9d10-vec-codec.md">d3e9d10</a></td><td>向量地基：规范字节 + 三距离严格校验</td><td>五</td></tr>
+    <tr><td>68</td><td><a href=".commit/55a3dbe-vec-type-knn.md">55a3dbe</a></td><td>向量类型入库 + 距离函数 + 精确 KNN</td><td>五</td></tr>
+    <tr><td>69</td><td><a href=".commit/9b26bae-vector-ivf.md">9b26bae</a></td><td>IVF 端到端：训练/维护/规划贯通</td><td>五</td></tr>
+    <tr><td>70</td><td><a href=".commit/8593da2-vector-stack-notes.md">8593da2</a></td><td>三部曲收拢：向量栈为何三篇各记其主</td><td>一</td></tr>
+    <tr><td>71</td><td><a href=".commit/39eccb0-loud-close.md">39eccb0</a></td><td>大声关闭：closeWithError/syncAll 落盘</td><td>七</td></tr>
+    <tr><td>72</td><td><a href=".commit/46b5dbf-vector-hostile.md">46b5dbf</a></td><td>脏水：向量五路 hostile 只能 loud 不崩</td><td>七</td></tr>
+    <tr><td>73</td><td><a href=".commit/779f1ce-topk-metrics.md">779f1ce</a></td><td>有界堆：Top-K O(n log k) + IVF 计数器</td><td>五</td></tr>
+    <tr><td>74</td><td><a href=".commit/9633121-vecbench.md">9633121</a></td><td>vecbench：固定种子 recall@k/延迟矩阵</td><td>五</td></tr>
+    <tr><td>75</td><td><a href=".commit/1277582-eval-scope-split.md">1277582</a></td><td>拆分：求值与作用域纯叶化</td><td>五</td></tr>
+    <tr><td>76</td><td><a href=".commit/3851c7a-gc-views.md">3851c7a</a></td><td>GC 搬家：策略进 compaction + 窄视图</td><td>四</td></tr>
+    <tr><td>77</td><td><a href=".commit/53bc324-reindex-sq8.md">53bc324</a></td><td>运维：REINDEX + SQ8 质心量化</td><td>五</td></tr>
+    <tr><td>78</td><td><a href=".commit/56eff85-dial-backoff.md">56eff85</a></td><td>退避：指数 + 全抖动拨号重连</td><td>六</td></tr>
+    <tr><td>79</td><td><a href=".commit/58cf3b0-explain-analyze.md">58cf3b0</a></td><td>可观测：EXPLAIN ANALYZE 行 + 向量统计</td><td>五</td></tr>
+    <tr><td>80</td><td><a href=".commit/da814e8-docs-vector.md">da814e8</a></td><td>文档追代码：60 文件路径同步 + 向量章</td><td>一</td></tr>
+    <tr><td>81</td><td><a href=".commit/c509d71-followup-round-notes.md">c509d71</a></td><td>轮次收拢：后续轮十提交的形状</td><td>一</td></tr>
+    <tr><td>82</td><td><a href=".commit/506addb-review-hardening.md">506addb</a></td><td>fix: review-round hardening (null-list IVF parity, OOM/UAF init order, honest metrics)</td><td>待归类</td></tr>
+    <tr><td>83</td><td>fc190a8</td><td>meta: design note for 506addb review-hardening</td><td>待归类</td></tr>
+    <tr><td>84</td><td><a href=".commit/fba38b9-admission-control.md">fba38b9</a></td><td>feat(raft): admission control + byte-budget splits + open-cleanup fixes</td><td>待归类</td></tr>
+    <tr><td>85</td><td>0a41cc9</td><td>meta: design note for fba38b9 admission-control</td><td>待归类</td></tr>
+    <tr><td>86</td><td><a href=".commit/62ab5c5-wall-clock-timing.md">62ab5c5</a></td><td>feat(raft): wall-clock election timing + sound chaos harness</td><td>待归类</td></tr>
+    <tr><td>87</td><td>dfc7908</td><td>meta: design note for 62ab5c5 wall-clock-timing</td><td>待归类</td></tr>
+    <tr><td>88</td><td><a href=".commit/984b230-send-queue.md">984b230</a></td><td>feat(raft/net): per-peer send queues + sender threads (nonblocking pump)</td><td>待归类</td></tr>
+    <tr><td>89</td><td>f38e20e</td><td>meta: design note for 984b230 send-queue</td><td>待归类</td></tr>
+    <tr><td>90</td><td><a href=".commit/dd23013-repl-epoch-fencing.md">dd23013</a></td><td>feat(repl): generation fencing (epochs) for chain/primary-backup</td><td>待归类</td></tr>
+    <tr><td>91</td><td><a href=".commit/3b8f473-raft-membership.md">3b8f473</a></td><td>feat(raft): single-step membership changes (conf entries + voters)</td><td>待归类</td></tr>
+    <tr><td>92</td><td>51a2a36</td><td>meta: design note for 3b8f473 raft membership</td><td>待归类</td></tr>
+    <tr><td>93</td><td><a href=".commit/ca2d80d-raft-client-protocol.md">ca2d80d</a></td><td>feat(raft): TCP client port + request dedup + retry-safe forwarding</td><td>待归类</td></tr>
+    <tr><td>94</td><td>9996d1e</td><td>meta: design note for ca2d80d raft client protocol</td><td>待归类</td></tr>
+    <tr><td>95</td><td>7424d67</td><td>docs: refresh .algorithms/.data-structures handbooks for the P0 batch</td><td>待归类</td></tr>
+    <tr><td>96</td><td>f20d5e8</td><td>meta: backfill dd23013 design note + fix stale admission-note hash</td><td>待归类</td></tr>
+    <tr><td>97</td><td><a href=".commit/c6d50a5-riak-ring.md">c6d50a5</a></td><td>feat(repl): riak_core-style ring placement, preflists, quorum, handoff</td><td>待归类</td></tr>
+    <tr><td>98</td><td>25baeac</td><td>docs: ring-vnode handbooks, index entries, design note for c6d50a5</td><td>待归类</td></tr>
+    <tr><td>99</td><td><a href=".commit/fb06d06-ring-round-two.md">fb06d06</a></td><td>feat(repl): stable claim, staged membership, anti-entropy digests</td><td>待归类</td></tr>
+    <tr><td>100</td><td>6858e86</td><td>docs: ring round-two handbooks + design note for fb06d06</td><td>待归类</td></tr>
+    <tr><td>101</td><td><a href=".commit/db978fd-ring-round-three.md">db978fd</a></td><td>feat(repl): paged handoff migration, hinted-handoff stash, quorum policy</td><td>待归类</td></tr>
+    <tr><td>102</td><td>310ff32</td><td>docs: ring round-three handbooks + design note for db978fd</td><td>待归类</td></tr>
   </table>
 </section>
 
 <section class="card" id="idx-ds">
-  <h2>附录 B. 数据结构索引（15 种）</h2>
+  <h2>附录 B. 数据结构索引（22 种）</h2>
   <table>
     <tr><th>#</th><th>结构</th><th>解决什么</th><th>复杂度</th><th>阶段</th></tr>
-    <tr><td>1</td><td><a href=".data-structures/skiplist.md">跳表</a>（MemTable 默认后端）</td><td>内存有序 + 多版本 + 范围扫</td><td>期望 O(log n)</td><td>二</td></tr>
-    <tr><td>2</td><td><a href=".data-structures/internal-key.md">内部键</a></td><td>全序 + MVCC 可见性</td><td>O(key) 比较</td><td>二</td></tr>
-    <tr><td>3</td><td><a href=".data-structures/memtable.md">内存表</a>（可选后端：跳表/红黑树）</td><td>攒写 + 版本链折叠</td><td>写 O(log n)</td><td>二</td></tr>
-    <tr><td>4</td><td><a href=".data-structures/sstable.md">SSTable</a></td><td>有序持久 + 压缩 + 目录</td><td>点查 O(log 块)</td><td>三</td></tr>
-    <tr><td>5</td><td><a href=".data-structures/bloom-filter.md">布隆过滤器</a></td><td>跳过整文件</td><td>O(探针数)</td><td>三</td></tr>
-    <tr><td>6</td><td><a href=".data-structures/block-cache.md">块/文件缓存</a></td><td>拿空间换 I/O</td><td>命中 O(1)</td><td>三</td></tr>
-    <tr><td>7</td><td><a href=".data-structures/wal.md">WAL</a></td><td>掉电重放</td><td>写 O(payload)</td><td>三</td></tr>
-    <tr><td>8</td><td><a href=".data-structures/manifest.md">Manifest</a></td><td>7 层版本集 + 原子换图</td><td>定位 O(文件数)</td><td>三</td></tr>
-    <tr><td>9</td><td><a href=".data-structures/merging-iterator.md">合并迭代器</a></td><td>多路归并 + 快照 + 合并算子</td><td>构造 O(n log n)</td><td>三</td></tr>
-    <tr><td>10</td><td><a href=".data-structures/batch.md">写批</a></td><td>原子提交组</td><td>O(ops log n)</td><td>二</td></tr>
-    <tr><td>11</td><td><a href=".data-structures/blob.md">Blob</a></td><td>大值分离 + GC</td><td>读写 O(val)</td><td>三</td></tr>
-    <tr><td>12</td><td><a href=".data-structures/raft-log.md">Raft 日志</a></td><td>选主复制提交</td><td>消息 O(n)</td><td>六</td></tr>
-    <tr><td>13</td><td><a href=".data-structures/replication.md">复制状态</a></td><td>角色回执延迟故障转移</td><td>写 O(n) 消息</td><td>六</td></tr>
-    <tr><td>14</td><td><a href=".data-structures/mvcc-txn.md">MVCC 事务</a></td><td>快照隔离 + UNIQUE 索引</td><td>提交 O(写集 log n)</td><td>五</td></tr>
-    <tr><td>15</td><td><a href=".data-structures/rbtree.md">红黑树</a></td><td>内存有序的最坏 O(log n) 备选</td><td>最坏 O(log n)</td><td>二</td></tr>
+    <tr><td>1</td><td><a href=".data-structures/skiplist.md">跳表</a>（MemTable 默认后端）</td><td>内存有序+多版本+范围扫</td><td>期望 O(log n)</td><td>二</td></tr>
+    <tr><td>2</td><td><a href=".data-structures/internal-key.md">内部键</a></td><td>全序+MVCC 可见性</td><td>O(key) 比较</td><td>二</td></tr>
+    <tr><td>3</td><td><a href=".data-structures/memtable.md">内存表</a>（可选后端：跳表/红黑树）</td><td>攒写+版本链折叠</td><td>写 O(log n)</td><td>二</td></tr>
+    <tr><td>4</td><td><a href=".data-structures/rbtree.md">红黑树</a></td><td>内存有序的最坏 O(log n) 备选</td><td>最坏 O(log n)</td><td>二</td></tr>
+    <tr><td>5</td><td><a href=".data-structures/sstable.md">SSTable</a></td><td>有序持久+压缩+目录</td><td>点查 O(log 块)</td><td>三</td></tr>
+    <tr><td>6</td><td><a href=".data-structures/bloom-filter.md">布隆过滤器</a></td><td>跳过整文件</td><td>O(7)</td><td>三</td></tr>
+    <tr><td>7</td><td><a href=".data-structures/block-cache.md">块/文件缓存</a></td><td>拿空间换 I/O</td><td>命中 O(1)</td><td>三</td></tr>
+    <tr><td>8</td><td><a href=".data-structures/wal.md">WAL</a></td><td>掉电重放</td><td>写 O(payload)</td><td>三</td></tr>
+    <tr><td>9</td><td><a href=".data-structures/manifest.md">Manifest</a></td><td>7 层版本集+原子换图</td><td>定位 O(文件数)</td><td>三</td></tr>
+    <tr><td>10</td><td><a href=".data-structures/merging-iterator.md">合并迭代器</a></td><td>多路归并+快照+煮锅</td><td>构造 O(n log n)</td><td>三</td></tr>
+    <tr><td>11</td><td><a href=".data-structures/batch.md">写批</a></td><td>原子提交组</td><td>O(ops log n)</td><td>二</td></tr>
+    <tr><td>12</td><td><a href=".data-structures/blob.md">Blob</a></td><td>大值分离+GC</td><td>读写 O(val)</td><td>三</td></tr>
+    <tr><td>13</td><td><a href=".data-structures/raft-log.md">Raft 日志</a></td><td>选主复制提交 + 成员变更 + 客户端去重</td><td>消息 O(n)；conf 条目 O(1)；去重查表 O(1)</td><td>六</td></tr>
+    <tr><td>14</td><td><a href=".data-structures/replication.md">复制状态</a></td><td>角色回执延迟故障转移 + 代际围栏</td><td>写 O(n) 消息；围栏 O(1)</td><td>六</td></tr>
+    <tr><td>15</td><td><a href=".data-structures/mvcc-txn.md">MVCC 事务</a></td><td>快照隔离+UNIQUE 索引</td><td>提交 O(写集 log n)</td><td>五</td></tr>
+    <tr><td>16</td><td><a href=".data-structures/ring.md">一致性哈希环</a></td><td>格号→主人；搬家三段式</td><td>查格 O(1)；搬家 O(P)</td><td>待归类</td></tr>
+    <tr><td>17</td><td><a href=".data-structures/vector-index.md">向量索引</a></td><td>指纹分堆+近似查找</td><td>查询 O(候选×dims)</td><td>五</td></tr>
+    <tr><td>18</td><td><a href=".data-structures/secondary-index.md">二级索引</a></td><td>等值直达+唯一占位</td><td>点查 O(log n)；维护 O(索引数)</td><td>待归类</td></tr>
+    <tr><td>19</td><td><a href=".data-structures/keyspan.md">区间跨度</a></td><td>区间删+区间键</td><td>覆盖查 O(n)；提交 O(span)</td><td>待归类</td></tr>
+    <tr><td>20</td><td><a href=".data-structures/blockprop.md">块属性与比较器</a></td><td>整表剪枝+可插拔键序</td><td>剪枝 O(1)；比较 O(key)</td><td>待归类</td></tr>
+    <tr><td>21</td><td><a href=".data-structures/raft-persist.md">Raft 持久化</a></td><td>任期投票+日志快照+去重表+发送队列</td><td>写 O(payload)；去重 O(1)；队列 O(1)</td><td>待归类</td></tr>
+    <tr><td>22</td><td><a href=".data-structures/storage-seam.md">存储缝合层</a></td><td>VFS+文件名+配置事件+窄接口分页</td><td>分页 O(页)；查表 O(1)</td><td>待归类</td></tr>
   </table>
   <p>地图与路线见 <a href=".data-structures/README.md">.data-structures/README</a>（应试速通 / 数据库进阶 / 分布式扩展三条路线）。</p>
 </section>
 
 <section class="card" id="idx-al">
-  <h2>附录 C. 算法索引（14 种）</h2>
+  <h2>附录 C. 算法索引（18 种）</h2>
   <table>
     <tr><th>#</th><th>算法</th><th>输入→输出</th><th>阶段</th></tr>
-    <tr><td>1</td><td><a href=".algorithms/lsm-path.md">LSM 读写全路径</a></td><td>put/get → 持久有序 KV；crash → 前缀恢复</td><td>四</td></tr>
-    <tr><td>2</td><td><a href=".algorithms/compaction.md">压缩</a></td><td>乱层 → 有序层；区间 → 小手术</td><td>四</td></tr>
-    <tr><td>3</td><td><a href=".algorithms/wal-recovery.md">WAL 恢复</a></td><td>操作 → 帧 + CRC；kill-9 → 前缀重放</td><td>三四</td></tr>
-    <tr><td>4</td><td><a href=".algorithms/ondemand-read.md">按需读块</a></td><td>key → 块内二分；扫描 → ensure 快道</td><td>四</td></tr>
-    <tr><td>5</td><td><a href=".algorithms/prefix-coding.md">前缀编码</a></td><td>有序 key → shared/varint</td><td>四</td></tr>
-    <tr><td>6</td><td><a href=".algorithms/compression.md">块压缩</a></td><td>块 → 更小块（Snappy/LZ4/Zstd）</td><td>四</td></tr>
-    <tr><td>7</td><td><a href=".algorithms/crc.md">CRC 校验</a></td><td>数据 → 火漆印；脏 → Corruption</td><td>三</td></tr>
-    <tr><td>8</td><td><a href=".algorithms/raft.md">Raft</a></td><td>命令 → 多数复制提交</td><td>六</td></tr>
-    <tr><td>9</td><td><a href=".algorithms/chaos.md">混沌方法论</a></td><td>seed + 故障 → 收敛 + metrics</td><td>七</td></tr>
-    <tr><td>10</td><td><a href=".algorithms/hostile.md">脏水 fuzzing</a></td><td>脏输入 → Corruption（不 panic）</td><td>七</td></tr>
-    <tr><td>11</td><td><a href=".algorithms/replication-protocols.md">复制协议选型</a></td><td>写 → Receipt；读分级</td><td>六</td></tr>
-    <tr><td>12</td><td><a href=".algorithms/tcp-codec.md">TCP 编解码</a></td><td>Envelope → u32 长度 + 载荷</td><td>六</td></tr>
-    <tr><td>13</td><td><a href=".algorithms/txn-si.md">快照隔离事务</a></td><td>读写集 → 原子提交 / abort</td><td>五</td></tr>
-    <tr><td>14</td><td><a href=".algorithms/sql.md">SQL 执行</a></td><td>SQL 串 → 行</td><td>五</td></tr>
+    <tr><td>1</td><td><a href=".algorithms/lsm-path.md">LSM 读写全路径</a></td><td>put/get→持久有序KV；crash→前缀恢复</td><td>四</td></tr>
+    <tr><td>2</td><td><a href=".algorithms/compaction.md">压缩</a></td><td>乱层→有序层；区间→小手术</td><td>四</td></tr>
+    <tr><td>3</td><td><a href=".algorithms/wal-recovery.md">WAL 恢复</a></td><td>操作→帧+CRC；kill-9→前缀重放</td><td>三四</td></tr>
+    <tr><td>4</td><td><a href=".algorithms/ondemand-read.md">按需读块</a></td><td>key→块内二分；扫→ensure快道</td><td>四</td></tr>
+    <tr><td>5</td><td><a href=".algorithms/prefix-coding.md">前缀编码</a></td><td>有序key→shared/varint</td><td>四</td></tr>
+    <tr><td>6</td><td><a href=".algorithms/compression.md">块压缩</a></td><td>块→更小块</td><td>四</td></tr>
+    <tr><td>7</td><td><a href=".algorithms/crc.md">CRC 校验</a></td><td>数据→masked_crc；脏→Corruption</td><td>三</td></tr>
+    <tr><td>8</td><td><a href=".algorithms/raft.md">Raft</a></td><td>命令→多数复制提交；加/减分馆；客户端接单去重</td><td>六</td></tr>
+    <tr><td>9</td><td><a href=".algorithms/chaos.md">混沌方法论</a></td><td>seed+故障→收敛+metrics</td><td>七</td></tr>
+    <tr><td>10</td><td><a href=".algorithms/hostile.md">脏水 fuzzing</a></td><td>脏输入→Corruption（不panic）</td><td>七</td></tr>
+    <tr><td>11</td><td><a href=".algorithms/replication-protocols.md">复制协议选型</a></td><td>写→Receipt；读分级；代际防僵尸</td><td>六</td></tr>
+    <tr><td>12</td><td><a href=".algorithms/tcp-codec.md">TCP 编解码</a></td><td>Envelope→u32 len+载荷（大包分片）；客户端接单</td><td>六</td></tr>
+    <tr><td>13</td><td><a href=".algorithms/txn-si.md">快照隔离事务</a></td><td>读写集→原子提交/abort</td><td>五</td></tr>
+    <tr><td>14</td><td><a href=".algorithms/sql.md">SQL 执行</a></td><td>SQL串→行；向量 KNN（精确/IVF）</td><td>五</td></tr>
+    <tr><td>15</td><td><a href=".algorithms/ring-vnode.md">信箱墙与管家</a></td><td>key→格主/preflist；成员变→搬家计划</td><td>待归类</td></tr>
+    <tr><td>16</td><td><a href=".algorithms/vector-search.md">近似检索</a></td><td>表+距离ORDER+LIMIT→Top-K</td><td>五</td></tr>
+    <tr><td>17</td><td><a href=".algorithms/topk-select.md">有界堆</a></td><td>n行+ORDER+LIMIT k→前k有序</td><td>待归类</td></tr>
+    <tr><td>18</td><td><a href=".algorithms/raft-aux.md">去重准入背压</a></td><td>重试→去重回放；超大→拒绝；满队→丢老保新</td><td>待归类</td></tr>
   </table>
   <p>地图与路线见 <a href=".algorithms/README.md">.algorithms/README</a>（单机引擎 / 分布式 / 测试质量三条路线）。</p>
 </section>
