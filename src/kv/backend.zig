@@ -46,8 +46,6 @@
 //!    skiplist: 跳表, tower 指针数组, xorshift 高度
 //!    rbtree:   红黑树, 无 tower, 无 PRNG
 
-const std = @import("std");
-
 /// 哪种有序索引支撑 MemTable。两种 backend 共享完全相同的契约
 /// （编码后的 internal-key 顺序、拥有所有权的拷贝、快照读）；
 /// skiplist 为默认，rbtree 是更节省空间的替代
