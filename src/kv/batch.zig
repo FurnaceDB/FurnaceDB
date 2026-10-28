@@ -600,7 +600,7 @@ test "batch decode rejects corrupt inputs" {
         try util.encodeUvarint(&buf, gpa, std.math.maxInt(u64));
         try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
     }
-    try buf.append(gpa, 1); // set
+    // 微小缓冲区中的荒谬扩展段计数。
     {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
