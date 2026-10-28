@@ -61,6 +61,7 @@ fn usageAndExit(io: std.Io) noreturn {
     std.process.exit(2);
 }
 
+/// Process entrypoint (Juicy Main): wire stdout and delegate to `run`; map Usage/KeyNotFound to exit codes.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var wbuf: [8192]u8 = undefined;

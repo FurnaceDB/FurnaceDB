@@ -173,6 +173,7 @@ pub const BloomFilter = struct {
     /// Allocator for `bits`.
     allocator: std.mem.Allocator,
 
+    /// Convert target bits/key to probe count k (k≈0.69·bits/key), clamped to [1,30].
     pub fn bitsPerKeyToProbes(bits_per_key: u32) u8 {
         // k = bits_per_key * ln2 ~= bits_per_key * 0.69
         const k: u32 = (bits_per_key * 69) / 100;
@@ -204,6 +205,7 @@ pub const BloomFilter = struct {
         return .{ .bits = bits, .num_probes = num_probes, .allocator = allocator };
     }
 
+    /// Free the backing bit array and invalidate self.
     pub fn deinit(self: *BloomFilter) void {
         self.allocator.free(self.bits);
         self.* = undefined;
@@ -286,6 +288,7 @@ pub const BlockCache = struct {
         };
     }
 
+    /// Free all owned entries/keys/values and invalidate self.
     pub fn deinit(self: *BlockCache) void {
         for (self.entries.items) |*e| {
             self.allocator.free(e.key);
@@ -349,6 +352,7 @@ pub const BlockCache = struct {
         self.used_bytes += kd.len + vd.len;
     }
 
+    /// Drop a cached entry (no-op if absent).
     pub fn remove(self: *BlockCache, key: []const u8) void {
         const kv = self.map.fetchRemove(key) orelse return;
         const idx = kv.value;

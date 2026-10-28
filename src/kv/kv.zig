@@ -73,10 +73,12 @@ pub const KvStore = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    /// Point read through the vtable; result owned by `gpa` (null if absent).
     pub fn get(self: KvStore, gpa: std.mem.Allocator, key: []const u8) !?[]u8 {
         return self.vtable.get(self.ptr, gpa, key);
     }
 
+    /// Apply a batch of writes atomically through the vtable.
     pub fn apply(self: KvStore, writes: []const Write) !void {
         return self.vtable.apply(self.ptr, writes);
     }
@@ -209,10 +211,12 @@ pub const MemStore = struct {
     allocator: std.mem.Allocator,
     map: std.StringHashMapUnmanaged([]u8) = .empty,
 
+    /// Create an empty in-memory store (map unallocated).
     pub fn init(allocator: std.mem.Allocator) MemStore {
         return .{ .allocator = allocator };
     }
 
+    /// Free all owned keys/values and invalidate self.
     pub fn deinit(self: *MemStore) void {
         var it = self.map.iterator();
         while (it.next()) |kv| {
@@ -223,6 +227,7 @@ pub const MemStore = struct {
         self.* = undefined;
     }
 
+    /// Expose this store as a type-erased `KvStore` (borrows self; self must outlive handle).
     pub fn store(self: *MemStore) KvStore {
         return .{ .ptr = self, .vtable = &mem_vtable };
     }

@@ -172,6 +172,13 @@ pub const Assembler = struct {
     received: usize = 0,
     active: bool = false,
 
+    /// Release the reassembly buffer (if any) and reset to inactive.
+    /// Why: any abandoned/failed transfer must free its partial buffer to
+    /// avoid leaking on the receive path; reset makes the assembler reusable
+    /// for the next chunked snapshot transfer.
+    /// Contract: safe on an inactive assembler (buf empty); after call
+    /// `self` is zeroed/inactive. No errors.
+    /// Interaction: paired with `feed`; abort paths call the same cleanup.
     pub fn deinit(self: *Assembler, gpa: std.mem.Allocator) void {
         if (self.buf.len > 0) gpa.free(self.buf);
         self.* = .{};

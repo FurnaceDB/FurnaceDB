@@ -21,6 +21,9 @@ pub const Binding = struct {
 pub const Scope = struct {
     bindings: []Binding,
 
+    /// Release every owned binding and its value; leaves `self` undefined.
+    /// Scopes are built by merge/clone, so every constructed scope must be
+    /// deinitialized exactly once by its owner to avoid leaking row memory.
     pub fn deinit(self: *Scope, gpa: std.mem.Allocator) void {
         for (self.bindings) |*b| {
             gpa.free(b.table);
@@ -31,6 +34,8 @@ pub const Scope = struct {
         self.* = undefined;
     }
 
+    /// Deep-copy a scope so callers can mutate row bindings without aliasing
+    /// the source (needed when UPDATE/DELETE re-evaluate rows after changes).
     pub fn clone(self: *const Scope, gpa: std.mem.Allocator) !Scope {
         const out = try gpa.alloc(Binding, self.bindings.len);
         var n: usize = 0;
@@ -64,6 +69,8 @@ pub fn rescopeAlias(gpa: std.mem.Allocator, scope: *Scope, alias: []const u8) !v
     }
 }
 
+/// Combine two scopes into one owned binding list (a then b). Used for
+/// JOINs so an unqualified column can resolve only when unambiguous.
 pub fn mergeScopes(gpa: std.mem.Allocator, a: *const Scope, b: *const Scope) !Scope {
     const out = try gpa.alloc(Binding, a.bindings.len + b.bindings.len);
     var n: usize = 0;

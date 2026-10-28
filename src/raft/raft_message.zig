@@ -234,6 +234,15 @@ pub const Message = union(enum) {
         response: Response,
     },
 
+    /// Free every owned payload of the current message variant and poison
+    /// self.
+    /// Why: `Envelope` payloads are owned by the receiver; deinit is the
+    /// only release path and must dispatch per variant (append entries,
+    /// snapshot data/voters, client request/response) to avoid leaking
+    /// owned slices. Idempotent variants carry nothing.
+    /// Contract: after call `self` is undefined; must not be called twice.
+    /// Interaction: invoked by `Envelope.deinit` and by transport drop
+    /// paths in `raft_net`; never touches the node state machine.
     pub fn deinit(self: *Message, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .append => |*a| {

@@ -95,6 +95,7 @@ pub fn available() bool {
     return resolve();
 }
 
+/// True only on Linux where the dlopen codec path is implemented; elsewhere the codec reports unsupported instead of failing to compile.
 pub fn isSupportedTarget() bool {
     // dlopen path only implemented where we verified it; elsewhere the
     // codec reports unsupported instead of failing to compile.

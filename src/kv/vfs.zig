@@ -75,6 +75,7 @@ pub const MemFS = struct {
         return .{ .allocator = allocator, .files = .empty, .dirs = .empty };
     }
 
+    /// Free all owned paths/file bytes and invalidate self.
     pub fn deinit(self: *MemFS) void {
         var it = self.files.iterator();
         while (it.next()) |kv| {

@@ -131,6 +131,13 @@ pub const test_port_base: u16 = 24800;
 pub const dial_base_ms: u64 = 100;
 pub const dial_cap_ms: u64 = 5000;
 
+/// Exponential backoff (ms) for dial retries, clamped to `dial_cap_ms`.
+/// Why: a down peer must not be hammered (CPU storm / log spam); growing
+/// then capping keeps recovery prompt while bounding cost. Pure so the
+/// distribution is testable without sockets.
+/// Contract: pure function of `fails`; never fails or allocates. `fails`
+/// above 6 saturates at the cap.
+/// Interaction: consumed by `dialSleepMs` and the dialer loop in `NetNode`.
 pub fn dialBackoffMs(fails: u32) u64 {
     const shift: u6 = @intCast(@min(fails, 6));
     return @min(dial_cap_ms, dial_base_ms << shift);
@@ -270,6 +277,15 @@ const Inbox = struct {
     mu: std.atomic.Mutex = .unlocked,
     list: std.ArrayList(message.Envelope) = .empty,
 
+    /// Thread-safe enqueue of an owned envelope into the arrival queue.
+    /// Why: socket reader threads never touch `Node`; push is the sole
+    /// cross-thread entry point, moving ownership into the mutex-guarded
+    /// list. On OOM the envelope is dropped (Raft tolerates loss) instead
+    /// of unwinding a reader mid-frame.
+    /// Contract: `env` is consumed on success or on OOM drop; caller must
+    /// not use it afterwards. Safe to call concurrently from readers.
+    /// Interaction: drained by `Node.pump` via `drain`; only Inbox touches
+    /// the mutex, keeping Node single-threaded.
     pub fn push(self: *Inbox, gpa: std.mem.Allocator, env: message.Envelope) void {
         while (!self.mu.tryLock()) std.atomic.spinLoopHint();
         defer self.mu.unlock();
@@ -281,6 +297,13 @@ const Inbox = struct {
         };
     }
 
+    /// Atomically take all queued envelopes out of the inbox.
+    /// Why: the driver thread (`pump`) needs a stable, lock-free snapshot
+    /// to process; draining under the mutex keeps readers pushing without
+    /// blocking on node work.
+    /// Contract: returns the previous list (possibly empty); the inbox is
+    /// left empty. Caller owns and must deinit the returned list/entries.
+    /// Interaction: counterpart to `push`; called only on the driver thread.
     pub fn drain(self: *Inbox) std.ArrayList(message.Envelope) {
         while (!self.mu.tryLock()) std.atomic.spinLoopHint();
         defer self.mu.unlock();
@@ -454,6 +477,15 @@ pub const NetNode = struct {
     /// Chunked transfers aborted fail-closed on receive (counted; sender retries).
     rx_chunk_drops: std.atomic.Value(u64),
 
+    /// Allocate and wire a NetNode: its Raft Node, store, DB, peer map and
+    /// inbox, but do not start listeners/threads yet (call `start`).
+    /// Why: construction must complete all fallible allocation before any
+    /// thread observes `self`; splitting open/start keeps partial failures
+    /// clean (errdefer destroys self).
+    /// Contract: returns an owned `*NetNode` the caller must `close`; on
+    /// error nothing is leaked. `peer_addrs` is borrowed for the lifetime.
+    /// Interaction: creates `raft_node.Node` + `raft_store.FurnaceStateMachine`
+    /// + furnace DB under `dirname`; peers are added later via sync.
     pub fn open(
         gpa: std.mem.Allocator,
         io: Io,
@@ -685,6 +717,13 @@ pub const NetNode = struct {
         for (pending.items) |*p| self.allocator.free(p.body);
     }
 
+    /// Stop threads/sockets, close the node/store/db, and free the NetNode.
+    /// Why: close is the sole release path and must run `stop` first so no
+    /// reader thread touches freed memory; then tears down Raft state.
+    /// Contract: after close `self` is poisoned; safe to call once. Does
+    /// not delete `dirname` (caller owns disk cleanup).
+    /// Interaction: stops senders/sockets, closes `raft_node.Node` and
+    /// `FurnaceStateMachine`, frees peer maps and inboxes.
     pub fn close(self: *NetNode) void {
         const gpa = self.allocator;
         self.stop();
@@ -1335,6 +1374,12 @@ pub const Client = struct {
         return .{ .allocator = allocator, .io = io, .addr = addr, .next_id = id_base *% 0x9E3779B97F4A7C15 | 1 };
     }
 
+    /// Drop the cached socket and poison the client handle.
+    /// Why: reusing a stale socket across reconnects corrupts framing;
+    /// deinit forces a fresh connection on next use and releases OS fd.
+    /// Contract: after call `self` is undefined; in-flight requests must
+    /// already have completed or been abandoned by the caller.
+    /// Interaction: only touches the TCP stream; no Raft state involved.
     pub fn deinit(self: *Client) void {
         self.drop();
         self.* = undefined;
@@ -1462,14 +1507,33 @@ pub const NetCluster = struct {
     /// Client port for node `id` (peer port + offset; disjoint range).
     pub const client_port_offset: u16 = 500;
 
+    /// Client-port number for node `id` (peer port + fixed offset).
+    /// Why: client traffic uses a disjoint port range from Raft peer ports
+    /// so a single listener per node can demux by port; deterministic
+    /// mapping keeps harness wiring simple.
+    /// Contract: pure lookup; `id` must be a live member id. Never fails.
+    /// Interaction: consumed by `clientAddr` and `open`/harness setup.
     pub fn clientPort(self: *const NetCluster, id: NodeID) u16 {
         return self.port_base + client_port_offset + @as(u16, @intCast(id));
     }
 
+    /// Loopback client address for node `id`.
+    /// Why: clients connect by id without knowing ports; centralizes the
+    /// port->address mapping so harnesses stay in sync with `clientPort`.
+    /// Contract: pure lookup; never fails or allocates.
+    /// Interaction: used by `Client.open` callers and tests.
     pub fn clientAddr(self: *const NetCluster, id: NodeID) Net.IpAddress {
         return .{ .ip4 = .loopback(self.clientPort(id)) };
     }
 
+    /// Allocate a cluster of `n` NetNodes on ports `port_base+1..` with
+    /// shared config/seed, but do not start pumps (call `startPumps`).
+    /// Why: opening must finish all fallible setup (dirs, stores, nodes)
+    /// before any thread/listener runs, so partial failures clean up via
+    /// errdefer without live threads.
+    /// Contract: returns owned `*NetCluster`; caller must `close`. `n>=1`.
+    /// Interaction: creates N `NetNode`s and their furnace DBs under
+    /// `base_dir`; wires peer addresses for the static mesh.
     pub fn open(
         allocator: std.mem.Allocator,
         io: Io,
@@ -1547,6 +1611,12 @@ pub const NetCluster = struct {
         self.pump_thread = try std.Thread.spawn(.{}, pumpLoop, .{self});
     }
 
+    /// Signal the pump thread to stop and join it.
+    /// Why: pumps touch every node; stopping them before close prevents
+    /// use-after-free of node/store memory by in-flight pump iterations.
+    /// Contract: idempotent-ish (join only if thread present); never fails.
+    /// Interaction: sets the atomic `pump_stop` flag consumed by
+    /// `pumpLoop`; pairs with `startPumps`.
     pub fn stopPumps(self: *NetCluster) void {
         self.pump_stop.store(true, .release);
         if (self.pump_thread) |t| {
@@ -1573,6 +1643,13 @@ pub const NetCluster = struct {
         self.down.deinit(self.allocator);
     }
 
+    /// Stop pumps, close every node, and free the cluster allocation.
+    /// Why: close is the single release path for a NetCluster; must stop
+    /// pumps and join threads before freeing nodes/stores.
+    /// Contract: after close `self` is poisoned; call `stopPumps` implicitly.
+    /// Does not delete `base_dir` on disk.
+    /// Interaction: closes each `NetNode` (which closes `raft_node.Node`),
+    /// frees dirs/peers/inboxes and the allocator-owned base_dir.
     pub fn close(self: *NetCluster) void {
         const alloc = self.allocator;
         self.closeParts();

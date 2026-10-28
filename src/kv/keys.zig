@@ -80,6 +80,7 @@ pub const Kind = enum(u8) {
     deletesized = 7,
     _,
 
+    /// Map a raw ValueType byte to `Kind`, or null for unknown. Why: keeps on-disk value types decodable without a lookup table; null rejects corruption.
     pub fn fromInt(v: u8) ?Kind {
         return std.enums.fromInt(Kind, v);
     }
@@ -101,6 +102,7 @@ pub fn packTrailer(seq: SequenceNum, kind: Kind) u64 {
     return (seq << 8) | @as(u64, @intFromEnum(kind));
 }
 
+/// Split an 8-byte trailer word into seq + kind. Contract: kind defaults to `.set` if the low byte is unknown (forward-compat).
 pub fn unpackTrailer(trailer: u64) struct { seq: SequenceNum, kind: Kind } {
     const kind_int: u8 = @truncate(trailer & 0xff);
     const seq: SequenceNum = trailer >> 8;
@@ -108,6 +110,7 @@ pub fn unpackTrailer(trailer: u64) struct { seq: SequenceNum, kind: Kind } {
     return .{ .seq = seq, .kind = kind };
 }
 
+/// Write packed trailer into `buf` (little-endian). Obligation: `buf` must be at least 8 bytes; used by every internal-key encoder.
 pub fn encodeTrailer(buf: *[8]u8, seq: SequenceNum, kind: Kind) void {
     std.mem.writeInt(u64, buf, packTrailer(seq, kind), .little);
 }
@@ -118,24 +121,29 @@ pub const InternalKey = struct {
     seq: SequenceNum,
     kind: Kind,
 
+    /// Allocate an owned internal key (user_key duped). Failure: OutOfMemory. Interaction: pairs with `deinit`.
     pub fn init(allocator: std.mem.Allocator, user_key: []const u8, seq: SequenceNum, kind: Kind) !InternalKey {
         const duped = try allocator.dupe(u8, user_key);
         return .{ .user_key = duped, .seq = seq, .kind = kind };
     }
 
+    /// Free owned user_key and invalidate self.
     pub fn deinit(self: *InternalKey, allocator: std.mem.Allocator) void {
         allocator.free(self.user_key);
         self.* = undefined;
     }
 
+    /// Deep-copy an internal key into fresh allocation.
     pub fn clone(self: *const InternalKey, allocator: std.mem.Allocator) !InternalKey {
         return init(allocator, self.user_key, self.seq, self.kind);
     }
 
+    /// Encoded size = user_key.len + 8 (trailer).
     pub fn encodedLen(self: *const InternalKey) usize {
         return self.user_key.len + trailer_len;
     }
 
+    /// Allocate and return the encoded internal key (user + trailer). Caller owns result.
     pub fn encode(self: *const InternalKey, allocator: std.mem.Allocator) ![]u8 {
         const out = try allocator.alloc(u8, self.encodedLen());
         @memcpy(out[0..self.user_key.len], self.user_key);
@@ -172,6 +180,7 @@ pub const InternalKey = struct {
         return if (ka > kb) std.math.Order.lt else std.math.Order.gt;
     }
 
+    /// Compare two encoded internal keys without decoding/allocation. Why: hot path in SSTable binary search; malformed inputs sort as extremes rather than erroring.
     pub fn compareEncoded(a_enc: []const u8, b_enc: []const u8) std.math.Order {
         const a = decodeBorrowed(a_enc) catch return .lt;
         const b = decodeBorrowed(b_enc) catch return .gt;
@@ -192,10 +201,12 @@ pub const InternalKey = struct {
 
 /// Default bytewise comparator (Pebble DefaultComparer analogue).
 pub const DefaultComparator = struct {
+    /// Bytewise user-key comparison used as the default comparator.
     pub fn compare(a: []const u8, b: []const u8) std.math.Order {
         return compareUser(a, b);
     }
 
+    /// Comparator identity string (persisted in metadata for cross-implementation checks).
     pub fn name() []const u8 {
         return "leveldb.BytewiseComparator";
     }
@@ -211,6 +222,7 @@ pub const Chain = struct {
     deleted: bool = false, // terminated by a tombstone
     terminated: bool = false, // hit a SET or DEL in this level
 
+    /// Free the borrowed-merge list storage (not the borrowed slices).
     pub fn deinit(self: *Chain, allocator: std.mem.Allocator) void {
         self.merges.deinit(allocator);
     }

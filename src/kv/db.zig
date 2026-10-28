@@ -2170,6 +2170,7 @@ pub const DB = struct {
         return std.Io.Clock.awake.now(self.io).nanoseconds;
     }
 
+    /// Snapshot of engine metrics (fills live file/memtable/snapshot counts). Contract: read-only; caller must not mutate returned struct's borrowed slices (none).
     pub fn getMetrics(self: *const DB) Metrics {
         var m = self.metrics;
         m.live_sst_files = @intCast(self.version.numFiles());

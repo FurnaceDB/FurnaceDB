@@ -272,6 +272,9 @@ pub const Parsed = struct {
     arena: std.heap.ArenaAllocator,
     stmt: Stmt,
 
+    /// Release the entire AST arena in one shot; after this `self` is
+    /// undefined and must not be used. Keeping one arena per statement
+    /// makes parse cleanup O(1) and avoids partial frees on error paths.
     pub fn deinit(self: *Parsed) void {
         self.arena.deinit();
         self.* = undefined;

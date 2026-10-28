@@ -216,6 +216,10 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
     return out.toOwnedSlice(gpa);
 }
 
+/// Release a centroid matrix produced by `train`/`decodeCentroids`: frees
+/// each row then the outer slice. Caller must not use the matrix after.
+/// Why centralized: rows are individually allocated, so a single free would
+/// leak them (allocator-specific lifetime contract).
 pub fn freeCentroids(gpa: std.mem.Allocator, centroids: [][]f32) void {
     for (centroids) |r| gpa.free(r);
     gpa.free(centroids);

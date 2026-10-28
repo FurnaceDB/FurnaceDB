@@ -519,6 +519,7 @@ pub const IndexEntry = struct {
     last_key: []u8,
     handle: BlockHandle,
 
+    /// Free owned `last_key` of an index entry.
     pub fn deinit(self: *IndexEntry, gpa: std.mem.Allocator) void {
         gpa.free(self.last_key);
         self.* = undefined;
@@ -530,6 +531,7 @@ const ScratchSlot = struct {
     block_idx: usize,
     blk: DecodedBlock,
 
+    /// Free the decoded block held by a scratch slot.
     pub fn deinit(self: *ScratchSlot, gpa: std.mem.Allocator) void {
         self.blk.deinit(gpa);
         self.* = undefined;
@@ -894,11 +896,13 @@ pub const TableReader = struct {
         pos: usize,
         valid_flag: bool,
 
+        /// Reset cursor to first entry (internal order).
         pub fn seekToFirst(self: *Iterator) void {
             self.pos = 0;
             self.valid_flag = self.reader.all_entries.items.len > 0;
         }
 
+        /// Reset cursor to last entry.
         pub fn seekToLast(self: *Iterator) void {
             if (self.reader.all_entries.items.len == 0) {
                 self.valid_flag = false;
@@ -908,6 +912,7 @@ pub const TableReader = struct {
             self.valid_flag = true;
         }
 
+        /// Position cursor at first entry >= `enc_key` (lower bound).
         pub fn seekGE(self: *Iterator, enc_key: []const u8) void {
             var lo: usize = 0;
             var hi: usize = self.reader.all_entries.items.len;
@@ -921,16 +926,19 @@ pub const TableReader = struct {
             self.valid_flag = lo < self.reader.all_entries.items.len;
         }
 
+        /// True when cursor points at a valid entry.
         pub fn valid(self: *const Iterator) bool {
             return self.valid_flag;
         }
 
+        /// Advance cursor one step.
         pub fn next(self: *Iterator) void {
             if (!self.valid_flag) return;
             self.pos += 1;
             if (self.pos >= self.reader.all_entries.items.len) self.valid_flag = false;
         }
 
+        /// Move cursor one step backward.
         pub fn prev(self: *Iterator) void {
             if (!self.valid_flag) return;
             if (self.pos == 0) {
@@ -940,10 +948,12 @@ pub const TableReader = struct {
             self.pos -= 1;
         }
 
+        /// Borrowed encoded key at cursor (valid only while reader lives).
         pub fn key(self: *const Iterator) []const u8 {
             return self.reader.all_entries.items[self.pos].enc_key;
         }
 
+        /// Borrowed value at cursor.
         pub fn value(self: *const Iterator) []const u8 {
             return self.reader.all_entries.items[self.pos].value;
         }

@@ -440,6 +440,11 @@ pub fn decodeVoters(gpa: std.mem.Allocator, buf: []const u8, pos: *usize, max_vo
     return out.toOwnedSlice(gpa);
 }
 
+/// Free a voter slice produced by `decodeVoters`/`loadVoters`.
+/// Why: decoded voters own their address bytes; centralizing release avoids
+/// mismatched frees between persist and node helpers.
+/// Contract: `voters` must be a persist-owned slice; after call invalid.
+/// Never fails. Interaction: counterpart to `encodeVoters`/`decodeVoters`.
 pub fn freeVoters(gpa: std.mem.Allocator, voters: []types.Voter) void {
     for (voters) |*v| v.deinit(gpa);
     gpa.free(voters);
@@ -485,6 +490,14 @@ pub fn loadVoters(store: KvStore, gpa: std.mem.Allocator) !?VotersState {
     return .{ .voters_index = voters_index, .voters = voters };
 }
 
+/// Persist a snapshot (last_index/term, data, voters, voters_index) under
+/// the `snap` key, overwriting any prior snapshot.
+/// Why: snapshots let a lagging follower catch up in one shot and bound log
+/// growth; persisting atomically (single key) keeps crash recovery simple.
+/// Contract: overwrites existing snapshot; returns error on store failure.
+/// The data slice and voters are borrowed (not freed).
+/// Interaction: counterpart to `loadSnapshot`; consumed by Node snapshot
+/// install/serve paths and cluster restart recovery.
 pub fn saveSnapshot(store: KvStore, gpa: std.mem.Allocator, snap: *const Snapshot) !void {
     const k = try metaKey(gpa, "snap");
     defer gpa.free(k);

@@ -29,6 +29,7 @@ pub const BuiltFile = struct {
     sseq: keys.SequenceNum,
     lseq: keys.SequenceNum,
 
+    /// Free bytes/smallest/largest owned buffers of a built file.
     pub fn deinit(self: *BuiltFile, gpa: std.mem.Allocator) void {
         gpa.free(self.bytes);
         gpa.free(self.smallest);
@@ -253,6 +254,7 @@ pub fn gcGroupWithSnap(
     try gcGroupWithSnapFree(gpa, owned, kept_idx, i, j, oldest);
 }
 
+/// Snapshot-unaware group GC: keep the newest terminator (and merges above a SET) or all merges if no terminator; drops shadowed older versions.
 pub fn gcGroupNoSnaps(
     gpa: std.mem.Allocator,
     owned: []Entry,

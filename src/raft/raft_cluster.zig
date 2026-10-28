@@ -216,6 +216,16 @@ pub const Cluster = struct {
         self.isolated.deinit(self.allocator);
     }
 
+    /// Release every node/store/directory owned by the cluster and free the
+    /// cluster object itself.
+    /// Why: close is the single owner-release path; leaking it leaks every
+    /// node handle plus its on-disk directory. Called by tests and by
+    /// NetNode teardown; the directory itself is left for the caller to
+    /// delete (Cluster never owns cleanup outside base_dir).
+    /// Contract: after close `self` is poisoned (`undefined`) and must not
+    /// be touched; no errors (best-effort, nodes already closed).
+    /// Interaction: closes each `raft_node.Node`, frees stores/dbs/dirs and
+    /// the allocator-owned base_dir.
     pub fn close(self: *Cluster) void {
         self.closeParts();
         self.allocator.free(self.base_dir);
@@ -257,6 +267,13 @@ pub const Cluster = struct {
         }
     }
 
+    /// Advance the deterministic cluster by exactly `n` rounds.
+    /// Why: convenience for test harnesses; semantically n calls to
+    /// `tick()`, preserving clock increments and delivery ordering, so a
+    /// scenario can be expressed as "run N rounds" without a manual loop.
+    /// Contract: n == 0 is a no-op; any tick error propagates immediately.
+    /// Interaction: drives every live node via `raft_node.Node.tick` and
+    /// delivers outboxes through the same down/isolated filters as `tick`.
     pub fn tickN(self: *Cluster, n: usize) !void {
         var i: usize = 0;
         while (i < n) : (i += 1) try self.tick();
@@ -536,6 +553,14 @@ pub const Cluster = struct {
         try self.isolated.put(self.allocator, id, {});
     }
 
+    /// Reconnect a previously isolated node by removing it from the
+    /// isolated set.
+    /// Why: heal is the inverse of `isolate`; once removed, both directions
+    /// of message flow resume on the next `tick`/`deliver`.
+    /// Contract: no-op if `id` was never isolated; never fails; does not
+    /// resurrect a killed node (use `restart` for that).
+    /// Interaction: only mutates the `isolated` map; node liveness (`down`)
+    /// is untouched.
     pub fn heal(self: *Cluster, id: NodeID) void {
         _ = self.isolated.fetchRemove(id);
     }

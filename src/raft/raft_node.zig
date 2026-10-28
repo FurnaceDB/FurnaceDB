@@ -283,6 +283,13 @@ pub const RaftMetrics = struct {
     client_aborts: u64 = 0,
     requests_deduped: u64 = 0,
 
+    /// Accumulate this node's counters into `acc` (sum, not replace).
+    /// Why: cluster-level observability needs summed counters across nodes;
+    /// addInto keeps the aggregation site explicit and avoids double-counting
+    /// by making the accumulator mutation visible.
+    /// Contract: `acc` is mutated in place; `self` unchanged. Never fails.
+    /// Interaction: called by `Cluster.raftMetrics` / NetCluster equivalents
+    /// over live nodes; killed nodes' counters are dropped (not summed).
     pub fn addInto(self: *const RaftMetrics, acc: *RaftMetrics) void {
         acc.elections_started += self.elections_started;
         acc.elections_won += self.elections_won;
@@ -488,6 +495,13 @@ pub const Node = struct {
         return self;
     }
 
+    /// Release inbox/outbox/responses and owned node state, then poison self.
+    /// Why: Node owns queued envelopes and dupe'd voter addresses; close is
+    /// the single release path and must free them to avoid leaks on restart/
+    /// teardown. Persistence (store) is borrowed and closed by the owner.
+    /// Contract: after close `self` is undefined; must not be reused.
+    /// Interaction: frees Envelopes via `raft_message.Envelope.deinit`; does
+    /// not close the borrowed KvStore or state machine (owner's job).
     pub fn close(self: *Node) void {
         for (self.inbox.items) |*e| e.deinit(self.allocator);
         self.inbox.deinit(self.allocator);
@@ -526,6 +540,13 @@ pub const Node = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    /// Free a voter slice produced by `voters()` (deinits each addr, then
+    /// frees the backing array).
+    /// Why: `voters()` dupes every address, so the caller must release via
+    /// this helper to avoid leaking; centralizing avoids mismatched free.
+    /// Contract: `vs` must come from `voters()` (or null slice); after call
+    /// the slice is invalid. No errors.
+    /// Interaction: counterpart to `Node.voters`; used by cluster wrappers.
     pub fn freeVoters(gpa: std.mem.Allocator, vs: []types.Voter) void {
         for (vs) |*v| v.deinit(gpa);
         gpa.free(vs);
@@ -684,10 +705,23 @@ pub const Node = struct {
         }
     }
 
+    /// Tagged role discriminator for logging/debugging (follower/candidate/
+    /// leader) without exposing the role payload.
+    /// Why: callers (metrics, cluster wrappers) need a cheap, stable tag
+    /// for assertions and logs; exposing the full role union would leak
+    /// internals and invite misuse.
+    /// Contract: read-only; reflects current role. Never fails.
+    /// Interaction: derived from `Node.role`; no state mutation.
     pub fn roleTag(self: *const Node) RoleTag {
         return self.role;
     }
 
+    /// Whether this node currently considers itself leader.
+    /// Why: cluster wrappers and tests need a single predicate instead of
+    /// matching the role union; leadership is the gate for proposing and
+    /// linearizable reads.
+    /// Contract: read-only; true iff role == .leader. Never fails.
+    /// Interaction: used by `Cluster.leader()` to detect split-brain.
     pub fn isLeader(self: *const Node) bool {
         return self.role == .leader;
     }

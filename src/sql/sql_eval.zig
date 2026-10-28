@@ -17,6 +17,10 @@ const vec_codec = @import("../vec/vec_codec.zig");
 const Value = sql_value.Value;
 const Scope = scope_mod.Scope;
 
+/// evalWhere: reduce an expression to a definite boolean for filtering.
+/// NULL/unknown predicates become false (WHERE semantics), so a row is kept
+/// only when the predicate is definitely true. `gpa` owns temporaries and
+/// `scope` supplies row bindings; type/overflow errors propagate.
 pub fn evalWhere(gpa: std.mem.Allocator, e: *parse.Expr, scope: *const Scope) !bool {
     var v = try evalExpr(gpa, e, scope);
     defer v.deinit(gpa);
@@ -34,6 +38,9 @@ pub fn toBool(v: *const Value) !?bool {
     };
 }
 
+/// evalExpr: evaluate an AST expression to an owned Value.
+/// Pure over `scope` (no DB/txn), so every semantic rule is unit-testable.
+/// Callers own the returned value; errors propagate type/arity/overflow.
 pub fn evalExpr(gpa: std.mem.Allocator, e: *parse.Expr, scope: *const Scope) anyerror!Value {
     switch (e.*) {
         .literal => |*lit| return valueFromLiteral(gpa, lit),
@@ -86,6 +93,8 @@ pub fn evalExpr(gpa: std.mem.Allocator, e: *parse.Expr, scope: *const Scope) any
     }
 }
 
+/// and3: three-valued AND over nullable booleans (Postgres truth table).
+/// False short-circuits; null stays unknown until a definite false appears.
 pub fn and3(a: ?bool, b: ?bool) ?bool {
     if (a != null and !a.?) return false;
     if (b != null and !b.?) return false;
@@ -93,6 +102,8 @@ pub fn and3(a: ?bool, b: ?bool) ?bool {
     return true;
 }
 
+/// or3: three-valued OR over nullable booleans (Postgres truth table).
+/// True short-circuits; null stays unknown until a definite true appears.
 pub fn or3(a: ?bool, b: ?bool) ?bool {
     if (a != null and a.?) return true;
     if (b != null and b.?) return true;
@@ -100,6 +111,9 @@ pub fn or3(a: ?bool, b: ?bool) ?bool {
     return false;
 }
 
+/// evalBinary: evaluate a binary operator (logic, arithmetic, comparison,
+/// LIKE, concatenation). Both sides are evaluated (pure, no side effects)
+/// and either side's error surfaces deterministically.
 pub fn evalBinary(gpa: std.mem.Allocator, op: parse.BinOp, l: *parse.Expr, r: *parse.Expr, scope: *const Scope) !Value {
     // Both sides are pure (no side effects): evaluate both, then combine.
     // Errors (e.g. TypeMismatch) surface from either side deterministically.
@@ -190,6 +204,8 @@ pub fn compareValues(a: *const Value, b: *const Value) std.math.Order {
     return std.math.order(typeRank(a), typeRank(b));
 }
 
+/// typeRank: total-order type rank used as the cross-type fallback in
+/// compareValues, so GROUP BY/DISTINCT always have a deterministic order.
 pub fn typeRank(v: *const Value) u8 {
     return switch (v.*) {
         .null => 0,
@@ -200,6 +216,8 @@ pub fn typeRank(v: *const Value) u8 {
     };
 }
 
+/// evalArith: evaluate arithmetic with integer overflow/division-by-zero as
+/// errors (not NULL) and int/real promotion to real when either side is real.
 pub fn evalArith(op: parse.BinOp, a: *const Value, b: *const Value) !Value {
     if (a.* == .null or b.* == .null) return .null;
     if (a.* != .real and b.* != .real) {
@@ -270,6 +288,8 @@ pub fn likeMatch(s: []const u8, pat: []const u8) bool {
     return pi == pat.len;
 }
 
+/// evalIn: evaluate `x IN (...)` / `NOT IN` with three-valued semantics.
+/// A definite equality wins; otherwise NULL if any operand was NULL, else false.
 pub fn evalIn(
     gpa: std.mem.Allocator,
     e: *parse.Expr,
@@ -299,6 +319,8 @@ pub fn evalIn(
     return .{ .integer = if (not) 1 else 0 };
 }
 
+/// evalFunc: evaluate a function-call expression by evaluating args first,
+/// then dispatching to evalScalarFunc. Arg lifetimes are owned internally.
 pub fn evalFunc(gpa: std.mem.Allocator, name: []const u8, args: []*parse.Expr, scope: *const Scope) !Value {
     var evaled: std.ArrayList(Value) = .empty;
     defer {
@@ -393,6 +415,8 @@ pub fn vecOperand(gpa: std.mem.Allocator, v: *const Value, expect_dims: ?u16) ![
     }
 }
 
+/// valueFromLiteral: convert a parsed literal to an owned runtime Value
+/// (text/blob payloads are duplicated into `gpa`-owned memory).
 pub fn valueFromLiteral(gpa: std.mem.Allocator, lit: *const parse.Literal) !Value {
     return switch (lit.*) {
         .null => .null,

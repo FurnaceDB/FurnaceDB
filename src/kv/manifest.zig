@@ -136,6 +136,7 @@ pub const FileMeta = struct {
         };
     }
 
+    /// Free owned smallest/largest encoded keys and invalidate self.
     pub fn deinit(self: *FileMeta, allocator: std.mem.Allocator) void {
         allocator.free(self.smallest_enc);
         allocator.free(self.largest_enc);
@@ -172,6 +173,7 @@ pub const Version = struct {
         return v;
     }
 
+    /// Free all files across all levels and invalidate self.
     pub fn deinit(self: *Version) void {
         for (0..num_levels) |i| {
             for (self.levels[i].items) |*f| f.deinit(self.allocator);

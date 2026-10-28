@@ -11,6 +11,10 @@
 //! - distance operands must share dims, else `error.DimensionMismatch`.
 //! - truncated/garbage bytes decode to `error.Corruption`, never panic.
 //! - cosine with a zero-norm operand is `error.ZeroNorm` (no silent 0.0).
+//!
+//! Module interactions: consumed by `vec_index` (centroid images) and
+//! `sql_exec`/`sql_eval` (distance + literal parsing); this is the leaf
+//! codec both depend on, so byte layout changes here ripple everywhere.
 
 const std = @import("std");
 
@@ -25,6 +29,8 @@ pub const Decoded = struct {
     dims: u16,
     payload: []const u8, // dims x f32 LE
 
+    /// Read component i bytewise (little-endian f32); caller must ensure i < dims.
+    /// Why bytewise: Decoded.payload is u8 with no alignment guarantee.
     pub fn at(self: *const Decoded, i: usize) f32 {
         std.debug.assert(i < self.dims);
         return @bitCast(std.mem.readInt(u32, self.payload[i * 4 ..][0..4], .little));
@@ -146,6 +152,9 @@ pub const Metric = enum {
     cosine,
     ip,
 
+    /// Parse a metric name (case-insensitive aliases); null on unknown.
+    /// Why: SQL surface names map 1:1 to Metric variants; unknown metric is
+    /// a query-time error surfaced as null to the caller, never a panic.
     pub fn parse(s: []const u8) ?Metric {
         if (std.ascii.eqlIgnoreCase(s, "l2") or std.ascii.eqlIgnoreCase(s, "l2sq") or
             std.ascii.eqlIgnoreCase(s, "euclidean")) return .l2;
@@ -155,6 +164,7 @@ pub const Metric = enum {
         return null;
     }
 
+    /// Canonical short name for storage/display (always lowercase).
     pub fn name(self: Metric) []const u8 {
         return switch (self) {
             .l2 => "l2",
@@ -163,6 +173,9 @@ pub const Metric = enum {
         };
     }
 
+    /// Dispatch distance computation to the metric's implementation.
+    /// Contract: operands must share dims (DimensionMismatch otherwise) and
+    /// cosine rejects zero-norm operands (ZeroNorm); see vec_codec distances.
     pub fn distance(self: Metric, a: []const u8, b: []const u8) !f64 {
         return switch (self) {
             .l2 => l2sq(a, b),
@@ -293,12 +306,16 @@ pub const Quant = enum(u8) {
     none = 0,
     sq8 = 1,
 
+    /// Parse a quantization mode name (case-insensitive); null on unknown.
+    /// Why: catalog stores the tag as text; unknown mode is rejected at
+    /// parse, never silently coerced.
     pub fn parse(s: []const u8) ?Quant {
         if (std.ascii.eqlIgnoreCase(s, "none")) return .none;
         if (std.ascii.eqlIgnoreCase(s, "sq8") or std.ascii.eqlIgnoreCase(s, "scalar8")) return .sq8;
         return null;
     }
 
+    /// Canonical short name for storage/display (always lowercase).
     pub fn name(self: Quant) []const u8 {
         return switch (self) {
             .none => "none",
@@ -345,6 +362,8 @@ pub const Sq8Decoded = struct {
     span: f32,
     codes: []const u8,
 
+    /// Dequantize component i on the fly (half-open bin); constant vectors
+    /// (span 0) return lo for every component.
     pub fn at(self: *const Sq8Decoded, i: usize) f32 {
         std.debug.assert(i < self.dims);
         if (self.span == 0) return self.lo;

@@ -119,6 +119,7 @@ pub const SkipList = struct {
         };
     }
 
+    /// Free all nodes/keys/values and invalidate self.
     pub fn deinit(self: *SkipList) void {
         var cur = self.head.next[0];
         while (cur) |n| {

@@ -1,5 +1,9 @@
 //! SQL executor: catalog, three-valued evaluation, statement execution.
 //!
+//! Orchestrates `sql_parse`/`sql_eval`/`sql_scope`/`sql_value` over the KV DB and
+//! txn layer; re-exports the shared value types for callers (sql_test, main,
+//! hostile). Owns transaction poisoning, planning, index maintenance.
+//!
 //! Storage layout under reserved prefix `\x00__sql__/` (never valid user
 //! data; user keys starting with `\x00` share the keyspace at their own
 //! risk, same rule as the raft prefix):
@@ -125,6 +129,8 @@ pub const SQL = struct {
     /// poisons: it buffers nothing.
     txn_err: ?anyerror = null,
 
+    /// Create an SQL facade over an open DB with no active transaction.
+    /// The DB must outlive this facade; deinit releases any open txn.
     pub fn init(db: *db_mod.DB) SQL {
         return .{ .db = db };
     }
@@ -136,6 +142,7 @@ pub const SQL = struct {
         self.* = undefined;
     }
 
+    /// True while a BEGIN transaction is active and uncommitted.
     pub fn inTransaction(self: *SQL) bool {
         return self.txn != null;
     }
@@ -2371,6 +2378,7 @@ pub const IndexUse = struct {
     nprefix: usize, // leading columns bound (>= 1)
     prefix: []Value, // owned equality values (non-null)
 
+    /// Free owned prefix values; leaves the struct undefined.
     pub fn deinit(self: *IndexUse, gpa: std.mem.Allocator) void {
         value_mod.freeValues(gpa, self.prefix);
         self.* = undefined;
@@ -2383,6 +2391,7 @@ const BoundTable = struct {
     view_cols: ?[]const []const u8, // borrowed static cols for views
     rows: []Scope, // owned row scopes
 
+    /// Free alias, schema, and all owned row scopes.
     pub fn deinit(self: *BoundTable, gpa: std.mem.Allocator) void {
         gpa.free(self.alias);
         if (self.schema) |*s| {
@@ -2400,6 +2409,7 @@ const ExpItem = struct {
     alias: ?[]u8, // owned display name (null until named)
     from_col: ?FromCol,
 
+    /// Free owned alias and from_col strings (expr is arena-borrowed).
     pub fn deinit(self: *ExpItem, gpa: std.mem.Allocator) void {
         if (self.alias) |a| gpa.free(a);
         if (self.from_col) |*fc| {
@@ -2426,6 +2436,7 @@ const WorkRow = struct {
     vals: []Value, // output values (owned)
     order: []Value = &.{}, // order keys (owned, transient)
 
+    /// Free scope, output values, and order keys.
     pub fn deinit(self: *WorkRow, gpa: std.mem.Allocator) void {
         self.scope.deinit(gpa);
         for (self.vals) |*v| v.deinit(gpa);
@@ -2447,6 +2458,8 @@ const OrderCtx = struct {
     keys: []OrderKey,
     descs: []bool,
 
+    /// Compare two work rows by ORDER BY keys (false on full tie).
+    /// Shared by full sort and top-k so ordering cannot drift.
     pub fn lessThan(ctx: @This(), a: WorkRow, b: WorkRow) bool {
         for (0..ctx.keys.len) |i| {
             const c = eval_mod.compareValues(&a.order[i], &b.order[i]);
@@ -2502,6 +2515,7 @@ fn topKSelect(gpa: std.mem.Allocator, rows: []WorkRow, ctx: OrderCtx, k: usize) 
     const TKSort = struct {
         ctx: OrderCtx,
         rows: []WorkRow,
+        /// Index-level comparison adapter for top-k's sorted index heap.
         pub fn lt(self: @This(), a: usize, b: usize) bool {
             return self.ctx.lessIdx(self.rows, a, b);
         }
@@ -2551,6 +2565,7 @@ const WorkOut = struct {
     order_descs: []bool,
     allocator: std.mem.Allocator,
 
+    /// Free names, rows, and order key arrays.
     pub fn deinit(self: *WorkOut) void {
         for (self.names) |n| self.allocator.free(n);
         self.allocator.free(self.names);
@@ -2578,6 +2593,7 @@ const Rewriter = struct {
     nodes: std.ArrayList(*parse.Expr),
     lists: std.ArrayList([]*parse.Expr),
 
+    /// Free all allocated expression shells and lists.
     pub fn deinit(self: *Rewriter) void {
         for (self.nodes.items) |n| self.gpa.destroy(n);
         self.nodes.deinit(self.gpa);
@@ -2801,6 +2817,7 @@ const AggState = struct {
     min: Value = .null,
     max: Value = .null,
 
+    /// Free min/max values (sum/count are scalars).
     pub fn deinit(self: *AggState, gpa: std.mem.Allocator) void {
         self.min.deinit(gpa);
         self.max.deinit(gpa);
@@ -2812,6 +2829,7 @@ const Group = struct {
     members: std.ArrayList(*const Scope), // borrowed
     states: []AggState, // one per agg item, agg_items order
 
+    /// Free group keys, member list, and aggregate states.
     pub fn deinit(self: *Group, gpa: std.mem.Allocator) void {
         for (self.keys) |*v| v.deinit(gpa);
         gpa.free(self.keys);
@@ -3316,6 +3334,7 @@ pub const VectorUse = struct {
     def_index: usize, // into TableSchema.indexes
     query: []u8, // owned canonical probe vector
 
+    /// Free the owned canonical probe vector.
     pub fn deinit(self: *VectorUse, gpa: std.mem.Allocator) void {
         gpa.free(self.query);
         self.* = undefined;
@@ -3391,6 +3410,7 @@ pub const VectorPosting = struct {
     key: []u8,
     rowkey: []u8,
 
+    /// Free owned key and row key.
     pub fn deinit(self: *VectorPosting, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.rowkey);
@@ -3775,6 +3795,7 @@ const UpdateOp = struct {
     row: []Value, // new full row
     old_row: []Value, // pre-update full row (for index maintenance)
 
+    /// Free PK values and old/new rows.
     pub fn deinit(self: *UpdateOp, gpa: std.mem.Allocator) void {
         self.old_pk.deinit(gpa);
         self.new_pk.deinit(gpa);

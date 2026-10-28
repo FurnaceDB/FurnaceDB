@@ -64,10 +64,12 @@ pub const Op = struct {
     value: []u8, // empty for DEL
     extra: u64 = 0, // deletesized: deleted value size hint (advisory)
 
+    /// True when this op is a tombstone (del/singledel/deletesized); drives skip-value encoding in `encode`/`encodedLen`.
     pub fn isTombstone(self: *const Op) bool {
         return self.kind == .del or self.kind == .singledel or self.kind == .deletesized;
     }
 
+    /// Release owned key/value buffers of one Op. Obligation: call once per Op before freeing Batch storage; not idempotent.
     pub fn deinit(self: *Op, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.value);
@@ -78,6 +80,7 @@ pub const Op = struct {
 pub const RangeDelOp = struct {
     start: []u8,
     end: []u8,
+    /// Release owned start/end buffers of a range tombstone.
     pub fn deinit(self: *RangeDelOp, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
@@ -91,6 +94,7 @@ pub const RangeKeyOp = struct {
     end: []u8,
     suffix: []u8,
     value: []u8,
+    /// Release owned buffers of a range-key update.
     pub fn deinit(self: *RangeKeyOp, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
@@ -110,16 +114,19 @@ pub const Batch = struct {
     seq: keys.SequenceNum, // assigned at commit; 0 = unassigned
     indexed: bool = false,
 
+    /// Create an empty, unindexed batch (commit-only path). Why: avoids iterator/index overhead; use `initIndexed` only when pre-commit reads are needed.
     pub fn init(allocator: std.mem.Allocator) Batch {
         return .{ .allocator = allocator, .ops = .empty, .log_data = .empty, .range_dels = .empty, .range_keys = .empty, .seq = 0 };
     }
 
+    /// Create an indexed batch readable via `iter`/`getInBatch` before commit. Trade-off: builds an index; returns `error.NotIndexed` otherwise.
     pub fn initIndexed(allocator: std.mem.Allocator) Batch {
         var b = init(allocator);
         b.indexed = true;
         return b;
     }
 
+    /// Release all owned ops/log/range data and invalidate `self`. Obligation: exactly once per Batch; `self` becomes undefined afterwards.
     pub fn deinit(self: *Batch) void {
         for (self.ops.items) |*o| o.deinit(self.allocator);
         self.ops.deinit(self.allocator);
@@ -155,6 +162,7 @@ pub const Batch = struct {
         return self.ops.items.len == 0 and self.range_dels.items.len == 0 and self.range_keys.items.len == 0 and self.log_data.items.len == 0;
     }
 
+    /// Number of point ops only (excludes range dels/keys and log data). Contract: `len()` = `pointLen()` + range dels + range keys.
     pub fn pointLen(self: *const Batch) usize {
         return self.ops.items.len;
     }
@@ -177,6 +185,7 @@ pub const Batch = struct {
         });
     }
 
+    /// Stage a SingleDelete tombstone (Pebble SingleDelete): only correct if no merge operands for the key intervene; compaction relies on this contract.
     pub fn singleDelete(self: *Batch, key: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .singledel,

@@ -45,6 +45,7 @@ pub const RBTree = struct {
         self.allocator.destroy(x);
     }
 
+    /// Free every node/key/value and invalidate self.
     pub fn deinit(self: *RBTree) void {
         self.freeSubtree(self.root);
         self.root = null;

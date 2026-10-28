@@ -24,6 +24,8 @@ pub const Value = union(enum) {
     /// Owned; always validated at construction, so decoders can trust it.
     vec: []u8,
 
+    /// Free owned text/blob/vec payload and reset to null; scalars are no-ops.
+    /// Every owned Value must be deinitialized exactly once by its owner.
     pub fn deinit(self: *Value, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .text => |s| gpa.free(s),
@@ -34,6 +36,8 @@ pub const Value = union(enum) {
         self.* = .null;
     }
 
+    /// Deep-copy a value into `gpa`-owned memory (text/blob/vec duplicated).
+    /// Used when scopes/rows outlive their source values.
     pub fn clone(self: *const Value, gpa: std.mem.Allocator) !Value {
         return switch (self.*) {
             .null => .null,
@@ -45,10 +49,13 @@ pub const Value = union(enum) {
         };
     }
 
+    /// True iff this is the SQL NULL variant (cheap tag check).
     pub fn isNull(self: *const Value) bool {
         return self.* == .null;
     }
 
+    /// Value equality by type tag and payload; NULL equals NULL.
+    /// Canonical vector bytes make byte equality exact value equality.
     pub fn eql(a: *const Value, b: *const Value) bool {
         const ta = std.meta.activeTag(a.*);
         const tb = std.meta.activeTag(b.*);
@@ -131,6 +138,7 @@ pub const Column = struct {
     name: []u8,
     otype: OutType,
 
+    /// Free the owned column name (otype is a scalar).
     pub fn deinit(self: *Column, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
     }
@@ -142,6 +150,8 @@ pub const ResultSet = struct {
     rows: [][]Value,
     allocator: std.mem.Allocator,
 
+    /// Free all columns/rows and their values, then undefined `self`.
+    /// Result sets are owned by the query caller and released once.
     pub fn deinit(self: *ResultSet) void {
         for (self.cols) |*c| c.deinit(self.allocator);
         self.allocator.free(self.cols);
@@ -168,6 +178,8 @@ pub const TableSchema = struct {
     indexes: []IndexDef,
     allocator: std.mem.Allocator,
 
+    /// Free schema name, columns, indexes and their owned strings.
+    /// In-memory schemas are freed after use; persisted bytes stay in DB.
     pub fn deinit(self: *TableSchema) void {
         self.allocator.free(self.name);
         for (self.cols) |*c| c.deinit(self.allocator);
@@ -176,6 +188,7 @@ pub const TableSchema = struct {
         self.allocator.free(self.indexes);
     }
 
+    /// Find a column by name, or null when absent (schema order).
     pub fn colIndex(self: *const TableSchema, name: []const u8) ?usize {
         for (self.cols, 0..) |*c, i| {
             if (std.mem.eql(u8, c.name, name)) return i;
@@ -193,6 +206,7 @@ pub const ColSchema = struct {
     pk: bool,
     default: ?Value,
 
+    /// Free owned name and default value (if any).
     pub fn deinit(self: *ColSchema, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         if (self.default) |*d| d.deinit(gpa);
@@ -218,6 +232,7 @@ pub const VectorDef = struct {
         };
     }
 
+    /// Decode a catalog metric tag back to Metric, or Corruption.
     pub fn metricFromTag(tag: u8) !vec_codec.Metric {
         return switch (tag) {
             1 => .l2,
@@ -232,6 +247,7 @@ pub const VectorDef = struct {
         return @intFromEnum(self.quant);
     }
 
+    /// Decode a catalog quantization tag back to Quant, or Corruption.
     pub fn quantFromTag(tag: u8) !vec_codec.Quant {
         return std.enums.fromInt(vec_codec.Quant, tag) orelse return error.Corruption;
     }
@@ -245,12 +261,14 @@ pub const IndexDef = struct {
     /// never unique (similarity has no equality to enforce).
     vector: ?VectorDef = null,
 
+    /// Free index name and owned column-name strings.
     pub fn deinit(self: *IndexDef, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         for (self.cols) |c| gpa.free(c);
         gpa.free(self.cols);
     }
 
+    /// Find an indexed column by name, or null when absent.
     pub fn colIndex(self: *const IndexDef, col: []const u8) ?usize {
         for (self.cols, 0..) |c, i| {
             if (std.mem.eql(u8, c, col)) return i;
@@ -270,6 +288,8 @@ pub const Tag = enum(u8) {
     vec = 5,
 };
 
+/// Encode a Value as tag + little-endian payload for row storage.
+/// Used by row writes and schema default encoding; decoders validate tags.
 pub fn encodeValue(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const Value) !void {
     switch (v.*) {
         .null => try list.append(gpa, @intFromEnum(Tag.null)),
@@ -303,6 +323,8 @@ pub fn encodeValue(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: *const V
     }
 }
 
+/// Decode one tagged Value from `buf`, advancing `pos`; allocations come
+/// from `gpa`. Vector bytes are re-validated to reject torn rows.
 pub fn decodeValue(gpa: std.mem.Allocator, buf: []const u8, pos: *usize) !Value {
     if (pos.* >= buf.len) return error.Corruption;
     const tag = buf[pos.*];
@@ -450,6 +472,8 @@ pub fn indexPrefix(
     return out.toOwnedSlice(gpa);
 }
 
+/// Prefix covering every index entry for a table (for scans/cleanup).
+/// Owned; callers free the returned bytes.
 pub fn indexRowPrefix(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -487,6 +511,7 @@ pub const BuiltEntry = struct {
     rowkey: []u8,
     pfxlen: usize,
 
+    /// Free owned key and row key of a built index entry.
     pub fn deinit(self: *BuiltEntry, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.rowkey);
@@ -523,11 +548,13 @@ pub fn buildIndexEntry(
     try out.appendSlice(gpa, pkenc);
     return .{ .key = try out.toOwnedSlice(gpa), .rowkey = rowkey, .pfxlen = pfxlen };
 }
+/// Deinitialize and free a slice of owned Values (used after index build).
 pub fn freeValues(gpa: std.mem.Allocator, vals: []Value) void {
     for (vals) |*v| v.deinit(gpa);
     gpa.free(vals);
 }
 
+/// Build the row key `d/<table>/<pkenc>` for a PK value. Owned bytes.
 pub fn rowKey(gpa: std.mem.Allocator, table: []const u8, pk: *const Value) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -538,6 +565,7 @@ pub fn rowKey(gpa: std.mem.Allocator, table: []const u8, pk: *const Value) ![]u8
     return out.toOwnedSlice(gpa);
 }
 
+/// Prefix covering every row of a table (for table scans). Owned bytes.
 pub fn rowPrefix(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -547,6 +575,7 @@ pub fn rowPrefix(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Build the catalog key `c/<table>` holding the table schema. Owned bytes.
 pub fn catalogKey(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -557,6 +586,8 @@ pub fn catalogKey(gpa: std.mem.Allocator, table: []const u8) ![]u8 {
 
 // ---- schema codec ----
 
+/// Encode a TableSchema to catalog bytes (columns, indexes, vector defs).
+/// Backward-compatible trailing sections keep old DBs readable.
 pub fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -626,6 +657,8 @@ pub fn encodeSchema(gpa: std.mem.Allocator, s: *const TableSchema) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Decode catalog bytes into an owned TableSchema; rejects corruption.
+/// Missing trailing sections decode as zero indexes for old DBs.
 pub fn decodeSchema(gpa: std.mem.Allocator, table: []const u8, buf: []const u8) !TableSchema {
     var pos: usize = 0;
     const n = try util.decodeUvarint(buf);
