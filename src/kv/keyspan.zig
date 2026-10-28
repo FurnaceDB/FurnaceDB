@@ -1,8 +1,8 @@
-//! KeySpan: range deletions + range keys.
-//! Mirrors Pebble's rangedel/rangekey/keyspan packages at the API level:
-//! - RangeDel: [start,end) tombstone at a seq (shadows point keys < seq).
-//! - RangeKey: [start,end) + suffix/value at a seq (Set/Unset/Delete).
-//! Fragmenting/interleaving helpers for compactions and iterators.
+//! KeySpan：range deletion + range key。
+//! 在 API 层对应 Pebble 的 rangedel/rangekey/keyspan 包：
+//! - RangeDel：某 seq 下的 [start,end) tombstone（遮蔽 seq 之前的点键）。
+//! - RangeKey：某 seq 下的 [start,end) + suffix/value（Set/Unset/Delete）。
+//! 提供 compaction 与 iterator 用的碎片化/interleaving 辅助。
 //!
 //! # 为什么需要 range tombstone 与 range key
 //!
@@ -59,23 +59,23 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 
-/// Range tombstone [start, end) effective at `seq`.
+/// 在 `seq` 生效的 range tombstone [start, end)。
 pub const RangeDel = struct {
-    /// Inclusive start bound (owned).
+    /// 包含在内的起始边界（owned）。
     start: []u8,
-    /// Exclusive end bound (owned).
+    /// 排他的结束边界（owned）。
     end: []u8,
-    /// Sequence at which the tombstone becomes visible.
+    /// tombstone 变为可见的 seq。
     seq: keys.SequenceNum,
 
-    /// Free owned bounds.
+    /// 释放 owned 边界。
     pub fn deinit(self: *RangeDel, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
     }
 
-    /// Does this tombstone shadow `user_key` at `snapshot`?
-    /// True iff the tombstone shadows `user_key` at `snapshot`.
+    /// 此 tombstone 是否在 `snapshot` 下遮蔽 `user_key`？
+    /// 当且仅当 tombstone 在 `snapshot` 下遮蔽 `user_key` 时为 true。
     pub fn covers(self: *const RangeDel, user_key: []const u8, snapshot: keys.SequenceNum) bool {
         if (self.seq > snapshot) return false;
         if (keys.compareUser(user_key, self.start) == .lt) return false;
@@ -84,25 +84,25 @@ pub const RangeDel = struct {
     }
 };
 
-/// Range-key operation kinds (mirrors Pebble's rangekey kinds).
+/// Range-key 操作种类（对应 Pebble 的 rangekey kinds）。
 pub const RangeKeyKind = enum(u8) { set = 1, unset = 2, del = 3 };
 
-/// Range-key record covering [start, end) at `seq`.
+/// 覆盖 [start, end) at `seq` 的 range-key 记录。
 pub const RangeKey = struct {
-    /// Inclusive start bound (owned).
+    /// 包含在内的起始边界（owned）。
     start: []u8,
-    /// Exclusive end bound (owned).
+    /// 排他的结束边界（owned）。
     end: []u8,
-    /// Suffix identifying the range-key slot.
+    /// 标识 range-key slot 的 suffix。
     suffix: []u8,
-    /// Value payload (owned; empty for unset/del).
+    /// value payload（owned；unset/del 为空）。
     value: []u8,
-    /// Sequence at which the record becomes visible.
+    /// 记录变为可见的 seq。
     seq: keys.SequenceNum,
-    /// Operation kind.
+    /// 操作种类。
     kind: RangeKeyKind,
 
-    /// Free owned spans and payload.
+    /// 释放 owned span 与 payload。
     pub fn deinit(self: *RangeKey, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
@@ -110,7 +110,7 @@ pub const RangeKey = struct {
         gpa.free(self.value);
     }
 
-    /// True iff this record covers `key` at `snapshot`.
+    /// 当且仅当此记录在 `snapshot` 下覆盖 `key` 时为 true。
     pub fn covers(self: *const RangeKey, key: []const u8, snapshot: keys.SequenceNum) bool {
         if (self.seq > snapshot) return false;
         if (keys.compareUser(key, self.start) == .lt) return false;
@@ -119,27 +119,27 @@ pub const RangeKey = struct {
     }
 };
 
-/// Ordered store of range dels with seq-aware covering query.
+/// 带 seq 感知覆盖查询的 range del 有序存储。
 pub const RangeDelStore = struct {
-    /// Allocator for owned bounds.
+    /// owned 边界的 allocator。
     allocator: std.mem.Allocator,
-    /// Tombstones in insertion order.
+    /// 按插入顺序的 tombstone。
     spans: std.ArrayList(RangeDel),
 
-    /// Empty tombstone store.
+    /// 空的 tombstone store。
     pub fn init(allocator: std.mem.Allocator) RangeDelStore {
         return .{ .allocator = allocator, .spans = .empty };
     }
 
-    /// Free all tombstones.
+    /// 释放所有 tombstone。
     pub fn deinit(self: *RangeDelStore) void {
         for (self.spans.items) |*s| s.deinit(self.allocator);
         self.spans.deinit(self.allocator);
     }
 
-    /// Append a tombstone (empty ranges are ignored).
+    /// 追加 tombstone（空范围被忽略）。
     pub fn add(self: *RangeDelStore, start: []const u8, end: []const u8, seq: keys.SequenceNum) !void {
-        if (keys.compareUser(start, end) != .lt) return; // empty range
+        if (keys.compareUser(start, end) != .lt) return; // 空范围
         try self.spans.append(self.allocator, .{
             .start = try self.allocator.dupe(u8, start),
             .end = try self.allocator.dupe(u8, end),
@@ -147,7 +147,7 @@ pub const RangeDelStore = struct {
         });
     }
 
-    /// True iff any tombstone shadows `key` at `snapshot`.
+    /// 当且仅当任一 tombstone 在 `snapshot` 下遮蔽 `key` 时为 true。
     pub fn covers(self: *const RangeDelStore, key: []const u8, snapshot: keys.SequenceNum) bool {
         for (self.spans.items) |*s| {
             if (s.covers(key, snapshot)) return true;
@@ -155,31 +155,31 @@ pub const RangeDelStore = struct {
         return false;
     }
 
-    /// Stored tombstone count.
+    /// 存储的 tombstone 数。
     pub fn count(self: *const RangeDelStore) usize {
         return self.spans.items.len;
     }
 };
 
-/// Ordered store of range keys.
+/// range key 的有序存储。
 pub const RangeKeyStore = struct {
-    /// Allocator for owned spans/payloads.
+    /// owned span/payload 的 allocator。
     allocator: std.mem.Allocator,
-    /// Range-key records in insertion order.
+    /// 按插入顺序的 range-key 记录。
     spans: std.ArrayList(RangeKey),
 
-    /// Empty range-key store.
+    /// 空的 range-key store。
     pub fn init(allocator: std.mem.Allocator) RangeKeyStore {
         return .{ .allocator = allocator, .spans = .empty };
     }
 
-    /// Free all range-key records.
+    /// 释放所有 range-key 记录。
     pub fn deinit(self: *RangeKeyStore) void {
         for (self.spans.items) |*s| s.deinit(self.allocator);
         self.spans.deinit(self.allocator);
     }
 
-    /// Record a range-key SET.
+    /// 记录一个 range-key SET。
     pub fn rangeKeySet(self: *RangeKeyStore, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return error.EmptyRange;
         try self.spans.append(self.allocator, .{
@@ -192,7 +192,7 @@ pub const RangeKeyStore = struct {
         });
     }
 
-    /// Record a range-key UNSET for one suffix.
+    /// 为一个 suffix 记录 range-key UNSET。
     pub fn rangeKeyUnset(self: *RangeKeyStore, start: []const u8, end: []const u8, suffix: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return error.EmptyRange;
         try self.spans.append(self.allocator, .{
@@ -205,7 +205,7 @@ pub const RangeKeyStore = struct {
         });
     }
 
-    /// Record a range-key DELETE over the whole span.
+    /// 记录覆盖整个 span 的 range-key DELETE。
     pub fn rangeKeyDelete(self: *RangeKeyStore, start: []const u8, end: []const u8, seq: keys.SequenceNum) !void {
         if (keys.compareUser(start, end) != .lt) return error.EmptyRange;
         try self.spans.append(self.allocator, .{
@@ -218,8 +218,8 @@ pub const RangeKeyStore = struct {
         });
     }
 
-    /// Newest visible RangeKeySet covering key (or null).
-    /// Newest visible SET covering `key`, if any.
+    /// 覆盖 key 的最新可见 RangeKeySet（或 null）。
+    /// 覆盖 `key` 的最新可见 SET（若存在）。
     pub fn lookup(self: *const RangeKeyStore, key: []const u8, snapshot: keys.SequenceNum) ?*const RangeKey {
         var best: ?*const RangeKey = null;
         for (self.spans.items) |*s| {
@@ -238,8 +238,8 @@ test "rangedel covers" {
     try st.add("b", "d", 10);
     try std.testing.expect(st.covers("c", 10));
     try std.testing.expect(!st.covers("a", 10));
-    try std.testing.expect(!st.covers("d", 10)); // end exclusive
-    try std.testing.expect(!st.covers("c", 9)); // seq too new
+    try std.testing.expect(!st.covers("d", 10)); // end 排他
+    try std.testing.expect(!st.covers("c", 9)); // seq 太新
 }
 
 test "rangekey set/lookup" {
@@ -252,7 +252,7 @@ test "rangekey set/lookup" {
     try std.testing.expect(st.lookup("m", 4) == null);
     try std.testing.expect(st.lookup("zz", 10) == null);
     try st.rangeKeyDelete("a", "z", 7);
-    // lookup still returns newest SET <= snapshot (delete is separate kind;
-    // full delete-shadowing is resolved by the DB iterator layer).
+    // lookup 仍返回 <= snapshot 的最新 SET（delete 是独立种类；
+    // 完整的 delete-shadowing 由 DB iterator 层解析）。
     try std.testing.expect(st.lookup("m", 10) != null);
 }

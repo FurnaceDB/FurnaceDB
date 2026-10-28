@@ -1,9 +1,9 @@
-//! MemTable: mutable in-memory sorted store (pluggable backend).
+//! MemTable：可变的内存有序存储（可插拔 backend）。
 //! 比喻：MemTable 是前台暂存盘——新写先落这,查也先翻这。
-//! Analogue of Pebble's memtable + skiplist + arena. The ordered index is
-//! selected by `Options.memtable_backend`: skiplist (default) or red-black
-//! tree. Both backends share one contract (see rbtree.RBTree docs), so every
-//! method below dispatches on the union and behaves identically.
+//! 对应 Pebble 的 memtable + skiplist + arena。有序索引由
+//! `Options.memtable_backend` 选择：skiplist（默认）或 red-black
+//! tree。两种 backend 共享一个契约（见 rbtree.RBTree 文档），因此
+//! 下面每个方法都对 union 分发且行为完全相同。
 //!
 //! # 为什么 MemTable 是 LSM 的“第一层”
 //!
@@ -59,21 +59,21 @@ pub const MemTable = struct {
     max_seq: keys.SequenceNum,
     entry_count: usize,
 
-    /// The ordered index holding encoded internal keys. Variants are
-    /// behavior-identical; only time/space constants differ.
+    /// 持有编码 internal key 的有序索引。变体行为完全相同；
+    /// 只有时间/空间常数不同。
     pub const Store = union(enum) {
         skiplist: skiplist.SkipList,
         rbtree: rbtree.RBTree,
     };
 
-    /// Forward cursor over internal-key order (unified over both backends).
+    /// internal-key 顺序的前向游标（两种 backend 统一）。
     pub const Iterator = struct {
         inner: union(enum) {
             skiplist: skiplist.SkipList.Iterator,
             rbtree: rbtree.RBTree.Iterator,
         },
 
-        /// False once the cursor steps past the last entry.
+        /// 游标越过最后一项后为 false。
         pub fn valid(self: *const Iterator) bool {
             return switch (self.inner) {
                 .skiplist => |*it| it.valid(),
@@ -81,7 +81,7 @@ pub const MemTable = struct {
             };
         }
 
-        /// Advance one entry.
+        /// 前进一步。
         pub fn next(self: *Iterator) void {
             switch (self.inner) {
                 .skiplist => |*it| it.next(),
@@ -89,7 +89,7 @@ pub const MemTable = struct {
             }
         }
 
-        /// Borrowed encoded key at the cursor.
+        /// 游标处借用的编码键。
         pub fn key(self: *const Iterator) []const u8 {
             return switch (self.inner) {
                 .skiplist => |*it| it.key(),
@@ -97,7 +97,7 @@ pub const MemTable = struct {
             };
         }
 
-        /// Borrowed value at the cursor.
+        /// 游标处借用的值。
         pub fn value(self: *const Iterator) []const u8 {
             return switch (self.inner) {
                 .skiplist => |*it| it.value(),
@@ -106,7 +106,7 @@ pub const MemTable = struct {
         }
     };
 
-    /// Empty table backed by `log_num` (its WAL identity).
+    /// 以 `log_num`（其 WAL 身份）为后盾的空表。
     pub fn init(allocator: std.mem.Allocator, log_num: u64, backend: backend_mod.MemtableBackend) !MemTable {
         return .{
             .allocator = allocator,
@@ -121,7 +121,7 @@ pub const MemTable = struct {
         };
     }
 
-    /// Free all versions and the backing index.
+    /// 释放所有版本与底层索引。
     pub fn deinit(self: *MemTable) void {
         switch (self.store) {
             .skiplist => |*s| s.deinit(),
@@ -130,12 +130,12 @@ pub const MemTable = struct {
         self.* = undefined;
     }
 
-    /// True when no versions are stored.
+    /// 无存储版本时为 true。
     pub fn isEmpty(self: *const MemTable) bool {
         return self.count() == 0;
     }
 
-    /// Stored version count (all keys, all seqnums).
+    /// 存储的版本数（所有键、所有 seqnum）。
     pub fn count(self: *const MemTable) usize {
         return switch (self.store) {
             .skiplist => |*s| s.len,
@@ -143,7 +143,7 @@ pub const MemTable = struct {
         };
     }
 
-    /// Approximate memory footprint driving flush decisions.
+    /// 驱动 flush 决策的近似内存占用。
     pub fn approxSize(self: *const MemTable) usize {
         return switch (self.store) {
             .skiplist => |*s| s.approx_size,
@@ -156,7 +156,7 @@ pub const MemTable = struct {
         if (seq > self.max_seq) self.max_seq = seq;
     }
 
-    /// Insert one versioned record (tombstone kinds store empty values).
+    /// 插入一个版本化记录（tombstone 类型存空值）。
     pub fn put(self: *MemTable, seq: keys.SequenceNum, kind: keys.Kind, key: []const u8, value: []const u8) !void {
         var enc_buf: [4096]u8 = undefined;
         var enc: []const u8 = &.{};
@@ -173,7 +173,7 @@ pub const MemTable = struct {
             owned = b;
             enc = b;
         }
-        // tombstones carry empty value; unknown kinds fail open with value
+        // tombstone 携带空值；未知种类 fail-open 带上 value
         const v: []const u8 = switch (kind) {
             .del, .singledel, .rangedel, .deletesized => &.{},
             .set, .merge, _ => value,
@@ -186,25 +186,24 @@ pub const MemTable = struct {
         self.entry_count += 1;
     }
 
-    /// Insert a SET record.
+    /// 插入一个 SET 记录。
     pub fn set(self: *MemTable, seq: keys.SequenceNum, key: []const u8, value: []const u8) !void {
         return self.put(seq, .set, key, value);
     }
 
-    /// Insert a DEL tombstone.
+    /// 插入一个 DEL tombstone。
     pub fn delete(self: *MemTable, seq: keys.SequenceNum, key: []const u8) !void {
         return self.put(seq, .del, key, &.{});
     }
 
-    /// Insert a MERGE operand.
+    /// 插入一个 MERGE operand。
     pub fn merge(self: *MemTable, seq: keys.SequenceNum, key: []const u8, value: []const u8) !void {
         return self.put(seq, .merge, key, value);
     }
 
-    /// Ingest a write batch, assigning `base_seq+i` to op `i`.
-    /// Returns the next free seq. Lives here (not on `Batch`) so the
-    /// op container stays storage-agnostic: batches describe writes,
-    /// tables decide how writes land.
+    /// 摄入一个 write batch，为 op `i` 分配 `base_seq+i`。
+    /// 返回下一个空闲 seq。放在这里（而非 `Batch`）以便 op 容器
+    /// 保持存储无关：batch 描述写入，table 决定写入如何落地。
     pub fn applyBatch(self: *MemTable, b: *const batch_mod.Batch, base_seq: keys.SequenceNum) !keys.SequenceNum {
         var s = base_seq;
         for (b.ops.items) |*o| {
@@ -214,9 +213,9 @@ pub const MemTable = struct {
         return s;
     }
 
-    /// Visible version chain for `key` within this table (borrowed slices).
-    /// Returns null when no version is visible at `snapshot`. A merge-only
-    /// chain is unterminated: cross-level reads must continue descending.
+    /// 表内 `key` 的可见版本链（借用切片）。
+    /// 在 `snapshot` 下无可见版本时返回 null。仅 merge 的链
+    /// 未终止：跨 level 读必须继续下降。
     pub fn getChain(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum, allocator: std.mem.Allocator) !?keys.Chain {
         var chain = keys.Chain{};
         errdefer chain.deinit(allocator);
@@ -256,10 +255,10 @@ pub const MemTable = struct {
         return chain;
     }
 
-    /// Point lookup with snapshot visibility + tombstone handling.
-    /// Returns owned copy of value (caller frees) or null if not found/deleted.
-    /// Convenience helper using the default merger; cross-level production
-    /// reads go through `getChain` plus the configured operator instead.
+    /// 带 snapshot 可见性与 tombstone 处理的点查。
+    /// 返回 value 的拥有所有权拷贝（调用方释放）；未找到/已删除返回 null。
+    /// 使用默认 merger 的便捷助手；生产级跨 level 读通过 `getChain` 加
+    /// 配置的 operator 进行。
     pub fn get(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum, allocator: std.mem.Allocator) !?[]u8 {
         var chain = try self.getChain(key, snapshot, allocator) orelse return null;
         defer chain.deinit(allocator);
@@ -267,8 +266,8 @@ pub const MemTable = struct {
         return try merger_mod.assembleDefault(allocator, chain.base, chain.merges.items);
     }
 
-    /// Chain-aware tombstone shadowing: true iff the visible version chain
-    /// terminates in a DEL/SINGLEDEL (merge operands above it don't resurrect).
+    /// 链感知的 tombstone 遮蔽：当且仅当可见版本链以 DEL/SINGLEDEL 终止
+    /// （其上的 merge operands 不会复活）时为 true。
     pub fn isShadowed(self: *MemTable, key: []const u8, snapshot: keys.SequenceNum) !bool {
         return switch (self.store) {
             .skiplist => |*s| try s.isShadowed(key, snapshot),
@@ -276,7 +275,7 @@ pub const MemTable = struct {
         };
     }
 
-    /// Raw internal-order iterator over all versions (including tombstones).
+    /// 覆盖所有版本（含 tombstone）的 raw internal-order 迭代器。
     pub fn iterator(self: *MemTable) Iterator {
         return .{ .inner = switch (self.store) {
             .skiplist => |*s| .{ .skiplist = s.iterator() },
@@ -294,7 +293,7 @@ test "memtable set/get/delete" {
     try m.delete(3, "a");
     const av = try m.get("a", keys.kMaxSequenceNum, gpa);
     try std.testing.expect(av == null);
-    // snapshot before delete still sees old value
+    // 删除前的 snapshot 仍能看到旧值
     const av1 = try m.get("a", 2, gpa);
     defer if (av1) |v| gpa.free(v);
     try std.testing.expectEqualStrings("1", av1.?);
@@ -328,7 +327,7 @@ test "memtable merge above tombstone stays shadowed" {
     try std.testing.expect(try m.get("k", 99, gpa) == null);
     if (try m.get("k", 99, gpa)) |x| gpa.free(x);
     try std.testing.expect((try m.isShadowed("k", 99)));
-    // Snapshot before the tombstone still sees the base value.
+    // tombstone 之前的 snapshot 仍能看到基础值。
     const old = try m.get("k", 1, gpa);
     defer if (old) |x| gpa.free(x);
     try std.testing.expectEqualStrings("base", old.?);
@@ -368,8 +367,8 @@ fn freeDump(gpa: std.mem.Allocator, out: *std.ArrayList(DumpEnt)) void {
     out.deinit(gpa);
 }
 
-// Same op script into both backends: counts, full dumps, point reads and
-// shadow checks must agree exactly (approx_size excluded: node layouts differ).
+// 同一 op 脚本灌入两种 backend：计数、完整 dump、点查与
+// shadow 检查必须精确一致（approx_size 排除：节点布局不同）。
 test "memtable backends agree (skiplist vs rbtree)" {
     const gpa = std.testing.allocator;
     var a = try MemTable.init(gpa, 1, .skiplist);

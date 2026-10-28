@@ -1,9 +1,9 @@
-//! Compression abstraction. Mirrors Pebble's table compression options
-//! (NoCompression, Snappy, Zstd, LZ4). `none` is identity; `snappy` uses the
-//! in-repo block-format codec (golang/snappy compatible); `lz4` uses the
-//! in-repo raw-block codec (framing is ours: varint len + raw LZ4 block);
-//! `zstd` loads the system library at runtime (see `zstd.zig`) and fails
-//! loudly with `error.UnsupportedCompression` where it is absent.
+//! 压缩抽象。对应 Pebble 的表压缩选项
+//! （NoCompression、Snappy、Zstd、LZ4）。`none` 为恒等；`snappy` 使用
+//! 仓内 block-format 编解码器（兼容 golang/snappy）；`lz4` 使用
+//! 仓内 raw-block 编解码器（framing 为本端口所有：varint len + raw LZ4 block）；
+//! `zstd` 运行时加载系统库（见 `zstd.zig`），不可用处以
+//! `error.UnsupportedCompression` 大声失败。
 //!
 //! # 为什么要有统一压缩抽象
 //!
@@ -63,21 +63,21 @@ const snappy = @import("snappy.zig");
 const lz4 = @import("lz4.zig");
 const zstd = @import("zstd.zig");
 
-/// Block codec selector. `zstd` availability is runtime-dependent
-/// (`zstd.available()`); the rest are always implemented.
+/// Block 编解码器选择器。`zstd` 可用性依赖运行时
+/// （`zstd.available()`）；其余始终实现。
 pub const Compression = enum(u8) {
-    /// No compression; identity transform.
+    /// 无压缩；恒等变换。
     none = 0,
-    /// Snappy block format (golang/snappy compatible).
+    /// Snappy block 格式（兼容 golang/snappy）。
     snappy = 1,
-    /// Zstd via runtime-loaded system library.
+    /// 通过运行时加载的系统库使用 Zstd。
     zstd = 2,
-    /// Raw LZ4 block with our own framing.
+    /// 带本端口 framing 的 raw LZ4 block。
     lz4 = 3,
-    /// Reserved/unknown tag; treated as unsupported.
+    /// 保留/未知 tag；视为不支持。
     _,
 
-    /// Human-readable codec name.
+    /// 人类可读的编解码器名称。
     pub fn name(self: Compression) []const u8 {
         return switch (self) {
             .none => "NoCompression",
@@ -88,8 +88,8 @@ pub const Compression = enum(u8) {
         };
     }
 
-    /// True for usable codecs. `zstd` probes the runtime library, so this
-    /// can differ between machines (and between static/dynamic binaries).
+    /// 可用编解码器为 true。`zstd` 探测运行时库，因此可能因机器
+    /// （以及静态/动态二进制）而异。
     pub fn isSupported(self: Compression) bool {
         return switch (self) {
             .none, .snappy, .lz4 => true,
@@ -98,26 +98,26 @@ pub const Compression = enum(u8) {
         };
     }
 
-    /// Block-trailer tag byte.
+    /// block trailer 的 tag 字节。
     pub fn toU8(self: Compression) u8 {
         return @intFromEnum(self);
     }
 
-    /// Parse a trailer tag. Unknown tags map to `.none`, so callers must
-    /// guard the raw byte first when that would be unsound.
+    /// 解析 trailer tag。未知 tag 映射到 `.none`，因此当这不安全时
+    /// 调用方必须先校验原始字节。
     pub fn fromU8(v: u8) Compression {
         return std.enums.fromInt(Compression, v) orelse .none;
     }
 };
 
-/// Compress a block with the given codec (owned output).
-/// Allocator-first, per std convention (`allocPrint`, `dupe`, ...).
-/// zstd uses level 3; pass an explicit level via `compressLevel`.
+/// 用给定编解码器压缩 block（owned 输出）。
+/// 遵循 std 约定 allocator 优先（`allocPrint`、`dupe` 等）。
+/// zstd 使用 level 3；通过 `compressLevel` 传显式 level。
 pub fn compress(allocator: std.mem.Allocator, c: Compression, input: []const u8) ![]u8 {
     return compressLevel(allocator, c, input, 3);
 }
 
-/// Level-aware compress (level only affects zstd, clamped to [1, 22]).
+/// 感知 level 的压缩（level 仅影响 zstd，钳制到 [1, 22]）。
 pub fn compressLevel(allocator: std.mem.Allocator, c: Compression, input: []const u8, zstd_level: i32) ![]u8 {
     switch (c) {
         .none => return allocator.dupe(u8, input),
@@ -128,7 +128,7 @@ pub fn compressLevel(allocator: std.mem.Allocator, c: Compression, input: []cons
     }
 }
 
-/// Decompress a block with the given codec (owned output).
+/// 用给定编解码器解压 block（owned 输出）。
 pub fn decompress(allocator: std.mem.Allocator, c: Compression, input: []const u8) ![]u8 {
     switch (c) {
         .none => return allocator.dupe(u8, input),
@@ -195,10 +195,9 @@ test "codecs report names and support" {
     try std.testing.expect(Compression.snappy.isSupported());
     try std.testing.expect(Compression.lz4.isSupported());
     try std.testing.expect(Compression.none.isSupported());
-    // zstd support is environment-dependent; both answers are valid as long
-    // as facade and probe agree with each other.
+    // zstd 支持依赖环境；只要 facade 与 probe 互相对得上，两种答案都有效。
     try std.testing.expectEqual(zstd.available(), Compression.zstd.isSupported());
-    // Unknown tags stay unsupported and fail loudly.
+    // 未知 tag 保持不支持并大声失败。
     const bogus: Compression = @enumFromInt(@as(u8, 9));
     try std.testing.expect(!bogus.isSupported());
     const gpa = std.testing.allocator;

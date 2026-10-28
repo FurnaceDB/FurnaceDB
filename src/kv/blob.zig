@@ -1,11 +1,11 @@
-//! Blob files: large-value separation (value-separation analogue).
-//! Values >= threshold are stored in `BLOB-<num>.blob` records; SSTs keep
-//! a 44-byte handle. Handles carry magic + CRC so inline values colliding
-//! with the magic are detected (fail-open to inline on resolve failure).
+//! Blob 文件：大值分离（value-separation 对应物）。
+//! >= threshold 的值存储在 `BLOB-<num>.blob` 记录中；SST 只留
+//! 44 字节句柄。句柄携带 magic + CRC，因此与 magic 碰撞的 inline 值
+//! 可被检测（解析失败时 fail-open 到 inline）。
 //!
-//! NOTE: magic `"\x00__furnace_blob1"` is a FurnaceDB fork identifier.
-//! Databases written by pebble-zig (`__pebble_blob_v1` handles) are NOT
-//! readable after this rename (thorough-rename policy).
+//! 注意：magic `\x00__furnace_blob1` 是 FurnaceDB fork 标识符。
+//! 由 pebble-zig（`__pebble_blob_v1` 句柄）写入的数据库
+//! 在此 rename 后不可读（彻底 rename 策略）。
 //!
 //! # 为什么要把大值分离到 blob 文件
 //!
@@ -70,17 +70,17 @@ const compression_mod = @import("compression.zig");
 pub const magic: []const u8 = "\x00__furnace_blob1";
 pub const handle_len: usize = 16 + 8 + 8 + 8 + 4;
 
-/// Reference to an externalized value: magic + file/offset/len + CRC.
-/// Stored inline in SSTs in place of large values.
+/// 外置值的引用：magic + file/offset/len + CRC。
+/// 在 SST 中 inline 存储，替代大值。
 pub const BlobHandle = struct {
-    /// Blob file number.
+    /// Blob 文件号。
     file_num: u64,
-    /// Byte offset of the record within the file.
+    /// 记录在文件内的字节偏移。
     offset: u64,
-    /// Uncompressed value length.
+    /// 未压缩的 value 长度。
     len: u64,
 
-    /// Serialize into a fixed-size inline handle.
+    /// 序列化为固定大小的 inline 句柄。
     pub fn encode(self: *const BlobHandle, out: *[handle_len]u8) void {
         @memcpy(out[0..16], magic[0..16]);
         std.mem.writeInt(u64, out[16..24], self.file_num, .little);
@@ -90,7 +90,7 @@ pub const BlobHandle = struct {
         std.mem.writeInt(u32, out[40..44], c, .little);
     }
 
-    /// Parse and CRC-verify an inline handle (null when not a handle).
+    /// 解析并 CRC 校验 inline 句柄（不是句柄时为 null）。
     pub fn decode(value: []const u8) ?BlobHandle {
         if (value.len != handle_len) return null;
         if (!std.mem.eql(u8, value[0..16], magic[0..16])) return null;
@@ -104,16 +104,16 @@ pub const BlobHandle = struct {
     }
 };
 
-/// Owned `BLOB-<num>.blob` path inside `dirname` (caller frees).
+/// `dirname` 内拥有所有权的 `BLOB-<num>.blob` 路径（调用方释放）。
 pub fn blobPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
     var fb: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&fb, "BLOB-{d}.blob", .{file_num});
     return util.joinPath(gpa, dirname, name);
 }
 
-/// Append a record: key_len + key + seq u64 + codec u8 + val_len + stored + masked crc.
-/// `stored` is the value compressed with `comp` (none/snappy/lz4). Handles keep
-/// the uncompressed length. Returns record offset (for handles).
+/// 追加一条记录：key_len + key + seq u64 + codec u8 + val_len + stored + masked crc。
+/// `stored` 为用 `comp`（none/snappy/lz4）压缩后的 value。句柄保留
+/// 未压缩长度。返回记录偏移（供句柄使用）。
 pub fn appendRecord(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -128,8 +128,8 @@ pub fn appendRecord(
 ) !u64 {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);
-    // Encode first, then append positionally at end-of-file: no full
-    // read-modify-write cycle per record.
+    // 先编码，再按位置追加到文件末尾：每条记录无需
+    // read-modify-write 循环。
     var rec: std.ArrayList(u8) = .empty;
     defer rec.deinit(gpa);
     try encodeRecord(&rec, gpa, key, seq, value, comp, zstd_level);
@@ -140,7 +140,7 @@ pub fn appendRecord(
     defer f.close(io);
     const st = try f.stat(io);
     try f.writePositionalAll(io, rec.items, st.size);
-    // Durable: blob records back SST handles referenced by the manifest.
+    // durable：blob 记录支撑 manifest 引用的 SST 句柄。
     try f.sync(io);
     return st.size;
 }
@@ -163,17 +163,17 @@ fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8
     try buf.appendSlice(gpa, &cb);
 }
 
-/// One validated blob record with owned buffers.
+/// 拥有缓冲区的已校验 blob 记录。
 pub const Record = struct {
-    /// Owned user key.
+    /// 拥有所有权的 user key。
     key: []u8,
-    /// Sequence number of the originating write.
+    /// 起源写入的序号。
     seq: u64,
-    /// Owned decompressed value.
+    /// 拥有所有权的解压 value。
     value: []u8,
 };
 
-/// Read, CRC-verify and decompress one record (owned key/value).
+/// 读取、CRC 校验并解压一条记录（owned key/value）。
 pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8, file_num: u64, offset: u64) !Record {
     const path = try blobPath(gpa, dirname, file_num);
     defer gpa.free(path);
@@ -182,8 +182,8 @@ pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: 
     return readRecordFromData(gpa, data, offset);
 }
 
-/// Parse + validate one record from a whole-file image (owned key/value).
-/// Split out so callers can serve records from a cached file image.
+/// 从整文件镜像解析 + 校验一条记录（owned key/value）。
+/// 拆出以便调用方从缓存的文件镜像服务记录。
 pub fn readRecordFromData(gpa: std.mem.Allocator, data: []const u8, offset: u64) !Record {
     if (offset >= data.len) return error.Corruption;
     var pos: usize = @intCast(offset);
@@ -240,7 +240,7 @@ test "blob handle encode/decode" {
     try std.testing.expectEqual(@as(u64, 7), back.file_num);
     try std.testing.expectEqual(@as(u64, 1234), back.offset);
     try std.testing.expectEqual(@as(u64, 56), back.len);
-    // Inline values don't decode.
+    // inline 值不解码。
     try std.testing.expect(BlobHandle.decode("hello") == null);
     var zeros: [handle_len]u8 = std.mem.zeroes([handle_len]u8);
     try std.testing.expect(BlobHandle.decode(&zeros) == null);

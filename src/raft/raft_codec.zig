@@ -1,4 +1,4 @@
-//! Raft wire codec: `Envelope` <-> bytes for TCP transport (`raft_net.zig`).
+//! Raft wire codec：`Envelope` <-> 字节，供 TCP 传输（`raft_net.zig`）。
 //! 比喻：codec 是“电报员”——把内存里的 Envelope 翻译成可过线的字节流,
 //! 并在接收端按原样还原;任何笔误 (多余字节/未知编号) 都被当成
 //! 电报事故 (Corruption) 而不是被猜过去。
@@ -36,73 +36,73 @@
 //! # Envelope 物理布局 (偏移/字节宽)
 //!
 //!    +---------+----------+----------+----------+---------+
-//!    | version | from     | to       | term     | message |
-//!    | 1 B     | 8 B LE   | 8 B LE   | 8 B LE   | ...     |
+//! |版本 |来自 |至 | term | message |
+//! | 1 乙 | 8 B LE | 8 B LE | 8 B LE | ... |
 //!    +---------+----------+----------+----------+---------+
-//!    0         1          9          17         25        EOF
+//! 0 1 9 17 25 EOF
 //!
 //!    version = 2 (当前)。from/to/term 均 u64 LE。
 //!
 //! # message 物理布局
 //!
-//!    message := tag:u8 (1..12) ++ body(tag-specific)
-//!    tag 1  campaign            : last_index u64, last_term u64
-//!    tag 2  campaign_response   : vote u8
-//!    tag 3  heartbeat           : last_index u64, commit_index u64, read_seq u64
-//!    tag 4  heartbeat_response  : match_index u64, read_seq u64
-//!    tag 5  append              : base_index u64, base_term u64,
-//!                                 count uvarint, entries[count]
-//!    tag 6  append_response     : match_index u64, reject_index u64
-//!    tag 7  read                : seq u64
-//!    tag 8  read_response       : seq u64
-//!    tag 9  snapshot            : last_index u64, last_term u64,
-//!                                 data (uvarint-len+bytes),
-//!                                 voters (count uvarint + {id u64, addr uvarint+len}),
-//!                                 voters_index u64
-//!    tag 10 snapshot_response   : ok u8
-//!    tag 11 client_request      : reply_to u64, id u64, request
-//!    tag 12 client_response     : reply_to u64, id u64, response
+//! message := 标签:u8 (1..12) ++ 主体（特定于标签）
+//! 标签 1 campaign : last_index u64, last_term u64
+//! 标签 2 campaign_response : 投票 u8
+//! 标签 3 heartbeat ：last_index u64、commit_index u64、read_seq u64
+//! 标签 4 heartbeat_response : match_index u64, read_seq u64
+//! 标签 5 附加：base_index u64、base_term u64、
+//! 计数 uvarint，条目[计数]
+//! 标签 6 append_response : match_index u64, reject_index u64
+//! 标签 7 读取：seq u64
+//! 标签 8 read_response : seq u64
+//! 标签 9 snapshot : last_index u64, last_term u64,
+//! 数据（uvarint-len+字节），
+//! 选民（计数 uvarint + {id u64, addr uvarint+len}），
+//! voters_index u64
+//! 标签 10 snapshot_response : 好的 u8
+//! 标签 11 client_request : reply_to u64，id u64，请求
+//! 标签 12 client_response ：reply_to u64，id u64，响应
 //!
 //! # Entry 物理布局 (tag 5 内)
 //!
-//!    entry := index u64, term u64, has u8,
-//!             has==0 : (noop)
-//!             has==1 : command (uvarint-len + bytes)
-//!             has==2 : conf payload (uvarint-len + ConfChange bytes)
+//! 条目 := index u64, term u64, 有 u8,
+//! 有==0 : (noop)
+//! has==1 ：命令（uvarint-len + 字节）
+//! has==2 : conf 有效负载 (uvarint-len + ConfChange 字节)
 //!
-//! # ConfChange bytes (has==2 payload)
+//! # ConfChange 字节（有 ==2 有效负载）
 //!
-//!    op u8 (1/2) ++ node u64 LE ++ addrlen uvarint ++ addr
+//! 运算 u8 (1/2) ++ node u64 LE ++ addrlen uvarint ++ addr
 //!
 //! # Chunk 帧物理布局 (17 字节头 + payload)
 //!
 //!    +--------+----------+----------+----------------+
-//!    | tag    | total    | offset   | payload        |
-//!    | 1 B    | 8 B LE   | 8 B LE   | chunk_bytes    |
+//! |标签|总计 |偏移|有效载荷|
+//! | 1 乙 | 8 B LE | 8 B LE | chunk_bytes |
 //!    +--------+----------+----------+----------------+
-//!    0        1          9          17             EOF
+//! 0 1 9 17 EOF
 //!
 //!    tag == 0xFF (chunk_tag)。total = 整个 Envelope 字节长 (u64),
 //!    offset = 本帧在整包中的偏移 (u64),payload <= chunk_bytes (1 MiB)。
 //!    接收端按 offset 严格递增、无 gap/overlap 重组;任一违规中止传输。
 //!
-//! Format v1 (all integers little-endian; lengths are uvarints):
-//! ```text
-//! envelope := version:u8(=2) from:u64 to:u64 term:u64 message
-//! message  := tag:u8 body
+//! 格式 v1（所有整数均为小端；长度为 uvarint）：
+//! ```文本
+//! envelope := 版本:u8(=2) 从:u64 到:u64 term:u64 message
+//! message := 标签:u8 正文
 //! ```
-//! Tags 1..12 mirror `Message` variants in declaration order; scalars are
-//! fixed u64, blobs are uvarint-len + bytes, enums are single bytes.
-//! Unknown version/tag/kind fails closed (`error.Corruption`); trailing
-//! bytes after one envelope are also corruption (framing is the
-//! transport's job — see `raft_net` length prefixes — so any surplus here
-//! means a framing bug, and failing loudly is the point).
+//! 标签 1..12 按照声明顺序镜像 `Message` 变体；标量是
+//! 固定 u64，blob 是 uvarint-len + 字节，枚举是单字节。
+//! 未知版本/标签/种类失败关闭(`error.Corruption`)；尾随
+//! envelope 之后的字节也是损坏的（成帧是
+//! 运输的工作 - 请参阅`raft_net`长度前缀 - 所以这里有任何剩余
+//! 意味着一个框架错误，大声失败才是重点）。
 //!
-//! v1 -> v2 wire break (membership changes): entry `has` tag gains `2`
-//! (conf payload) and `snapshot` gains voters. Old binaries reject v2
-//! envelopes wholesale and loudly — mixed-version clusters are unsupported;
-//! upgrade by restarting the whole cluster on the new binary (the only
-//! upgrade path: persisted formats evolve the same way).
+//! v1 -> v2 断线（成员变更）：条目 `has` 标签获得 `2`
+//! （conf 有效负载）和 `snapshot` 赢得选民。旧的二进制文件拒绝 v2
+//! 信封批发和大声 - 不支持混合版本集群；
+//! 通过在新的二进制文件上重新启动整个集群来升级（唯一的
+//! 升级路径：持久格式以相同的方式演变）。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -115,31 +115,30 @@ pub const Request = message.Request;
 pub const Response = message.Response;
 pub const Entry = types.Entry;
 
-/// Current wire format version (v2). Bump = whole-cluster restart.
+/// 当前 wire 格式版本 (v2)。bump = 整集群重启。
 pub const version: u8 = 2;
 
-/// Frame payload cap enforced by the transport (64MB); documented here so
-/// both sides share the constant. Envelopes that encode larger (big
-/// snapshots) travel as chunk frames (see below), never truncated.
+/// 传输层强制的帧载荷上限 (64MB)；写在这里以便
+/// 双方共享常量。编码更大的 Envelope（大快照）以 chunk 帧传输
+/// （见下），从不截断。
 pub const max_frame_bytes: usize = 64 << 20;
 
-/// Chunked-transfer framing: oversize envelopes are split into frames of at
-/// most `chunk_bytes` payload under a 17-byte header
-/// (tag u8 ++ total u64 LE ++ offset u64 LE). `chunk_tag` (0xFF) can never
-/// start a v1 envelope (those start with `version` == 1), so the receiver
-/// peeks one byte to route — no version bump, no format change for the
-/// common path. Requires both ends to speak chunking; old binaries drop
-/// chunk frames as corruption (their senders never emit them: they fail
-/// oversize sends loudly instead).
+/// Chunked-transfer framing：超大 Envelope 被拆成每帧最多
+/// `chunk_bytes` 载荷的帧，带 17 字节头
+/// (tag u8 ++ total u64 LE ++ offset u64 LE)。`chunk_tag` (0xFF) 永远
+/// 不能作为 v1 envelope 的首字节（那些以 `version` == 1 开头），因此接收端
+/// peek 一个字节即可路由——无版本号 bump，常见路径无格式变化。
+/// 要求双方都支持 chunking；旧二进制把 chunk 帧当 corruption 丢弃
+/// （它们的发送端从不发出：超大发送会大声失败）。
 pub const chunk_tag: u8 = 0xFF;
 pub const chunk_bytes: usize = 1 << 20;
 pub const chunk_header_len: usize = 1 + 8 + 8;
-/// Fail-closed reassembly cap (a loopback test transport never needs more;
-/// beyond this the transfer is dropped and counted, never half-installed).
+/// fail-closed 的重组上限（回环测试传输从不需要更多；
+/// 超过此值传输被丢弃并计数，绝不半安装）。
 pub const max_reassembly_bytes: usize = 1 << 30;
 
-/// Split envelope bytes into chunk frames (owned list of owned buffers).
-/// Caller must have checked `bytes.len > max_frame_bytes`.
+/// 把 Envelope 字节拆成 chunk 帧（owned 列表，元素 owned）。
+/// 调用方必须已检查 `bytes.len > max_frame_bytes`。
 pub fn chunkEncode(gpa: std.mem.Allocator, bytes: []const u8, chunk_size: usize) ![][]u8 {
     std.debug.assert(bytes.len > 0);
     const step = @max(chunk_size, 1);
@@ -163,22 +162,21 @@ pub fn chunkEncode(gpa: std.mem.Allocator, bytes: []const u8, chunk_size: usize)
     return out;
 }
 
-/// Incremental reassembly of one chunked transfer (stack-local per reader:
-/// the sender holds the peer lock across a transfer, so frames of one
-/// transfer arrive back-to-back with no interleaving).
+/// 单次 chunked 传输的增量重组（每 reader 栈局部：
+/// 发送方跨传输持有 peer 锁，因此一传输的帧背靠背到达、无交错）。
 pub const Assembler = struct {
     total: u64 = 0,
     buf: []u8 = &.{},
     received: usize = 0,
     active: bool = false,
 
-    /// Release the reassembly buffer (if any) and reset to inactive.
-    /// Why: any abandoned/failed transfer must free its partial buffer to
-    /// avoid leaking on the receive path; reset makes the assembler reusable
-    /// for the next chunked snapshot transfer.
-    /// Contract: safe on an inactive assembler (buf empty); after call
-    /// `self` is zeroed/inactive. No errors.
-    /// Interaction: paired with `feed`; abort paths call the same cleanup.
+    /// 释放重组缓冲区（如有）并重置为非活跃。
+    /// 原因：任何被放弃/失败的传输必须释放其部分缓冲区以
+    /// 避免接收路径泄漏；重置使 assembler 可复用于
+    /// 下一次 chunked snapshot 传输。
+    /// 契约：对非活跃 assembler 安全（buf empty）；调用后
+    /// `self` 归零/非活跃。无错误。
+    /// 交互：与 `feed` 配对；abort 路径调用相同清理。
     pub fn deinit(self: *Assembler, gpa: std.mem.Allocator) void {
         if (self.buf.len > 0) gpa.free(self.buf);
         self.* = .{};
@@ -189,10 +187,10 @@ pub const Assembler = struct {
         self.* = .{};
     }
 
-    /// Feed one chunk frame. Returns owned complete bytes exactly once when
-    /// the transfer finishes (caller frees); null while in progress.
-    /// Any violation (gap, overlap, size lie, over-cap) aborts the transfer
-    /// with an error — the sender retries the snapshot at Raft level.
+    /// 喂入一个 chunk 帧。传输完成时恰好返回一次 owned 完整字节
+    /// （调用方释放）；进行中返回 null。
+    /// 任一违规（gap、overlap、size 谎言、超限）以错误 abort 传输
+    /// ——发送方在 Raft 层重试 snapshot。
     pub fn feed(self: *Assembler, gpa: std.mem.Allocator, frame: []const u8) !?[]u8 {
         if (frame.len < chunk_header_len + 1 or frame[0] != chunk_tag) return error.Corruption;
         const total = std.mem.readInt(u64, frame[1..9], .little);
@@ -284,9 +282,9 @@ const R = struct {
     }
 };
 
-/// Voter list encoding shared by snapshots and persisted voters state:
-/// count uvarint ++ per voter {id u64 LE, addrlen uvarint, addr}.
-/// Strict both ways (empty addrs and id 0 fail closed).
+/// Voter 列表编码，snapshot 与持久化 voter state 共享：
+/// 对每个voter {id u64 LE, addrlen uvarint, addr} 计数 uvarint ++。
+/// 两端严格（空 addr 与 id 0 fail closed）。
 fn encodeVoters(w: *W, voters: []const types.Voter) !void {
     try w.pcount(voters.len);
     for (voters) |*v| {
@@ -297,7 +295,7 @@ fn encodeVoters(w: *W, voters: []const types.Voter) !void {
     }
 }
 
-/// Free a decoded voter list (elements + shell).
+/// 释放解码出的 voter 列表（元素 + shell）。
 fn freeVoters(gpa: std.mem.Allocator, voters: []types.Voter) void {
     for (voters) |*v| v.deinit(gpa);
     gpa.free(voters);
@@ -305,7 +303,7 @@ fn freeVoters(gpa: std.mem.Allocator, voters: []types.Voter) void {
 
 fn decodeVoters(gpa: std.mem.Allocator, r: *R) ![]types.Voter {
     const n = try r.gcount();
-    if (n > 4096) return error.Corruption; // membership sanity bound
+    if (n > 4096) return error.Corruption; // 成员健全性上限
     var out: std.ArrayList(types.Voter) = .empty;
     errdefer {
         for (out.items) |*v| v.deinit(gpa);
@@ -506,7 +504,7 @@ fn decodeMessage(gpa: std.mem.Allocator, r: *R) !Message {
             const base_term = try r.g64();
             const n = try util.decodeUvarint(r.buf[r.pos..]);
             r.pos += n.len;
-            if (n.value > 1 << 20) return error.Corruption; // absurd batch
+            if (n.value > 1 << 20) return error.Corruption; // 荒谬的 batch
             const entries = try gpa.alloc(Entry, @intCast(n.value));
             var done: usize = 0;
             errdefer {
@@ -555,7 +553,7 @@ fn decodeMessage(gpa: std.mem.Allocator, r: *R) !Message {
     };
 }
 
-/// Encode one envelope (owned bytes).
+/// 编码一个 Envelope（owned 字节）。
 pub fn encode(gpa: std.mem.Allocator, env: *const Envelope) ![]u8 {
     var w = W{ .list = .empty, .gpa = gpa };
     errdefer w.list.deinit(gpa);
@@ -567,7 +565,7 @@ pub fn encode(gpa: std.mem.Allocator, env: *const Envelope) ![]u8 {
     return w.list.toOwnedSlice(gpa);
 }
 
-/// Decode exactly one envelope (owned); trailing bytes are corruption.
+/// 解码恰好一个 Envelope（owned）；trailing 字节为 corruption。
 pub fn decode(gpa: std.mem.Allocator, buf: []const u8) !Envelope {
     var r = R{ .buf = buf };
     if ((try r.g8()) != version) return error.Corruption;
@@ -618,7 +616,7 @@ test "chunk frames reassemble byte-exact" {
     var back = try decode(gpa, whole);
     defer back.deinit(gpa);
     try std.testing.expectEqualStrings(back.message.name(), "snapshot");
-    // Gap / overlap / lie all fail closed.
+    // Gap / overlap / lie 全部 fail closed。
     var bad = Assembler{};
     defer bad.deinit(gpa);
     try std.testing.expectError(error.Corruption, bad.feed(gpa, frames[1]));
@@ -652,7 +650,7 @@ test "codec roundtrips every variant" {
         .{ .from = 1, .to = 0, .term = 4, .message = .{ .client_response = .{ .reply_to = 0, .id = 77, .response = .{ .err = .not_leader } } } },
     };
     for (envs) |e| try roundtrip(gpa, e);
-    // Status-carrying variants (exercising the nested Status struct).
+    // 携带 Status 的变体（ exercised 嵌套 Status 结构）。
     const st = Envelope{
         .from = 1,
         .to = 0,
@@ -664,7 +662,7 @@ test "codec roundtrips every variant" {
         } },
     };
     try roundtrip(gpa, st);
-    // (status carries no owned data; nothing to free)
+    // (status 不携带 owned 数据；无需释放)
     const rd = Envelope{
         .from = 0,
         .to = 1,
@@ -690,17 +688,16 @@ test "codec rejects hostile inputs" {
     };
     const bytes = try encode(gpa, &env);
     defer gpa.free(bytes);
-    // Every strict prefix fails cleanly (never panics, never leaks: the
-    // testing allocator would report either).
+    // 每个严格前缀都干净失败（从不 panic、从不泄漏：testing allocator 会报告）。
     var cut: usize = 0;
     while (cut < bytes.len) : (cut += 1) {
         if (decode(gpa, bytes[0..cut])) |back| {
             var m = back;
             m.deinit(gpa);
-            try std.testing.expect(false); // strict prefixes must not decode
+            try std.testing.expect(false); // 严格前缀必须不 decode
         } else |_| {}
     }
-    // Trailing garbage, bad version, bad tag: all corruption.
+    // 尾部垃圾、坏 version、坏 tag：全部 corruption。
     {
         var tainted = try gpa.dupe(u8, bytes);
         defer gpa.free(tainted);

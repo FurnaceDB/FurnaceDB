@@ -1,90 +1,90 @@
-//! Durable hinted-handoff stash for furnace replication (riak_core's
-//! "fallback + handback", without the background threads).
+//! 用于熔炉复制的耐用提示切换存储（riak_core's
+//! “fallback + handback”，没有后台线程）。
 //!
-//! # 为什么需要 hinted handoff
+//! #为什么需要暗示切换
 //!
-//! 协调者把 key 路由到 preference list,但主拥有者宕机。写仍然要成功——
-//! 落到一个存活的 fallback 副本上——并把 *hint* (key, value-or-tombstone,
-//! 目的地, 代数) 持久化 stash。目的地恢复后,`handbackHints` 把它的
-//! hints 重放到它身上,再删掉已应用的。这样"短暂宕机不丢写",又不必
+//! 协商者把关键路由到偏好列表，但主拥有者宕机。写仍然要成功——
+//! 落到一个最重要的后备副本上——并把*提示*（键、值或墓碑，
+//! 目的地,代数)永久化stash。目的地恢复后,`handbackHints`把它的
+//! 提示重放到身上，再删掉已应用的。这样“短暂停机机不丢写”，又不必要
 //! 让每次写等全副本。
 //!
 //! # 比喻:邮局的暂存架
 //!
-//! 主邮局关门时,信件先放在邻近邮局的暂存架上,贴上"转交 X 局"标签;
-//! X 局开门后,把架上的信取回。标签 (hint) 记录代数,老标签 (stale)
+//! 主邮局关门时，来信先放在邻近邮局的暂存架上，贴上“转交X局”标签；
+//! X局开门后，把架上的信取回。标签（提示）记录代数，老标签（陈旧）
 //! 不动——怕把旧信当新信送。
 //!
-//! The situation: a coordinator routes a key to its preference list, but
-//! the primary owner is down. The write still goes through — to a live
-//! fallback replica — and a *hint* (key, value-or-tombstone, destination,
-//! generation) is stashed durably. When the destination recovers,
-//! `handbackHints` replays its hints onto it, then deletes what applied.
+//! 情况：协调器将密钥路由到其偏好列表，但是
+//! 主要所有者已关闭。写入仍然进行 - 到现场
+//! 后备副本 - 和一个*提示*（键、值或逻辑删除、目的地、
+//! 一代）被持久地保存。当目的地恢复后，
+//! `handbackHints` 重播其提示，然后删除应用的内容。
 //!
-//! Storage: hints live under a reserved prefix (`0x00__ring__/hint/`),
-//! so they are control state — never migrated by the ring handoff path
-//! (which skips `0x00` keys) and never visible to user reads. One hint per
-//! (destination, key): stashing twice overwrites (last write wins inside
-//! the stash, exactly like the fallback replica it shadows).
+//! 存储：提示位于保留前缀 (`0x00__ring__/hint/`) 下，
+//! 所以它们是控制状态——从未通过环切换路径迁移
+//! （跳过`0x00`键）并且对用户读取永远不可见。每一个提示
+//! （目的地，关键）：隐藏两次覆盖（最后一次写入获胜）
+//! 存储，就像它隐藏的后备副本一样）。
 //!
-//! # 物理布局:hint 键与 hint 值
+//! # 物理布局:hint键与hint值
 //!
-//!    hint key (store key):
+//! 提示键（存储键）：
 //!    +----------------+------------------+------------------+
-//!    | hint_prefix    | dest (u64 LE)     | user key         |
-//!    | 15 字节        | 8 字节           | len(key) 字节    |
-//!    | "\x00__ring__/hint/"            |                  |
+//! | hint_prefix |目标 (u64 LE) |用户密钥|
+//! | 15 字节 | 8 字节 | len(key) 字节 |
+//! | “\x00__ring__/提示/” |                  |
 //!    +----------------+------------------+------------------+
-//!    0                15                 23                 23+len
+//! 0 15 23 23+长度
 //!
-//!    hint value (stash value):
+//! 提示值（隐藏值）：
 //!    +----------------+------------------+------------------+
-//!    | epoch          | tombstone flag   | value (可选)     |
-//!    | u64 LE 8B      | u8 (0=set,1=del) | len 字节         |
+//! |纪元 |墓碑旗|值 (任选) |
+//! | u64 LE 8B | u8 (0=设置,1=删除) | len 字节 |
 //!    +----------------+------------------+------------------+
-//!    0                8                  9                  9+len
-//!    epoch==0 或 flag 非 0/1 → Corruption; delete 时 value 必须为空.
+//! 0 8 9 9+长度
+//! epoch==0 或 flag 非 0/1 → 腐败；删除时值必须为空。
 //!
-//! Generation scoping (the honest part): a hint carries the generation it
-//! was written under. Handback only applies hints matching the
-//! destination's adopted generation (`expected_epoch`, read from the
-//! destination via `repl_core.readEpoch`); older hints are LEFT IN PLACE
-//! and counted as stale — applying them could resurrect superseded values
-//! over newer writes. Stale buildup is bounded by `max_hints_per_dest`
-//! (new stashes fail loudly), and `discardHints` is the explicit operator
-//! escape hatch. Nothing here is silent.
+//! 生成范围（诚实的部分）：提示包含生成它
+//! 写在下面。回传仅应用匹配的提示
+//! 目的地的收养代（`expected_epoch`，从
+//! 目的地`repl_core.readEpoch`）；旧的提示是LEFT IN PLACE
+//! 并被视为过时的——应用它们可以复活被取代的值
+//! 超过较新的写入。过时的堆积以`max_hints_per_dest`为界
+//! （新的存储会失败），`discardHints` 是显式运算符
+//! 逃生舱口。这里没有什么是沉默的。
 //!
-//! Validity assumption (documented, not checked — it cannot be): hints are
-//! sound only if the destination received no writes while down (true when
-//! "down" means unreachable, the same fail-stop contract as the rest of
-//! this tree). A partitioned-but-serving destination is out of model;
-//! epoch fencing (`StaleEpoch`) remains the backstop against merges.
+//! 有效性假设（已记录，未检查 - 不可能）：提示是
+//! 仅当目的地在关闭时未收到写入时才发出声音（当
+//! “down”意味着无法到达，与其余部分相同的故障停止合约
+//! 这棵树）。分区但提供服务的目的地不在模型范围内；
+//! epoch fencing (`StaleEpoch`) 仍然是防止合并的后盾。
 //!
 //! 明确不做
-//!   - 不做后台 handback 线程 (调用方显式 handbackHints);
-//!   - 不做 hint 自动丢弃 (stale 留在原地, operator 显式 discardHints);
-//!   - 不做 hint 迁移 (控制键 \x00 前缀, ring handoff 跳过);
-//!   - 不做目的地代数自动推进 (expected_epoch 由调用方提供).
+//! - 不做后台回传线程（调用方显式handbackHints）；
+//! - 不做提示自动丢弃（陈旧式留在原地，操作员显discardHints）；
+//! - 不做提示迁移（控制键 \x00 远端，环切换跳过）；
+//! - 不做目的地数自动推进（expected_epoch由调用方提供）。
 //!
 //! 不变量
-//!   - 一 (dest, key) 一 hint, restash 覆盖不重复;
-//!   - handback 只应用 epoch == expected_epoch 的 hint;
-//!   - applied 的 hint 才删除, 崩溃后重试收敛;
-//!   - stash 满时 loud fail (HintsFull), 绝不静默丢.
+//! - 一 (dest, key) 一提示, restart 覆盖不重复;
+//! - handback 只应用 epoch == expected_epoch 的提示；
+//! - 应用的提示才删除，崩溃后重试恢复；
+//! - stash满时大声失败(HintsFull)，界面静默丢。
 
 const std = @import("std");
 const kv_mod = @import("../kv/kv.zig");
 
-/// Node identifier (opaque u64; 0 is never a valid destination).
+/// Node 标识符（不透明 u64；0 永远不是有效的目的地）。
 pub const NodeID = u64;
 
-/// Reserved hint prefix: `\x00` keeps hints in control space (never user
-/// data, never migrated, never user-visible).
+/// 保留提示前缀：`\x00` 在控制空间中保留提示（从不使用
+/// 数据，从不迁移，从用户不可见）。
 pub const hint_prefix: []const u8 = "\x00__ring__/hint/";
 
-/// Default per-destination stash bound: hints are small, but an unbounded
-/// stash turns a long outage into an OOM. Full stashes fail loudly
-/// (`error.HintsFull`) so backpressure reaches the coordinator.
+/// 默认的每个目的地存储范围：提示很小，但无限制
+/// stash 将长时间中断变成OOM。完整的存储失败了
+/// (`error.HintsFull`) 因此背压到达协调器。
 pub const default_max_hints_per_dest: usize = 1024;
 
 fn hintKey(gpa: std.mem.Allocator, dest: NodeID, key: []const u8) ![]u8 {
@@ -108,7 +108,7 @@ fn destPrefix(gpa: std.mem.Allocator, dest: NodeID) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-const encoded_overhead: usize = 8 + 1; // epoch u64LE + tombstone u8
+const encoded_overhead: usize = 8 + 1; // 时代u64LE + 墓碑u8
 
 fn encodeHint(gpa: std.mem.Allocator, epoch: u64, value: ?[]const u8) ![]u8 {
     const body_len = if (value) |v| v.len else 0;
@@ -123,7 +123,7 @@ fn encodeHint(gpa: std.mem.Allocator, epoch: u64, value: ?[]const u8) ![]u8 {
 const DecodedHint = struct {
     epoch: u64,
     tombstone: bool,
-    value: []const u8, // borrowed from the encoded buffer
+    value: []const u8, // 从编码缓冲区借用
 };
 
 fn decodeHint(buf: []const u8) !DecodedHint {
@@ -136,11 +136,11 @@ fn decodeHint(buf: []const u8) !DecodedHint {
     return .{ .epoch = epoch, .tombstone = tomb == 1, .value = buf[encoded_overhead..] };
 }
 
-/// Stash one hint for `dest`: the value written to a fallback replica
-/// while `dest` was down (`value == null` records a delete). Overwrites
-/// any earlier hint for the same key (last write wins, mirroring the
-/// fallback). Rejects reserved keys (control state is never hinted),
-/// zero dest/epoch (caller bugs), and full stashes (`error.HintsFull`).
+/// 为 `dest` 隐藏一个提示：写入后备副本的值
+/// 而`dest` 已关闭（`value == null` 记录删除）。覆盖
+/// 对于同一密钥的任何早期提示（最后一次写入获胜，镜像
+/// 倒退）。拒绝保留键（控制状态从不暗示），
+/// 零目标/纪元（调用者错误）和完整存储（`error.HintsFull`）。
 pub fn stashHint(
     stash: kv_mod.KvStore,
     gpa: std.mem.Allocator,
@@ -175,8 +175,8 @@ pub fn stashHint(
     try stash.put(hk, hv);
 }
 
-/// Number of stashed hints for `dest`. Fallible like every other store
-/// read: a counter that hides OOM would lie exactly when memory matters.
+/// `dest` 的隐藏提示数。像其他商店一样容易犯错
+/// 读：当内存很重要时，隐藏OOM的计数器就会准确地撒谎。
 pub fn hintCount(stash: kv_mod.KvStore, gpa: std.mem.Allocator, dest: NodeID) !usize {
     if (dest == 0) return error.BadNode;
     const prefix = try destPrefix(gpa, dest);
@@ -186,19 +186,19 @@ pub fn hintCount(stash: kv_mod.KvStore, gpa: std.mem.Allocator, dest: NodeID) !u
     return existing.len;
 }
 
-/// Counts for one handback pass.
+/// 算作一次回传球。
 pub const HandbackStats = struct {
     applied: usize = 0,
     stale: usize = 0,
 };
 
-/// Replay up to `limit` hints for a recovered `dest` onto `dest_store`,
-/// then delete exactly the applied ones. Only hints with
-/// `epoch == expected_epoch` apply (pass the destination's adopted
-/// generation); anything else stays stashed and counts as `stale` for the
-/// operator to `discardHints`. Replaying is idempotent (same bytes twice),
-/// so a crash between apply and delete converges on retry.
-/// `limit == 0` is a caller bug.
+/// 将已恢复的 `dest` 重播至 `limit` 提示到 `dest_store` 上，
+/// 然后准确删除应用的。仅提示
+/// `epoch == expected_epoch`apply（通过目的地采用的
+/// 一代）;其他任何内容都会被隐藏并算作`stale`
+/// 运算符`discardHints`。重放是幂等的（相同的字节两次），
+/// 因此 apply 和删除之间的崩溃会在重试时收敛。
+/// `limit == 0` 是一个调用者错误。
 pub fn handbackHints(
     dest_store: kv_mod.KvStore,
     stash: kv_mod.KvStore,
@@ -215,7 +215,7 @@ pub fn handbackHints(
     const all = try stash.scan(gpa, prefix);
     defer kv_mod.freeKVs(gpa, all);
     var stats = HandbackStats{};
-    var applied: std.ArrayList([]u8) = .empty; // hint keys to delete
+    var applied: std.ArrayList([]u8) = .empty; // 删除提示键
     defer {
         for (applied.items) |k| gpa.free(k);
         applied.deinit(gpa);
@@ -238,7 +238,7 @@ pub fn handbackHints(
         try applied.append(gpa, try gpa.dupe(u8, kv.key));
         stats.applied += 1;
     }
-    // Delete exactly what applied, one atomic batch.
+    // 准确删除应用的内容，一个原子批次。
     const writes = try gpa.alloc(kv_mod.Write, applied.items.len);
     defer gpa.free(writes);
     for (applied.items, 0..) |k, j| {
@@ -248,10 +248,10 @@ pub fn handbackHints(
     return stats;
 }
 
-/// Operator escape hatch: drop every hint for `dest` (e.g. after
-/// resolving a stale-generation buildup by other means). Returns how many
-/// were dropped. Refusing to auto-discard is deliberate: silent hint loss
-/// is silent data loss.
+/// 操作员逃生舱口：放下`dest`（e.g后的所有提示）
+/// 通过其他方式解决过时生成的问题）。返回多少个
+/// 被丢弃。拒绝自动丢弃是故意的：无声提示丢失
+/// 是无声的数据丢失。
 pub fn discardHints(stash: kv_mod.KvStore, gpa: std.mem.Allocator, dest: NodeID) !usize {
     if (dest == 0) return error.BadNode;
     const prefix = try destPrefix(gpa, dest);
@@ -275,15 +275,15 @@ test "hint stash, handback, and stale generations" {
     defer dest_mem.deinit();
     const stash = stash_mem.store();
     const dest = dest_mem.store();
-    // Stash two writes and a delete for node 2 under epoch 5.
+    // 在 epoch 5 下存储 node 2 的两次写入和一次删除。
     try stashHint(stash, gpa, "u/a", "va", 2, 5, default_max_hints_per_dest);
     try stashHint(stash, gpa, "u/b", "vb", 2, 5, default_max_hints_per_dest);
     try stashHint(stash, gpa, "u/c", null, 2, 5, default_max_hints_per_dest);
     try std.testing.expectEqual(@as(usize, 3), try hintCount(stash, gpa, 2));
-    // Restash overwrites (last write wins), it does not duplicate.
+    // 重新刷新会覆盖（最后写入获胜），它不会重复。
     try stashHint(stash, gpa, "u/a", "va2", 2, 5, default_max_hints_per_dest);
     try std.testing.expectEqual(@as(usize, 3), try hintCount(stash, gpa, 2));
-    // Handback with the matching generation applies and clears.
+    // 与匹配代的回传应用并清除。
     const hb = try handbackHints(dest, stash, gpa, 2, 5, 100);
     try std.testing.expectEqual(@as(usize, 3), hb.applied);
     try std.testing.expectEqual(@as(usize, 0), hb.stale);
@@ -292,14 +292,14 @@ test "hint stash, handback, and stale generations" {
     defer gpa.free(va);
     try std.testing.expectEqualStrings("va2", va);
     try std.testing.expect(try dest.get(gpa, "u/c") == null);
-    // Stale generation: left in place, counted, never applied.
+    // 过时的一代：留在原地，计数，从未应用。
     try stashHint(stash, gpa, "u/d", "vd", 2, 5, default_max_hints_per_dest);
     const hb2 = try handbackHints(dest, stash, gpa, 2, 7, 100);
     try std.testing.expectEqual(@as(usize, 0), hb2.applied);
     try std.testing.expectEqual(@as(usize, 1), hb2.stale);
     try std.testing.expectEqual(@as(usize, 1), try hintCount(stash, gpa, 2));
     try std.testing.expect(try dest.get(gpa, "u/d") == null);
-    // Operator discard clears it loudly (with a count).
+    // 操作员丢弃大声清除它（带有计数）。
     try std.testing.expectEqual(@as(usize, 1), try discardHints(stash, gpa, 2));
     try std.testing.expectEqual(@as(usize, 0), try hintCount(stash, gpa, 2));
 }
@@ -320,13 +320,13 @@ test "hint stash rejects hostile inputs and full stashes" {
     try std.testing.expectError(error.BadEpoch, handbackHints(dest, stash, gpa, 2, 0, 8));
     try std.testing.expectError(error.BadLimit, handbackHints(dest, stash, gpa, 2, 1, 0));
     try std.testing.expectError(error.BadNode, discardHints(stash, gpa, 0));
-    // Full stash: the (cap+1)-th DISTINCT key fails; restashing an
-    // existing key still succeeds (it frees nothing new).
+    // 完整存储：第 (cap+1) 个DISTINCT 密钥失败；重新整理
+    // 现有的密钥仍然会成功（它不会释放任何新内容）。
     try stashHint(stash, gpa, "k1", "v", 2, 1, 2);
     try stashHint(stash, gpa, "k2", "v", 2, 1, 2);
     try std.testing.expectError(error.HintsFull, stashHint(stash, gpa, "k3", "v", 2, 1, 2));
     try stashHint(stash, gpa, "k1", "v2", 2, 1, 2);
-    // Corrupt hint payloads fail closed on handback.
+    // 损坏的提示有效负载在回传时无法关闭。
     const hk = try hintKey(gpa, 2, "k9");
     defer gpa.free(hk);
     try stash.put(hk, "short");

@@ -1,7 +1,7 @@
-//! Write-Ahead Log. LevelDB/Pebble-compatible record framing:
-//! block_size=32KB, header = crc_masked(4 LE) ++ len(2 LE) ++ type(1),
-//! types: ZERO/FULL/FIRST/MIDDLE/LAST. Payload here is an opaque batch.
-//! Persistence helpers use zig-modern std.Io (writeFile/readFileAlloc).
+//! Write-Ahead Log。LevelDB/Pebble 兼容的记录 framing：
+//! block_size=32KB，header = crc_masked(4 LE) ++ len(2 LE) ++ type(1)，
+//! 类型：ZERO/FULL/FIRST/MIDDLE/LAST。载荷为不透明 batch。
+//! 持久化辅助使用 zig-modern std.Io（writeFile/readFileAlloc）。
 //! 比喻：WAL 块是带封条的集装箱——一箱坏了,其他箱照常开。
 //!
 //! # 为什么 WAL 要按 32KB 块切分
@@ -54,12 +54,12 @@
 const std = @import("std");
 const util = @import("util.zig");
 
-/// Physical block size for record framing.
+/// 记录 framing 的物理块大小。
 pub const block_size: usize = 32 * 1024;
-/// Record header length (masked CRC + length + type).
+/// 记录头长度（masked CRC + 长度 + 类型）。
 pub const header_size: usize = 7;
 
-/// Fragment types for multi-block logical records.
+/// 多块逻辑记录的分片类型。
 pub const RecordType = enum(u8) {
     zero = 0,
     full = 1,
@@ -68,26 +68,26 @@ pub const RecordType = enum(u8) {
     last = 4,
 };
 
-/// Buffers framed WAL records in memory until `sync` persists them.
+/// 在内存中缓冲 framing 后的 WAL 记录，直到 `sync` 持久化。
 pub const WalWriter = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayList(u8),
     block_offset: usize,
-    /// Bytes of `buf` already persisted by `sync`.
+    /// `sync` 已持久化的 `buf` 字节数。
     synced_len: usize,
 
-    /// Empty in-memory log buffer.
+    /// 空的内存日志缓冲区。
     pub fn init(allocator: std.mem.Allocator) WalWriter {
         return .{ .allocator = allocator, .buf = .empty, .block_offset = 0, .synced_len = 0 };
     }
 
-    /// Free the buffer.
+    /// 释放缓冲区。
     pub fn deinit(self: *WalWriter) void {
         self.buf.deinit(self.allocator);
         self.* = undefined;
     }
 
-    /// Framed bytes held in memory, if any.
+    /// 内存中持有的 framing 字节（若有）。
     pub fn bytesBuffered(self: *const WalWriter) usize {
         return self.buf.items.len;
     }
@@ -95,8 +95,8 @@ pub const WalWriter = struct {
     fn emit(self: *WalWriter, typ: RecordType, payload: []const u8) !void {
         var hdr: [header_size]u8 = undefined;
         const crc = util.maskCrc(util.crc32c(&[_]u8{@intFromEnum(typ)}, 0) ^ util.crc32c(payload, 0));
-        // actually Pebble/LevelDB: crc over type byte + payload
-        // compute properly:
+        // 实际 Pebble/LevelDB：crc 覆盖 type 字节 + payload
+        // 正确计算：
         const c2 = blk: {
             var c: u32 = util.crc32c(&[_]u8{@intFromEnum(typ)}, 0);
             c = util.crc32c(payload, c);
@@ -111,14 +111,14 @@ pub const WalWriter = struct {
         self.block_offset += header_size + payload.len;
     }
 
-    /// Frame one logical record, fragmenting across blocks as needed.
+    /// framing 一条逻辑记录，按需跨块分片。
     pub fn addRecord(self: *WalWriter, payload: []const u8) !void {
         var remaining = payload;
         var first = true;
         while (remaining.len > 0) {
             const leftover = block_size - self.block_offset;
             if (leftover < header_size) {
-                // pad trailer with zeros
+                // 用零填充 trailer
                 var i: usize = 0;
                 while (i < leftover) : (i += 1) try self.buf.append(self.allocator, 0);
                 self.block_offset = 0;
@@ -140,10 +140,10 @@ pub const WalWriter = struct {
         }
     }
 
-    /// Persist bytes appended since the last `sync` via a positional tail
-    /// write, fsynced so a `sync=true` acknowledgment survives an OS crash.
-    /// Falls back to a full rewrite when the on-disk size disagrees
-    /// (external truncation, torn tail, ...). No-op when fully synced.
+    /// 通过 positional tail write 持久化自上次 `sync` 以来追加的字节，
+    /// fsync 以使 `sync=true` 确认在 OS 崩溃后仍存活。
+    /// 当磁盘尺寸不一致时回退为完整重写
+    /// （外部截断、torn tail 等）。完全同步时 no-op。
     pub fn sync(self: *WalWriter, io: std.Io, dir: std.Io.Dir, file: []const u8) !void {
         if (self.buf.items.len == self.synced_len) return;
         const tail = self.buf.items[self.synced_len..];
@@ -168,7 +168,7 @@ pub const WalWriter = struct {
         self.synced_len = self.buf.items.len;
     }
 
-    /// Drop buffered bytes, keeping capacity.
+    /// 丢弃缓冲字节，保留容量。
     pub fn reset(self: *WalWriter) void {
         self.buf.clearRetainingCapacity();
         self.block_offset = 0;
@@ -176,7 +176,7 @@ pub const WalWriter = struct {
     }
 };
 
-/// Read and reassemble all logical records from a WAL file image.
+/// 从 WAL 文件镜像读取并重组所有逻辑记录。
 pub fn readRecords(allocator: std.mem.Allocator, data: []const u8) !std.ArrayList([]u8) {
     var out: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -189,7 +189,7 @@ pub fn readRecords(allocator: std.mem.Allocator, data: []const u8) !std.ArrayLis
 
     var off: usize = 0;
     while (off + header_size <= data.len) {
-        // block boundary handling: trailer zeros at end of block are skipped
+        // 块边界处理：块尾的 trailer 零被跳过
         const block_off = off % block_size;
         if (block_size - block_off < header_size) {
             off += block_size - block_off;
@@ -200,7 +200,7 @@ pub fn readRecords(allocator: std.mem.Allocator, data: []const u8) !std.ArrayLis
         const len = std.mem.readInt(u16, hdr[4..6], .little);
         const typ_int = hdr[6];
         if (typ_int == 0 and len == 0) {
-            // zeroed trailer; skip to next block
+            // 零填充 trailer；跳到下一块
             off += block_size - block_off;
             continue;
         }
@@ -210,10 +210,10 @@ pub fn readRecords(allocator: std.mem.Allocator, data: []const u8) !std.ArrayLis
             off += header_size + len;
             continue;
         };
-        // verify crc
+        // 校验 crc
         var c: u32 = util.crc32c(&[_]u8{typ_int}, 0);
         c = util.crc32c(payload, c);
-        if (util.maskCrc(c) != want_crc) break; // corruption => stop (like Pebble)
+        if (util.maskCrc(c) != want_crc) break; // 损坏 => 停止（类似 Pebble）
         switch (typ) {
             .full => {
                 const duped = try allocator.dupe(u8, payload);
@@ -251,7 +251,7 @@ pub fn readRecords(allocator: std.mem.Allocator, data: []const u8) !std.ArrayLis
     return out;
 }
 
-/// Read + reassemble all logical records from a WAL file (missing file reads as empty).
+/// 从 WAL 文件读取 + 重组所有逻辑记录（文件缺失读作空）。
 pub fn readFileRecords(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) !std.ArrayList([]u8) {
     const data = dir.readFileAlloc(io, file, allocator, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return std.ArrayList([]u8).empty,
@@ -261,7 +261,7 @@ pub fn readFileRecords(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
     return readRecords(allocator, data);
 }
 
-/// Free a list produced by `readRecords`/`readFileRecords` (payloads + list).
+/// 释放 `readRecords`/`readFileRecords` 产出的列表（payloads + 列表）。
 pub fn freeRecords(allocator: std.mem.Allocator, recs: *std.ArrayList([]u8)) void {
     for (recs.items) |b| allocator.free(b);
     recs.deinit(allocator);
@@ -284,7 +284,7 @@ test "wal fragmentation roundtrip" {
     const gpa = std.testing.allocator;
     var w = WalWriter.init(gpa);
     defer w.deinit();
-    // payload larger than one block forces FIRST/MIDDLE/LAST
+    // 载荷大于一块迫使使用 FIRST/MIDDLE/LAST
     const big = try gpa.alloc(u8, block_size * 2 + 123);
     defer gpa.free(big);
     for (big, 0..) |*b, i| b.* = @truncate(i * 31 + 7);
@@ -329,10 +329,10 @@ test "wal incremental sync appends tails" {
     try w.addRecord("two");
     try w.sync(io, dir, path);
     const size2 = (try dir.statFile(io, path, .{})).size;
-    // Second sync appended exactly the new tail (no full rewrite).
+    // 第二次 sync 精确追加了新 tail（无完整重写）。
     try std.testing.expectEqual(w.buf.items.len, size2);
     try std.testing.expect(size2 > size1);
-    // Re-sync without new records is a no-op.
+    // 无新记录的 re-sync 为 no-op。
     try w.sync(io, dir, path);
     try std.testing.expectEqual(size2, (try dir.statFile(io, path, .{})).size);
     var recs = try readFileRecords(gpa, io, dir, path);

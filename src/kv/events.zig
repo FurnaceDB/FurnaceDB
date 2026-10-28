@@ -1,6 +1,6 @@
-//! Events: listener callbacks for flush, compaction, WAL and manifest.
-//! Mirrors Pebble's event.go. Logging goes through `std.log`; the default
-//! listener (`.noop`) ignores everything.
+//! 事件：flush、compaction、WAL 与 manifest 的监听器回调。
+//! 对应 Pebble 的 event.go。日志经 `std.log`；默认监听器
+//! （`.noop`）忽略一切。
 //!
 //! # 为什么要有事件监听器
 //!
@@ -47,71 +47,71 @@
 
 const std = @import("std");
 
-/// Arguments for flush begin/end listener callbacks.
+/// flush begin/end 监听器回调的参数。
 pub const FlushInfo = struct {
-    /// SSTable file number being flushed.
+    /// 正在 flush 的 SSTable 文件号。
     file_num: u64,
-    /// Number of entries flushed.
+    /// 已 flush 的条目数。
     num_entries: usize,
-    /// Approximate output size in bytes.
+    /// 近似的输出大小（字节）。
     size_bytes: usize,
 };
 
-/// Arguments for compaction begin/end listener callbacks.
+/// compaction begin/end 监听器回调的参数。
 pub const CompactionInfo = struct {
-    /// Source level.
+    /// 源 level。
     level_from: usize,
-    /// Destination level.
+    /// 目标 level。
     level_to: usize,
-    /// Number of input files.
+    /// 输入文件数。
     num_inputs: usize,
-    /// Number of output files.
+    /// 输出文件数。
     num_outputs: usize,
-    /// Total input bytes.
+    /// 输入总字节数。
     input_bytes: u64,
-    /// Total output bytes.
+    /// 输出总字节数。
     output_bytes: u64,
 };
 
-/// Arguments for the WAL-created listener callback.
+/// WAL-created 监听器回调的参数。
 pub const WalInfo = struct {
-    /// WAL file number.
+    /// WAL 文件号。
     file_num: u64,
-    /// Bytes written/rotated.
+    /// 已写入/轮转的字节数。
     bytes: usize,
 };
 
-/// Callback bundle for flush/compaction/WAL/manifest events; `.noop` ignores all.
+/// flush/compaction/WAL/manifest 事件的回调集合；`.noop` 忽略全部。
 pub const EventListener = struct {
-    /// Called before a flush starts.
+    /// flush 开始前调用。
     on_flush_begin: ?*const fn (info: *const FlushInfo) void = null,
-    /// Called after a flush completes.
+    /// flush 完成后调用。
     on_flush_end: ?*const fn (info: *const FlushInfo) void = null,
-    /// Called before a compaction starts.
+    /// compaction 开始前调用。
     on_compaction_begin: ?*const fn (info: *const CompactionInfo) void = null,
-    /// Called after a compaction completes.
+    /// compaction 完成后调用。
     on_compaction_end: ?*const fn (info: *const CompactionInfo) void = null,
-    /// Called when a new WAL is created.
+    /// 新建 WAL 时调用。
     on_wal_created: ?*const fn (info: *const WalInfo) void = null,
-    /// Called when a new manifest is created.
+    /// 新建 manifest 时调用。
     on_manifest_created: ?*const fn (next_file: u64) void = null,
 
-    /// All callbacks null: ignores every event with zero overhead.
+    /// 所有回调为 null：以零开销忽略所有事件。
     pub const noop: EventListener = .{};
 
-    /// Fire the flush-begin hook, if set.
+    /// 若已设置，触发 flush-begin 钩子。
     pub fn flushBegin(self: *const EventListener, info: *const FlushInfo) void {
         if (self.on_flush_begin) |f| f(info);
     }
-    /// Fire the flush-end hook, if set.
+    /// 若已设置，触发 flush-end 钩子。
     pub fn flushEnd(self: *const EventListener, info: *const FlushInfo) void {
         if (self.on_flush_end) |f| f(info);
     }
-    /// Fire the compaction-begin hook, if set.
+    /// 若已设置，触发 compaction-begin 钩子。
     pub fn compactionBegin(self: *const EventListener, info: *const CompactionInfo) void {
         if (self.on_compaction_begin) |f| f(info);
     }
-    /// Fire the compaction-end hook, if set.
+    /// 若已设置，触发 compaction-end 钩子。
     pub fn compactionEnd(self: *const EventListener, info: *const CompactionInfo) void {
         if (self.on_compaction_end) |f| f(info);
     }

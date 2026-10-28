@@ -1,6 +1,6 @@
-//! FileCache: open SSTable handle cache.
-//! Mirrors Pebble's file_cache.go at the API level. Caches parsed
-//! TableReaders by file number with an LRU-ish eviction policy.
+//! FileCache：打开的 SSTable handle 缓存。
+//! 在 API 层对应 Pebble 的 file_cache.go。按文件号缓存已解析的
+//! TableReader，采用 LRU-ish 的淘汰策略。
 //!
 //! # 为什么缓存打开的 TableReader
 //!
@@ -60,28 +60,28 @@
 const std = @import("std");
 const sstable = @import("sstable.zig");
 
-/// Very small reader cache: maps file_num -> owned TableReader.
-/// Evicts oldest (FIFO) beyond capacity. Single-threaded.
+/// 很小的 reader 缓存：file_num -> 拥有所有权的 TableReader。
+/// 超过容量时淘汰最旧（FIFO）。单线程。
 pub const FileCache = struct {
-    /// Allocator used for the map, order list and owned readers.
+    /// 用于 map、order 列表与拥有所有权的 reader 的 allocator。
     allocator: std.mem.Allocator,
-    /// Maximum number of readers retained (init normalizes 0 to 32).
+    /// 保留的 reader 最大数量（init 将 0 归一化为 32）。
     capacity: usize,
-    /// Insertion order of cached file numbers; index 0 is next to evict.
+    /// 缓存文件号的插入顺序；索引 0 是下一个被淘汰的。
     order: std.ArrayList(u64),
-    /// file_num -> heap-owned *TableReader.
+    /// file_num -> 堆拥有的 *TableReader。
     map: std.AutoHashMapUnmanaged(u64, *sstable.TableReader),
-    /// Cumulative cache hits (for diagnostics/tuning).
+    /// 累计缓存命中（用于诊断/调优）。
     hits: u64 = 0,
-    /// Cumulative cache misses (for diagnostics/tuning).
+    /// 累计缓存未命中（用于诊断/调优）。
     misses: u64 = 0,
 
-    /// Cache holding at most `capacity` open readers (0 selects a default).
+    /// 最多持有 `capacity` 个打开 reader 的缓存（0 选默认）。
     pub fn init(allocator: std.mem.Allocator, capacity: usize) FileCache {
         return .{ .allocator = allocator, .capacity = if (capacity == 0) 32 else capacity, .order = .empty, .map = .empty };
     }
 
-    /// Release every cached reader and the containers.
+    /// 释放所有缓存 reader 与容器。
     pub fn deinit(self: *FileCache) void {
         var it = self.map.valueIterator();
         while (it.next()) |rp| {
@@ -92,7 +92,7 @@ pub const FileCache = struct {
         self.order.deinit(self.allocator);
     }
 
-    /// Borrowed cached reader, if present.
+    /// 借出的缓存 reader（若存在）。
     pub fn lookup(self: *FileCache, file_num: u64) ?*sstable.TableReader {
         if (self.map.get(file_num)) |r| {
             self.hits += 1;
@@ -102,10 +102,10 @@ pub const FileCache = struct {
         return null;
     }
 
-    /// Take ownership of `reader`, evicting oldest entries past capacity.
+    /// 接管 `reader` 的所有权，淘汰超过容量的最旧条目。
     pub fn insert(self: *FileCache, file_num: u64, reader: *sstable.TableReader) !void {
         if (self.map.contains(file_num)) {
-            // replace
+            // 替换
             if (self.map.get(file_num)) |old| {
                 old.deinit();
                 self.allocator.destroy(old);
@@ -124,7 +124,7 @@ pub const FileCache = struct {
         try self.order.append(self.allocator, file_num);
     }
 
-    /// Drop one entry (no-op when absent), e.g. after file deletion.
+    /// 删除一个条目（不存在时 no-op），例如文件删除后。
     pub fn evict(self: *FileCache, file_num: u64) void {
         if (self.map.fetchRemove(file_num)) |kv| {
             kv.value.deinit();
@@ -145,7 +145,7 @@ test "filecache insert/lookup/evict" {
     defer c.deinit();
     try std.testing.expect(c.lookup(1) == null);
 
-    // Build a tiny table to cache.
+    // 构建一个用于缓存的小表。
     var b = try sstable.TableBuilder.init(gpa, 256);
     defer b.deinit();
     var ek: std.ArrayList(u8) = .empty;

@@ -1,90 +1,90 @@
-//! Raft node state machine (toydb `raft/node.rs` + `mod.rs` driver analogue).
+//! Raft node 状态机（toydb `raft/node.rs` + `mod.rs` 驱动程序模拟）。
 //!
-//! Roles, elections, replication, commit/apply, ReadIndex reads, snapshots.
-//! Transport-agnostic: messages flow through `inbox`/`outbox` lists drained
-//! by the harness (`raft_cluster.zig`); timing is tick-based, mirroring
-//! toydb (`heartbeat` every 4 ticks, elections every 10..20 ticks).
+//! 角色、选举、复制、commit/apply、ReadIndex 读取、快照。
+//! 与传输无关：消息流经耗尽的`inbox`/`outbox`列表
+//! 通过安全带 (`raft_cluster.zig`)；计时基于滴答，镜像
+//! toydb（`heartbeat` 每 4 个刻度，每 10..20 个刻度进行选举）。
 //!
-//! Deltas vs toydb, all documented at use sites:
-//! * Same-term leader *claims* (heartbeat/append/snapshot) step us down
-//!   instead of panicking; same-term campaigns are fast-denied (leaders and
-//!   candidates already voted for themselves and cannot grant another).
-//! * Client requests carry `reply_to` for direct response routing.
-//! * Snapshots exist (toydb has none): install/serve/compact the log.
-//! * State-machine apply errors advance `applied` and reply `abort`
-//!   (deterministic machines must be infallible; ours is).
+//! Deltas 与 toydb，均在使用站点记录：
+//! * 相同-term leader *声明* (heartbeat/append/snapshot) 让我们下台
+//! 而不是惊慌失措； Same-term 活动被快速拒绝（领导者和
+//! 候选人已经为自己投票，不能再投票）。
+//! * 客户端请求携带`reply_to`用于直接响应路由。
+//! * 快照存在（toydb 没有）：安装/服务/压缩log。
+//! * 状态机apply错误前进`applied`并回复`abort`
+//! （确定性机器必须是绝对可靠的；我们的机器是）。
 //!
-//! Ownership: envelopes in flight belong to whoever holds them; handlers
-//! borrow and must dupe anything retained. Responses accumulate in
-//! `responses` until the harness drains them.
+//! 所有权：飞行中的信封属于持有者；处理程序
+//! 借用并必须欺骗保留的任何东西。回复累积在
+//! `responses`直到安全带将它们耗尽。
 //!
-//! # 为什么把 Raft 核心抽成与传输无关的 Node
+//! #为什么把Raft核心抽成与传输无关的Node
 //!
-//! Raft 的安全性完全依赖"单个节点按规章推进 term/vote/log/commit"。
-//! 如果把网络、时钟、持久化揉进 Node，同一份逻辑就要写两遍：一遍
-//! 给确定性模拟器、一遍给真实 socket，两轨 inevitably 漂移，"测试绿
-//! 了生产挂"。Node 只通过 `inbox`/`outbox` 交换 `Envelope`，时钟只
-//! 读外部传入的 `now_ms`，持久化只经 `store` 句柄，因此同一份代码
-//! 同时跑在 `raft_cluster`（确定性）与 `raft_net`（真实 TCP）上，崩溃
+//! Raft 的安全性依赖“单个节点按社区完全推进term/vote/log/commit”。
+//! 如果把网络、时钟、持久化揉进Node，同一个逻辑则需写两遍：重复
+//! 给确定性模拟器、一路给真实插座，两轨不可避免地，“测试绿”
+//! 了生产挂”。Node只通过`inbox`/`outbox`交换`Envelope`，时钟只
+//! 读外部格式化的`now_ms`，持久化只经`store`句柄，同一个相应代码
+//! 同时跑在`raft_cluster`（确定性）与`raft_net`（真实TCP）上，崩溃
 //! 恢复、成员变更、快照都能在内存里单步调试。传输只是"搬运字节"，
-//! 永远不能替 Node 做决定。
+//! 永远不能替Node做决定。
 //!
 //! # 比喻
 //!
-//! 像一个自治的"选民登记处 + 抄书员"：Node 是单个公务员，不直接
-//! 打电话，所有公文进 inbox/outbox；时钟由外部发号施令；它只按规章
+//! 像一个自治的“选民登记处 + 抄书员”：Node 是单个公务员，不直接
+//! 打电话时，所有公文进入收件箱/发件箱；时钟由外部发号施令；它只按大象
 //! 更新登记簿（term/vote/log）与档案（store）。网络、磁盘、线程都是
 //! 它的"外部办事员"，不参与决策。
 //!
 //! # 明确不做
 //!
-//! - 不拥有网络/线程/时钟：不 listen、不 dial、不 sleep；pump/tick
-//!   由外层驱动，Node 只响应。
-//! - 不直接理解 SQL/KV 语义：状态机通过 `StateMachine` vtable 注入，
-//!   Node 只推进 `commit_index`/`applied_index`。
-//! - 不做多 Raft group / 动态分片：一个 Node = 一个复制组。
-//! - 不保证客户端 exactly-once 跨领导切换：dedup 缓存是 leader-local
-//!   内存，failover 后重试可能重复 apply（已文档化，非隐藏）。
-//! - 不在 Node 内做认证/TLS/加密。
+//! - 不拥有网络/线程/时钟：不监听、不拨号、不睡眠；pump/tick
+//! 由外层驱动，Node只响应。
+//! - 不直接理解SQL/KV语义：状态机通过`StateMachine` vtable注入，
+//! Node只推进`commit_index`/`applied_index`。
+//! - 不做多Raft组/动态分片：一个Node = 一个复制组。
+//! - 不保证客户端exactly-once跨领导切换：dedup服务器是leader-local
+//! 内存，故障转移后重试可能重复apply（已隐藏文档化，非）。
+//! - 不在Node内做认证/TLS/加密。
 //!
 //! # 不变量
 //!
-//! - `term` 单调不减；`voted_for` 仅对当前 term 有效；同一 term 至多
+//! - `term`单调不减；`voted_for`仅对当前term有效；相同term至多
 //!   投一票。
-//! - log entries 从 `base_index + 1` 起连续；committed 前缀永不截断/
-//!   覆盖；term 非递减。
-//! - `commit_index <= lastIndex()`；`applied_index <= commit_index`
-//!   （snapshot 安装瞬间除外，随后立刻对齐）。
-//! - 任一时刻 `role` 只能是 follower/candidate/leader 之一；leader 只
-//!   在当前 voter 集合内。
-//! - majority 基于 `voter_addrs`，removed 节点不计入；removed 节点
-//!   永不 campaign、永不投票。
-//! - `now_ms` 单调由调用方保证；所有 deadline 比较仅用 `now_ms`。
-//! - `inbox`/`outbox`/`responses` 的所有权：Envelope 在飞行中属于持有
-//!   者；handler 借用，保留必须 dupe。
+//! - log条目从`base_index + 1`起连续；致力于远方永不中断/
+//! 覆盖；term非递减。
+//! -`commit_index <= lastIndex()`；`applied_index <= commit_index`
+//! （snapshot安装瞬间，然后立即对齐）。
+//! - 任一时刻`role` 只能是follower/candidate/leader 之一；leader 只
+//! 在当前voter集合内。
+//! - majority基于`voter_addrs`，移除了节点不计入；移除了节点
+//! 永不campaign、永不投票。
+//! - `now_ms`单调由调用方保证；所有期限比较仅用`now_ms`。
+//! - `inbox`/`outbox`/`responses` 的号码：Envelope 在飞行中属于持有
+//! 者；handler 借用，保留必须欺骗。
 //!
 //! # 布局 (ASCII)
 //!
-//!    Node (内存态)
+//! Node (内存状态)
 //!    +------------------+----------------------------------+
-//!    | 身份/配置        | id, peers[], voter_addrs,        |
-//!    |                  | voters_index, config              |
-//!    | 角色 (tagged)    | follower | candidate | leader     |
-//!    | term / vote      | term, voted_for                  |
-//!    | 日志             | base_index, base_term,           |
-//!    |                  | entries[], commit_index          |
-//!    | applied_index    |                                  |
-//!    | 时钟             | now_ms, rng                      |
-//!    | 传输胶水         | inbox[], outbox[], responses[]   |
-//!    | 状态机/持久化    | sm (vtable), store (borrowed)    |
-//!    | metrics          | RaftMetrics                      |
+//! | 身份/配置 | id, 同行[], voter_addrs, |
+//! |                  | voters_index，配置|
+//! | 角色 (已标记) | follower | candidate | leader |
+//! | term / 投票 | term、voted_for |
+//! | 日志 | base_index、base_term、|
+//! |                  |条目[]，commit_index |
+//! | applied_index |                                  |
+//! | 时钟 | now_ms，rng |
+//! | 传输胶水 |收件箱[]、发件箱[]、回复[] |
+//! | 状态机/持久化 | sm（vtable），存储（借用）|
+//! |指标| RaftMetrics |
 //!    +------------------+----------------------------------+
 //!
-//!    Durable (经 store): term, voted_for, log entries, commit_index,
-//!    snapshot (last_index/last_term/data/voters), voters table.
+//! 耐用（经存储）：term、voted_for、log 条目、commit_index、
+//! snapshot (last_index/last_term/data/voters)，选民表。
 //!
-//!    Role = union(enum) { follower, candidate, leader } —— 类型层就
-//!    排除"同时是 candidate 和 leader"的非法组合。
+//! Role = union(enum) { follower, candidate, leader } —— 类型层就
+//! 排除“同时是candidate和leader”的非法组合。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -108,65 +108,65 @@ pub const ClientResponse = message.ClientResponse;
 pub const RaftLog = rlog.RaftLog;
 
 pub const Config = struct {
-    /// All timeouts are WALL-CLOCK MILLISECONDS (not ticks): the node
-    /// compares them against the `now_ms` passed to every `tick()` call.
-    /// The simulator passes a logical clock (deterministic); the TCP driver
-    /// passes wall time. Production must pump at least every `tick_ms`
-    /// (see below) or timeouts effectively stretch by the pump gap.
+    /// 所有超时均为WALL-CLOCK MILLISECONDS（不是刻度线）：node
+    /// 将它们与传递给每个 `tick()` 调用的 `now_ms` 进行比较。
+    /// 模拟器传递一个逻辑时钟（确定性）； TCP 驱动程序
+    /// 过去了墙上的时间。生产必须至少每 `tick_ms` 进行一次泵送
+    /// （见下文）或超时有效地延长了泵间隙。
     election_timeout_min_ms: u32 = 150,
-    election_timeout_max_ms: u32 = 300, // exclusive upper bound
+    election_timeout_max_ms: u32 = 300, // 排他性上限
     heartbeat_interval_ms: u32 = 30,
-    /// Logical step per simulator tick AND the maximum production pump
-    /// interval: pump slower than this and every deadline slips by the
-    /// difference (liveness degrades, safety never does — Raft timeouts
-    /// are liveness-only).
+    /// 每个模拟器的逻辑步骤勾选 AND 最大产量泵
+    /// 间隔：泵的速度比这个慢，并且每个截止日期都会流逝
+    /// 差异（活性降低，安全性永远不会降低 - Raft 超时
+    /// 仅限于活性）。
     tick_ms: u32 = 10,
     max_append_entries: usize = 100,
-    /// Auto-snapshot once entries beyond the snapshot reach this; 0 disables.
+    /// 一旦snapshot之外的条目达到此值，则自动snapshot； 0 禁用。
     snapshot_threshold: usize = 1024,
-    /// Re-send cadence for a snapshot whose response never arrived (a
-    /// dropped image would otherwise wedge the lagging peer forever: the
-    /// inflight marker only clears on a response). Receivers treat a
-    /// duplicate install as idempotent (already-covered snapshots ack
-    /// immediately). Must be positive.
+    /// 为 snapshot 重新发送节奏，其响应从未到达（a
+    /// 否则，丢弃的图像将永远楔入落后的对等点：
+    /// 飞行中标记仅在响应时清除）。接收者对待一个
+    /// 重复安装为幂等（已经覆盖的快照 ack
+    /// 立即地）。必须是积极的。
     snapshot_retry_ms: u32 = 30000,
-    /// Client-request dedup cache size (FIFO): retries carrying a known
-    /// RequestID are answered from the cache instead of being applied
-    /// twice. Bounds memory; eviction skips in-flight entries. Must be
-    /// positive and comfortably larger than concurrent in-flight requests.
+    /// 客户端请求的重复数据删除缓存大小 (FIFO)：重试携带已知的
+    /// RequestID 从缓存中应答而不是被应用
+    /// 两次。限制记忆；驱逐会跳过正在进行的条目。必须是
+    /// 积极且舒适地大于并发飞行请求。
     dedup_capacity: usize = 4096,
-    /// TCP client-port: how long a connection handler waits for the pump to
-    /// produce an answer before replying abort (the client retries with the
-    /// same id; dedup makes that safe). Transport knob, lives here like the
-    /// send-queue caps. Must be positive.
+    /// TCP 客户端端口：连接处理程序等待泵的时间
+    /// 在回复 abort 之前产生一个答案（客户端重试
+    /// 相同的 ID；重复数据删除可以确保安全）。交通旋钮，住在这里就像
+    /// 发送队列上限。必须是积极的。
     client_timeout_ms: u32 = 10000,
-    /// Largest single client command admitted (loud `error.CommandTooLarge`
-    /// at propose time). Must fit comfortably inside one transport frame
-    /// with envelope overhead; batches of commands are separately bounded
-    /// below, so this only caps the atomic unit.
+    /// 承认的最大单个客户端命令（大声`error.CommandTooLarge`
+    /// 在提议时间）。必须舒适地安装在一个运输框架内
+    /// 有envelope开销；批量命令是单独绑定的
+    /// 下面，所以这只限制了原子单元。
     max_command_bytes: usize = 8 << 20,
-    /// Byte budget per AppendEntries message (on top of the count cap).
-    /// Without it, 100 large-but-legal commands encode past the 64MB frame
-    /// cap, fail transport encode, and get retried forever — the follower
-    /// stalls and the commit never advances. Splitting is by whole entries
-    /// (never torn), always sending at least one to guarantee progress.
-    /// Must be >= max_command_bytes (validated at open).
+    /// 每个 AppendEntries message 的字节预算（在计数上限之上）。
+    /// 如果没有它，100 个大但合法的命令将编码超过 64MB 帧
+    /// 上限，传输编码失败，并永远重试 - follower
+    /// 停滞不前，commit 永远不会前进。拆分是按整个条目进行的
+    /// （永不撕裂），始终至少发送一封以保证进度。
+    /// 必须 >= max_command_bytes（在打开时验证）。
     max_append_bytes: usize = 32 << 20,
-    /// Per-peer send-queue depth (envelopes). The pump never blocks on a
-    /// socket: it encodes and enqueues, a per-peer sender thread drains.
-    /// Full queues drop OLDEST first (Raft-tolerant: newer appends
-    /// supersede, heartbeats are periodic) and count `Peer.dropped`.
+    /// 每对等发送队列深度（信封）。泵永远不会堵塞
+    /// 套接字：它进行编码和排队，每个对等发送者线程耗尽。
+    /// 满队列首先删除OLDEST（Raft-宽容：较新的附加
+    /// 取代，心跳是周期性的）并计数`Peer.dropped`。
     send_queue_items: usize = 1024,
-    /// Per-peer send-queue byte cap (same drop-oldest policy). Always keeps
-    /// at least one envelope (a single snapshot image may exceed the cap;
-    /// it still ships — transiently).
+    /// 每个对等方发送队列字节上限（相同的 drop-oldest 策略）。始终保持
+    /// 至少一张envelope（单个snapshot图​​像可能超出上限；
+    /// 它仍然可以运送——暂时的）。
     send_queue_bytes: usize = 64 << 20,
 };
 
-/// State machine boundary (vtable style, like `Comparer`).
-/// `anyerror` is honest here: failure modes are implementor-defined.
-/// Apply must be deterministic; on error the entry still counts as applied
-/// (toydb semantics) and the client gets an `abort` reply.
+/// 状态机边界（vtable 样式，如 `Comparer`）。
+/// `anyerror` 在这里很诚实：故障模式是实现者定义的。
+/// Apply 必须是确定性的；出错时，该条目仍算作已应用
+/// （toydb 语义）并且客户端收到 `abort` 回复。
 pub const StateMachine = struct {
     ctx: ?*anyopaque,
     getAppliedIndex: *const fn (?*anyopaque) Index,
@@ -178,20 +178,20 @@ pub const StateMachine = struct {
 
 const Follower = struct {
     leader: ?NodeID,
-    /// Wall-clock deadline for the next election start (redrawn on every
-    /// heartbeat/vote/role change). Compared against `Node.now_ms`.
+    /// 下一次选举开始的挂钟截止日期（每次重新绘制
+    /// heartbeat/投票/角色变更）。与`Node.now_ms` 相比。
     election_deadline_ms: i64,
-    /// Locally-injected requests forwarded to the leader: id -> the ms of
-    /// the last forward. Doubles as the abort set and as the re-forward
-    /// window (a retry inside `client_timeout_ms` is presumed in flight;
-    /// after that the forward may have been lost, so it is sent again —
-    /// the leader's dedup is the only authority on applied-or-not).
+    /// 本地注入的请求转发到 leader: id -> ms
+    /// 最后的前锋。兼作中止设置和重新转发
+    /// 窗口（假定在飞行中在 `client_timeout_ms` 内重试；
+    /// 之后转发可能已丢失，因此会再次发送 -
+    /// leader 的 dedup 是应用或不应用的唯一权威）。
     forwarded: std.AutoHashMapUnmanaged(RequestID, i64),
 };
 
 const Candidate = struct {
     votes: std.AutoHashMapUnmanaged(NodeID, void),
-    /// Wall-clock deadline for the next election retry.
+    /// 下一次选举重试的挂钟截止日期。
     election_deadline_ms: i64,
 };
 
@@ -210,26 +210,26 @@ const PendingRead = struct {
     seq: ReadSequence,
     reply_to: NodeID,
     id: RequestID,
-    command: []u8, // owned
+    command: []u8, // 拥有的
 };
 
-/// One dedup cache slot: a request still executing, or its final outcome
-/// (owned response, replayed to retries).
+/// 一个重复数据删除缓存槽：仍在执行的请求或其最终结果
+/// （拥有响应，重播以重试）。
 const DedupEntry = union(enum) {
     in_flight,
     done: Response,
 };
 
-/// Bounded FIFO cache of client-request outcomes. In-flight duplicate
-/// retries are DROPPED (the original completion answers the requester);
-/// completed ones are replayed byte-identically to retries. Eviction skips
-/// in-flight entries — evicting one would let a late retry re-apply.
-/// Leader-local, in-memory: a leadership change loses the cache, so a
-/// retry that spans a failover may still apply twice. Replicated client
-/// sessions (the full fix) are a follow-up; see the design note.
+/// 客户端请求结果的有限 FIFO 缓存。飞行中的副本
+/// 重试次数为DROPPED（原始完成回答了请求者）；
+/// 已完成的重试以字节相同的方式进行重试。驱逐跳过
+/// 正在运行的条目——驱逐一个条目会让稍后重试重新apply。
+/// Leader-本地，内存中：领导层变更会丢失缓存，因此
+/// 跨越故障转移的重试可能仍会 apply 两次。复制客户端
+/// 会议（完整修复）是后续行动；请参阅设计说明。
 const Dedup = struct {
     map: std.AutoHashMapUnmanaged(RequestID, DedupEntry) = .empty,
-    order: std.ArrayListUnmanaged(RequestID) = .empty, // insertion order
+    order: std.ArrayListUnmanaged(RequestID) = .empty, // 插入顺序
     capacity: usize = 0,
 
     fn deinit(self: *Dedup, gpa: std.mem.Allocator) void {
@@ -244,15 +244,15 @@ const Dedup = struct {
     }
 };
 
-/// Classification of an incoming client request id (see Node.dedupBegin).
+/// 传入客户端请求 ID 的分类（请参阅Node.dedupBegin）。
 const DedupOutcome = union(enum) {
     fresh,
     in_flight,
-    done: Response, // owned by the caller
+    done: Response, // 归调用者所有
 };
 
-/// In-flight snapshot bookkeeping for one peer: the image's last index
-/// (what match advances to on ack) and when it was sent (retry cadence).
+/// 一位同行的飞行中 snapshot 簿记：图像的最后一个index
+/// （确认时前进到什么匹配）以及何时发送（重试节奏）。
 const SnapshotInflight = struct {
     last_index: Index,
     sent_ms: i64,
@@ -264,13 +264,13 @@ const Leader = struct {
     pending_reads: std.ArrayList(PendingRead),
     snapshot_inflight: std.AutoHashMapUnmanaged(NodeID, SnapshotInflight),
     read_seq: ReadSequence,
-    /// Wall-clock ms of the last heartbeat broadcast.
+    /// 最后heartbeat 广播的挂钟毫秒数。
     last_heartbeat_ms: i64,
 };
 
-/// Cumulative per-node Raft counters (best-effort observability, like
-/// Pebble's `Metrics` next to the engine). Survives role changes; resets on
-/// restart (only durable state is term/vote/log/commit/snapshot).
+/// 每个node Raft 计数器的累积（尽最大努力可观察性，例如
+/// Pebble 的 `Metrics` 在引擎旁边）。能够承受角色变化；重置为
+/// 重新启动（唯一持久状态是term/vote/log/commit/snapshot）。
 pub const RaftMetrics = struct {
     elections_started: u64 = 0,
     elections_won: u64 = 0,
@@ -283,13 +283,13 @@ pub const RaftMetrics = struct {
     client_aborts: u64 = 0,
     requests_deduped: u64 = 0,
 
-    /// Accumulate this node's counters into `acc` (sum, not replace).
-    /// Why: cluster-level observability needs summed counters across nodes;
-    /// addInto keeps the aggregation site explicit and avoids double-counting
-    /// by making the accumulator mutation visible.
-    /// Contract: `acc` is mutated in place; `self` unchanged. Never fails.
-    /// Interaction: called by `Cluster.raftMetrics` / NetCluster equivalents
-    /// over live nodes; killed nodes' counters are dropped (not summed).
+    /// 将这个node的计数器累加到`acc`（求和，而不是替换）。
+    /// 原因：集群级可观测性需要跨节点求和计数器；
+    /// addInto 保持聚合位点明确并避免重复计算
+    /// 通过使累加器突变可见。
+    /// 合约：`acc`就地变异； `self` 不变。永远不会失败。
+    /// 交互：通过`Cluster.raftMetrics` / NetCluster 等价物调用
+    /// 通过活动节点；被杀死的节点的计数器被丢弃（不求和）。
     pub fn addInto(self: *const RaftMetrics, acc: *RaftMetrics) void {
         acc.elections_started += self.elections_started;
         acc.elections_won += self.elections_won;
@@ -306,32 +306,32 @@ pub const RaftMetrics = struct {
 
 pub const RoleTag = enum { follower, candidate, leader };
 
-/// Tagged role: at most one of follower/candidate/leader at any time.
+/// 标记角色：任何时候最多follower/candidate/leader之一。
 pub const Role = union(enum) {
     follower: Follower,
     candidate: Candidate,
     leader: Leader,
 };
 
-/// One Raft node: term/vote/log/role state machine plus borrowed
-/// persistence and state-machine handles. Transport-agnostic.
+/// 一个Raft node：term/vote/log/角色状态机加上借用
+/// 持久性和状态机句柄。与传输无关。
 pub const Node = struct {
     allocator: std.mem.Allocator,
     id: NodeID,
-    peers: []NodeID, // owned, excludes self; rebuilt from voter_addrs on conf apply
-    /// Voter id -> dial address (owned values, opaque `ip:port` text for
-    /// the driver). Includes self (with an empty address — the node never
-    /// dials itself) while a voter; self-removal drops the self entry.
-    /// Single source of truth for membership: `peers` and `isVoter`
-    /// derive from this table, never the reverse.
+    peers: []NodeID, // 拥有，排除自我；从conf apply 上的voter_addrs 重建
+    /// Voter id -> 拨号地址（拥有的值，不透明`ip:port` 文本
+    /// 司机）。包括 self（地址为空 — node 永远不会
+    /// 自己拨号），而voter；自删除会删除自条目。
+    /// 会员资格的单一事实来源：`peers` 和 `isVoter`
+    /// 从这个表推导出来，而不是相反。
     voter_addrs: std.AutoHashMapUnmanaged(NodeID, []u8) = .empty,
-    /// Log index that produced the current voter set (0 = initial/static).
-    /// Carried on snapshots so reinstalling followers adopt config newer
-    /// than their compacted-away conf entries.
+    /// Log index 产生当前voter 集（0 = 初始/静态）。
+    /// 进行快照，因此重新安装关注者采用更新的配置
+    /// 比他们压缩的conf条目。
     voters_index: Index = 0,
-    /// Client-request dedup cache (see Dedup). Lives outside the role:
-    /// a follower forwarding requests needs it too, and completions may
-    /// arrive after a role change.
+    /// 客户端请求重复数据删除缓存（请参阅重复数据删除）。生活在角色之外：
+    /// follower 转发请求也需要它，并且完成可能
+    /// 角色转换后到达。
     dedup: Dedup = .{},
     config: Config,
     role: Role,
@@ -341,23 +341,23 @@ pub const Node = struct {
     commit_index: Index,
     applied_index: Index,
     rng: u64,
-    /// Current time in ms, set by every `tick()` before any work. Message
-    /// handlers read this instead of taking their own clock: one timestamp
-    /// per tick keeps decisions within a tick consistent.
+    /// 当前时间（以毫秒为单位），由每个 `tick()` 在任何工作之前设置。 Message
+    /// 处理程序读取此内容而不是使用自己的时钟：一个时间戳
+    /// 每个刻度保持一个刻度内决策的一致性。
     now_ms: i64,
     inbox: std.ArrayList(Envelope),
     outbox: std.ArrayList(Envelope),
     responses: std.ArrayList(ClientResponse),
     sm: StateMachine,
-    store: kv_mod.KvStore, // borrowed persistence handle; owner closes the backend
+    store: kv_mod.KvStore, // 借用持久化句柄；楼主关闭后台
     metrics: RaftMetrics,
 
-    /// Open a node, recovering durable state (term/vote/log/commit/snapshot).
-    /// `peers` must exclude `id`. `now_ms` seeds the initial election
-    /// deadline (simulator logical clock, wall clock on TCP). The backend
-    /// and state machine stay owned by the caller; `close` frees only
-    /// node-internal state. Production passes `kv.fromDb(db)`; tests can
-    /// pass a memory store.
+    /// 打开node，恢复持久状态（term/vote/log/commit/snapshot）。
+    /// `peers` 必须排除`id`。 `now_ms` 为初次选举播种
+    /// 截止日期（模拟器逻辑时钟，TCP 上的挂钟）。后端
+    /// 状态机仍由调用者拥有； `close` 仅释放
+    /// node-内部状态。生产通过`kv.fromDb(db)`；测试可以
+    /// 通过一个内存存储。
     pub fn open(
         allocator: std.mem.Allocator,
         id: NodeID,
@@ -369,29 +369,29 @@ pub const Node = struct {
         now_ms: i64,
     ) !*Node {
         for (peers) |p| std.debug.assert(p != id);
-        // Operator-facing validation is loud (not assert): a bad timing or
-        // size config must fail at startup, never stall at runtime. Timing
-        // rule: several heartbeats must fit inside the shortest election
-        // timeout, or followers campaign mid-leadership (see Config).
+        // 面向操作员的验证声音很大（不是断言）：时机不好或
+        // size 配置必须在启动时失败，切勿在运行时停止。定时
+        // 规则：几个心跳必须适合最短的选举
+        // 超时，或追随者campaign 中间领导（参见配置）。
         if (config.election_timeout_max_ms <= config.election_timeout_min_ms) return error.InvalidConfig;
         if (config.election_timeout_min_ms < 3 * config.heartbeat_interval_ms) return error.InvalidConfig;
-        // A byte budget smaller than one max-size command could never make
-        // progress (every batch would exceed it); fail the operator loudly
-        // instead of stalling replication at runtime.
+        // 小于一个最大大小命令的字节预算永远不可能
+        // 进度（每批次都会超过）；大声地让操作员失望
+        // 而不是在运行时停止复制。
         if (config.max_append_bytes < config.max_command_bytes) return error.InvalidConfig;
         if (config.snapshot_retry_ms == 0) return error.InvalidConfig;
         if (config.dedup_capacity == 0) return error.InvalidConfig;
         if (config.client_timeout_ms == 0) return error.InvalidConfig;
         const self = try allocator.create(Node);
         errdefer allocator.destroy(self);
-        // Membership sources, in precedence order:
-        // 1. persisted voters (a restart after conf changes resumes the
-        //    CURRENT set — regressing to boot-time args would fork the
-        //    cluster, so persisted wins silently-but-loudly (documented));
-        // 2. static open args (fresh cluster).
-        // Ownership: maddrs/mpeers locals own until the literal moves them
-        // into self; their errdefers are the post-move cleanup on error
-        // paths (self is destroyed raw there) — exactly-once by construction.
+        // 会员来源（按优先顺序排列）：
+        // 1. 持久投票者（conf 更改后重新启动将恢复
+        // CURRENT set — 回归到启动时参数将分叉
+        // 集群，所以坚持默默地但大声地获胜（记录））；
+        // 2. static open args（新鲜集群）。
+        // 所有权：maddrs/mpeers 当地人拥有，直到字面意思打动他们
+        // 进入自我；他们的 errdefers 是错误移动后的清理
+        // 路径（自我在那里被原始破坏）——通过构造仅一次。
         var maddrs = std.AutoHashMapUnmanaged(NodeID, []u8){};
         errdefer {
             var mit = maddrs.iterator();
@@ -405,8 +405,8 @@ pub const Node = struct {
             defer persist.freeVoters(allocator, vs.voters);
             init_voters_index = vs.voters_index;
             for (vs.voters) |*v| {
-                // Duplicate ids in hostile data: first wins (rebuilds from
-                // map keys self-heal the set everywhere downstream).
+                // 敌对数据中的重复 ID：先胜（从重建
+                // 地图键可以自我修复下游所有位置的集合）。
                 if (!maddrs.contains(v.id)) {
                     try maddrs.put(allocator, v.id, try allocator.dupe(u8, v.addr));
                 }
@@ -441,8 +441,8 @@ pub const Node = struct {
             .log = RaftLog.init(allocator),
             .commit_index = 0,
             .applied_index = 0,
-            // NOTE: never fold the seed (e.g. `| 1`): adjacent seeds must
-            // yield distinct streams or elections lockstep forever.
+            // NOTE：永远不要折叠种子（e.g。`| 1`）：相邻的种子必须折叠
+            // 产生不同的流派或选举永远保持一致。
             .rng = if (seed == 0) 0x9E3779B97F4A7C15 else seed,
             .now_ms = now_ms,
             .inbox = .empty,
@@ -452,7 +452,7 @@ pub const Node = struct {
             .store = store,
             .metrics = .{},
         };
-        // Recover durable state.
+        // 恢复持久状态。
         const hs = try persist.loadHardState(store, allocator);
         self.term = hs.term;
         self.voted_for = hs.voted_for;
@@ -471,9 +471,9 @@ pub const Node = struct {
         }
         errdefer self.log.deinit();
         for (loaded.items) |*e| {
-            // Deep clone (conf included): a command-only copy dropped
-            // replayed membership entries on restart — leaving the node on
-            // a stale config while also leaking the decoded conf.
+            // 深度克隆（包括conf）：删除的仅命令副本
+            // 重新启动时重播成员资格条目 — 保留node
+            // 过时的配置，同时还泄漏了解码的conf。
             var cloned = try e.clone(allocator);
             errdefer cloned.deinit(allocator);
             try self.log.entries.append(allocator, cloned);
@@ -487,7 +487,7 @@ pub const Node = struct {
         self.role = .{
             .follower = .{
                 .leader = null,
-                .election_deadline_ms = 0, // drawn below, relative to now_ms
+                .election_deadline_ms = 0, // 下面绘制，相对于now_ms
                 .forwarded = .empty,
             },
         };
@@ -495,13 +495,13 @@ pub const Node = struct {
         return self;
     }
 
-    /// Release inbox/outbox/responses and owned node state, then poison self.
-    /// Why: Node owns queued envelopes and dupe'd voter addresses; close is
-    /// the single release path and must free them to avoid leaks on restart/
-    /// teardown. Persistence (store) is borrowed and closed by the owner.
-    /// Contract: after close `self` is undefined; must not be reused.
-    /// Interaction: frees Envelopes via `raft_message.Envelope.deinit`; does
-    /// not close the borrowed KvStore or state machine (owner's job).
+    /// 释放收件箱/发件箱/响应并拥有node状态，然后毒害自己。
+    /// 为什么：Node 拥有排队的信封和欺骗的voter 地址；接近的是
+    /// 单一释放路径，并且必须释放它们以避免重新启动时泄漏/
+    /// 拆解。持久性（存储）由所有者借用并关闭。
+    /// 合约：关闭后`self`未定义；不得重复使用。
+    /// 互动：通过`raft_message.Envelope.deinit`释放信封；做
+    /// 不关闭借用的KvStore 或状态机（所有者的工作）。
     pub fn close(self: *Node) void {
         for (self.inbox.items) |*e| e.deinit(self.allocator);
         self.inbox.deinit(self.allocator);
@@ -521,7 +521,7 @@ pub const Node = struct {
         alloc.destroy(self);
     }
 
-    /// Current voter set including self (fully owned: every addr duped).
+    /// 当前voter集包括自身（完全拥有：每个地址都被欺骗）。
     pub fn voters(self: *const Node, gpa: std.mem.Allocator) ![]types.Voter {
         var out: std.ArrayList(types.Voter) = .empty;
         errdefer {
@@ -540,25 +540,25 @@ pub const Node = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// Free a voter slice produced by `voters()` (deinits each addr, then
-    /// frees the backing array).
-    /// Why: `voters()` dupes every address, so the caller must release via
-    /// this helper to avoid leaking; centralizing avoids mismatched free.
-    /// Contract: `vs` must come from `voters()` (or null slice); after call
-    /// the slice is invalid. No errors.
-    /// Interaction: counterpart to `Node.voters`; used by cluster wrappers.
+    /// 释放 `voters()` 生成的 voter 切片（取消初始化每个地址，然后
+    /// 释放后备数组）。
+    /// 为什么：`voters()` 欺骗每个地址，所以调用者必须通过释放
+    /// 这个避免泄漏的帮手；集中化可以避免自由不匹配。
+    /// 契约：`vs`必须来自`voters()`（或空切片）；通话后
+    /// 该切片无效。没有错误。
+    /// 交互：与`Node.voters`相对应；由集群包装器使用。
     pub fn freeVoters(gpa: std.mem.Allocator, vs: []types.Voter) void {
         for (vs) |*v| v.deinit(gpa);
         gpa.free(vs);
     }
 
-    /// Classify an incoming client request id.
-    /// - `.fresh`: no entry existed; an in-flight marker is inserted and the
-    ///   caller MUST resolve it (dedupFinish on completion, dedupCancel if
-    ///   the request was refused synchronously).
-    /// - `.in_flight`: someone is already executing it; the caller drops the
-    ///   duplicate (the original completion answers the requester).
-    /// - `.done`: the cached outcome (owned by the caller) — replay it.
+    /// 对传入的客户端请求 ID 进行分类。
+    /// - `.fresh`：不存在条目；插入飞行中标记并且
+    /// 调用者 MUST 解决它（dedupFinish 完成时，dedupCancel 如果
+    /// 请求被同步拒绝）。
+    /// - `.in_flight`：有人已经在执行它；呼叫者丢弃
+    /// 重复（原始完成回答了请求者）。
+    /// - `.done`：缓存的结果（由调用者拥有）- 重播它。
     fn dedupBegin(self: *Node, id: RequestID) !DedupOutcome {
         if (self.dedup.map.getPtr(id)) |e| {
             self.metrics.requests_deduped += 1;
@@ -574,7 +574,7 @@ pub const Node = struct {
                 const victim = self.dedup.order.items[i];
                 const e = self.dedup.map.getPtr(victim) orelse continue;
                 switch (e.*) {
-                    .in_flight => continue, // never evict a live request
+                    .in_flight => continue, // 永远不要驱逐实时请求
                     .done => |*r| {
                         r.deinit(self.allocator);
                         _ = self.dedup.map.remove(victim);
@@ -584,8 +584,8 @@ pub const Node = struct {
                 }
                 break;
             }
-            // All slots in flight: more concurrent distinct requests than
-            // the operator sized for. Loud, never silently double-apply.
+            // 所有插槽均处于运行状态：并发的不同请求比
+            // 操作员的尺寸。大声地、从不默默地双apply。
             if (!evicted) return error.TooManyPendingRequests;
         }
         try self.dedup.map.put(self.allocator, id, .in_flight);
@@ -594,8 +594,8 @@ pub const Node = struct {
         return .fresh;
     }
 
-    /// Resolve an in-flight id with its final outcome (takes ownership).
-    /// The entry must exist (dedupBegin inserted it) and becomes `.done`.
+    /// 解析正在进行的 id 及其最终结果（取得所有权）。
+    /// 该条目必须存在（dedupBegin 插入它）并变为`.done`。
     fn dedupFinish(self: *Node, id: RequestID, response: Response) !void {
         const e = self.dedup.map.getPtr(id).?;
         switch (e.*) {
@@ -605,9 +605,9 @@ pub const Node = struct {
         e.* = .{ .done = response };
     }
 
-    /// Drop an in-flight marker after a synchronous refusal: the caller
-    /// answered the client with an error, so nothing may be cached and a
-    /// retry must be free to try again.
+    /// 同步拒绝后删除正在进行的标记：调用者
+    /// 回复客户端错误，因此不会缓存任何内容，并且
+    /// 重试必须可以自由地重试。
     fn dedupCancel(self: *Node, id: RequestID) void {
         if (self.dedup.map.fetchRemove(id)) |kv| {
             var e = kv.value;
@@ -624,15 +624,15 @@ pub const Node = struct {
         }
     }
 
-    /// Complete one client request: cache the outcome for retries, then
-    /// answer this caller. Ownership of `response` moves here (same as
-    /// `respond`).
+    /// 完成一个客户端请求：缓存结果以供重试，然后
+    /// 接听这个来电者。 `response` 的所有权移至此处（与
+    /// `respond`）。
     ///
-    /// ABORTS ARE NEVER CACHED: an abort means that attempt died (term
-    /// change, self-removal) and a retry must be free to execute again —
-    /// caching it would poison the id and hand every retry an instant
-    /// abort forever (found by the client-port test under seed 6, where
-    /// a leadership flap between connect and propose did exactly that).
+    /// ABORTS ARE NEVER CACHED：中止意味着尝试失败（term
+    /// 更改、自我删除）并且重试必须可以自由地再次执行 -
+    /// 缓存它会毒害ID并立即进行每次重试
+    /// 永远中止（通过种子 6 下的客户端端口测试发现，其中
+    /// 连接和提议之间的领导权分歧正是做到了这一点）。
     fn completeClient(self: *Node, reply_to: NodeID, id: RequestID, response: Response) !void {
         if (self.dedup.map.contains(id)) {
             switch (response) {
@@ -643,8 +643,8 @@ pub const Node = struct {
         try self.respond(reply_to, id, response);
     }
 
-    /// Deep-dupe a voter list (fully owned result). Used when a message
-    /// must own voters sourced from a borrowed snapshot image.
+    /// 深度欺骗 voter 列表（完全拥有的结果）。当 message 时使用
+    /// 必须拥有来自借用的 snapshot 图像的选民。
     fn dupeVoters(gpa: std.mem.Allocator, src: []const types.Voter) ![]types.Voter {
         var out: std.ArrayList(types.Voter) = .empty;
         errdefer {
@@ -657,22 +657,22 @@ pub const Node = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// Am I currently a voter? Derived from the membership table (single
-    /// source of truth): false only after this node's own removal was
-    /// committed and applied. Non-voters never campaign and never grant
-    /// votes — a removed node that kept voting could be elected by stale
-    /// peers and resume leading, the exact catastrophe this prevents.
-    /// A removed node may never LEARN its removal (commit info only flows
-    /// to current voters once the leader drops it), so operators must
-    /// decommission it: a live leftover is toothless (the up-to-dateness
-    /// rule denies it every vote once any voter applied the removal, since
-    /// that voter's log is strictly longer) but bumps terms while it runs.
+    /// 我现在是voter吗？源自会员表（单个
+    /// 真相来源）：只有在 node 自己删除之后才为 false
+    /// 承诺并应用。非投票者从不 campaign 也从不授予
+    /// 投票 — 已删除的node 继续投票可以通过陈旧的方式当选
+    /// 同行并恢复领先，这恰恰可以防止灾难发生。
+    /// 已删除的node可能永远不会LEARN将其删除（commit信息仅流动
+    /// 一旦 leader 删除它，就向当前选民发送），因此运营商必须
+    /// 退役它：活的剩余物是没有牙齿的（最新的
+    /// 一旦任何 voter 应用了删除，规则就会拒绝每次投票，因为
+    /// voter 的 log 严格来说更长），但在运行时会颠倒条款。
     pub fn isVoter(self: *const Node) bool {
         return self.voter_addrs.contains(self.id);
     }
 
-    /// Rebuild `peers` (sorted, excludes self) from the membership table.
-    /// The ONLY writer of `peers` after open.
+    /// 从成员资格表中重建`peers`（已排序，排除自身）。
+    /// 打开后`peers`的ONLY作者。
     fn rebuildPeers(self: *Node) !void {
         var list: std.ArrayList(NodeID) = .empty;
         errdefer list.deinit(self.allocator);
@@ -705,28 +705,28 @@ pub const Node = struct {
         }
     }
 
-    /// Tagged role discriminator for logging/debugging (follower/candidate/
-    /// leader) without exposing the role payload.
-    /// Why: callers (metrics, cluster wrappers) need a cheap, stable tag
-    /// for assertions and logs; exposing the full role union would leak
-    /// internals and invite misuse.
-    /// Contract: read-only; reflects current role. Never fails.
-    /// Interaction: derived from `Node.role`; no state mutation.
+    /// 用于日志记录/调试的标记角色鉴别器（follower/candidate/
+    /// leader) 而不暴露角色有效负载。
+    /// 原因：调用者（指标、集群包装器）需要一个便宜、稳定的标签
+    /// 用于断言和日志；暴露工会的完整角色会泄露
+    /// 内部结构并导致误用。
+    /// 合约：只读；反映当前的角色。永远不会失败。
+    /// 互动：源自`Node.role`；无状态突变。
     pub fn roleTag(self: *const Node) RoleTag {
         return self.role;
     }
 
-    /// Whether this node currently considers itself leader.
-    /// Why: cluster wrappers and tests need a single predicate instead of
-    /// matching the role union; leadership is the gate for proposing and
-    /// linearizable reads.
-    /// Contract: read-only; true iff role == .leader. Never fails.
-    /// Interaction: used by `Cluster.leader()` to detect split-brain.
+    /// 此node当前是否认为自己是leader。
+    /// 为什么：集群包装器和测试需要单个谓词而不是
+    /// 匹配角色联盟；领导力是提出建议和提出建议的大门
+    /// 线性化读取。
+    /// 合约：只读； true iff 角色 == .leader。永远不会失败。
+    /// 交互：被`Cluster.leader()`用来检测裂脑。
     pub fn isLeader(self: *const Node) bool {
         return self.role == .leader;
     }
 
-    /// Known leader id, if any (self when leading).
+    /// 已知leader id，如果有的话（前导时为self）。
     pub fn leaderId(self: *const Node) ?NodeID {
         return switch (self.role) {
             .follower => |f| f.leader,
@@ -735,9 +735,9 @@ pub const Node = struct {
         };
     }
 
-    /// Voter count of THIS node's current config. Self counts only while
-    /// it is actually a voter: a removed/joining node must not inflate the
-    /// majority it computes (or the cluster-size reference helpers use).
+    /// Voter THIS node 当前配置的计数。仅当
+    /// 它实际上是一个voter：删除/加入node不得使
+    /// majority 它计算（或簇大小参考助手使用）。
     pub fn clusterSize(self: *const Node) usize {
         return self.peers.len + @intFromBool(self.voter_addrs.contains(self.id));
     }
@@ -782,26 +782,26 @@ pub const Node = struct {
         for (self.peers) |p| try self.send(p, try msg_fn(p));
     }
 
-    /// Move the outbox out for transport; the node starts a fresh one.
+    /// 将发件箱移出以便运输； node 开始了一个新的。
     pub fn takeOutbox(self: *Node) std.ArrayList(Envelope) {
         const out = self.outbox;
         self.outbox = .empty;
         return out;
     }
 
-    /// Move completed client responses out for the harness.
+    /// 将已完成的客户响应移出以供使用。
     pub fn takeResponses(self: *Node) std.ArrayList(ClientResponse) {
         const out = self.responses;
         self.responses = .empty;
         return out;
     }
 
-    /// Deliver one remote envelope into the inbox (transport moves ownership).
+    /// 将一个远程 envelope 发送到收件箱（传输移动所有权）。
     pub fn receive(self: *Node, env: Envelope) !void {
         try self.inbox.append(self.allocator, env);
     }
 
-    /// Reply to a client: locally completed, or routed toward `reply_to`.
+    /// 回复客户端：本地完成，或发送至`reply_to`。
     fn respond(self: *Node, reply_to: NodeID, id: RequestID, response: Response) !void {
         if (reply_to == types.local_client or reply_to == self.id) {
             try self.responses.append(self.allocator, .{ .id = id, .response = response });
@@ -810,12 +810,12 @@ pub const Node = struct {
         }
     }
 
-    /// One deterministic step: drain the inbox, then run role timers.
-    /// Advance one step at wall/logical time `now_ms` (monotonic per
-    /// caller: simulator logical clock, TCP driver wall clock). All
-    /// election/heartbeat decisions compare against this — never against a
-    /// tick counter — so production timing depends only on pump cadence
-    /// meeting `Config.tick_ms`, never on loop speed.
+    /// 一个确定性步骤：清空收件箱，然后运行角色计时器。
+    /// 在墙壁/逻辑时间 `now_ms` 上前进一步（每
+    /// 调用者：模拟器逻辑时钟，TCP驱动程序挂钟）。全部
+    /// 选举/heartbeat 决策与此进行比较——绝不与
+    /// 滴答计数器 - 因此生产时间仅取决于泵的节奏
+    /// 遇见`Config.tick_ms`，永远不会以循环速度。
     pub fn tick(self: *Node, now_ms: i64) !void {
         self.now_ms = now_ms;
         while (self.inbox.items.len > 0) {
@@ -826,8 +826,8 @@ pub const Node = struct {
         switch (self.role) {
             .follower => {
                 const f = &self.role.follower;
-                // Removed nodes never campaign (see isVoter): redraw the
-                // deadline instead of starting elections that can only churn.
+                // 删除的节点从不campaign（参见isVoter）：重绘
+                // 截止日期，而不是开始只能搅动的选举。
                 if (now_ms >= f.election_deadline_ms) {
                     if (!self.isVoter()) {
                         self.resetElectionTimer();
@@ -839,9 +839,9 @@ pub const Node = struct {
             .candidate => {
                 const c = &self.role.candidate;
                 if (now_ms >= c.election_deadline_ms) {
-                    // Removed mid-candidacy (conf entry applied while
-                    // campaigning): campaigns would only bump terms and
-                    // disrupt the cluster this node no longer belongs to.
+                    // 删除了中期候选资格（conf 条目在
+                    // 活动）：活动只会影响条款和
+                    // 破坏此node不再属于的集群。
                     if (!self.isVoter()) {
                         try self.stepDownSameTerm();
                     } else {
@@ -860,16 +860,16 @@ pub const Node = struct {
     }
 
     fn onMessage(self: *Node, env: *Envelope) !void {
-        // Client traffic is an application-level relay, not a Raft term
-        // claim: a forwarder's stale term must never silently drop it (the
-        // original bug stranded forwarded requests until the client gave
-        // up), and a higher term on a relay must not depose the receiver.
-        // Role dispatch below still decides who answers; stale leaders
-        // cannot complete quorum work anyway (see advanceCommit/ReadIndex).
+        // 客户端流量是应用程序级中继，而不是 Raft term
+        // 声明：转发器的陈旧term绝不能默默地丢弃它（
+        // 原始错误搁浅转发请求，直到客户端给出
+        // 向上），并且继电器上较高的 term 不得丢弃接收器。
+        // 下面的角色调度还是决定谁来回答；陈旧的领导者
+        // 无论如何都无法完成quorum工作（参见advanceCommit/ReadIndex）。
         switch (env.message) {
             .client_request, .client_response => {},
             else => {
-                if (env.term < self.term) return; // stale: drop
+                if (env.term < self.term) return; // 陈旧：掉落
                 if (env.term > self.term) try self.stepDown(env.term);
             },
         }
@@ -880,8 +880,8 @@ pub const Node = struct {
         }
     }
 
-    /// Step down to a leaderless follower in a newer term, aborting everything
-    /// tied to the old term (pending writes/reads, forwarded requests).
+    /// 在新的term中退到无领导的follower，中止一切
+    /// 与旧的 term 绑定（挂起的写入/读取、转发的请求）。
     fn stepDown(self: *Node, term: Term) !void {
         std.debug.assert(term >= self.term);
         self.term = term;
@@ -895,8 +895,8 @@ pub const Node = struct {
         self.resetElectionTimer();
     }
 
-    /// Step down within the same term on a competing leader/candidate claim.
-    /// Term and vote are preserved (we may already have voted this term).
+    /// 在同一 term 内对竞争的 leader/candidate 主张下台。
+    /// Term 和投票被保留（我们可能已经对此term 进行了投票）。
     fn stepDownSameTerm(self: *Node) !void {
         try self.abortPending();
         self.deinitRole();
@@ -906,7 +906,7 @@ pub const Node = struct {
         self.resetElectionTimer();
     }
 
-    /// Abort everything tied to the current role/term with client-visible aborts.
+    /// 通过客户端可见的中止来中止与当前角色/term 相关的所有内容。
     fn abortPending(self: *Node) !void {
         switch (self.role) {
             .follower => |*f| {
@@ -936,7 +936,7 @@ pub const Node = struct {
         }
     }
 
-    /// Campaign for leadership: bump term, vote self, solicit peer votes.
+    /// Campaign 领导力：碰撞term、自我投票、征求同行投票。
     fn startElection(self: *Node) !void {
         try self.abortPending();
         self.metrics.elections_started += 1;
@@ -960,10 +960,10 @@ pub const Node = struct {
             .candidate => |*c| c.votes.count(),
             else => return,
         };
-        // A removed candidate must never win on stale votes (peers that
-        // have not yet applied the removal may still have voted): the win
-        // gate checks current membership, not just the tally. Votes stay
-        // cleared and tick() reverts it to follower.
+        // 被删除的 candidate 绝不能凭借过时的选票获胜（同级
+        // 尚未应用删除可能仍已投票）：获胜
+        // 门检查当前的会员资格，而不仅仅是计数。投票保留
+        // 清除后，tick() 将其恢复为follower。
         if (!self.isVoter()) return;
         if (votes >= self.majority()) try self.becomeLeader();
     }
@@ -991,56 +991,56 @@ pub const Node = struct {
                 .last_heartbeat_ms = 0,
             },
         };
-        // Commit a noop in the new term (§5.4.2) and announce immediately.
+        // Commit 新term (§5.4.2) 中的noop 并立即宣布。
         _ = try self.appendAndReplicate(null);
         try self.advanceCommit();
         try self.broadcastHeartbeat();
-        // Just announced: next heartbeat due a full interval from now.
+        // 刚刚宣布：下一个 heartbeat 从现在起整整间隔一次。
         self.role.leader.last_heartbeat_ms = self.now_ms;
     }
 
-    /// Append one entry at the current term, persist it, and eagerly push it
-    /// to every peer. Returns the entry index.
+    /// 在当前term处追加一个条目，持久化它，并急切地推送它
+    /// 给每一个同行。返回条目index。
     ///
-    /// Admission control (the single choke point for all client writes —
-    /// direct propose and forwarded requests converge here): oversized or
-    /// reserved-prefix commands are rejected LOUDLY before anything is
-    /// appended or persisted. The alternative — appending then failing to
-    /// replicate — stalls the commit index forever with no client-visible
-    /// error.
+    /// 准入控制（所有客户端的单一阻塞点写入 -
+    /// 直接提议和转发请求汇聚于此）：过大或
+    /// 保留前缀命令在执行任何操作之前都会被拒绝 LOUDLY
+    /// 附加或保留。另一种选择——追加然后失败
+    /// 复制 — 永远停止 commit index 且客户端不可见
+    /// 错误。
     fn appendAndReplicate(self: *Node, command: ?[]const u8) !Index {
         std.debug.assert(self.role == .leader);
         if (command) |c| {
             if (c.len > self.config.max_command_bytes) return error.CommandTooLarge;
-            // First byte reserved for internal log records (membership).
-            // A forged prefix would be misread after a restart, so reject
-            // at the only door user bytes enter through.
+            // 第一个字节保留用于内部log 记录（成员资格）。
+            // 伪造的前缀重启后会被误读，所以拒绝
+            // 在唯一的门处，用户字节进入。
             if (c.len > 0 and c[0] == types.reserved_cmd_byte) return error.ReservedCommand;
         }
         const idx = try self.log.append(self.term, command);
         const stored = self.log.get(idx).?;
         try persist.writeLogEntry(self.store, self.allocator, stored);
         for (self.peers) |p| try self.replicateTo(p);
-        // Deliberately does NOT advance the commit index: callers must
-        // register pending client state FIRST, because a single-node (or
-        // already-quorate) commit applies synchronously inside
-        // advanceCommit — and applying can step the leader down (its own
-        // removal committed). Register-then-advance keeps every client
-        // answered on exactly the path that completed it.
+        // 故意NOT 提前commit index：呼叫者必须
+        // 注册挂起的客户端状态FIRST，因为单个node（或
+        // 已经达到法定人数) commit 在内部同步应用
+        // advanceCommit - 并且应用可以降低leader（它自己的
+        // 已提交删除）。先注册再提前留住每一位客户
+        // 完全按照完成它的路径回答。
         return idx;
     }
 
-    /// Apply a COMMITTED conf entry: mutate membership, persist it, fix up
-    /// leader tracking. Runs on every node (leader and followers) at the
-    /// same log position, so configs converge deterministically. Never
-    /// touches the user state machine (config is Raft-level state).
+    /// Apply COMMITTED conf 条目：改变成员资格，保留它，修复
+    /// leader 跟踪。在每个 node（leader 和关注者）上运行
+    /// 相同的 log 位置，因此配置确定性地收敛。绝不
+    /// 触及用户状态机（配置为Raft级状态）。
     fn applyConfChange(self: *Node, index: Index, cf: *const types.ConfChange) !void {
-        // Monotonicity guard: a snapshot may already have carried a NEWER
-        // config than this entry (adopted at install with a higher
-        // voters_index); replaying the older entry afterwards must not
-        // regress membership (e.g. re-removing a re-added node). Applies
-        // are otherwise strictly forward, so this only fires on that
-        // snapshot-mixing path — and makes re-application a safe no-op.
+        // 单调性守卫：snapshot可能已经携带了NEWER
+        // 配置比此条目（在安装时采用更高的
+        // voters_index);之后重播旧条目不得
+        // 回归成员资格（e.g。重新删除重新添加的node）。适用
+        // 否则严格向前，所以这只会触发
+        // snapshot-混合路径 - 并使重新应用成为安全的无操作。
         if (index <= self.voters_index) return;
         switch (cf.op) {
             .add => {
@@ -1048,10 +1048,10 @@ pub const Node = struct {
                 if (!gop.found_existing) {
                     gop.value_ptr.* = try self.allocator.dupe(u8, cf.addr);
                 } else {
-                    // Unreachable past the monotonicity guard (the leader
-                    // rejects AlreadyVoter, same-index replays skip above) —
-                    // refresh idempotently rather than erroring, so a future
-                    // caller relaxing either check stays total.
+                    // 通过单调性守卫（leader
+                    // 拒绝AlreadyVoter，相同-index 重播跳过上面) —
+                    // 幂等刷新而不是出错，所以未来
+                    // 呼叫者放松任一检查保持完整。
                     self.allocator.free(gop.value_ptr.*);
                     gop.value_ptr.* = try self.allocator.dupe(u8, cf.addr);
                 }
@@ -1060,30 +1060,30 @@ pub const Node = struct {
                 if (self.voter_addrs.fetchRemove(cf.node)) |kv| {
                     self.allocator.free(kv.value);
                 }
-                // Idempotent for the same replay reason (a remove this node
-                // already applied is a no-op, not corruption).
+                // 出于相同的重播原因，幂等（删除此 node
+                // 已经应用的是无操作，而不是损坏）。
             },
         }
         try self.rebuildPeers();
         self.voters_index = index;
-        // Persist BEFORE fixing leader tracking: a crash between the two
-        // recovers the voters (authoritative) and rebuilds the rest.
+        // 坚持BEFORE修复leader跟踪：两者之间的崩溃
+        // 恢复选民（权威）并重建其余的。
         {
             const vs = try self.voters(self.allocator);
             defer freeVoters(self.allocator, vs);
             try persist.saveVoters(self.store, self.allocator, index, vs);
         }
-        // Candidate votes were cast under the old config: drop them all
-        // (a removed node's leftover vote must never elect anyone, and a
-        // fresh majority must be re-proven). Leaders don't hold votes.
+        // Candidate 票是在旧配置下投的：全部放弃
+        // （被删除的 node 的剩余选票绝不能选举任何人，并且
+        // 新鲜的majority必须重新证明）。领导人不持有选票。
         if (self.role == .candidate) {
             var c = &self.role.candidate;
             c.votes.clearRetainingCapacity();
         }
         if (self.role == .leader) {
             const l = &self.role.leader;
-            // Drop tracking for removed peers (their responses, if any
-            // still arrive, are ignored via getPtr-miss — same as unknown).
+            // 删除对已删除同伴的跟踪（他们的响应，如果有的话）
+            // 仍然到达，通过 getPtr-miss 被忽略 - 与未知相同）。
             var it = l.progress.keyIterator();
             var drop: std.ArrayList(NodeID) = .empty;
             defer drop.deinit(self.allocator);
@@ -1094,14 +1094,14 @@ pub const Node = struct {
                 _ = l.progress.remove(pid);
                 _ = l.snapshot_inflight.remove(pid);
             }
-            // Seed tracking for fresh voters (never replicated to before):
-            // start at the log base so they receive FULL history — via
-            // snapshot when the prefix compacted away (replicateTo takes
-            // the snapshot branch for next <= base), via entries otherwise
-            // (base 0 anchors at index 1; next 0 would trip the snapshot
-            // branch with no image and Corruption-fail the replication).
-            // Existing peers keep their progress (never reset: that would
-            // resend the whole log and stall the commit median).
+            // 新选民的种子跟踪（以前从未复制过）：
+            // 从 log 基地开始，这样他们就可以接收 FULL 历史记录 — 通过
+            // snapshot 当前缀被压缩时（replicateTo 需要
+            // snapshot 分支用于下一个 <= 基础），否则通过条目
+            // （基数 0 锚定在 index 1；下一个 0 将触发 snapshot
+            // 没有图像的分支和损坏 - 复制失败）。
+            // 现有的同行保持他们的进度（永远不会重置：那会
+            // 重新发送整个log并停止commit中值）。
             const fresh_next: Index = if (self.log.base_index == 0) 1 else self.log.base_index;
             for (self.peers) |p| {
                 if (!l.progress.contains(p)) {
@@ -1112,11 +1112,11 @@ pub const Node = struct {
                     });
                 }
             }
-            // A leader that just removed ITSELF steps down immediately: it
-            // is no longer a voter and must not lead (or campaign) again.
-            // Remaining client work is aborted client-visibly (the entry
-            // that completed this removal was fetched out by applyCommitted
-            // BEFORE this call, so its proposer still gets its success).
+            // 刚刚删除ITSELF的leader立即下台：它
+            // 不再是voter并且不能再次领导（或campaign）。
+            // 剩余的客户端工作被客户端可见地中止（条目
+            // 完成此删除的内容由 applyCommitted 取出
+            // BEFORE 这个调用，所以它的提议者仍然获得成功）。
             if (!self.isVoter()) {
                 try self.abortPending();
                 self.deinitRole();
@@ -1128,10 +1128,10 @@ pub const Node = struct {
         }
     }
 
-    /// Client write entrypoint (local). Non-leaders refuse; the harness
-    /// routes. Deduped by RequestID: a retry of a completed request replays
-    /// the cached result (same index) without appending; a retry while the
-    /// original is in flight is refused loudly (see `dedupBegin`).
+    /// 客户端写入入口点（本地）。非领导拒绝；安全带
+    /// 路线。由 RequestID 进行重复数据删除：重试已完成的请求重播
+    /// 缓存的结果（相同index）而不附加；重试，同时
+    /// 原件正在飞行中被大声拒绝（参见`dedupBegin`）。
     pub fn propose(self: *Node, command: []const u8, reply_to: NodeID, id: RequestID) !Index {
         if (self.role != .leader) return error.NotLeader;
         switch (try self.dedupBegin(id)) {
@@ -1166,18 +1166,18 @@ pub const Node = struct {
         return idx;
     }
 
-    /// Membership-change entrypoint (leader only): append exactly one
-    /// voter add/remove as a replicated log entry. Single-step discipline
-    /// (etcd-style): at most one UNAPPLIED conf entry may exist anywhere —
-    /// overlapping majorities could otherwise elect two leaders. All other
-    /// rejections are loud client-visible errors (never silent divergence):
-    /// - NotLeader / NotVoter (leader removed itself mid-flight is still
-    ///   leader until the removal commits — allowed to propose meanwhile)
-    /// - AlreadyVoter / NotVoter(target) / LastVoter / InvalidNode
-    /// - ConfChangeInFlight (a previous conf entry not yet applied)
-    /// The entry commits like any other (old majority first — consecutive
-    /// single-step configs always overlap, so progress is guaranteed),
-    /// then activates in `applyConfChange`.
+    /// 成员资格更改入口点（仅leader）：仅附加一个
+    /// voter 作为复制的 log 条目添加/删除。单步纪律
+    /// （etcd 风格）：任何地方最多可以存在一个 UNAPPLIED conf 条目 —
+    /// 否则，重叠多数可以选出两名领导人。所有其他
+    /// 拒绝是客户可见的响亮错误（绝不是无声的分歧）：
+    /// - NotLeader / NotVoter（leader 在飞行途中自行移除，仍然存在
+    /// leader 直到删除提交 - 允许同时提议）
+    /// - AlreadyVoter / NotVoter(目标) / LastVoter / InvalidNode
+    /// - ConfChangeInFlight（之前的conf条目尚未应用）
+    /// 该条目像任何其他条目一样提交（旧majority首先 - 连续
+    /// 单步配置总是重叠，因此可以保证进度），
+    /// 然后在`applyConfChange` 中激活。
     pub fn proposeConfChange(self: *Node, op: types.ConfOp, node: NodeID, addr: []const u8, reply_to: NodeID, id: RequestID) !Index {
         if (self.role != .leader) return error.NotLeader;
         if (node == 0) return error.InvalidNode;
@@ -1191,15 +1191,15 @@ pub const Node = struct {
             .remove => {
                 if (!member) return error.NotVoter;
                 if (addr.len != 0) return error.InvalidNode;
-                // The last voter cannot be removed (a zero-voter cluster
-                // could never elect again — teardown is manual).
+                // 最后一个 voter 无法删除（零-voter 簇
+                // 永远不能再次选择——拆卸是手动的）。
                 if (self.voterCount() <= 1) return error.LastVoter;
             },
         }
         if (try self.unappliedConf()) |_| return error.ConfChangeInFlight;
-        // Ownership of `addr` transfers into the log inside appendConfEntry
-        // on success (freed by the callee chain on failure) — so, like
-        // there, NO errdefer here: every path owns exactly once.
+        // `addr` 的所有权转移到appendConfEntry 内的log
+        // 成功时（失败时由被调用者链释放）——所以，就像
+        // 那里，NO errdefer 在这里：每条路径只拥有一次。
         const cf = types.ConfChange{
             .op = op,
             .node = node,
@@ -1207,14 +1207,14 @@ pub const Node = struct {
         };
         const idx = try self.appendConfEntry(cf);
         try self.role.leader.pending_writes.put(self.allocator, idx, .{ .reply_to = reply_to, .id = id });
-        // May apply synchronously (already-quorate): if this change removed
-        // us, applyConfChange stepped down and aborted our pending write —
-        // the proposer gets a visible abort, never a silent hang.
+        // 可以apply 同步（已经法定）：如果此更改被删除
+        // 我们，applyConfChange 下台并中止了我们未决的写入 —
+        // 提议者会得到明显的中止，而不是无声的挂起。
         try self.advanceCommit();
         return idx;
     }
 
-    /// True iff `node` is currently a voter (self counts).
+    /// 正确，当且仅当 `node` 当前是 voter（自计数）。
     fn isVoterMember(self: *const Node, node: NodeID) bool {
         if (node == self.id) return self.isVoter();
         for (self.peers) |p| {
@@ -1223,13 +1223,13 @@ pub const Node = struct {
         return false;
     }
 
-    /// Current voter count (self included iff voter).
+    /// 当前voter 计数（自包含当且仅当voter）。
     fn voterCount(self: *const Node) usize {
         return self.voter_addrs.count();
     }
 
-    /// Index of the oldest unapplied conf entry, if any (single-flight
-    /// check for proposeConfChange).
+    /// Index 最旧的未应用 conf 条目（如果有）（单次航班
+    /// 检查proposeConfChange）。
     fn unappliedConf(self: *Node) !?Index {
         var idx = self.applied_index + 1;
         const last = self.log.lastIndex();
@@ -1240,11 +1240,11 @@ pub const Node = struct {
         return null;
     }
 
-    /// Append a conf entry at the current term (admission twin of
-    /// appendAndReplicate for the config path). Ownership transfers into
-    /// the log on success; on failure the callee frees everything itself —
-    /// so NO caller errdefer here (it would double-free). Shape already
-    /// validated by the caller and re-validated at encode time.
+    /// 在当前term处追加conf条目（入场双胞胎
+    /// appendAndReplicate 表示配置路径）。所有权转移至
+    /// log 表示成功；失败时，被调用者会自行释放所有内容 -
+    /// 所以NO调用者errdefer在这里（它会双重释放）。已经成型
+    /// 由调用者验证并在编码时重新验证。
     fn appendConfEntry(self: *Node, cf: types.ConfChange) !Index {
         std.debug.assert(self.role == .leader);
         const idx = try self.log.appendConf(self.term, cf);
@@ -1254,8 +1254,8 @@ pub const Node = struct {
         return idx;
     }
 
-    /// Client read entrypoint (local): ReadIndex flow. Non-leaders refuse.
-    /// Deduped like `propose` (a retried read replays its cached bytes).
+    /// 客户端读取入口点（本地）：ReadIndex流。非领导拒绝。
+    /// 像 `propose` 一样进行重复数据删除（重试读取会重播其缓存的字节）。
     pub fn clientRead(self: *Node, command: []const u8, reply_to: NodeID, id: RequestID) !void {
         if (self.role != .leader) return error.NotLeader;
         switch (try self.dedupBegin(id)) {
@@ -1276,7 +1276,7 @@ pub const Node = struct {
         if (self.peers.len == 0) try self.advanceReads();
     }
 
-    /// Client status entrypoint (local): served immediately by the leader.
+    /// 客户端状态入口点（本地）：由leader 立即提供服务。
     pub fn clientStatus(self: *Node, reply_to: NodeID, id: RequestID) !void {
         if (self.role != .leader) return error.NotLeader;
         try self.respond(reply_to, id, .{ .status = .{
@@ -1301,18 +1301,18 @@ pub const Node = struct {
         }
     }
 
-    /// Push entries (or a snapshot) toward one peer's `next_index`.
+    /// 将条目（或snapshot）推送到一个对等点的`next_index`。
     fn replicateTo(self: *Node, peer: NodeID) !void {
         const l = &self.role.leader;
         const prog = l.progress.getPtr(peer) orelse return;
-        // Send only when the peer lags or needs a probe; heartbeats cover the rest.
+        // 仅当对等方滞后或需要探测时才发送；心跳覆盖了其余的部分。
         if (prog.next_index > self.log.lastIndex() + 1) prog.next_index = self.log.lastIndex() + 1;
         const caught_up = prog.next_index == self.log.lastIndex() + 1 and prog.match_index == self.log.lastIndex();
         if (caught_up) return;
         if (prog.next_index <= self.log.base_index) {
-            // Retry stale inflight snapshots: the marker only clears on a
-            // response, so a dropped image would wedge this peer forever.
-            // A live transfer is left alone (no duplicate floods).
+            // 重试过时的飞行快照：标记仅在
+            // 响应，因此丢失的图像将永远楔入该对等点。
+            // 实时传输保持不变（没有重复的洪水）。
             if (l.snapshot_inflight.get(peer)) |inflight| {
                 if (self.now_ms - inflight.sent_ms < self.config.snapshot_retry_ms) return;
             }
@@ -1321,11 +1321,11 @@ pub const Node = struct {
             try l.snapshot_inflight.put(self.allocator, peer, .{ .last_index = snap.last_index, .sent_ms = self.now_ms });
             const data = try self.allocator.dupe(u8, snap.data);
             errdefer self.allocator.free(data);
-            // Membership rides along: prefer the image's own voters
-            // (produced at voters_index <= snap.last — exactly the config
-            // that generated this state); a pre-membership image carries
-            // none, so fall back to the leader's current set rather than
-            // stranding the follower on an empty config.
+            // 会员资格不断增加：更喜欢图像自己的选民
+            // （生成于 voters_index <= snap.last — 正是配置
+            // 产生这种状态）；预会员图像包含
+            // 无，因此回退到 leader 的当前集合而不是
+            // 将 follower 搁浅在空配置上。
             const send_voters: []types.Voter = if (snap.voters.len > 0)
                 try dupeVoters(self.allocator, snap.voters)
             else blk: {
@@ -1362,12 +1362,12 @@ pub const Node = struct {
             for (entries.items) |*e| e.deinit(self.allocator);
             entries.deinit(self.allocator);
         }
-        // Byte budget alongside the count cap (see Config): estimated as
-        // payload + fixed per-entry overhead (index/term/tag/lengths). The
-        // first entry always ships even over budget — admission control
-        // guarantees it fits a frame alone, and progress must never stall.
-        // (Exact encoded size is only known after encoding; the estimate is
-        // deliberately conservative so real frames stay under the cap.)
+        // 字节预算以及计数上限（请参阅配置）：估计为
+        // 有效负载+固定的每个条目开销（index/term/标签/长度）。这
+        // 即使超出预算，第一个条目也总是会发货——入场控制
+        // 保证它适合单独的框架，并且进步决不能停滞。
+        // （确切的编码大小只有在编码后才知道；估计是
+        // 故意保守，所以真实的帧保持在上限之下。）
         const entry_overhead: usize = 64;
         var budgeted: usize = 0;
         var idx = prog.next_index;
@@ -1384,12 +1384,12 @@ pub const Node = struct {
             .entries = try entries.toOwnedSlice(self.allocator),
         } });
         self.metrics.appends_sent += 1;
-        // Optimistic bump to what was ACTUALLY sent (idx, not the count
-        // cap end: byte-budget splits send fewer); regresses on reject.
+        // 乐观地看到 ACTUALLY 发送的内容（idx，不是计数
+        // 上限结束：字节预算分割发送更少）；拒绝后回归。
         prog.next_index = idx;
     }
 
-    /// Advance the commit index to the majority median (current-term only).
+    /// 将commit index 前进至majority 中位数（仅限当前-term）。
     fn advanceCommit(self: *Node) !void {
         std.debug.assert(self.role == .leader);
         const l = &self.role.leader;
@@ -1399,32 +1399,32 @@ pub const Node = struct {
         var it = l.progress.valueIterator();
         while (it.next()) |p| try matches.append(self.allocator, p.match_index);
         util.sortU64(matches.items);
-        // Lower median: present on a majority (upper median over-commits
-        // on even cluster sizes, e.g. single-node "quorum" of two).
+        // 中位数下限：存在于majority（中位数上限过度提交
+        // 对于偶数簇大小，e.g。两个node“quorum”）。
         const median = matches.items[(matches.items.len - 1) / 2];
         if (median > self.log.commit_index) {
             const e = self.log.get(median) orelse return;
-            if (e.term != self.term) return; // §5.4.2: only current-term entries
+            if (e.term != self.term) return; // §5.4.2：仅当前term条目
             self.log.commit(median);
             try persist.saveCommit(self.store, self.allocator, median, self.term);
         }
         try self.applyCommitted();
     }
 
-    /// Apply newly committed entries in order, completing client writes.
+    /// Apply 按顺序新提交的条目，完成客户端写入。
     fn applyCommitted(self: *Node) !void {
         while (self.applied_index < self.log.commit_index) {
             const next = self.applied_index + 1;
-            const e = self.log.get(next) orelse break; // compacted away; snapshot covers it
-            // Membership changes apply to the node itself, never to the
-            // user state machine (and complete the proposer's write with
-            // the applied-index result, like ordinary writes).
+            const e = self.log.get(next) orelse break; // 压实； snapshot 覆盖它
+            // 成员资格将 apply 更改为 node 本身，而不是更改为
+            // 用户状态机（并完成提议者的写入
+            // Applied-index 结果，就像普通写入一样）。
             if (e.conf) |*cf| {
                 try e.validate();
-                // Fetch the pending write BEFORE applying: a leader that
-                // removes ITSELF steps down inside applyConfChange, tearing
-                // the leader role (and its pending map) down — its own
-                // proposer must still get the committed-index success.
+                // 获取待处理的写入BEFORE应用：a leader
+                // 移除ITSELF在applyConfChange内部的台阶，撕裂
+                // leader 角色（及其待定的地图）向下 — 它自己的
+                // 提议者仍必须获得承诺的-index 成功。
                 const own = if (self.role == .leader)
                     self.role.leader.pending_writes.fetchRemove(next)
                 else
@@ -1442,8 +1442,8 @@ pub const Node = struct {
                 continue;
             }
             const res = self.sm.apply(self.sm.ctx, e) catch |err| {
-                // Deterministic machines must not fail; a failure still counts
-                // as applied (toydb) and aborts the client (defensive).
+                // 确定性机器一定不能失败；失败仍然算数
+                // 应用（toydb）并中止客户端（防御性）。
                 std.log.warn("state machine apply failed at index {d}: {s}", .{ next, @errorName(err) });
                 self.applied_index = next;
                 self.metrics.entries_applied += 1;
@@ -1469,16 +1469,16 @@ pub const Node = struct {
         try self.maybeSnapshot();
     }
 
-    /// Confirm queued reads whose sequence reached a quorum (ReadIndex).
+    /// 确认序列达到quorum (ReadIndex) 的排队读取。
     fn advanceReads(self: *Node) !void {
         const l = &self.role.leader;
         var acks: std.ArrayList(ReadSequence) = .empty;
         defer acks.deinit(self.allocator);
-        try acks.append(self.allocator, l.read_seq); // leader counts itself
+        try acks.append(self.allocator, l.read_seq); // leader 本身计数
         var it = l.progress.valueIterator();
         while (it.next()) |p| try acks.append(self.allocator, p.read_ack);
         util.sortU64(acks.items);
-        // Lower median, same majority argument as advanceCommit.
+        // 中位数较低，majority 参数与 advanceCommit 相同。
         const quorum = acks.items[(acks.items.len - 1) / 2];
         var kept: std.ArrayList(PendingRead) = .empty;
         defer kept.deinit(self.allocator);
@@ -1487,7 +1487,7 @@ pub const Node = struct {
                 try kept.append(self.allocator, .{ .seq = r.seq, .reply_to = r.reply_to, .id = r.id, .command = r.command });
                 continue;
             }
-            // Only serve when the commit belongs to this term and is applied.
+            // 仅当commit属于此term并被应用时才服务。
             const commit_term: Term = if (self.log.commit_index == 0)
                 self.term
             else if (self.log.get(self.log.commit_index)) |e|
@@ -1512,7 +1512,7 @@ pub const Node = struct {
         try l.pending_reads.appendSlice(self.allocator, kept.items);
     }
 
-    /// Snapshot the applied prefix once it outgrows the threshold.
+    /// Snapshot 应用的前缀一旦超过阈值。
     fn maybeSnapshot(self: *Node) !void {
         const threshold = self.config.snapshot_threshold;
         if (threshold == 0) return;
@@ -1525,13 +1525,13 @@ pub const Node = struct {
         else if (self.log.get(self.applied_index)) |e|
             e.term
         else
-            return; // compacted concurrently; retry later
+            return; // 同时压实；稍后重试
         var snap = persist.Snapshot{ .last_index = self.applied_index, .last_term = term_at, .data = data };
-        // The image carries the CURRENT voters (produced at voters_index,
-        // always <= applied == snap.last here): a rejoining follower whose
-        // conf entries compacted away still converges on a live config
-        // instead of churning on a stale one (see install path).
-        // saveSnapshot encodes synchronously and retains nothing.
+        // 该图像带有CURRENT 选民（在voters_index 制作，
+        // 总是<=应用==snap.last这里）：一个重新加入的follower，其
+        // conf 压缩后的条目仍然集中在实时配置上
+        // 而不是在陈旧的产品上翻来覆去（请参阅安装路径）。
+        // saveSnapshot 同步编码并且不保留任何内容。
         snap.voters = try self.voters(self.allocator);
         defer persist.freeVoters(self.allocator, snap.voters);
         snap.voters_index = self.voters_index;
@@ -1541,15 +1541,15 @@ pub const Node = struct {
         try persist.deleteLogRange(self.store, self.allocator, old_base + 1, self.applied_index);
     }
 
-    // -- role dispatch -----------------------------------------------------
+    // -- 角色派遣----------------------------------------------------------------
 
     fn onFollowerMessage(self: *Node, env: *Envelope) !void {
         const f = &self.role.follower;
         switch (env.message) {
             .campaign => |c| {
-                // Removed nodes never grant votes (a stale peer could
-                // otherwise elect them back into leadership). Deny fast
-                // without touching hard state (denials persist nothing).
+                // 被删除的节点永远不会授予投票权（过时的节点可能会
+                // 否则选举他们重新担任领导职务）。快速否认
+                // 不触及硬状态（否认不会持续）。
                 const grant = self.isVoter() and (self.voted_for == null or self.voted_for.? == env.from) and
                     (c.last_term > self.log.lastTerm() or
                         (c.last_term == self.log.lastTerm() and c.last_index >= self.log.lastIndex()));
@@ -1564,13 +1564,13 @@ pub const Node = struct {
             },
             .heartbeat => |h| {
                 if (f.leader) |known| {
-                    if (known != env.from) return; // competing same-term leader: ignore
+                    if (known != env.from) return; // 竞争相同-term leader：忽略
                 } else {
                     f.leader = env.from;
                 }
                 self.resetElectionTimer();
                 if (!self.log.has(h.last_index, self.term)) {
-                    // Divergent or lagging: report no match (leader will catch us up).
+                    // 发散或滞后：报告不匹配（leader 会赶上我们）。
                     try self.send(env.from, .{ .heartbeat_response = .{ .match_index = 0, .read_seq = h.read_seq } });
                     return;
                 }
@@ -1605,7 +1605,7 @@ pub const Node = struct {
                 try self.send(env.from, .{ .append_response = .{ .match_index = self.log.lastIndex(), .reject_index = 0 } });
             },
             .read => |r| {
-                // Only the followed leader gets a confirmation.
+                // 只有后面的 leader 才会得到确认。
                 if (f.leader != null and f.leader.? == env.from) {
                     try self.send(env.from, .{ .read_response = .{ .seq = r.seq } });
                 }
@@ -1624,7 +1624,7 @@ pub const Node = struct {
                 var snap = persist.Snapshot{ .last_index = s.last_index, .last_term = s.last_term, .data = s.data };
                 try persist.saveSnapshot(self.store, self.allocator, &snap);
                 const old_base = self.log.base_index;
-                // Reset the in-memory log around the snapshot base.
+                // 重置 snapshot 基数周围的内存中 log。
                 for (self.log.entries.items) |*e| e.deinit(self.allocator);
                 self.log.entries.clearRetainingCapacity();
                 self.log.base_index = s.last_index;
@@ -1636,14 +1636,14 @@ pub const Node = struct {
                 try persist.deleteLogRange(self.store, self.allocator, old_base + 1, s.last_index);
                 try self.sm.installSnapshot(self.sm.ctx, s.data);
                 self.applied_index = s.last_index;
-                // Adopt the snapshot's membership iff it is live and at
-                // least as new as ours: installing an older config would
-                // regress (and re-elect churn); an empty list means a
-                // pre-membership image — keep our own set (never adopt an
-                // empty config: a zero-voter node could never vote again).
-                // Newer locally-committed configs arriving afterwards as log
-                // entries still apply in order (monotonicity guard aside,
-                // same-index replays skip harmlessly).
+                // 采纳 snapshot 的会员资格，前提是它是实时的且位于
+                // 至少像我们的一样新：安装旧的配置会
+                // 回归（并重新选择流失）；空列表意味着
+                // 预会员形象 — 保留我们自己的一套（切勿采用
+                // 空配置：零voter node 永远不会再投票）。
+                // 较新的本地提交配置随后以 log 形式到达
+                // 条目仍然按顺序apply（除了单调性保护之外，
+                // 相同-index 重播无害地跳过）。
                 if (s.voters.len > 0 and s.voters_index >= self.voters_index) {
                     var it = self.voter_addrs.iterator();
                     while (it.next()) |kv| self.allocator.free(kv.value_ptr.*);
@@ -1666,11 +1666,11 @@ pub const Node = struct {
                 try self.onClientRequest(c.reply_to, c.id, &c.request);
             },
             .client_response => |*c| {
-                // Complete only requests we actually forwarded (consuming the
-                // tracking); anything else is stale or confused routing and is
-                // dropped — the originator already got an abort or retry path.
-                // Multi-hop transit never arises: forwarders rewrite reply_to
-                // to themselves, so answers always come straight back.
+                // 仅完成我们实际转发的请求（消耗
+                // 追踪）;其他任何内容都是陈旧或混乱的路由，并且是
+                // 已丢弃 - 发起者已获得中止或重试路径。
+                // 多跳传输永远不会出现：转发器重写reply_to
+                // 他们自己，所以答案总是直接回来。
                 if (f.forwarded.fetchRemove(c.id) != null) {
                     const moved = c.response;
                     c.response = .{ .err = .abort };
@@ -1689,12 +1689,12 @@ pub const Node = struct {
                 try c.votes.put(self.allocator, env.from, {});
                 try self.checkElectionWon();
             },
-            // A same-term campaign changes nothing (we already voted for
-            // ourselves, so deny fast and keep waiting for our own votes).
+            // 相同的term campaign 不会改变任何内容（我们已经投票支持
+            // 我们自己，所以快速否认并继续等待我们自己的投票）。
             .campaign => {
                 try self.send(env.from, .{ .campaign_response = .{ .vote = false } });
             },
-            // Any same-term leader claim ends the candidacy.
+            // 任何相同的term leader 声明都会终止候选资格。
             .heartbeat, .append, .snapshot => {
                 try self.stepDownSameTerm();
                 try self.onFollowerMessage(env);
@@ -1702,8 +1702,8 @@ pub const Node = struct {
             .client_request => |*c| {
                 try self.onClientRequest(c.reply_to, c.id, &c.request);
             },
-            // Candidates complete nothing: pre-candidacy forwards were
-            // already aborted, and anything arriving now is stale.
+            // 候选人什么也没完成：候选前的前锋
+            // 已经中止了，现在到达的任何东西都已经过时了。
             .client_response => {},
             .heartbeat_response, .append_response, .read_response, .snapshot_response, .read => {},
         }
@@ -1711,13 +1711,13 @@ pub const Node = struct {
 
     fn onLeaderMessage(self: *Node, env: *Envelope) !void {
         switch (env.message) {
-            // A same-term campaign is not a leadership claim (the candidate
-            // cannot win: we voted for ourselves this term), so deny fast
-            // instead of abdicating into a needless election.
+            // 相同的term campaign 不是领导力主张（candidate
+            // 赢不了：我们这次投票给自己term)，所以快否认
+            // 而不是屈服于不必要的选举。
             .campaign => {
                 try self.send(env.from, .{ .campaign_response = .{ .vote = false } });
             },
-            // A competing same-term leader claim: step down, then follow.
+            // 一个相互竞争的相同term leader 主张：下台，然后跟随。
             .heartbeat, .append, .snapshot => {
                 try self.stepDownSameTerm();
                 try self.onFollowerMessage(env);
@@ -1731,7 +1731,7 @@ pub const Node = struct {
                     if (prog.next_index < h.match_index + 1) prog.next_index = h.match_index + 1;
                 }
                 try self.advanceCommit();
-                if (self.role != .leader) return; // applied our own removal
+                if (self.role != .leader) return; // 应用我们自己的删除
                 try self.advanceReads();
                 try self.replicateTo(env.from);
             },
@@ -1742,7 +1742,7 @@ pub const Node = struct {
                     if (r.match_index > prog.match_index) prog.match_index = r.match_index;
                     if (prog.next_index < r.match_index + 1) prog.next_index = r.match_index + 1;
                     try self.advanceCommit();
-                    if (self.role != .leader) return; // applied our own removal
+                    if (self.role != .leader) return; // 应用我们自己的删除
                     try self.advanceReads();
                     try self.replicateTo(env.from);
                 } else if (r.reject_index > 0 and r.reject_index > prog.match_index) {
@@ -1757,32 +1757,32 @@ pub const Node = struct {
                 try self.advanceReads();
             },
             .snapshot_response => |r| {
-                if (!r.ok) return; // follower retries via heartbeat probes
+                if (!r.ok) return; // follower 通过 heartbeat 探针重试
                 const l = &self.role.leader;
                 const inflight = (l.snapshot_inflight.fetchRemove(env.from) orelse return).value;
                 const prog = l.progress.getPtr(env.from) orelse return;
                 prog.match_index = inflight.last_index;
                 prog.next_index = inflight.last_index + 1;
                 try self.advanceCommit();
-                if (self.role != .leader) return; // applied our own removal
+                if (self.role != .leader) return; // 应用我们自己的删除
                 try self.advanceReads();
                 try self.replicateTo(env.from);
             },
             .client_request => |*c| {
                 try self.onClientRequest(c.reply_to, c.id, &c.request);
             },
-            // Leaders never receive legitimate responses (local completions
-            // bypass messages; forwarded answers return to their forwarder).
+            // 领导者永远不会收到合法的回应（本地完成
+            // 绕过消息；转发的答案返回给转发者）。
             .client_response => {},
             .campaign_response, .read => {},
         }
     }
 
-    /// Route one client request by role: the leader serves it, a follower
-    /// with a known leader forwards it (deduped at the forwarder so a retry
-    /// in flight never reaches the leader twice), everyone else aborts.
-    /// Shared by the network message path and the local client-port
-    /// injector so both behave identically.
+    /// 按角色路由一个客户端请求：leader 为其提供服务，follower 为其提供服务
+    /// 使用已知的 leader 转发它（在转发器上进行重复数据删除，因此重试
+    /// 在飞行中永远不会到达leader两次），其他人都会中止。
+    /// 由网络message路径和本地客户端端口共享
+    /// 注射器，因此两者的行为相同。
     fn onClientRequest(self: *Node, reply_to: NodeID, id: RequestID, request: *Request) !void {
         switch (self.role) {
             .leader => try self.serveClientRequest(reply_to, id, request),
@@ -1792,17 +1792,17 @@ pub const Node = struct {
                     try self.completeClient(reply_to, id, .{ .err = .abort });
                     return;
                 };
-                // Relay, not a cache: a retry inside the forward window is
-                // presumed in flight and dropped (the first answer will
-                // come); after the window it is forwarded again, because
-                // the original may have been lost (stale term / dropped
-                // message) and the leader's dedup is the only authority on
-                // applied-or-not. Caching here instead would poison the id
-                // until a role change. Rewrite reply_to to ourselves: the
-                // leader answers us and we complete it locally.
+                // 中继，而不是缓存：转发窗口内的重试是
+                // 推测在飞行中并掉落（第一个答案将
+                // 来）;在窗口之后它被再次转发，因为
+                // 原件可能已丢失（陈旧term/丢弃
+                // message) 和 leader 的 dedup 是唯一权威
+                // 应用或不应用。相反，在这里缓存会破坏 id
+                // 直到角色改变。将reply_to重写为我们自己：
+                // leader 回答我们，我们在本地完成。
                 if (f.forwarded.get(id)) |sent_ms| {
                     if (self.now_ms - sent_ms < self.config.client_timeout_ms) {
-                        self.metrics.requests_deduped += 1; // in-flight retry
+                        self.metrics.requests_deduped += 1; // 飞行中重试
                         return;
                     }
                 }
@@ -1814,32 +1814,32 @@ pub const Node = struct {
         }
     }
 
-    /// Local (in-process/TCP client port) entrypoint: behaves exactly like
-    /// a request received over the network from `reply_to` (local client).
+    /// 本地（进程内/TCP客户端端口）入口点：行为完全相同
+    /// 通过网络从`reply_to`（本地客户端）收到的请求。
     pub fn localClientRequest(self: *Node, id: RequestID, request: *Request) !void {
         try self.onClientRequest(types.local_client, id, request);
     }
 
-    /// Fail a locally-injected request client-visibly (pump-side delivery
-    /// failure). The dedup cache marks it done, so a retry gets the abort
-    /// back immediately instead of hanging.
+    /// 本地注入请求客户端可见失败（泵端传递
+    /// 失败）。重复数据删除缓存将其标记为已完成，因此重试会中止
+    /// 立即返回而不是悬挂。
     pub fn abortClient(self: *Node, id: RequestID) !void {
         try self.completeClient(types.local_client, id, .{ .err = .abort });
     }
 
-    /// Serve one client request as leader, preserving the origin for replies.
-    /// Duplicate ids never reach the log twice: in-flight retries are
-    /// dropped silently (the original completion answers), completed ones
-    /// replay from the dedup cache.
+    /// 将一个客户端请求作为 leader 提供服务，并保留回复的来源。
+    /// 重复的 ID 永远不会到达 log 两次：飞行中的重试是
+    /// 默默地掉下来（原来的完成答案），完成的
+    /// 从重复数据删除缓存重播。
     fn serveClientRequest(self: *Node, reply_to: NodeID, id: RequestID, request: *Request) !void {
         switch (request.*) {
             .write => |cmd| {
                 _ = self.propose(cmd, reply_to, id) catch |err| switch (err) {
-                    // Duplicate while the original executes: answer a
-                    // retryable abort immediately (the client re-asks; the
-                    // dedup cache eventually replays the real outcome).
-                    // Silent dropping would strand a TCP handler until its
-                    // timeout for no reason.
+                    // 在原始执行时复制：回答a
+                    // 可立即重试中止（客户端重新请求；
+                    // 重复数据删除缓存最终会重播真实结果）。
+                    // 无声丢弃会使 TCP 处理程序陷入困境，直到其
+                    // 无故超时。
                     error.RequestInFlight => try self.respond(reply_to, id, .{ .err = .abort }),
                     else => return err,
                 };

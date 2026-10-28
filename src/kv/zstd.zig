@@ -1,15 +1,13 @@
-//! Zstd block codec over the system library, loaded at runtime with
-//! `dlopen` (no build-time headers, no link step).
+//! 基于系统库的 Zstd block 编解码器，运行时用 `dlopen` 加载
+//! （无构建时头文件，无链接步骤）。
 //!
-//! Framing is ours (like LZ4): varint(uncompressed_len) ++ raw zstd frame,
-//! so decode allocates exactly and short reads fail closed. Level 3.
+//! Framing 为本端口所有（类似 LZ4）：varint(uncompressed_len) ++ raw zstd frame，
+//! 因此 decode 精确分配且短读 fail closed。Level 3。
 //!
-//! Availability contract: if `libzstd.so.1` (stable ABI since 1.0) or any
-//! of the five used symbols is missing, encode/decode fail loudly with
-//! `error.UnsupportedCompression` — the same error as a clean miss, never
-//! a silent fallback. SSTable block tags already reserve zstd = 2, so
-//! tables written with zstd stay *readable-shaped* everywhere and decode
-//! wherever the library exists.
+//! 可用性契约：若 `libzstd.so.1`（自 1.0 起稳定 ABI）或五个使用符号中的
+//! 任一个缺失，encode/decode 以 `error.UnsupportedCompression` 大声失败——
+//! 与干净 miss 相同错误，绝不静默回退。SSTable block tag 已预留 zstd = 2，
+//! 因此用 zstd 写出的表在所有地方保持 *可读形状*，只要有库就能解码。
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,8 +17,8 @@ const FnCompress = *const fn (dst: [*]u8, dst_cap: usize, src: [*]const u8, src_
 const FnDecompress = *const fn (dst: [*]u8, dst_cap: usize, src: [*]const u8, src_size: usize) callconv(.c) usize;
 const FnIsError = *const fn (code: usize) callconv(.c) c_uint;
 
-/// Hostile-input bound, same rationale as snappy/lz4 `max_decode_bytes`:
-/// a mutated length preamble must fail closed, never reach the allocator.
+/// hostile 输入上界，理由同 snappy/lz4 的 `max_decode_bytes`：
+/// 被篡改的长度前缀必须 fail closed，绝不到达 allocator。
 const max_decode_bytes: usize = 1 << 30;
 
 const CFn = struct {
@@ -28,24 +26,23 @@ const CFn = struct {
     compress: FnCompress,
     decompress: FnDecompress,
     isError: FnIsError,
-    // getErrorName omitted: error paths carry our own codes, no strings needed.
+    // 省略 getErrorName：错误路径携带我们自己的 code，无需字符串。
 };
 
 const LibState = struct {
     mu: std.atomic.Mutex = .unlocked,
     loaded: bool = false,
     ok: bool = false,
-    // Process-lifetime cache (never closed; reopening per call would
-    // serialize every block through the loader lock).
+    // 进程生命周期缓存（从不关闭；每次调用重开会
+    // 通过 loader 锁串行化每个 block）。
     lib: ?std.DynLib = null,
     fns: ?CFn = null,
 };
 
 var state: LibState = .{};
 
-/// Candidate sonames/paths, absolute first: bare-soname `dlopen` relies
-/// on the loader cache, which some sandboxes don't consult (observed:
-/// absolute path opens while the soname fails on the same machine).
+/// 候选 soname/路径，绝对路径优先：裸 soname 的 `dlopen` 依赖 loader cache，
+/// 某些沙箱不查询它（观测到：绝对路径能打开而 soname 在同一机器失败）。
 const candidates: []const []const u8 = &.{
     "/lib/aarch64-linux-gnu/libzstd.so.1",
     "/lib/x86_64-linux-gnu/libzstd.so.1",
@@ -55,14 +52,12 @@ const candidates: []const []const u8 = &.{
     "libzstd.so.1",
 };
 
-/// Resolve the library once (thread-safe spin; init is microseconds).
-/// False when unavailable.
+/// 解析库一次（线程安全 spin；初始化为微秒级）。
+/// 不可用时为 false。
 ///
-/// Hard requirement: a libc-linked binary. Without libc, `std.DynLib`
-/// falls back to its pure-Zig ELF loader, which cannot safely execute
-/// this particular library (observed: calls into it segfault). Report
-/// unsupported instead of crashing — the comptime gate makes the wrong
-/// path unrepresentable.
+/// 硬性要求：libc 链接的二进制。无 libc 时，`std.DynLib` 回退到纯 Zig ELF loader，
+/// 无法安全执行此库（观测到：调用时 segfault）。报告 unsupported 而非崩溃——
+/// comptime 门使错误路径不可表示。
 fn resolve() bool {
     if (comptime !builtin.link_libc) return false;
     while (!state.mu.tryLock()) std.atomic.spinLoopHint();
@@ -90,30 +85,29 @@ fn resolve() bool {
     return true;
 }
 
-/// True when the runtime library is present (for tests/observability).
+/// 运行时库存在时为 true（用于测试/可观测性）。
 pub fn available() bool {
     return resolve();
 }
 
-/// True only on Linux where the dlopen codec path is implemented; elsewhere the codec reports unsupported instead of failing to compile.
+/// 仅在实现 dlopen 编解码路径的 Linux 上为 true；其它平台编解码器报告 unsupported 而非编译失败。
 pub fn isSupportedTarget() bool {
-    // dlopen path only implemented where we verified it; elsewhere the
-    // codec reports unsupported instead of failing to compile.
+    // dlopen 路径仅在我们验证过的平台实现；其它地方编解码器报告 unsupported 而非编译失败。
     return builtin.os.tag == .linux;
 }
 
-/// Compress with zstd level 3 (owned). Framing: varint len ++ raw frame.
+/// 用 zstd level 3 压缩（owned）。Framing：varint len ++ raw frame。
 pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return encodeLevel(allocator, input, 3);
 }
 
-/// Level-explicit compress; level clamps to [1, 22] (mirrors the C library).
+/// 显式 level 压缩；level 钳制到 [1, 22]（镜像 C 库）。
 pub fn encodeLevel(allocator: std.mem.Allocator, input: []const u8, level: i32) ![]u8 {
     if (!isSupportedTarget() or !resolve()) return error.UnsupportedCompression;
     const fns = state.fns.?;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    // Length preamble (varint, same style as the LZ4 framing).
+    // 长度前导（varint，与 LZ4 framing 同风格）。
     var v = input.len;
     while (v >= 0x80) {
         try out.append(allocator, @as(u8, @truncate(v & 0x7f)) | 0x80);
@@ -136,11 +130,11 @@ pub fn encodeLevel(allocator: std.mem.Allocator, input: []const u8, level: i32) 
     return out.toOwnedSlice(allocator);
 }
 
-/// Decompress (owned). Length mismatch or short payload is corruption.
+/// 解压（owned）。长度不匹配或 payload 过短视为损坏。
 pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     if (!isSupportedTarget() or !resolve()) return error.UnsupportedCompression;
     const fns = state.fns.?;
-    // Parse our varint preamble (at most 10 bytes for a usize).
+    // 解析我们的 varint 前导（usize 最多 10 字节）。
     var want: usize = 0;
     var shift: u6 = 0;
     var pos: usize = 0;
@@ -158,7 +152,7 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     }
     if (want == 0) return allocator.alloc(u8, 0);
     if (want > max_decode_bytes) return error.Corruption;
-    if (pos >= input.len) return error.Corruption; // no frame bytes at all
+    if (pos >= input.len) return error.Corruption; // 完全没有 frame 字节
     const out = try allocator.alloc(u8, want);
     errdefer allocator.free(out);
     const n = fns.decompress(out.ptr, want, input[pos..].ptr, input.len - pos);
@@ -173,17 +167,17 @@ test "zstd roundtrips when the runtime library exists" {
     const payload = "hello zstd world hello zstd world hello";
     const enc = try encode(gpa, payload);
     defer gpa.free(enc);
-    // Compressed form (varint + frame) must differ and decode exactly.
+    // 压缩形式（varint + frame）必须不同且能精确解码。
     try std.testing.expect(enc.len > 0);
     const dec = try decode(gpa, enc);
     defer gpa.free(dec);
     try std.testing.expectEqualStrings(payload, dec);
-    // Empty input roundtrips without touching the library frame path.
+    // 空输入 roundtrip，不触碰库的 frame 路径。
     const e0 = try encode(gpa, "");
     defer gpa.free(e0);
     const d0 = try decode(gpa, e0);
     defer gpa.free(d0);
     try std.testing.expectEqual(@as(usize, 0), d0.len);
-    // Truncated frame is corruption, not a panic.
+    // 截断的 frame 是损坏，而非 panic。
     try std.testing.expectError(error.Corruption, decode(gpa, enc[0 .. enc.len / 2]));
 }

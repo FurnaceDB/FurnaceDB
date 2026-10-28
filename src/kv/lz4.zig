@@ -1,8 +1,8 @@
-//! LZ4 block-format codec (raw LZ4 block compatible).
-//! Framing is ours: varint(uncompressed_len) ++ raw LZ4 block sequences.
-//! Each sequence: token(lit_len:4, match_len:4) ++ lit extensions ++
-//! literals ++ offset u16 LE ++ match extensions. Min match 4, last
-//! 5 bytes are always literals (spec requirement).
+//! LZ4 block-format 编解码器（raw LZ4 block 兼容）。
+//! Framing 为本端口所有：varint(uncompressed_len) ++ raw LZ4 block 序列。
+//! 每个序列：token(lit_len:4, match_len:4) ++ lit 扩展 ++
+//! literals ++ offset u16 LE ++ match 扩展。最小匹配 4，最后
+//! 5 字节始终为 literals（spec 要求）。
 
 const std = @import("std");
 
@@ -20,7 +20,7 @@ fn load32(b: []const u8, i: usize) u32 {
 }
 
 fn writeLen(out: *std.ArrayList(u8), gpa: std.mem.Allocator, initial: usize, len: usize) !void {
-    // Token already carries min(initial,15); extend with 0xFF bytes + remainder.
+    // token 已携带 min(initial,15)；以 0xFF 字节 + 余数扩展。
     var remaining = len - initial;
     while (remaining >= 0xFF) {
         try out.append(gpa, 0xFF);
@@ -29,7 +29,7 @@ fn writeLen(out: *std.ArrayList(u8), gpa: std.mem.Allocator, initial: usize, len
     try out.append(gpa, @truncate(remaining));
 }
 
-/// Compress with LZ4 raw block format + varint length preamble.
+/// 使用 LZ4 raw block 格式 + varint 长度前缀压缩。
 pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -42,7 +42,7 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
     if (input.len == 0) return out.toOwnedSlice(allocator);
 
-    // Heap-allocated: ~144KB combined is too large for (fiber) stacks.
+    // 堆分配：~144KB 合计对（fiber）栈太大。
     const table = try allocator.alloc(usize, hash_size);
     defer allocator.free(table);
     @memset(table, 0);
@@ -63,14 +63,14 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             i += 1;
             continue;
         }
-        // Extend backwards (at most to anchor).
+        // 向后扩展（最多到 anchor）。
         var lit_start = i;
         var match_start = ref;
         while (lit_start > anchor and match_start > 0 and input[lit_start - 1] == input[match_start - 1]) {
             lit_start -= 1;
             match_start -= 1;
         }
-        // Forward match length from (i, ref).
+        // 从 (i, ref) 计算向前匹配长度。
         var mlen: usize = min_match;
         while (i + mlen < input.len and ref + mlen < input.len and input[i + mlen] == input[ref + mlen]) {
             mlen += 1;
@@ -79,7 +79,7 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         const total_match = (i - lit_start) + mlen;
         const offset = lit_start - match_start;
         std.debug.assert(offset > 0 and offset <= 0xFFFF);
-        // Token.
+        // 令牌。
         const tok_lit: u8 = if (lit_len < 15) @truncate(lit_len) else 15;
         const tok_mat: u8 = if (total_match - min_match < 15) @truncate(total_match - min_match) else 15;
         try out.append(allocator, (tok_lit << 4) | tok_mat);
@@ -89,14 +89,14 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         if (total_match - min_match >= 15) try writeLen(&out, allocator, 15, total_match - min_match);
         anchor = lit_start + total_match;
         i = anchor;
-        // Repopulate hash at anchor-1 blend (optional; skip for simplicity, reset stride).
+        // 在 anchor-1 混合处重新填充 hash（可选；为简化跳过，重置步长）。
         if (i < mflimit) {
             const h2 = hash32(load32(input, i));
             table[h2] = i;
             has[h2] = true;
         }
     }
-    // Last literals.
+    // 最后一组 literals。
     const remaining = input.len - anchor;
     const tok_lit: u8 = if (remaining < 15) @truncate(remaining) else 15;
     try out.append(allocator, tok_lit << 4);
@@ -105,10 +105,10 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Hostile-input bound, same rationale as snappy's `max_decode_bytes`.
+/// hostile 输入上界，理由同 snappy 的 `max_decode_bytes`。
 const max_decode_bytes: usize = 1 << 30;
 
-/// Decode framing + raw LZ4 block. Returns owned buffer.
+/// 解码 framing + raw LZ4 block。返回拥有所有权的缓冲区。
 pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var pos: usize = 0;
     var uncompressed_len: usize = 0;
@@ -145,7 +145,7 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         @memcpy(out[written .. written + lit_len], input[pos .. pos + lit_len]);
         pos += lit_len;
         written += lit_len;
-        if (pos >= input.len) break; // last sequence ends with literals
+        if (pos >= input.len) break; // 最后一个序列以 literals 结尾
         if (pos + 2 > input.len) return error.Corruption;
         const offset: usize = @as(usize, input[pos]) | (@as(usize, input[pos + 1]) << 8);
         pos += 2;

@@ -1,8 +1,8 @@
-//! Block properties: per-table collectors + filters.
-//! Mirrors Pebble's block-property collector/filter API at the table level.
-//! Collectors observe KVs at build time; filters skip whole tables whose
-//! properties prove they hold no relevant keys. (Our eager SST reader
-//! derives standard properties on demand; custom collectors plug in here.)
+//! Block 属性：每表的 collector + filter。
+//! 对应 Pebble 的表级 block-property collector/filter API。
+//! Collector 在 build 时观察 KV；filter 跳过整表，当其属性证明不含
+//! 相关键。（本端口的 eager SST reader 按需派生标准属性；自定义
+//! collector 在此接入。）
 //!
 //! # 为什么要有表级属性与过滤器
 //!
@@ -62,61 +62,61 @@
 
 const std = @import("std");
 
-/// Aggregate properties of one table used by `Filter` decisions.
+/// 供 `Filter` 决策使用的单表聚合属性。
 pub const TableProperties = struct {
-    /// Number of entries in the table.
+    /// 表中的条目数。
     num_entries: usize = 0,
-    /// User-data bytes in the table.
+    /// 表中的用户数据字节数。
     data_bytes: u64 = 0,
-    /// Smallest user key (borrowed, optional).
+    /// 最小 user key（借用，可选）。
     smallest_user: ?[]const u8 = null,
-    /// Largest user key (borrowed, optional).
+    /// 最大 user key（借用，可选）。
     largest_user: ?[]const u8 = null,
 };
 
 pub const CollectorError = std.mem.Allocator.Error;
 
-/// Observes KVs at build time and emits a property blob.
+/// 在 build 时观察 KV 并产出属性 blob。
 pub const Collector = struct {
-    /// Opaque collector state.
+    /// 不透明的 collector 状态。
     ctx: ?*anyopaque = null,
-    /// Collector identity.
+    /// Collector 身份。
     name_fn: *const fn () []const u8,
-    /// Observe one KV.
+    /// 观察一个 KV。
     add_fn: *const fn (ctx: ?*anyopaque, key: []const u8, value: []const u8) CollectorError!void,
-    /// Finalize into an owned property blob.
+    /// 定稿为拥有所有权的属性 blob。
     finish_fn: *const fn (ctx: ?*anyopaque, out: *std.ArrayList(u8), gpa: std.mem.Allocator) CollectorError!void,
-    /// Optional reset between tables.
+    /// 表间可选重置。
     reset_fn: ?*const fn (ctx: ?*anyopaque) void = null,
 
-    /// Collector identity name.
+    /// Collector 身份名称。
     pub fn name(self: *const Collector) []const u8 {
         return self.name_fn();
     }
 };
 
-/// Property filter: return true if the table MAY contain relevant keys.
+/// 属性 filter：表可能包含相关键时返回 true。
 pub const Filter = struct {
-    /// Opaque filter state.
+    /// 不透明的 filter 状态。
     ctx: ?*anyopaque = null,
-    /// Filter identity.
+    /// Filter 身份。
     name_fn: *const fn () []const u8,
-    /// Conservative intersection predicate.
+    /// 保守的相交谓词。
     intersects_fn: *const fn (ctx: ?*anyopaque, props: *const TableProperties) bool,
 
-    /// True when the table may hold relevant keys (fail-open).
+    /// 表可能持有相关键时为 true（fail-open）。
     pub fn intersects(self: *const Filter, props: *const TableProperties) bool {
         return self.intersects_fn(self.ctx, props);
     }
 };
 
-/// Prefix filter: only tables whose [smallest,largest] overlaps the prefix
-/// range can match. Built over TableProperties min/max.
+/// 前缀 filter：仅 [smallest,largest] 与前缀范围重叠的表才能匹配。
+/// 基于 TableProperties 的 min/max 构建。
 pub const PrefixFilter = struct {
-    /// Prefix to test against table key span.
+    /// 待测的表键跨度前缀。
     prefix: []const u8,
 
-    /// Filter matching tables whose key span can contain the prefix.
+    /// 匹配键跨度可能包含该前缀的表的 filter。
     pub fn filter(self: *PrefixFilter) Filter {
         return .{
             .ctx = self,
@@ -130,15 +130,15 @@ pub const PrefixFilter = struct {
                     const pf: *PrefixFilter = @ptrCast(@alignCast(ctx.?));
                     const lo = props.smallest_user orelse return true;
                     const hi = props.largest_user orelse return true;
-                    // Overlap [lo,hi] with prefix range [prefix, prefix+0xff..]?
-                    // Conservative: table matches if hi >= prefix and lo <= prefix_end.
+                    // [lo,hi] 与前缀范围 [prefix, prefix+0xff..] 重叠？
+                    // 保守：表匹配条件为 hi >= prefix 且 lo <= prefix_end。
                     if (std.mem.order(u8, hi, pf.prefix) == .lt) return false;
-                    // prefix_end = prefix with last byte incremented (approx upper bound).
-                    // If lo > prefix and doesn't start with prefix, it may still be
-                    // beyond the prefix range; check startsWith on bounds.
+                    // prefix_end = prefix 最后一个字节递增（近似上界）。
+                    // 若 lo > prefix 且不以 prefix 开头，它仍可能
+                    // 超出前缀范围；按边界检查 startsWith。
                     if (std.mem.startsWith(u8, lo, pf.prefix)) return true;
                     if (std.mem.startsWith(u8, hi, pf.prefix)) return true;
-                    // lo < prefix <= hi (straddles) => may contain.
+                    // lo < prefix <= hi（跨接）=> 可能包含。
                     if (std.mem.order(u8, lo, pf.prefix) == .lt) return true;
                     return false;
                 }

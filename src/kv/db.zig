@@ -1,6 +1,6 @@
-//! DB: Pebble-compatible LSM key-value store.
+//! DB：Pebble 兼容的 LSM key-value store。
 //! MemTable + WAL + SSTables + Manifest + Leveled compaction +
-//! snapshots, batches, iterators, checkpoints. zig-modern style.
+//! snapshots、batches、iterators、checkpoints。zig-modern 风格。
 
 const std = @import("std");
 const keys = @import("keys.zig");
@@ -27,9 +27,9 @@ pub const Batch = batch_mod.Batch;
 pub const DBIterator = iterator_mod.DBIterator;
 pub const IterOptions = iterator_mod.IterOptions;
 
-// Compaction file-building types live in `compaction.zig` (pure helpers,
-// independently testable). Aliases keep the orchestrator code below
-// readable without a prefix on every line.
+// Compaction 文件构建类型位于 `compaction.zig`（纯辅助，
+// 可独立测试）。别名让下方 orchestrator 代码
+// 不必每行加前缀即可读。
 const CompactEntry = compaction_mod.Entry;
 const BuiltFile = compaction_mod.BuiltFile;
 
@@ -68,51 +68,51 @@ pub const DB = struct {
     file_cache: filecache_mod.FileCache,
     block_cache: util.BlockCache,
     closed: bool,
-    /// True once on-disk state diverges from the last persist; lets `close`
-    /// skip redundant rewrites on read-only workloads.
+    /// 磁盘状态与上次持久化分叉后为 true；让 `close`
+    /// 在只读 workload 上跳过冗余重写。
     dirty: bool,
     metrics: Metrics,
-    /// First-committer-wins index: user key -> last point-commit seq.
-    /// Populated only while transactions are active (zero-cost autocommit
-    /// fast path otherwise); pruned to the oldest active txn begin.
+    /// First-committer-wins 索引：user key -> last point-commit seq。
+    /// 仅在 transaction 活跃时填充（否则零成本 autocommit
+    /// 快速路径）；裁剪到最老活跃 txn begin。
     recent_writes: std.StringHashMapUnmanaged(keys.SequenceNum),
-    /// Live transactions for FCW + row locks (ids unique, begins dupable).
+    /// FCW + 行锁的 live transactions（id 唯一，begin 可重复）。
     active_txns: std.ArrayList(ActiveTxn),
-    /// Next transaction id (0 = none).
+    /// 下一个 transaction id（0 = none）。
     next_txn_id: u64,
-    /// Row locks: user key -> holder txn id (strict 2PL holding: released
-    /// at commit/rollback only; stale holders impossible by construction).
+    /// 行锁：user key -> holder txn id（严格 2PL 持有：仅在
+    /// commit/rollback 时释放；构造上不可能有 stale holder）。
     row_locks: std.StringHashMapUnmanaged(u64),
-    /// Pending unique-index prefixes: colenc prefix bytes -> {owner, cursor}.
-    /// A UNIQUE insert registers its prefix before writing; concurrent
-    /// same-value inserts fail fast (NOWAIT) instead of slipping past each
-    /// other into a commit-time duplicate neither FCW key check can see
-    /// (different PKs => different keys). Released with the owner's locks.
+    /// 待处理的 unique-index 前缀：colenc 前缀字节 -> {owner, cursor}。
+    /// UNIQUE insert 在写入前注册其前缀；并发同值 insert
+    /// fast-fail（NOWAIT）而非滑过彼此进入 commit-time 重复——
+    /// FCW key 检查看不到（不同 PK => 不同 key）。随 owner 的锁释放。
+    /// （不同 PK => 不同 key）。随 owner 的锁释放。
     pending_unique: std.StringHashMapUnmanaged(PendingUnique),
-    /// Last seq consumed by a committed range op batch (0 if none).
-    /// A concurrent range write conservatively conflicts with every active
-    /// point txn (ranges are not point-indexed).
+    /// 已提交 range op batch 消费的 last seq（无则 0）。
+    /// 并发 range 写保守地与所有活跃 point txn 冲突
+    /// （range 不按 point 索引）。
     last_range_seq: keys.SequenceNum,
 
     // ---------------------------------------------------------------
-    // Open / Close
+    // 打开 / 关闭
     // ---------------------------------------------------------------
 
-    /// Open or create a database, replaying WALs into the active memtable.
-    /// The caller owns the returned pointer until `close`.
+    /// 打开或创建数据库，把 WAL replay 进活跃 memtable。
+    /// 调用方拥有返回的指针直到 `close`。
     pub fn open(allocator: std.mem.Allocator, io: std.Io, dirname: []const u8, opts: Options) !*DB {
-        // Loud config check first: a typo'd merger/comparer name must fail
-        // here, not silently boot with different merge semantics.
+        // 先做大声配置检查：拼写错的 merger/comparer 名字必须在这里失败，
+        // 而非静默以不同 merge 语义启动。
         try opts.validate();
         const dir = std.Io.Dir.cwd();
-        // Read-only opens must not create anything as a side effect.
+        // 只读打开不得产生任何副作用。
         if (!opts.read_only) {
             dir.createDirPath(io, dirname) catch |err| switch (err) {
                 error.PathAlreadyExists => {},
                 else => |e| return e,
             };
         }
-        // Check existence via MANIFEST
+        // 通过 MANIFEST 检查存在性
         const existing = try manifest.Version.load(allocator, io, dir, dirname);
         if (existing == null and (!opts.create_if_missing or opts.read_only)) return error.FileNotFound;
         if (existing != null and opts.error_if_exists) {
@@ -134,8 +134,8 @@ pub const DB = struct {
             ver = e.version;
             next_file = e.next_file;
             last_seq = e.last_seq;
-            // Ratchet-only: adopt the requested version when newer, but never
-            // downgrade below the stored one. The branches below persist it.
+            // 仅 ratchet：请求版本更新时采纳，但绝不
+            // 低于已存储版本。下方分支持久化它。
             if (@intFromEnum(e.format) > @intFromEnum(fmt_ver)) fmt_ver = e.format;
         } else {
             ver = manifest.Version.init(allocator);
@@ -171,8 +171,8 @@ pub const DB = struct {
             .last_range_seq = 0,
         };
 
-        // Replay existing WALs (try file nums 1..next_file+4).
-        // Collect batches per log in order.
+        // Replay 现有 WAL（尝试文件号 1..next_file+4）。
+        // 按顺序收集每个 log 的 batch。
         const ReplaySpan = struct { start: []u8, end: []u8, seq: keys.SequenceNum };
         var replay_spans: std.ArrayList(ReplaySpan) = .empty;
         defer {
@@ -186,7 +186,7 @@ pub const DB = struct {
         var has_live_logs = false;
         var n: u64 = 1;
         const upper: u64 = if (next_file < 4) 8 else next_file + 4;
-        // Temporary memtable to replay into (single).
+        // Replay 用的临时 memtable（单个）。
         var replay_mem = try memtable.MemTable.init(allocator, 0, opts.memtable_backend);
         var adopted = false;
         defer {
@@ -212,23 +212,23 @@ pub const DB = struct {
             for (rl.items) |payload| {
                 var b = batch_mod.Batch.decode(allocator, payload) catch continue;
                 defer b.deinit();
-                // apply with stored seqs (points -> mem, spans -> keyspan stores)
+                // 用存储的 seq 应用（points -> mem，spans -> keyspan stores）
                 const base = if (b.seq == 0) replayed_max + 1 else b.seq;
                 for (b.ops.items, 0..) |*op, idx| {
                     const s: keys.SequenceNum = base + @as(u64, @intCast(idx));
-                    // OOM here must fail open loudly: skipping one op would
-                    // silently lose a write that the WAL claims is durable.
+                    // 此处 OOM 必须大声 fail open：跳过一个 op 会
+                    // 静默丢失 WAL 声称 durable 的写入。
                     try replay_mem.put(s, op.kind, op.key, op.value);
                     if (s > replayed_max) replayed_max = s;
                 }
                 var rseq = base + @as(u64, @intCast(b.pointLen()));
                 for (b.range_dels.items) |*rd| {
-                    // Same rule: a dropped tombstone resurrects deleted data.
+                    // 同样规则：丢弃的 tombstone 会复活已删除数据。
                     try self.range_dels.add(rd.start, rd.end, rseq);
                     if (rseq > replayed_max) replayed_max = rseq;
-                    // Remember for eager-DEL re-materialization below: point
-                    // DELs are WAL-bypassed, so the spans alone would not
-                    // shadow SST-resident keys after a restart.
+                    // 记住下方 eager-DEL 重物化：point DEL 是 WAL-bypassed，
+                    // 因此仅 spans 在重启后不会遮蔽 SST 中的 key。
+                    // 仅 spans 在重启后不会遮蔽 SST 中的 key。
                     const sd = try allocator.dupe(u8, rd.start);
                     errdefer allocator.free(sd);
                     const ed = try allocator.dupe(u8, rd.end);
@@ -243,24 +243,24 @@ pub const DB = struct {
                     if (rseq > replayed_max) replayed_max = rseq;
                     rseq += 1;
                 }
-                // log_data is WAL-only; skip replay.
-                // remove replayed log if it belongs to flushed data? keep for now;
-                // logs for flushed memtables should have been deleted at flush time,
-                // so any remaining log is live.
+                // log_data 仅 WAL；跳过 replay。
+                // 若 replayed log 属于已 flush 数据则移除？暂保留；
+                // 已 flush memtable 的 log 应在 flush 时删除，
+                // 因此剩余 log 都是 live 的。
             }
         }
         self.last_seq = replayed_max;
-        // Load persisted keyspans, then WAL replay above already added newer spans.
-        // (Duplicates with same seq are harmless idempotent covers.)
+        // 加载持久化的 keyspan，上方 WAL replay 已加入更新的 spans。
+        // （相同 seq 的重复是无害的幂等覆盖。）
         try self.loadKeyspans();
 
         if (has_live_logs) {
-            // Adopt replayed mem as active; assign it a fresh log number.
+            // 把 replayed mem 采纳为活跃；分配新的 log number。
             const m = try allocator.create(memtable.MemTable);
             errdefer {
-                // open() failing after adoption must not leak the memtable:
-                // self is destroyed without close(), so free it here.
-                // (The `adopted` flag keeps the outer replay_mem defer off.)
+                // 采纳后 open() 失败不得泄漏 memtable：
+                // self 在无 close() 的情况下被销毁，因此这里释放。
+                // （`adopted` 标志使外层 replay_mem defer 失效。）
                 m.deinit();
                 allocator.destroy(m);
             }
@@ -270,14 +270,14 @@ pub const DB = struct {
             self.mem = m;
             self.wal_num = self.next_file;
             self.next_file += 1;
-            // Rebuild WAL content from replay? No - create fresh WAL containing
-            // nothing; replayed data is in mem but not in new WAL. To keep
-            // durability, we should write current mem contents into new WAL.
-            // Simplest: keep old logs AND new log; on flush we delete per-mem logs.
-            // For now, leave new WAL empty; durability of replayed data relies on
-            // old log files still present. That's fine.
-            // Re-materialize eager point DELs at their original tombstone seqs
-            // (snapshot-exact, no last_seq change needed).
+            // 从 replay 重建 WAL 内容？不——创建空的新 WAL；
+            // replayed 数据在 mem 中但不在新 WAL。为保持 durable，
+            // 应把当前 mem 内容写入新 WAL。
+            // 最简单：保留旧 logs 与新 log；flush 时按 mem 删除。
+            // 目前新 WAL 留空；replayed 数据的 durable 依赖
+            // 旧 log 文件仍存在。可以。
+            // 在原始 tombstone seq 处重物化 eager point DEL
+            // （snapshot-exact，无需改变 last_seq）。
             for (replay_spans.items) |*sp| {
                 try self.materializeRangeDel(sp.start, sp.end, sp.seq);
             }
@@ -286,8 +286,8 @@ pub const DB = struct {
             const m = try allocator.create(memtable.MemTable);
             var m_init = false;
             errdefer {
-                // init() cleans itself on failure (see MemTable.init), so only
-                // deinit once the table was actually constructed.
+                // init() 失败时自行清理（见 MemTable.init），因此仅
+                // 在表确实构造后 deinit。
                 if (m_init) m.deinit();
                 allocator.destroy(m);
             }
@@ -301,30 +301,30 @@ pub const DB = struct {
         return self;
     }
 
-    /// Flush WAL state, persist metadata and free everything including `self`.
-    /// Best-effort durability: persist failures are swallowed (logged
-    /// nowhere — there is no logger here). Use only on paths where the
-    /// caller cannot propagate an error (plain `defer`); anywhere
-    /// durability matters, call `closeWithError` instead.
+    /// Flush WAL 状态，持久化元数据并释放一切包括 `self`。
+    /// 尽力 durable：持久化失败被吞掉（这里没有 logger）。
+    /// 仅在调用方无法传播错误的路径使用（plain `defer`）；
+    /// durable 重要的地方调用 `closeWithError`。
+    /// durable 重要的地方调用 `closeWithError`。
     pub fn close(self: *DB) void {
         self.closeWithError() catch {};
     }
 
-    /// Fallible close: persists dirty state and REPORTS failures instead of
-    /// swallowing them (full disk, vanished directory, permission loss —
-    /// all loud). Resources are freed on every path: a persist failure
-    /// returns the error AND still releases everything (the error is about
-    /// data, never about leaks). Ownership note: like `close`, this call
-    /// CONSUMES the handle (`self` is destroyed) — never touch `db` again
-    /// afterwards, on success or on failure. The recommended caller pattern
-    /// is `defer db.close()` as the safety net plus a trailing
-    /// `try db.syncAll()` on the success path (the deferred close then
-    /// finds nothing dirty and just frees; on early error returns the net
-    /// still frees best-effort).
+    /// 可失败的 close：持久化 dirty 状态并报告失败，而非
+    /// 吞掉（磁盘满、目录消失、权限丢失——
+    /// 全部大声）。所有路径都释放资源：持久化失败
+    /// 返回错误并仍释放一切（错误关乎数据，
+    /// 绝不关乎泄漏）。所有权说明：与 `close` 一样，此调用
+    /// 消耗 handle（`self` 被销毁）——之后绝不触碰 `db`，
+    /// 成功或失败都是。推荐调用模式：
+    /// `defer db.close()` 作安全网，加上尾随
+    /// 成功路径的 `try db.syncAll()`（deferred close 此时
+    /// 发现无 dirty 只释放；早期错误返回净额
+    /// 仍尽力释放）。
     pub fn closeWithError(self: *DB) !void {
         if (self.closed) return;
         self.closed = true;
-        // Persist first so a failure still frees everything below.
+        // 先持久化，以便失败时仍释放下方一切。
         if (!self.opts.read_only and self.dirty) {
             errdefer self.freeResources();
             try self.syncWal();
@@ -334,10 +334,10 @@ pub const DB = struct {
         self.freeResources();
     }
 
-    /// Persist all dirty state WITHOUT closing (the fallible half of close).
-    /// On success `dirty` clears, so a later `close()` only frees. Lets a
-    /// caller report durability failures loudly while keeping the plain
-    /// `defer db.close()` safety net (which alone cannot propagate errors).
+    /// 在不关闭的情况下持久化所有 dirty 状态（close 的可失败半边）。
+    /// 成功时 `dirty` 清除，因此后续 `close()` 只释放。让调用方
+    /// 大声报告 durable 失败，同时保留 plain
+    /// `defer db.close()` 安全网（它单独无法传播错误）。
     pub fn syncAll(self: *DB) !void {
         if (self.closed) return;
         if (self.opts.read_only or !self.dirty) return;
@@ -347,7 +347,7 @@ pub const DB = struct {
         self.dirty = false;
     }
 
-    /// Release all owned state and destroy `self` (infallible half of close).
+    /// 释放所有 owned 状态并销毁 `self`（close 的不可失败半边）。
     fn freeResources(self: *DB) void {
         self.mem.deinit();
         self.allocator.destroy(self.mem);
@@ -388,12 +388,12 @@ pub const DB = struct {
         if (self.opts.read_only) return error.ReadOnly;
     }
 
-    /// Directory holding this DB's WAL files (Options.wal_dir or the DB dir).
+    /// 保存此 DB 的 WAL 文件的目录（Options.wal_dir 或 DB 目录）。
     fn walDir(self: *const DB) []const u8 {
         return self.opts.wal_dir orelse self.dirname;
     }
 
-    /// fsync an existing file by path (durability for just-written data).
+    /// 按路径 fsync 已存在的文件（为刚写入数据 durable）。
     fn fsyncPath(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
         var f = try dir.openFile(io, path, .{ .mode = .write_only });
         defer f.close(io);
@@ -405,10 +405,10 @@ pub const DB = struct {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         try self.version.encodeWithFormat(self.next_file, self.last_seq, self.format_version, &buf, self.allocator);
-        // Crash-safe replace: fsync a temp file, then atomically rename over
-        // MANIFEST (a torn in-place write would leave the DB unopenable).
-        // NOTE: no dir fsync available on this std version; a directory-entry
-        // loss on OS crash could hide the rename (file data itself is safe).
+        // crash-safe 替换：fsync 临时文件，然后原子 rename 覆盖
+        // MANIFEST（原地 torn 写会使 DB 不可打开）。
+        // 注意：此 std 版本无 dir fsync；OS 崩溃时目录项
+        // 丢失可能隐藏 rename（文件数据本身安全）。
         const mpath = try util.joinPath(self.allocator, self.dirname, "MANIFEST");
         defer self.allocator.free(mpath);
         const tpath = try util.joinPath(self.allocator, self.dirname, "MANIFEST.tmp");
@@ -423,7 +423,7 @@ pub const DB = struct {
         if (self.opts.paranoid_checks) try self.verifyManifest();
     }
 
-    /// Re-load the just-written manifest and compare watermarks (paranoid).
+    /// 重新加载刚写入的 manifest 并比较 watermark（paranoid）。
     fn verifyManifest(self: *DB) !void {
         const dir = std.Io.Dir.cwd();
         var check = (try manifest.Version.load(self.allocator, self.io, dir, self.dirname)) orelse return error.Corruption;
@@ -433,9 +433,9 @@ pub const DB = struct {
         if (check.version.numFiles() != self.version.numFiles()) return error.Corruption;
     }
 
-    /// Re-open a just-written table to verify magic/CRC/parse integrity.
-    /// Only runs with `paranoid_checks` (default on); bypasses the caches
-    /// for an independent read path.
+    /// 重新打开刚写入的表以校验 magic/CRC/解析完整性。
+    /// 仅在 `paranoid_checks` 时运行（默认开）；绕过缓存
+    /// 以获得独立读取路径。
     fn paranoidVerifyTable(self: *DB, file_num: u64) !void {
         if (!self.opts.paranoid_checks) return;
         const sp = try manifest.sstPath(self.allocator, self.dirname, file_num);
@@ -513,8 +513,8 @@ pub const DB = struct {
                     if (pos + 8 > data.len) break;
                     const sq = std.mem.readInt(u64, data[pos..][0..8], .little);
                     pos += 8;
-                    // Decode errors break (torn file); OOM propagates (a
-                    // dropped span would resurrect deleted data).
+                    // 解码错误中断（torn 文件）；OOM 传播（
+                    // 丢弃的 span 会复活已删除数据）。
                     try self.range_dels.add(st, en, sq);
                 }
             }
@@ -575,15 +575,15 @@ pub const DB = struct {
     }
 
     // ---------------------------------------------------------------
-    // Writes
+    // 写入
     // ---------------------------------------------------------------
 
-    /// Atomically commit a batch with default write options.
+    /// 用默认写选项原子提交 batch。
     pub fn apply(self: *DB, b: *Batch) !void {
         return self.applyWithOptions(b, .{});
     }
 
-    /// Atomically commit a batch, honoring sync/durability options.
+    /// 原子提交 batch，遵守 sync/durability 选项。
     pub fn applyWithOptions(self: *DB, b: *Batch, wopts: WriteOptions) !void {
         try self.checkWritable();
         if (b.isEmpty()) return;
@@ -600,13 +600,13 @@ pub const DB = struct {
         self.metrics.wal_bytes += enc.items.len;
         for (b.log_data.items) |d| self.metrics.log_data_bytes += d.len;
         _ = try self.mem.applyBatch(b, base);
-        // Range ops consume seqs after point ops, in stored order.
+        // Range ops 在 point ops 之后、按存储顺序消费 seq。
         var rseq = base + @as(u64, @intCast(b.pointLen()));
         for (b.range_dels.items) |*rd| {
             try self.range_dels.add(rd.start, rd.end, rseq);
-            // Eager materialization with SAME seq (snapshot-exact shadowing;
-            // no extra seq consumption). Ensures recovery even if RANGEDELS
-            // file is lost.
+            // Eager 物化使用相同 seq（snapshot-exact 遮蔽；
+            // 不消耗额外 seq）。即使 RANGEDELS 文件丢失也
+            // 能恢复。
             try self.materializeRangeDel(rd.start, rd.end, rseq);
             rseq += 1;
             self.metrics.range_dels += 1;
@@ -620,19 +620,19 @@ pub const DB = struct {
         }
         self.last_seq += @as(u64, @intCast(b.len()));
         self.metrics.keys_written += @as(u64, @intCast(b.pointLen()));
-        // Conflict-index bookkeeping AFTER durability (records exact seqs;
-        // no-ops entirely when no transaction is active).
+        // durable 之后的 conflict-index 记账（记录精确 seq；
+        // 无 transaction 活跃时完全 no-op）。
         try self.recordCommit(b, base);
         self.pruneRecentWrites();
         try self.maybeRotateAndFlush();
     }
 
-    /// Write point DELs (with `seq`, the tombstone's own seq) for all keys
-    /// currently covered by [start,end). Snapshot-exact: DEL visible iff
-    /// the tombstone is visible. WAL-bypassed durability helpers.
+    /// 为 [start,end) 当前覆盖的所有 key 写 point DEL（带 `seq`，
+    /// tombstone 自身的 seq）。Snapshot-exact：DEL 可见 iff
+    /// tombstone 可见。WAL-bypassed durable 辅助。
     fn materializeRangeDel(self: *DB, start: []const u8, end: []const u8, seq: keys.SequenceNum) !void {
-        // Bounded scan: files outside [start, end) are pruned before any
-        // I/O or copying, so small ranges over big DBs stay cheap.
+        // 有界扫描：边界/前缀之外的文件在任何 I/O 或拷贝前
+        // 被裁剪，因此大 DB 上的小 range 仍便宜。
         var it = try self.newIter(.{ .lower = start, .upper = end });
         defer it.deinit();
         it.seekToFirst();
@@ -650,12 +650,12 @@ pub const DB = struct {
         }
     }
 
-    /// Write one key/value pair.
+    /// 写一个 key/value 对。
     pub fn set(self: *DB, key: []const u8, value: []const u8) !void {
         return self.setWithOptions(key, value, .{});
     }
 
-    /// Write one key/value pair with explicit durability options.
+    /// 写一个 key/value 对，带显式 durability 选项。
     pub fn setWithOptions(self: *DB, key: []const u8, value: []const u8, wopts: WriteOptions) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -663,7 +663,7 @@ pub const DB = struct {
         try self.applyWithOptions(&b, wopts);
     }
 
-    /// Write a tombstone hiding all older versions of `key`.
+    /// 写 tombstone 隐藏 `key` 的所有旧版本。
     pub fn delete(self: *DB, key: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -671,7 +671,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Write a single-delete tombstone (simplified semantics: acts as DEL).
+    /// 写 single-delete tombstone（简化语义：表现为 DEL）。
     pub fn singleDelete(self: *DB, key: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -679,7 +679,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Write a sized tombstone; `value_size` is advisory WAL metadata.
+    /// 写 sized tombstone；`value_size` 是建议性 WAL 元数据。
     pub fn deleteSized(self: *DB, key: []const u8, value_size: u64) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -687,7 +687,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Append a merge operand (comma-appended over the base value).
+    /// 追加 merge operand（在 base value 上逗号追加）。
     pub fn merge(self: *DB, key: []const u8, value: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -695,12 +695,12 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Append WAL-only payload (never applied to the keyspace).
+    /// 追加 WAL-only payload（绝不应用到 keyspace）。
     pub fn logData(self: *DB, data: []const u8) !void {
         return self.logDataWithOptions(data, .{});
     }
 
-    /// Append WAL-only payload with explicit durability options.
+    /// 追加 WAL-only payload，带显式 durability 选项。
     pub fn logDataWithOptions(self: *DB, data: []const u8, wopts: WriteOptions) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -716,7 +716,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Set a range key over [start, end) with the given suffix.
+    /// 在 [start,end) 上设置带给定 suffix 的 range key。
     pub fn rangeKeySet(self: *DB, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -724,7 +724,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Clear one suffix of the range keys over [start, end).
+    /// 清除 [start,end) 上 range keys 的一个 suffix。
     pub fn rangeKeyUnset(self: *DB, start: []const u8, end: []const u8, suffix: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -732,7 +732,7 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Delete all range keys over [start, end).
+    /// 删除 [start,end) 上的所有 range keys。
     pub fn rangeKeyDelete(self: *DB, start: []const u8, end: []const u8) !void {
         var b = Batch.init(self.allocator);
         defer b.deinit();
@@ -740,47 +740,47 @@ pub const DB = struct {
         try self.apply(&b);
     }
 
-    /// Newest visible range-key SET covering `key` (null snapshot = latest).
+    /// 覆盖 `key` 的最新可见 range-key SET（null snapshot = latest）。
     pub fn rangeKeyLookup(self: *DB, key: []const u8, snapshot: ?keys.SequenceNum) ?*const keyspan_mod.RangeKey {
         const snap = snapshot orelse self.last_seq;
         return self.range_keys.lookup(key, snap);
     }
 
-    /// Empty non-indexed batch.
+    /// 空的非索引 batch。
     pub fn newBatch(self: *DB) Batch {
         return Batch.init(self.allocator);
     }
 
-    /// Empty non-indexed batch (size hint currently unused).
+    /// 空的非索引 batch（size hint 当前未用）。
     pub fn newBatchWithSize(self: *DB, size_hint: usize) Batch {
         _ = size_hint;
         return Batch.init(self.allocator);
     }
 
-    /// Empty batch readable/iterable before commit.
+    /// 提交前可读/可迭代的空 batch。
     pub fn newIndexedBatch(self: *DB) Batch {
         return Batch.initIndexed(self.allocator);
     }
 
-    /// Empty indexed batch (size hint currently unused).
+    /// 空的索引 batch（size hint 当前未用）。
     pub fn newIndexedBatchWithSize(self: *DB, size_hint: usize) Batch {
         _ = size_hint;
         return Batch.initIndexed(self.allocator);
     }
 
     fn maybeRotateAndFlush(self: *DB) !void {
-        // Narrow views: flush/compact decisions see only their own knobs.
+        // 窄视图：flush/compact 决策只看到自己的旋钮。
         const mem_opts = self.opts.memtableOptions();
         const cmp_opts = self.opts.compactionOptions();
         if (self.mem.approxSize() < mem_opts.size_bytes) return;
         if (self.immutables.items.len + 1 >= cmp_opts.l0_stop_writes_threshold) {
-            // stop-writes: force flush synchronously
+            // stop-writes：同步强制 flush
             try self.rotateMemtable();
             try self.flushImmutables();
             return;
         }
         try self.rotateMemtable();
-        // flush oldest synchronously to keep tests deterministic
+        // 同步 flush 最老以保持测试确定性
         try self.flushImmutables();
         try self.maybeAutoCompact();
     }
@@ -795,15 +795,15 @@ pub const DB = struct {
         self.log.reset();
         self.wal_num = new_log;
         self.dirty = true;
-        // A new WAL identity is allocated here; the file materializes on
-        // first sync (incremental WAL writes).
+        // 这里分配新的 WAL 身份；文件在
+        // 首次 sync 时物化（增量 WAL 写）。
         if (self.opts.listener.on_wal_created) |f| f(&.{ .file_num = new_log, .bytes = 0 });
         try self.syncWal();
         try self.persistManifest();
     }
 
     // ---------------------------------------------------------------
-    // Reads
+    // 读取
     // ---------------------------------------------------------------
 
     fn oldestSnapshot(self: *const DB) keys.SequenceNum {
@@ -819,7 +819,7 @@ pub const DB = struct {
         return m;
     }
 
-    /// Latest owned value for `key`, or null when absent/deleted.
+    /// `key` 的最新 owned value，或不存在/已删除时 null。
     pub fn get(self: *DB, key: []const u8) !?[]u8 {
         return self.getAt(key, self.last_seq);
     }
@@ -829,9 +829,9 @@ pub const DB = struct {
         found: ?[]u8,
     };
 
-    /// Fold one level's borrowed chain into the owned cross-level merge
-    /// accumulator (resolving blob handles). `.miss` continues descending;
-    /// `.found` terminates with an owned value (or tombstone null).
+    /// 把一个 level 的借用 chain 折叠进 owned 跨 level merge
+    /// 累加器（解析 blob 句柄）。`.miss` 继续下降；
+    /// `.found` 以 owned value（或 tombstone null）终止。
     fn foldLevelChain(self: *DB, key: []const u8, acc: *std.ArrayList([]u8), chain_opt: ?keys.Chain) !LevelFold {
         var chain = chain_opt orelse return .miss;
         defer chain.deinit(self.allocator);
@@ -847,12 +847,12 @@ pub const DB = struct {
         return .miss;
     }
 
-    /// Owned value for `key` as of `snapshot` (merge chains resolve cross-level).
+    /// `snapshot` 时 `key` 的 owned value（merge chains 跨 level 解析）。
     pub fn getAt(self: *DB, key: []const u8, snapshot: keys.SequenceNum) !?[]u8 {
         try self.checkOpen();
         self.metrics.keys_read += 1;
-        // Cross-level merge accumulation (newest-first). Merge-only segments
-        // continue descending; the first SET/DEL segment terminates the read.
+        // 跨 level merge 累积（newest-first）。仅 merge 的段
+        // 继续下降；第一个 SET/DEL 段终止读取。
         var acc: std.ArrayList([]u8) = .empty;
         defer {
             for (acc.items) |p| self.allocator.free(p);
@@ -877,7 +877,7 @@ pub const DB = struct {
             }
         }
         self.metrics.memtable_misses += 1;
-        // SSTs: L0 newest-first, then L1..L6
+        // SSTs：L0 newest-first，然后 L1..L6
         var li = self.version.levels[0].items.len;
         while (li > 0) {
             li -= 1;
@@ -888,7 +888,7 @@ pub const DB = struct {
         }
         for (1..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
-                // quick range check on user keys
+                // user keys 上的快速 range 检查
                 const sm = keys.InternalKey.decodeBorrowed(fm.smallest_enc) catch continue;
                 const lg = keys.InternalKey.decodeBorrowed(fm.largest_enc) catch continue;
                 if (keys.compareUser(key, sm.user_key) == .lt) continue;
@@ -909,7 +909,7 @@ pub const DB = struct {
         return dir.readFileAlloc(self.io, p, self.allocator, .unlimited);
     }
 
-    /// Borrowed open reader for a table, loading through both caches.
+    /// 表的借用打开 reader，经双缓存加载。
     pub fn getCachedReader(self: *DB, file_num: u64) !*sstable.TableReader {
         if (self.file_cache.lookup(file_num)) |r| {
             self.metrics.file_cache_hits += 1;
@@ -917,7 +917,7 @@ pub const DB = struct {
         }
         self.metrics.file_cache_misses += 1;
         const fm_tmp = blk: {
-            // Find meta for size hints (not strictly needed).
+            // 查找 meta 以获取 size hints（非严格需要）。
             for (0..manifest.num_levels) |lvl| {
                 for (self.version.levels[lvl].items) |*fm| {
                     if (fm.file_num == file_num) break :blk fm;
@@ -929,8 +929,8 @@ pub const DB = struct {
         const dir = std.Io.Dir.cwd();
         const p = try manifest.sstPath(self.allocator, self.dirname, file_num);
         defer self.allocator.free(p);
-        // Raw file bytes go through the block cache so repeat opens of the
-        // same table avoid disk reads (capacity 0 disables the cache).
+        // 原始文件字节经 block cache，因此重复打开同一
+        // 表避免磁盘读（capacity 0 禁用缓存）。
         var cache_key_buf: [32]u8 = undefined;
         const cache_key = std.fmt.bufPrint(&cache_key_buf, "sst-{d}", .{file_num}) catch "sst-?";
         var data: []u8 = undefined;
@@ -958,7 +958,7 @@ pub const DB = struct {
         return r;
     }
 
-    /// Drop all cached state for a deleted table (both caches).
+    /// 为已删除表丢弃所有缓存状态（双缓存）。
     fn evictCaches(self: *DB, file_num: u64) void {
         self.file_cache.evict(file_num);
         if (self.opts.block_cache_capacity == 0) return;
@@ -967,11 +967,11 @@ pub const DB = struct {
         self.block_cache.remove(cache_key);
     }
 
-    /// Resolve a possibly-blob-handled value to owned inline bytes.
-    /// Blob file images ride the block cache ("blob-<num>") so repeated
-    /// resolutions don't re-read the file. Non-handles pass through as-is;
-    /// a handle that fails to resolve (missing file, bad record, key or
-    /// length mismatch) is corruption, never a silent garbage value.
+    /// 把可能带 blob 句柄的值解析为 owned inline 字节。
+    /// Blob 文件镜像经 block cache（'blob-<num>'），因此重复
+    /// 解析不重读文件。非句柄原样通过；
+    /// 无法解析的句柄（文件缺失、坏记录、key 或
+    /// 长度不匹配）是损坏，绝不静默垃圾值。
     fn resolveValue(self: *DB, key: []const u8, value: []const u8) ![]u8 {
         const h = blob_mod.BlobHandle.decode(value) orelse return self.allocator.dupe(u8, value);
         const use_cache = self.opts.block_cache_capacity > 0;
@@ -989,7 +989,7 @@ pub const DB = struct {
         }
         const path = try blob_mod.blobPath(self.allocator, self.dirname, h.file_num);
         defer self.allocator.free(path);
-        // A missing blob file behind a live handle is a dangling reference.
+        // live 句柄背后的缺失 blob 文件是悬空引用。
         const data = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .unlimited) catch |err| switch (err) {
             error.FileNotFound => return error.Corruption,
             else => |e| return e,
@@ -1001,7 +1001,7 @@ pub const DB = struct {
         return self.resolveFromBlobImage(key, data, &h);
     }
 
-    /// Parse one record out of a blob file image with handle validation
+    /// 从 blob 文件镜像按句柄校验解析一条记录
     /// (key + length). Any mismatch is corruption.
     fn resolveFromBlobImage(self: *DB, key: []const u8, image: []const u8, h: *const blob_mod.BlobHandle) ![]u8 {
         const rec = try blob_mod.readRecordFromData(self.allocator, image, h.offset);
@@ -1017,8 +1017,8 @@ pub const DB = struct {
         return rec.value;
     }
 
-    /// Borrowed chain from one SST (slices borrow from the cached reader;
-    /// consumed transiently by `foldLevelChain` within a single read).
+    /// 一个 SST 的借用 chain（切片借用缓存 reader；
+    /// 由单次读中的 `foldLevelChain` 瞬时消费）。
     fn sstGetChain(self: *DB, fm: *const manifest.FileMeta, key: []const u8, snapshot: keys.SequenceNum) !?keys.Chain {
         const r = self.getCachedReader(fm.file_num) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -1029,12 +1029,12 @@ pub const DB = struct {
     }
 
     // ---------------------------------------------------------------
-    // Iterators & snapshots
+    // 迭代器与 snapshots
     // ---------------------------------------------------------------
 
-    /// True iff a table's key span can contribute to an iteration with the
-    /// given bounds/prefix. Snapshot-independent, so skipping is exact:
-    /// any key the file could contribute lies inside its span.
+    /// 当且仅当表的 key span 能为给定 bounds/prefix 的迭代
+    /// 贡献。与 snapshot 无关，因此跳过是精确的：
+    /// 文件可能贡献的任何 key 都在其 span 内。
     fn fileRelevantForIter(fm: *const manifest.FileMeta, lower: ?[]const u8, upper: ?[]const u8, prefix: ?[]const u8) bool {
         const sm = keys.InternalKey.decodeBorrowed(fm.smallest_enc) catch return true;
         const lg = keys.InternalKey.decodeBorrowed(fm.largest_enc) catch return true;
@@ -1053,22 +1053,22 @@ pub const DB = struct {
         return true;
     }
 
-    /// Detached snapshot iterator over the whole keyspace.
-    /// Cost is O(matching entries): file spans outside the bounds/prefix are
-    /// skipped without I/O, but everything retained is duped and sorted up
-    /// front (no lazy merge iterator yet).
+    /// 整个 keyspace 的 detached snapshot 迭代器。
+    /// 成本 O(匹配条目)：边界/前缀之外的文件跨度
+    /// 无需 I/O 即跳过，但保留的全部 dup 并 upfront 排序
+    /// （尚无惰性 merge 迭代器）。
     pub fn newIter(self: *DB, opts: IterOptions) !DBIterator {
         try self.checkOpen();
         var o = opts;
-        // Reads always resolve through the configured operator.
+        // 读取始终通过配置的 operator 解析。
         o.merger = self.opts.merger();
         if (o.snapshot == keys.kMaxSequenceNum and opts.snapshot == keys.kMaxSequenceNum) {
-            // default: current seq (caller passing default gets latest)
+            // 默认：当前 seq（调用方传默认得到最新）
             o.snapshot = self.last_seq;
         }
         var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
         defer borrowed.deinit(self.allocator);
-        // memtables
+        // memtables（内存表）
         {
             var it = self.mem.iterator();
             while (it.valid()) : (it.next()) {
@@ -1081,12 +1081,12 @@ pub const DB = struct {
                 try borrowed.append(self.allocator, .{ .enc_key = it.key(), .value = it.value() });
             }
         }
-        // SSTs via the shared reader cache; files outside the
-        // bounds/prefix span are skipped without any I/O or copying.
-        // Every entry is duped into `tmps` immediately: a later cache lookup
-        // in this same loop may evict an earlier file, so borrowing reader
-        // memory across iterations would dangle (use-after-free).
-        // Blob handles resolve eagerly (temps freed after init dupes).
+        // SST 通过共享 reader cache；边界/前缀跨度之外的
+        // 文件无需任何 I/O 或拷贝即跳过。
+        // 每条条目立即 dup 进 `tmps`：本循环中后续 cache 查找
+        // 可能淘汰更早的文件，因此跨迭代借用 reader
+        // 内存会悬空（use-after-free）。
+        // Blob 句柄 eager 解析（init dup 后释放 temps）。
         var tmps: std.ArrayList([]u8) = .empty;
         defer {
             for (tmps.items) |b| self.allocator.free(b);
@@ -1118,8 +1118,8 @@ pub const DB = struct {
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
 
-    /// Iterator with table-property pre-filtering: whole SSTs whose
-    /// properties prove irrelevance are skipped before decoding.
+    /// 带表属性预过滤的迭代器：整张 SST 若属性证明
+    /// 无关则在解码前跳过。
     pub fn newIterWithPropertyFilter(self: *DB, opts: IterOptions, filter: *const blockprop_mod.Filter) !DBIterator {
         try self.checkOpen();
         var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
@@ -1136,8 +1136,8 @@ pub const DB = struct {
                 try borrowed.append(self.allocator, .{ .enc_key = it.key(), .value = it.value() });
             }
         }
-        // See newIter: entries are duped per file because later cache
-        // lookups in this loop may evict earlier borrowed readers.
+        // 见 newIter：每文件 dup 条目，因为本循环中后续 cache
+        // 查找可能淘汰更早借用的 reader。
         var tmps2: std.ArrayList([]u8) = .empty;
         defer {
             for (tmps2.items) |b| self.allocator.free(b);
@@ -1154,7 +1154,7 @@ pub const DB = struct {
                     .smallest_user = st.smallest_user,
                     .largest_user = st.largest_user,
                 };
-                if (!filter.intersects(&props)) continue; // skip whole table
+                if (!filter.intersects(&props)) continue; // 跳过整表
                 for (r.all_entries.items) |*e| {
                     const kd = try self.allocator.dupe(u8, e.enc_key);
                     tmps2.append(self.allocator, kd) catch |err| {
@@ -1179,19 +1179,19 @@ pub const DB = struct {
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
 
-    /// Active merge operator (for transaction merge-folding, etc.).
+    /// 活跃 merge operator（用于 transaction merge-folding 等）。
     pub fn merger(self: *const DB) *const @import("merger.zig").Merger {
         return self.opts.merger();
     }
 
-    /// Pin the current sequence number for consistent reads.
+    /// 钉住当前序号以获得一致读。
     pub fn newSnapshot(self: *DB) !Snapshot {
         try self.checkOpen();
         try self.snapshots.append(self.allocator, self.last_seq);
         return .{ .seq = self.last_seq };
     }
 
-    /// Release a snapshot (idempotent).
+    /// 释放 snapshot（幂等）。
     pub fn releaseSnapshot(self: *DB, snap: *Snapshot) void {
         if (snap.closed) return;
         snap.closed = true;
@@ -1203,33 +1203,33 @@ pub const DB = struct {
         }
     }
 
-    /// Live transaction record (id unique per DB lifetime).
+    /// Live transaction 记录（DB 生命周期内 id 唯一）。
     pub const ActiveTxn = struct {
         id: u64,
         begin_seq: keys.SequenceNum,
     };
 
-    /// One pending UNIQUE prefix registration.
+    /// 一个待处理的 UNIQUE 前缀注册。
     pub const PendingUnique = struct {
         owner: u64, // holder txn id
-        cursor: usize, // holder batch length at registration (rollback cursor)
+        cursor: usize, // 注册时 holder batch 长度（rollback 游标）
     };
 
-    /// Allocate a fresh transaction id.
+    /// 分配新的 transaction id。
     pub fn nextTxnId(self: *DB) u64 {
         const id = self.next_txn_id;
         self.next_txn_id += 1;
         return id;
     }
 
-    /// Register a transaction for first-committer-wins tracking.
+    /// 注册 transaction 以跟踪 first-committer-wins。
     pub fn registerTxn(self: *DB, id: u64, begin_seq: keys.SequenceNum) !void {
         try self.active_txns.append(self.allocator, .{ .id = id, .begin_seq = begin_seq });
     }
 
-    /// Unregister a transaction: drops its FCW entry and releases all row
-    /// locks it still holds (commit/rollback/deinit all funnel here, so a
-    /// lock can never outlive its holder — stale-holder checks unneeded).
+    /// 注销 transaction：丢弃其 FCW 条目并释放它仍持有的
+    /// 所有行锁（commit/rollback/deinit 都汇集这里，因此锁
+    /// 绝不会比 holder 存活得更久——stale-holder 检查不必）。
     pub fn unregisterTxn(self: *DB, id: u64) void {
         for (self.active_txns.items, 0..) |t, i| {
             if (t.id == id) {
@@ -1237,9 +1237,9 @@ pub const DB = struct {
                 break;
             }
         }
-        // Two-phase (map mutation invalidates live iterators). OOM here
-        // releases what was collected and still prunes: cleanup paths must
-        // not abort midway leaving stale locks behind.
+        // 两阶段（map 变更使 live 迭代器失效）。此处 OOM
+        // 释放已收集的并仍裁剪：清理路径不得中途
+        // 中止留下 stale 锁。
         var held: std.ArrayList([]const u8) = .empty;
         defer held.deinit(self.allocator);
         var lit = self.row_locks.iterator();
@@ -1256,7 +1256,7 @@ pub const DB = struct {
         self.pruneRecentWrites();
     }
 
-    /// True iff `id` belongs to a live transaction.
+    /// 当且仅当 `id` 属于 live transaction。
     fn txnLive(self: *const DB, id: u64) bool {
         for (self.active_txns.items) |t| {
             if (t.id == id) return true;
@@ -1264,10 +1264,10 @@ pub const DB = struct {
         return false;
     }
 
-    /// Take the row lock for `id` (fail-fast NOWAIT): locked by another
+    /// 为 `id` 取行锁（fail-fast NOWAIT）：被其它
     /// live txn -> `error.LockConflict`. Own locks re-enter freely.
-    /// Stale entries (holder gone) are treated as free — they cannot occur
-    /// (unregister releases), the check is defense in depth.
+    /// Stale 条目（holder 已消失）视为 free——不可能发生
+    /// （unregister 会释放），此检查是纵深防御。
     pub fn tryLock(self: *DB, key: []const u8, id: u64) !void {
         if (self.row_locks.get(key)) |holder| {
             if (holder != id and self.txnLive(holder)) return error.LockConflict;
@@ -1279,17 +1279,17 @@ pub const DB = struct {
         gop.value_ptr.* = id;
     }
 
-    /// True iff `key` is locked by a live txn other than `id`.
+    /// 当且仅当 `key` 被 `id` 之外的 live txn 锁定。
     pub fn lockedByOther(self: *const DB, key: []const u8, id: u64) bool {
-        // Fast path: no locks anywhere (common case) costs one branch.
+        // 快速路径：任何地方都无锁（常见情况）只需一个分支。
         if (self.row_locks.count() == 0) return false;
         const holder = self.row_locks.get(key) orelse return false;
         if (holder == id) return false;
         return self.txnLive(holder);
     }
 
-    /// Fail iff a *live other* txn pends the same unique prefix (fail-fast
-    /// NOWAIT; own entries and dead owners pass). Zero means "no txn".
+    /// 当 *其它 live* txn 挂起相同 unique 前缀时失败（fail-fast
+    /// NOWAIT；自身条目与 dead owner 通过）。0 表示“无 txn”。
     pub fn checkUniquePending(self: *const DB, prefix: []const u8, me: u64) !void {
         if (self.pending_unique.count() == 0) return;
         const pend = self.pending_unique.get(prefix) orelse return;
@@ -1297,10 +1297,10 @@ pub const DB = struct {
         if (self.txnLive(pend.owner)) return error.LockConflict;
     }
 
-    /// Claim a unique prefix for `owner`: fail-fast on other live owners,
-    /// first-wins on re-claim (a re-claimed prefix keeps its earliest cursor
-    /// so savepoint truncation cannot strand a still-buffered row
-    /// unprotected). Call only after the prefix passed all other checks.
+    /// 为 `owner` 声明 unique 前缀：对其它 live owner fail-fast，
+    /// 重声明 first-wins（重声明的前缀保留最早游标，
+    /// 以便 savepoint 截断不能让仍缓冲的行
+    /// 失去保护）。仅在前缀通过所有其它检查后调用。
     pub fn claimUnique(self: *DB, prefix: []const u8, owner: u64, cursor: usize) !void {
         try self.checkUniquePending(prefix, owner);
         if (self.pending_unique.contains(prefix)) return;
@@ -1309,12 +1309,12 @@ pub const DB = struct {
         try self.pending_unique.put(self.allocator, kd, .{ .owner = owner, .cursor = cursor });
     }
 
-    /// Drop our pending prefixes registered at/after `cursor` (savepoint
-    /// rollback; cursors compare only within one owner). `>=` because the
-    /// first statement after the savepoint registers exactly at its length
-    /// (checks run before that statement's sink writes). OOM mid-collect
-    /// keeps the leftovers: they over-block (fail-safe) until the owner's
-    /// commit/rollback sweeps them — never under-block.
+    /// 丢弃在 `cursor` at/after 注册的我们自己的待处理前缀（savepoint
+    /// 回滚；游标仅在同一 owner 内比较）。用 `>=` 因为
+    /// savepoint 之后的第一条语句恰好在其长度处注册
+    /// （检查在该语句的 sink 写入前运行）。收集中途 OOM
+    /// 保留 leftovers：它们过度阻塞（fail-safe）直到 owner 的
+    /// commit/rollback 清扫——绝不 under-block。
     pub fn truncateUniquePending(self: *DB, owner: u64, cursor: usize) void {
         var drop: std.ArrayList([]const u8) = .empty;
         defer drop.deinit(self.allocator);
@@ -1330,8 +1330,8 @@ pub const DB = struct {
         }
     }
 
-    /// Drop everything owned by `id` (commit/rollback/deinit path; same
-    /// OOM caveat as above — leftovers over-block, never under-block).
+    /// 丢弃 `id` 拥有的全部（commit/rollback/deinit 路径；同
+    /// 上 OOM 说明——leftovers over-block，绝不 under-block）。
     fn removePendsOf(self: *DB, id: u64) void {
         var drop: std.ArrayList([]const u8) = .empty;
         defer drop.deinit(self.allocator);
@@ -1347,37 +1347,37 @@ pub const DB = struct {
         }
     }
 
-    /// True iff `key` was point-committed after `begin_seq` (concurrent
-    /// with a transaction that began then).
+    /// 当且仅当 `key` 在 `begin_seq` 之后 point-committed（与
+    /// 此时开始的 transaction 并发）。
     pub fn hasConflict(self: *const DB, begin_seq: keys.SequenceNum, key: []const u8) bool {
         const s = self.recent_writes.get(key) orelse return false;
         return s > begin_seq;
     }
 
-    /// True iff any range op committed after `begin_seq` (conservative:
-    /// ranges are not point-indexed, so they conflict with everything).
+    /// 当且仅当 `begin_seq` 之后有 range op 提交（保守：
+    /// range 不按 point 索引，因此与一切冲突）。
     pub fn rangeConflicted(self: *const DB, begin_seq: keys.SequenceNum) bool {
         return self.last_range_seq > begin_seq;
     }
 
-    /// Count a write conflict (aborted commit).
+    /// 计数一次写冲突（aborted commit）。
     pub fn noteWriteConflict(self: *DB) void {
         self.metrics.write_conflicts += 1;
     }
 
-    /// Drop conflict-index entries no active transaction can observe:
-    /// anything at or below the oldest active begin (with no active txn,
-    /// everything is stale). Keeps the index bounded by concurrent-txn
-    /// write volume, not total history.
+    /// 丢弃没有活跃 transaction 可观察的 conflict-index 条目：
+    /// 任何 <= 最老活跃 begin 的（无活跃 txn 时，
+    /// 全部 stale）。使 index 受并发 txn
+    /// 写入量而非总历史限制。
     fn pruneRecentWrites(self: *DB) void {
         if (self.recent_writes.count() == 0) return;
         var floor = self.last_seq + 1;
         for (self.active_txns.items) |t| {
             if (t.begin_seq < floor) floor = t.begin_seq;
         }
-        // Two-phase: hash-map modification invalidates live iterators, so
-        // collect first, remove after (a skipped stale entry would cause a
-        // false WriteConflict later).
+        // 两阶段：hash-map 修改使 live 迭代器失效，因此
+        // 先收集，后移除（跳过的 stale 条目会
+        // 导致后续 false WriteConflict）。
         var stale: std.ArrayList([]const u8) = .empty;
         defer stale.deinit(self.allocator);
         var it = self.recent_writes.iterator();
@@ -1392,9 +1392,9 @@ pub const DB = struct {
         }
     }
 
-    /// Record a committed batch in the conflict index (point ops with
-    /// their exact seqs; range presence bumps the range fence). Skipped
-    /// entirely when no transaction is active.
+    /// 在 conflict index 记录已提交 batch（point ops 带
+    /// 其精确 seq；range 存在时 bump range fence）。当无
+    /// transaction 活跃时完全跳过。
     fn recordCommit(self: *DB, b: *const Batch, base: keys.SequenceNum) !void {
         if (self.active_txns.items.len == 0) return;
         var i: usize = 0;
@@ -1412,10 +1412,10 @@ pub const DB = struct {
     }
 
     // ---------------------------------------------------------------
-    // Flush
+    // Flush（刷盘）
     // ---------------------------------------------------------------
 
-    /// Freeze the active memtable and persist all immutables as L0 tables.
+    /// 冻结活跃 memtable 并把所有 immutable 持久化为 L0 表。
     pub fn flush(self: *DB) !void {
         try self.checkWritable();
         if (!self.mem.isEmpty()) try self.rotateMemtable();
@@ -1430,7 +1430,7 @@ pub const DB = struct {
                 self.allocator.destroy(m);
             }
             if (m.isEmpty()) {
-                // delete its WAL
+                // 删除其 WAL
                 const dir = std.Io.Dir.cwd();
                 const lp = try manifest.walPath(self.allocator, self.walDir(), m.log_num);
                 defer self.allocator.free(lp);
@@ -1438,7 +1438,7 @@ pub const DB = struct {
                 continue;
             }
             const file_num = self.allocFileNum();
-            // Build SST from memtable contents in order
+            // 按顺序从 memtable 内容构建 SST
             var builder = try sstable.TableBuilder.initWithCompressionLevel(self.allocator, self.opts.block_size, self.opts.compression, self.opts.zstd_level);
             defer builder.deinit();
             var it = m.iterator();
@@ -1446,9 +1446,9 @@ pub const DB = struct {
             var largest: ?[]const u8 = null;
             var sseq: keys.SequenceNum = keys.kMaxSequenceNum;
             var lseq: keys.SequenceNum = 0;
-            // Blob sidecar for this flush (lazily allocated on first large value).
+            // Blob sidecar for this flush（首次大值时惰性分配）。
             var blob_file: ?u64 = null;
-            // Temp owned handle buffers (builder.add dupes, so free after).
+            // 临时 owned 句柄缓冲区（builder.add 会 dup，因此用后释放）。
             var handle_tmps: std.ArrayList([]u8) = .empty;
             defer {
                 for (handle_tmps.items) |h| self.allocator.free(h);
@@ -1457,7 +1457,7 @@ pub const DB = struct {
             while (it.valid()) : (it.next()) {
                 const v = it.value();
                 var store_val: []const u8 = v;
-                // Only externalize plain SETs (tombstones are empty; merges stay inline).
+                // 仅 externalize plain SET（tombstone 为空；merge 保持 inline）。
                 const dd = try keys.InternalKey.decodeBorrowed(it.key());
                 if (self.opts.blob_threshold_bytes > 0 and v.len >= self.opts.blob_threshold_bytes and dd.kind == .set) {
                     const bf = blob_file orelse blk: {
@@ -1488,7 +1488,7 @@ pub const DB = struct {
             const sp = try manifest.sstPath(self.allocator, self.dirname, file_num);
             defer self.allocator.free(sp);
             try dir.writeFile(self.io, .{ .sub_path = sp, .data = file_bytes });
-            // Durable before the manifest may reference it.
+            // manifest 可引用它之前先 durable。
             try fsyncPath(self.io, dir, sp);
             try self.paranoidVerifyTable(file_num);
             const fm = try manifest.FileMeta.init(
@@ -1503,7 +1503,7 @@ pub const DB = struct {
             try self.version.addFile(0, fm);
             self.metrics.flushes += 1;
             self.opts.listener.flushEnd(&.{ .file_num = file_num, .num_entries = m.count(), .size_bytes = file_bytes.len });
-            // delete WAL for flushed memtable
+            // 删除已 flush memtable 的 WAL
             const lp = try manifest.walPath(self.allocator, self.walDir(), m.log_num);
             defer self.allocator.free(lp);
             dir.deleteFile(self.io, lp) catch {};
@@ -1513,7 +1513,7 @@ pub const DB = struct {
     }
 
     // ---------------------------------------------------------------
-    // Compaction
+    // Compaction（压缩）
     // ---------------------------------------------------------------
 
     fn maybeAutoCompact(self: *DB) !void {
@@ -1531,7 +1531,7 @@ pub const DB = struct {
                         try self.compactLevel(0);
                     }
                 }
-                // level size triggers (very rough): if level size > target*10^level-ish
+                // level size 触发（很粗）：若 level size > target*10^level-ish
                 for (1..manifest.num_levels - 1) |lvl| {
                     const sz = self.version.levelSize(lvl);
                     const trigger: u64 = self.opts.target_file_size * (@as(u64, 1) << @intCast(@min(lvl, @as(usize, 6))));
@@ -1543,7 +1543,7 @@ pub const DB = struct {
         }
     }
 
-    /// FIFO: drop oldest files beyond count/byte caps (queue semantics).
+    /// FIFO：丢弃超出 count/byte 上限的最老文件（队列语义）。
     fn maybeFifoCompact(self: *DB) !void {
         const cmp_opts = self.opts.compactionOptions();
         var total_files: usize = 0;
@@ -1554,7 +1554,7 @@ pub const DB = struct {
             total_bytes += self.version.levelSize(lvl);
         }
         while (total_files > cmp_opts.fifo_max_files or total_bytes > cmp_opts.fifo_max_bytes) {
-            // Find oldest file (smallest file_num) across levels.
+            // 在所有 level 中找最老文件（最小 file_num）。
             var oldest_lv: ?usize = null;
             var oldest_idx: usize = 0;
             var oldest_num: u64 = std.math.maxInt(u64);
@@ -1568,7 +1568,7 @@ pub const DB = struct {
                 }
             }
             const lv = oldest_lv orelse break;
-            // Peek size before removal.
+            // 移除前窥探大小。
             const sz = self.version.levels[lv].items[oldest_idx].size;
             _ = self.version.removeFile(lv, oldest_num);
             self.evictCaches(oldest_num);
@@ -1588,35 +1588,35 @@ pub const DB = struct {
         }
     }
 
-    /// Universal: merge all files into a single sorted run at L6.
+    /// Universal：把所有文件合并为 L6 上的单个 sorted run。
     fn maybeUniversalCompact(self: *DB) !void {
         var total: usize = 0;
         for (0..manifest.num_levels) |lvl| total += self.version.levels[lvl].items.len;
         if (total < 2) return;
-        // Only auto-trigger when L0 piles up or total exceeds 4 runs.
+        // 仅在 L0 堆积或总数超过 4 runs 时自动触发。
         if (self.version.levels[0].items.len < self.opts.compactionOptions().l0_compaction_threshold and total < 4) return;
         try self.compactUniversal();
     }
 
-    /// Merge every level down into a single sorted run (universal style).
+    /// 把每个 level 都合并成单个 sorted run（universal 风格）。
     pub fn compactUniversal(self: *DB) !void {
         try self.checkWritable();
-        // Collect every file across all levels as inputs, merge to L6.
+        // 收集所有 level 的所有文件作为输入，合并到 L6。
         var n_inputs: usize = 0;
         for (0..manifest.num_levels) |lvl| n_inputs += self.version.levels[lvl].items.len;
         if (n_inputs < 2) return;
-        // Reuse leveled machinery level-by-level bottom-up is simpler and
-        // equivalent for correctness; then move everything to L6 via repeated
-        // compactions. For directness, compact L0..L5 each into next.
+        // 逐 level 自底向上复用 leveled 机制更简单，
+        // 且对正确性等价；然后通过重复 compaction
+        // 把一切移到 L6。为直接起见，把 L0..L5 各压入下一级。
         for (0..manifest.num_levels - 1) |lvl| {
             if (self.version.levels[lvl].items.len == 0) continue;
             try self.compactLevel(lvl);
         }
     }
 
-    /// Manual compaction. Both bounds null compacts everything; otherwise only
-    /// files overlapping [start, end) take part per level (a missing side is
-    /// unbounded).
+    /// 手动 compaction。两侧 bound 都为 null 则压全部；否则每 level
+    /// 只有与 [start, end) 重叠的文件参与（缺失侧
+    /// 无界）。
     pub fn compact(self: *DB, start: ?[]const u8, end: ?[]const u8) !void {
         try self.checkWritable();
         const parts = @max(self.opts.compactionOptions().subcompaction_concurrency, 1);
@@ -1626,8 +1626,8 @@ pub const DB = struct {
         }
     }
 
-    /// True iff the table's user-key span intersects [start, end).
-    /// Missing sides are unbounded. Decode failures fail open (include).
+    /// 当且仅当表的 user-key span 与 [start, end) 相交。
+    /// 缺失侧无界。解码失败 fail-open（包含）。
     fn fileInRange(fm: *const manifest.FileMeta, start: ?[]const u8, end: ?[]const u8) bool {
         if (start == null and end == null) return true;
         const sm = keys.InternalKey.decodeBorrowed(fm.smallest_enc) catch return true;
@@ -1641,12 +1641,12 @@ pub const DB = struct {
         return true;
     }
 
-    /// Shared compaction input path (mirrors compactLevel): collects `level`
-    /// files (optionally restricted to those overlapping [start, end)) plus
-    /// overlapping target files, sorts by internal order and applies snapshot
-    /// GC. Fills input_nums/levels (for later removal), owned (caller frees
-    /// via defer) and kept_idx (sorted survivor indices).
-    /// Returns false when no readable inputs exist.
+    /// 共享的 compaction 输入路径（镜像 compactLevel）：收集 `level`
+    /// 文件（可选限制为与 [start,end) 重叠的）加上
+    /// 重叠的 target 文件，按 internal 顺序排序并应用 snapshot
+    /// GC。填充 input_nums/levels（供后续移除）、owned（调用方通过
+    /// defer 释放）与 kept_idx（排序后的 survivor 索引）。
+    /// 无可用可读输入时返回 false。
     fn collectCompactionKept(
         self: *DB,
         level: usize,
@@ -1754,13 +1754,13 @@ pub const DB = struct {
                 j += 1;
             }
             if (has_snaps) {
-                // Snapshots pinned: keep everything newer than the oldest
-                // snapshot plus its visible chain (oldestSnapshot() finally
-                // has a caller); shadowed history below is reclaimed.
+                // Snapshots 钉住：保留比最老 snapshot 更新的所有版本
+                // 加上其可见链（oldestSnapshot() 最终
+                // 有调用方）；下方被遮蔽的历史被回收。
                 try compaction_mod.gcGroupWithSnap(self.allocator, owned.items, kept_idx, i, j, self.oldestSnapshot());
             } else {
-                // No open snapshots: collapse each user group to what the
-                // latest read observes.
+                // 无打开的 snapshot：把每个 user 组塌缩为
+                // 最新读观察到的内容。
                 try compaction_mod.gcGroupNoSnaps(self.allocator, owned.items, kept_idx, i, j);
             }
             i = j;
@@ -1768,18 +1768,18 @@ pub const DB = struct {
         return true;
     }
 
-    /// Emit kept entries (indices into owned, sorted) as size-rolled SSTs at
-    /// target. Returns the number of output files.
+    /// 把 kept 条目（owned 中的索引，已排序）作为 size-rolled SST
+    /// 发射到 target。返回输出文件数。
     /// Publish built images: allocate file numbers in order, write + fsync +
-    /// verify each table, then install its metadata. Consumes `built`
-    /// (bounds are duped into the version). Buffers belong to `free_gpa`
-    /// (pass null when an arena owns them and dies elsewhere); partial
-    /// failures propagate with already-published files installed, matching
-    /// the previous inline behavior.
+    /// 校验每张表，然后安装其元数据。消耗 `built`
+    /// （bounds dup 进 version）。缓冲区属于 `free_gpa`
+    /// （arena 拥有并别处死亡时传 null）；部分
+    /// 失败传播时已发布的文件仍已安装，与
+    /// 之前的 inline 行为一致。
     fn publishBuiltFiles(self: *DB, target: usize, built: []BuiltFile, free_gpa: ?std.mem.Allocator) !usize {
         const dir = std.Io.Dir.cwd();
-        // On error everything is still owned here (published ones too:
-        // FileMeta duped, bytes on disk), so one errdefer covers the slice.
+        // 出错时一切仍在此 owned（包括已发布的：
+        // FileMeta duped，字节已在磁盘），因此一个 errdefer 覆盖切片。
         errdefer {
             if (free_gpa) |g| {
                 for (built) |*f| f.deinit(g);
@@ -1791,7 +1791,7 @@ pub const DB = struct {
             const sp = try manifest.sstPath(self.allocator, self.dirname, fn_);
             defer self.allocator.free(sp);
             try dir.writeFile(self.io, .{ .sub_path = sp, .data = f.bytes });
-            // Durable before the manifest may reference it.
+            // manifest 可引用它之前先 durable。
             try fsyncPath(self.io, dir, sp);
             try self.paranoidVerifyTable(fn_);
             const fm = try manifest.FileMeta.init(self.allocator, fn_, f.bytes.len, f.smallest, f.largest, f.sseq, f.lseq);
@@ -1817,10 +1817,10 @@ pub const DB = struct {
         return try self.publishBuiltFiles(target, built.items, self.allocator);
     }
 
-    /// One subcompaction work item: everything the worker needs is borrowed
-    /// (alive across `await`); everything it produces is arena-owned.
-    /// File numbers, I/O and version edits stay on the main thread, so chunk
-    /// outputs publish in chunk order deterministically.
+    /// 一个 subcompaction 工作项：worker 需要的一切都被借用
+    /// （跨 `await` 存活）；它产出的一切都是 arena-owned。
+    /// 文件号、I/O 与 version edits 留在主线程，因此 chunk
+    /// 输出按 chunk 顺序确定性发布。
     const PartitionSlot = struct {
         arena: std.heap.ArenaAllocator,
         block_size: usize,
@@ -1833,10 +1833,10 @@ pub const DB = struct {
         err: ?anyerror = null,
     };
 
-    /// Worker body: build one chunk's SST images. Never throws outward —
-    /// real errors land in `slot.err` (the group swallows error unions).
-    /// Runs on an Io worker thread: touches only the slot arena plus
-    /// read-only shared slices, never the caller's allocator or the DB.
+    /// Worker 体：构建一个 chunk 的 SST 镜像。绝不向外抛——
+    /// 真实错误进入 `slot.err`（group 吞掉 error union）。
+    /// 在 Io worker 线程运行：只触碰 slot arena 加
+    /// 只读共享切片，绝不触碰调用方 allocator 或 DB。
     fn buildPartitionJob(slot: *PartitionSlot) std.Io.Cancelable!void {
         compaction_mod.buildChunkFiles(
             slot.arena.allocator(),
@@ -1854,8 +1854,8 @@ pub const DB = struct {
         };
     }
 
-    /// Emit sorted survivors partitioned into <= parts user-boundary chunks
-    /// (no user group straddles a split), one SST run per chunk.
+    /// 把排序后的 survivors 按 user-boundary 切分为 <= parts 个
+    /// chunk（无 user 组跨切分），每 chunk 一个 SST run。
     fn emitPartitioned(
         self: *DB,
         target: usize,
@@ -1868,10 +1868,10 @@ pub const DB = struct {
         return try self.emitParallel(target, owned, kept_idx, parts);
     }
 
-    /// Parallel subcompactions over `std.Io.Group`: one task per chunk builds
-    /// SST images into a thread-local arena; the main thread then publishes
-    /// in chunk order (file numbers, writes, version edits), so output is
-    /// identical to the sequential path for the same input.
+    /// 通过 `std.Io.Group` 的并行 subcompaction：每 chunk 一个 task
+    /// 把 SST 镜像构建进 thread-local arena；主线程随后按
+    /// chunk 顺序发布（文件号、写入、version edits），因此输出
+    /// 与相同输入的顺序路径完全相同。
     fn emitParallel(
         self: *DB,
         target: usize,
@@ -1889,7 +1889,7 @@ pub const DB = struct {
         if (nchunks == 0) return 0;
         var slots: std.ArrayList(PartitionSlot) = .empty;
         defer slots.deinit(self.allocator);
-        // Reserve first: task pointers must stay stable across spawns.
+        // 先预留：task 指针必须在 spawn 间保持稳定。
         try slots.ensureTotalCapacity(self.allocator, nchunks);
         b = 0;
         while (b + 1 < bounds.items.len) : (b += 1) {
@@ -1908,9 +1908,9 @@ pub const DB = struct {
             });
         }
         std.debug.assert(slots.items.len == nchunks);
-        // Single ownership point for arenas: every image is published first
-        // (FileMeta dupes bounds, bytes hit disk), then arenas die together
-        // on all paths — success, worker error, or publish failure.
+        // arenas 的单一所有权点：所有镜像先发布
+        // （FileMeta dup bounds，字节落盘），然后 arenas 在所有
+        // 路径上共同死亡——成功、worker 错误或发布失败。
         defer {
             for (slots.items) |*slot| slot.arena.deinit();
         }
@@ -1924,17 +1924,17 @@ pub const DB = struct {
         }
         var n_out: usize = 0;
         for (slots.items) |*slot| {
-            // Buffers are arena-owned; the deferred arena deinits free them
-            // after FileMeta duped the bounds and bytes hit disk.
+            // 缓冲区是 arena-owned；deferred arena deinit 在
+            // FileMeta dup 了 bounds 且字节落盘后释放它们。
             n_out += try self.publishBuiltFiles(target, slot.outputs.items, null);
         }
         return n_out;
     }
 
-    /// Unified compaction driver: merges `level` files (optionally restricted
+    /// 统一的 compaction 驱动：合并 `level` 文件（可选限制为
     /// to those overlapping [start, end)) with overlapping `level+1` files,
-    /// applies snapshot GC, and emits size-rolled outputs. Removes inputs,
-    /// persists the manifest, and notifies the listener.
+    /// 应用 snapshot GC，并发射 size-rolled 输出。移除输入，
+    /// 持久化 manifest，并通知 listener。
     fn compactLevelInner(self: *DB, level: usize, start: ?[]const u8, end: ?[]const u8, parts: usize) !void {
         std.debug.assert(level + 1 < manifest.num_levels);
         if (self.version.levels[level].items.len == 0) return;
@@ -1968,26 +1968,26 @@ pub const DB = struct {
             defer self.allocator.free(sp);
             dir.deleteFile(self.io, sp) catch {};
         }
-        // `owned` defer frees all entry buffers (builder.add duped its own copies).
+        // `owned` 的 defer 释放所有 entry 缓冲区（builder.add dup 了自有拷贝）。
         try self.persistManifest();
         self.metrics.compactions += 1;
         const end_info = events_mod.CompactionInfo{ .level_from = level, .level_to = target, .num_inputs = input_nums.items.len, .num_outputs = n_out, .input_bytes = begin_info.input_bytes, .output_bytes = 0 };
         self.opts.listener.compactionEnd(&end_info);
     }
 
-    /// Subcompacted compaction: identical inputs/GC to compactLevel, but the
-    /// sorted output is partitioned by user-key range into <= parts chunks
-    /// (splits land on user boundaries; no user group straddles chunks) and
-    /// each chunk builds concurrently on an Io worker with a thread-local
-    /// arena. Publishing stays on the calling thread in chunk order, so the
-    /// result is deterministic.
+    /// Subcompacted compaction：与 compactLevel 相同的输入/GC，但
+    /// 排序输出按 user-key range 分区为 <= parts 个 chunk
+    /// （切分落在 user 边界；无 user 组跨 chunk）且
+    /// 每个 chunk 在 Io worker 上用 thread-local
+    /// arena 并发构建。发布留在调用线程按 chunk 顺序，因此
+    /// 结果确定性。
     pub fn compactLevelSubcompacted(self: *DB, level: usize, parts: usize) !void {
         try self.checkWritable();
         return self.compactLevelInner(level, null, null, @max(parts, 1));
     }
 
-    /// Range-bounded single-level compaction: only files overlapping
-    /// [start, end) take part (missing sides are unbounded).
+    /// Range-bounded 单 level compaction：仅与 [start, end)
+    /// 重叠的文件参与（缺失侧无界）。
     pub fn compactLevelRange(self: *DB, level: usize, start: ?[]const u8, end: ?[]const u8) !void {
         try self.checkWritable();
         const parts = @max(self.opts.compactionOptions().subcompaction_concurrency, 1);
@@ -2031,17 +2031,17 @@ pub const DB = struct {
         if (i < hi) qsEntries(items, i, hi);
     }
 
-    /// Mark-and-sweep Blob GC: delete BLOB files unreferenced by any SST.
-    /// Returns the number of files removed.
+    /// Mark-and-sweep Blob GC：删除任何 SST 都不引用的 BLOB 文件。
+    /// 返回移除的文件数。
     pub fn gcBlobs(self: *DB) !usize {
         try self.checkWritable();
         var live = std.AutoHashMapUnmanaged(u64, void){};
         defer live.deinit(self.allocator);
-        // Mark: scan all SST entries for blob handles. Fail closed on
-        // unreadable tables: sweeping with an incomplete mark set could
-        // delete live blob files (a transient IO error is not proof of
-        // death). Memtables need no scan: separation happens at flush, so
-        // unflushed values are inline and reference no blob files.
+        // Mark：扫描所有 SST 条目找 blob 句柄。对
+        // unreadable tables：不完整 mark set 时 sweep 可能
+        // 删除 live blob 文件（瞬时 IO 错误不是死亡
+        // 证明）。Memtable 无需扫描：分离发生在 flush，因此
+        // 未 flush 的值是 inline 且不引用 blob 文件。
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
                 const r = try self.getCachedReader(fm.file_num);
@@ -2053,7 +2053,7 @@ pub const DB = struct {
                 }
             }
         }
-        // Sweep: probe candidate BLOB files 1..next_file.
+        // Sweep：探测候选 BLOB 文件 1..next_file。
         const dir = std.Io.Dir.cwd();
         var removed: usize = 0;
         var n: u64 = 1;
@@ -2061,7 +2061,7 @@ pub const DB = struct {
             if (live.contains(n)) continue;
             const p = try blob_mod.blobPath(self.allocator, self.dirname, n);
             defer self.allocator.free(p);
-            // Existence probe: open fails with FileNotFound when absent.
+            // 存在性探测：文件不存在时 open 以 FileNotFound 失败。
             if (dir.openFile(self.io, p, .{})) |f| {
                 var cf = f;
                 cf.close(self.io);
@@ -2083,22 +2083,22 @@ pub const DB = struct {
     }
 
     // ---------------------------------------------------------------
-    // Checkpoint / metrics / misc
+    // Checkpoint / metrics / misc（检查点/指标/杂项）
     // ---------------------------------------------------------------
 
-    /// Copy a consistent snapshot (tables, blobs, keyspans, manifest) to a new dir.
+    /// 把一致的 snapshot（tables、blobs、keyspans、manifest）拷贝到新目录。
     pub fn checkpoint(self: *DB, dst_dirname: []const u8) !void {
         try self.checkOpen();
-        // Read-only checkpoints reflect flushed state only: flushing would
-        // be a mutation and is refused on read-only handles.
+        // 只读 checkpoint 只反映 flushed 状态：flushing 是
+        // 变更，只读 handle 拒绝。
         if (!self.opts.read_only) try self.flush();
         const dir = std.Io.Dir.cwd();
         dir.createDirPath(self.io, dst_dirname) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => |e| return e,
         };
-        // copy SSTs straight from the shared reader cache (no re-reads);
-        // missing/corrupt tables fail loudly rather than checkpointing gaps
+        // 直接从共享 reader cache 拷贝 SST（无重读）；
+        // 缺失/损坏的表大声失败而非 checkpointing 缺口
         for (0..manifest.num_levels) |lvl| {
             for (self.version.levels[lvl].items) |*fm| {
                 const r = try self.getCachedReader(fm.file_num);
@@ -2133,7 +2133,7 @@ pub const DB = struct {
                 try dir.writeFile(self.io, .{ .sub_path = dst, .data = data });
             }
         }
-        // copy keyspan sidecars when present
+        // 存在时拷贝 keyspan sidecars
         for ([_][]const u8{ "RANGEDELS", "RANGEKEYS" }) |side| {
             const src = try util.joinPath(self.allocator, self.dirname, side);
             defer self.allocator.free(src);
@@ -2143,7 +2143,7 @@ pub const DB = struct {
             defer self.allocator.free(dst);
             try dir.writeFile(self.io, .{ .sub_path = dst, .data = data });
         }
-        // copy manifest snapshot (preserve format version)
+        // 拷贝 manifest snapshot（保留 format version）
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         try self.version.encodeWithFormat(self.next_file, self.last_seq, self.format_version, &buf, self.allocator);
@@ -2155,39 +2155,39 @@ pub const DB = struct {
         try dir.writeFile(self.io, .{ .sub_path = cpath, .data = "MANIFEST\n" });
     }
 
-    /// Snapshot of counters with live gauges filled in.
-    /// Record one accelerated IVF scan (candidate row count); SQL calls
-    /// this from the vector branch of scanTable. Plain counters, no
-    /// locking: the engine is single-threaded.
+    /// 带 live gauges 填充的计数器 snapshot。
+    /// 记录一次加速的 IVF 扫描（候选行数）；SQL 从 scanTable 的
+    /// 向量分支调用。普通计数器，无锁：引擎单线程。
+    /// locking：引擎单线程。
     pub fn noteVectorScan(self: *DB, candidates: usize) void {
         self.metrics.vec_index_scans += 1;
         self.metrics.vec_candidates += @as(u64, @intCast(candidates));
     }
 
-    /// Wall-clock nanoseconds (for EXPLAIN ANALYZE and CLI timing).
-    /// Narrow accessor so upper layers never touch the raw Io handle.
+    /// 墙钟纳秒（用于 EXPLAIN ANALYZE 与 CLI 计时）。
+    /// 窄访问器，使上层绝不触碰 raw Io handle。
     pub fn nowNs(self: *const DB) i128 {
         return std.Io.Clock.awake.now(self.io).nanoseconds;
     }
 
-    /// Snapshot of engine metrics (fills live file/memtable/snapshot counts). Contract: read-only; caller must not mutate returned struct's borrowed slices (none).
+    /// 引擎 metrics snapshot（填充 live file/memtable/snapshot 计数）。契约：只读；调用方不得变更返回结构的借用切片（无）。
     pub fn getMetrics(self: *const DB) Metrics {
         var m = self.metrics;
         m.live_sst_files = @intCast(self.version.numFiles());
         m.live_memtable_bytes = @intCast(self.mem.approxSize());
-        // Transaction snapshots pin through the same list (Txn.begin calls
-        // newSnapshot), so this covers both readers and transactions.
+        // Transaction snapshots 通过同一列表钉住（Txn.begin 调用
+        // newSnapshot），因此这覆盖 readers 与 transactions。
         m.pinned_snapshots = @intCast(self.snapshots.items.len);
         return m;
     }
 
-    /// Single-backing analogue of Pebble's EstimateDiskUsageByBackingType:
-    /// all tables are local, so this equals estimateDiskUsage.
+    /// Pebble 的 EstimateDiskUsageByBackingType 的单 backing 类比：
+    /// 所有表都是 local，因此等于 estimateDiskUsage。
     pub fn estimateDiskUsageByBackingType(self: *DB, start: []const u8, end: []const u8) !u64 {
         return self.estimateDiskUsage(start, end);
     }
 
-    /// Summed table bytes overlapping [start, end).
+    /// 与 [start, end) 重叠的表字节总和。
     pub fn estimateDiskUsage(self: *DB, start: []const u8, end: []const u8) !u64 {
         var total: u64 = 0;
         for (0..manifest.num_levels) |lvl| {
@@ -2202,7 +2202,7 @@ pub const DB = struct {
         return total;
     }
 
-    /// Total bytes in tables plus the active memtable estimate.
+    /// 表字节总和加上活跃 memtable 估算。
     pub fn diskSpaceUsage(self: *DB) !u64 {
         var total: u64 = 0;
         for (0..manifest.num_levels) |lvl| {
@@ -2212,7 +2212,7 @@ pub const DB = struct {
         return total;
     }
 
-    /// Owned per-table listing across all levels (caller frees each entry).
+    /// 所有 level 的 owned 每表列表（调用方释放每项）。
     pub fn sstables(self: *DB, gpa: std.mem.Allocator) !std.ArrayList(SstableInfo) {
         var out: std.ArrayList(SstableInfo) = .empty;
         errdefer {
@@ -2240,9 +2240,9 @@ pub const DB = struct {
         return out;
     }
 
-    /// Aggregate table stats across all levels. Entry counts only cover
-    /// tables currently resident in the file cache (best-effort by design,
-    /// so stats never trigger I/O); use `sstables` for exact per-table data.
+    /// 所有 level 的聚合表 stats。条目计数仅覆盖
+    /// 当前驻留在文件缓存中的表（设计上 best-effort，
+    /// 因此 stats 绝不触发 I/O）；精确每表数据用 `sstables`。
     pub fn tableStats(self: *DB) struct { num_files: usize, num_entries: usize, total_bytes: u64 } {
         var f: usize = 0;
         var e: usize = 0;
@@ -2252,30 +2252,30 @@ pub const DB = struct {
                 f += 1;
                 b += fm.size;
                 if (self.file_cache.lookup(fm.file_num)) |r| {
-                    // Best-effort and I/O-free (bytes already resident), but
-                    // decoding is CPU work: a reader that never served a full
-                    // scan decodes here for exact counts, once.
+                    // best-effort 且 I/O-free（字节已驻留），但
+                    // 解码是 CPU 工作：从未 served 过完整扫描的
+                    // reader 在此解码以获得精确计数，一次。
                     r.ensureEntries() catch continue;
                     e += r.num_entries;
                 } else {
-                    // Best-effort: skip cache-miss stats to avoid I/O in stats path.
+                    // best-effort：跳过 cache-miss stats 以避免 stats 路径 I/O。
                 }
             }
         }
         return .{ .num_files = f, .num_entries = e, .total_bytes = b };
     }
 
-    /// Active on-disk format version.
+    /// 活跃的磁盘格式版本。
     pub fn formatMajorVersion(self: *const DB) manifest.FormatMajorVersion {
         return self.format_version;
     }
 
     pub const CheckLevelsStats = options_mod.CheckLevelsStats;
 
-    /// Validate LSM invariants (Pebble DebugCheckLevels analogue): every
-    /// table's entries are in internal-key order and match its recorded
+    /// 校验 LSM 不变量（Pebble DebugCheckLevels 类比）：每张
+    /// 表的条目按 internal-key 顺序且匹配其记录
     /// bounds, and L1+ files are sorted and pairwise non-overlapping.
-    /// A missing table file counts as corruption. Read-only safe.
+    /// 缺失的表文件计为损坏。只读安全。
     pub fn checkLevels(self: *DB) !CheckLevelsStats {
         try self.checkOpen();
         var st = CheckLevelsStats{};
@@ -2316,7 +2316,7 @@ pub const DB = struct {
         return st;
     }
 
-    /// Ratchet forward only (never downgrades). Persists manifest.
+    /// 仅向前 ratchet（绝不降级）。持久化 manifest。
     pub fn ratchetFormatMajorVersion(self: *DB, v: manifest.FormatMajorVersion) !void {
         try self.checkWritable();
         if (@intFromEnum(v) < @intFromEnum(self.format_version)) return error.InvalidDowngrade;
@@ -2326,9 +2326,9 @@ pub const DB = struct {
         try self.persistManifest();
     }
 
-    /// Bulk-ingest external SSTable files (built with TableBuilder format).
-    /// Each path is copied into the DB dir as a new file number and added to L6
-    /// (or the lowest non-overlapping level). Seqnums inside files are preserved.
+    /// 批量摄入外部 SSTable 文件（用 TableBuilder 格式构建）。
+    /// 每个路径作为新文件号拷贝进 DB 目录并加入 L6
+    /// （或最低的非重叠 level）。文件内 seqnum 保留。
     pub fn ingest(self: *DB, paths: []const []const u8) !void {
         try self.checkWritable();
         if (paths.len > 0) self.dirty = true;
@@ -2360,7 +2360,7 @@ pub const DB = struct {
             const dst = try manifest.sstPath(self.allocator, self.dirname, fn_);
             defer self.allocator.free(dst);
             try dir.writeFile(self.io, .{ .sub_path = dst, .data = data });
-            // Place at lowest non-overlapping level (L6 preferred).
+            // 放置在最低的非重叠 level（优先 L6）。
             var level: usize = manifest.num_levels - 1;
             while (level > 1) : (level -= 1) {
                 if (!self.version.overlapsLevel(level, smallest_enc, largest_enc)) break;
@@ -2387,7 +2387,7 @@ pub const DB = struct {
 
     pub const IngestStats = options_mod.IngestStats;
 
-    /// Ingest plus per-call stats (files added, bytes added).
+    /// 摄入加每调用 stats（新增文件数、新增字节数）。
     pub fn ingestWithStats(self: *DB, paths: []const []const u8) !IngestStats {
         var before_files: usize = 0;
         var before_bytes: u64 = 0;
@@ -2405,8 +2405,8 @@ pub const DB = struct {
         return .{ .files = after_files - before_files, .bytes = after_bytes - before_bytes };
     }
 
-    /// Excise (delete) all data in [start,end): removes fully-covered SSTs,
-    /// writes eager tombstones for partial overlaps. Returns files removed.
+    /// Excise（删除）[start,end) 中的所有数据：移除完全覆盖的 SST，
+    /// 为部分重叠写 eager tombstones。返回移除的文件数。
     pub fn excise(self: *DB, span: ExciseSpan) !usize {
         try self.checkWritable();
         var removed: usize = 0;
@@ -2434,7 +2434,7 @@ pub const DB = struct {
                     dir.deleteFile(self.io, sp) catch {};
                     removed += 1;
                     self.metrics.excises += 1;
-                    // don't advance i (list shifted)
+                    // 不前进 i（列表已移位）
                 } else i += 1;
             }
         }
@@ -2444,13 +2444,13 @@ pub const DB = struct {
         return removed;
     }
 
-    /// Excise `span` (when given) and then ingest `paths` atomically-ish.
+    /// Excise `span`（若给定）然后原子-ish 地摄入 `paths`。
     pub fn ingestAndExcise(self: *DB, paths: []const []const u8, span: ?ExciseSpan) !void {
         if (span) |sp| _ = try self.excise(sp);
         try self.ingest(paths);
     }
 
-    /// External iterator over caller-supplied SST files (read-only, no ingest).
+    /// 调用方提供的 SST 文件的外部迭代器（只读，无 ingest）。
     pub fn newExternalIter(self: *DB, paths: []const []const u8, opts: IterOptions) !DBIterator {
         var borrowed: std.ArrayList(iterator_mod.BorrowedEntry) = .empty;
         defer borrowed.deinit(self.allocator);
@@ -2497,14 +2497,14 @@ pub const DB = struct {
                 }
             }
         }
-        // External files carry their own seqnums; default shows everything.
-        // Merge chains still resolve through the configured operator.
+        // 外部文件携带自己的 seqnum；默认显示一切。
+        // Merge chains 仍通过配置的 operator 解析。
         var o = opts;
         o.merger = self.opts.merger();
         return DBIterator.init(self.allocator, borrowed.items, o);
     }
 
-    /// Levels view: file counts per level.
+    /// Levels 视图：每 level 的文件数。
     pub fn levels(self: *const DB) [manifest.num_levels]usize {
         var out: [manifest.num_levels]usize = undefined;
         for (0..manifest.num_levels) |i| out[i] = self.version.levels[i].items.len;

@@ -10,9 +10,8 @@
 //! * `c/<table>` -> schema (ncols + per-col name/type/flags/default).
 //! * `d/<table>/<pk>` -> row (values in schema order).
 //!
-//! Every table needs an explicit single-column PRIMARY KEY (no hidden
-//! rowid: implicit columns are a bug farm). PKs are order-preserving
-//! encoded so prefix scans follow PK order.
+//! 每张表都需要显式的单列 PRIMARY KEY（没有隐藏 rowid：隐式列是 bug 温床）。
+//! PK 按顺序保留编码，因此前缀扫描遵循 PK 顺序。
 //!
 //! Semantics (Postgres-strict where SQLite is loose, to avoid silent wrong
 //! answers): mismatched-type comparisons are `error.TypeMismatch` (except
@@ -522,9 +521,9 @@ pub const SQL = struct {
         self: *SQL,
         gpa: std.mem.Allocator,
         schema: *const TableSchema,
-        name: []const u8, // index name (borrowed)
-        col: []const u8, // vector column (borrowed)
-        vd: VectorDef, // plain data, by value
+        name: []const u8, // 索引名（借用）
+        col: []const u8, // 向量列（借用）
+        vd: VectorDef, // plain 数据，按值
     ) !struct { image: []u8, postings: std.ArrayList(VectorPosting) } {
         const ti = schema.colIndex(col) orelse return error.NoSuchColumn;
         const cs = &schema.cols[ti];
@@ -922,13 +921,13 @@ pub const SQL = struct {
             });
         }
         if (pk_index == null) return error.NoPrimaryKey;
-        // Table-level PRIMARY KEY folding happens above; a vector folded in
-        // that way is rejected here (same rule as the column-level check).
+        // 表级 PRIMARY KEY 折叠发生在上方；以该方式折叠的向量在此被拒绝
+        // （与列级检查相同规则）。
         for (cols.items) |*c| {
             if (c.ctype == .vector and c.pk) return error.VectorPrimaryKey;
         }
-        // `toOwnedSlice` resets `cols` to empty, so the cleanup defer above
-        // becomes a no-op from here on; ownership lives in `schema`.
+        // `toOwnedSlice` 将 `cols` 重置为空，因此上方清理 defer 从此 no-op；
+        // 所有权位于 `schema`。
         var schema = TableSchema{
             .name = try gpa.dupe(u8, ct.name),
             .cols = try cols.toOwnedSlice(gpa),
@@ -966,10 +965,8 @@ pub const SQL = struct {
             try sink.delete(kv.key);
             n += 1;
         }
-        // Secondary-index entries live under a separate prefix; drop them
-        // too (row count returned covers data rows only). Vector keys live
-        // under yet another prefix: dropping them here keeps a later
-        // same-name table from inheriting stale postings.
+        // 次级索引条目位于独立前缀；也删除它们（返回行数仅含数据行）。
+        // 向量 key 位于更另一前缀：在此删除防止后续同名表继承陈旧 postings。
         if (schema.indexes.len > 0) {
             const xpfx = try value_mod.indexRowPrefix(gpa, name);
             defer gpa.free(xpfx);
@@ -992,7 +989,7 @@ pub const SQL = struct {
         return n;
     }
 
-    /// Resolve target column indexes for INSERT (explicit list or all).
+    /// 解析 INSERT 的目标列索引（显式列表或全部）。
     fn insertTargets(self: *SQL, gpa: std.mem.Allocator, schema: *const TableSchema, cols: ?[][]u8) ![]usize {
         _ = self;
         if (cols) |list| {
@@ -1047,15 +1044,15 @@ pub const SQL = struct {
                     for (evaled.items) |*v| v.deinit(gpa);
                     evaled.deinit(gpa);
                 }
-                // INSERT expressions are constant (columns/aggregates have
-                // no scope here and fail loudly in eval).
+                // INSERT 表达式为常量（此处无 columns/aggregates 作用域，
+                // eval 中大声失败）。
                 for (vrow) |e| try evaled.append(gpa, try eval_mod.evalExpr(gpa, e, &scope));
                 const row = try buildRowFromValues(gpa, &schema, targets, evaled.items);
                 errdefer freeRow(gpa, row);
                 try rows.append(gpa, row);
             }
         }
-        // Uniqueness: against the DB and within this statement.
+        // 唯一性：对 DB 与本语句内。
         var pks: std.ArrayList([]u8) = .empty;
         defer {
             for (pks.items) |kk| gpa.free(kk);
@@ -1073,7 +1070,7 @@ pub const SQL = struct {
             }
             try pks.append(gpa, kk);
         }
-        // Secondary-index writes (+ UNIQUE checks vs DB and statement).
+        // 次级索引写入（+ 对 DB 与语句的 UNIQUE 检查）。
         var idx_seen: std.ArrayList([]u8) = .empty;
         defer {
             for (idx_seen.items) |s| gpa.free(s);
@@ -1084,8 +1081,8 @@ pub const SQL = struct {
             for (idx_writes.items) |*be| be.deinit(gpa);
             idx_writes.deinit(gpa);
         }
-        // Vector postings ride alongside plain entries (same atomic sink).
-        // Centroids load once per statement, not per row.
+        // 向量 postings 与 plain 条目同行（相同原子 sink）。
+        // Centroids 每语句加载一次，而非每行。
         var vec_cents: std.ArrayList(struct {
             def: *IndexDef,
             cents: [][]f32,
@@ -1108,16 +1105,15 @@ pub const SQL = struct {
         }
         for (rows.items) |row| {
             for (schema.indexes) |*def| {
-                if (def.vector != null) continue; // handled below
-                // Explicit ownership handoff (no errdefer across the
-                // transfer: a later failure must not free moved entries).
+                if (def.vector != null) continue; // 下方处理
+                // 显式所有权交接（转移时无 errdefer：后续失败不得释放已移动条目）。
                 var be = try value_mod.buildIndexEntry(gpa, ins.table, &schema, def, row) orelse continue;
                 if (def.unique) {
                     checkUnique(self, gpa, &be, null, &idx_seen) catch |e| {
                         be.deinit(gpa);
                         return e;
                     };
-                    // Claim for concurrent txns (fail-fast NOWAIT).
+                    // 并发 txn 声明（fail-fast NOWAIT）。
                     if (self.txn) |*t| t.registerUnique(be.key[0..be.pfxlen]) catch |e| {
                         be.deinit(gpa);
                         return e;
@@ -1129,8 +1125,8 @@ pub const SQL = struct {
                 };
             }
             for (vec_cents.items) |*vm| {
-                // Explicit handoff, same discipline as plain entries above:
-                // the list owns on success, free only when append fails.
+                // 显式交接，与上方 plain 条目相同纪律：
+                // 列表成功时拥有，仅 append 失败时释放。
                 var live = try buildVectorPosting(gpa, &schema, vm.def, vm.cents, row);
                 vec_writes.append(gpa, live) catch |e| {
                     live.deinit(gpa);
@@ -1157,14 +1153,14 @@ pub const SQL = struct {
         return @intCast(rows.items.len);
     }
 
-    /// Decode one stored row image into an owned scope (schema order).
+    /// 将存储的行镜像解码为拥有的作用域（schema 顺序）。
     fn decodeScope(gpa: std.mem.Allocator, schema: *const TableSchema, raw: []const u8) !Scope {
         var pos: usize = 0;
         const n = try util.decodeUvarint(raw);
         pos += n.len;
         if (n.value != schema.cols.len) return error.Corruption;
         var blist: std.ArrayList(Binding) = .empty;
-        var blen: usize = 0; // initialized prefix length for errdefer
+        var blen: usize = 0; // errdefer 的已初始化前缀长度
         errdefer {
             var bi: usize = 0;
             while (bi < blen) : (bi += 1) {
@@ -1200,12 +1196,11 @@ pub const SQL = struct {
         return .{ .bindings = try blist.toOwnedSlice(gpa) };
     }
 
-    /// Scan one table into owned row scopes (values cloned, schema order).
-    /// Snapshot-aware: inside a transaction this sees the txn's own writes.
-    /// With `use`, seeks the index prefix instead of the full table scan;
-    /// with `vuse`, scans only the IVF candidate lists; the caller's WHERE
-    /// still filters afterwards (planning is advisory). `use` wins when
-    /// both are somehow present (exact prefix beats approximate lists).
+    /// 将一个表扫描为拥有的行作用域（值克隆，schema 顺序）。
+    /// 快照感知：事务内看到 txn 自身写入。
+    /// 有 `use` 时 seek 索引前缀而非全表扫描；有 `vuse` 时仅扫描 IVF
+    /// 候选列表；调用方的 WHERE 仍随后过滤（规划是建议性的）。两者同时
+    /// 存在时 `use` 胜出（精确前缀胜过近似列表）。
     fn scanTable(
         self: *SQL,
         gpa: std.mem.Allocator,
@@ -1225,10 +1220,9 @@ pub const SQL = struct {
             const hits = try self.sScan(gpa, pfx);
             defer txn_mod.freeKVs(gpa, hits);
             for (hits) |*h| {
-                // Entry values carry full row keys: single source of truth,
-                // snapshot-consistent through the same read path. An entry
-                // without its row means maintenance diverged: loud, never
-                // silently skipped (that would hide index corruption).
+                // 条目值携带完整行 key：单一真相来源，通过相同读路径快照一致。
+                // 无行的条目意味着维护发散：大声失败，从不静默跳过
+                // （那会隐藏索引损坏）。
                 const row = try self.sGet(gpa, h.value);
                 defer if (row) |x| gpa.free(x);
                 const raw = row orelse return error.Corruption;
@@ -1237,11 +1231,10 @@ pub const SQL = struct {
             return out;
         }
         if (vuse) |vu| {
-            // IVF candidate scan: null list + nprobe lists -> rowkeys ->
-            // rows. The null list is mandatory (NULL sorts first in
-            // ORDER BY; omitting it would drop rows the exact path returns
-            // first). Same rowkey-missing rule as above; no dedup needed
-            // (every row owns exactly one posting per vector index).
+            // IVF 候选扫描：null 列表 + nprobe 列表 -> rowkeys -> rows。
+            // null 列表是强制的（NULL 在 ORDER BY 中排序在前；省略会丢掉
+            // 精确路径返回的前几行）。与上方相同的 rowkey-missing 规则；
+            // 无需去重（每个行每个向量索引恰好拥有一个 posting）。
             const def = &schema.indexes[vu.def_index];
             const vd = def.vector orelse return error.Corruption;
             const cents = try self.loadVectorCentroids(gpa, schema, def);
@@ -1276,8 +1269,8 @@ pub const SQL = struct {
                     try out.append(gpa, try decodeScope(gpa, schema, raw));
                 }
             }
-            // Profiling hook: how many candidates did this accelerated
-            // scan fetch for how many output rows (see vec_candidates).
+            // 剖析钩子：此加速扫描为多少输出行获取了多少候选
+            // （见 vec_candidates）。
             self.db.noteVectorScan(out.items.len);
             return out;
         }
@@ -1350,11 +1343,11 @@ pub const SQL = struct {
             try ops.append(gpa, .{ .old_pk = old_pk, .new_pk = new_pk, .row = new_row, .old_row = old_row });
         }
         if (ops.items.len == 0) return 0;
-        // PK-move uniqueness against untouched rows and within the batch.
-        // PK chains (A->B while B->C in one statement) are rejected loudly:
-        // batch order is not our semantic, so we refuse to guess.
-        // Secondary-index delta (+ UNIQUE checks). Built before any sink
-        // write so a violation aborts with zero partial effects.
+        // PK 移动对未触动行与 batch 内的唯一性。
+        // PK 链（A->B 而 B->C 在一条语句内）大声拒绝：
+        // batch 顺序非我们的语义，因此拒绝猜测。
+        // 次级索引 delta（+ UNIQUE 检查）。在任何 sink 写入前构建，
+        // 使违例以零部分效果中止。
         var idx_seen: std.ArrayList([]u8) = .empty;
         defer {
             for (idx_seen.items) |s| gpa.free(s);
@@ -1370,7 +1363,7 @@ pub const SQL = struct {
             for (idx_sets.items) |*be| be.deinit(gpa);
             idx_sets.deinit(gpa);
         }
-        // Vector posting delta, same build-before-write discipline.
+        // 向量 posting delta，相同的构建先于写入纪律。
         var vec_cents: std.ArrayList(struct {
             def: *IndexDef,
             cents: [][]f32,
@@ -1398,9 +1391,9 @@ pub const SQL = struct {
         }
         for (ops.items) |*o| {
             for (schema.indexes) |*def| {
-                if (def.vector != null) continue; // vector delta below
-                // Explicit handoff flags: once an entry moves into a list,
-                // its errdefer disarms (later failures must not free it).
+                if (def.vector != null) continue; // 下方向量 delta
+                // 显式交接标志：一旦条目移入列表，其 errdefer 解除
+                // （后续失败不得释放它）。
                 var obe = try value_mod.buildIndexEntry(gpa, u.table, &schema, def, o.old_row);
                 var obe_live = obe != null;
                 errdefer if (obe_live) {
@@ -1412,7 +1405,7 @@ pub const SQL = struct {
                     if (nbe) |*x| x.deinit(gpa);
                 };
                 if (obe != null and nbe != null and std.mem.eql(u8, obe.?.key, nbe.?.key)) {
-                    // Indexed values (and PK) unchanged: nothing to do.
+                    // 被索引值（与 PK）未变：无事可做。
                     if (obe) |*x| x.deinit(gpa);
                     if (nbe) |*x| x.deinit(gpa);
                     obe_live = false;
@@ -1421,9 +1414,8 @@ pub const SQL = struct {
                 }
                 if (nbe) |*x| {
                     if (def.unique) {
-                        // Ignore our own entry being moved away (PK/column
-                        // moves must not self-collide; genuine collisions
-                        // still fire via prefix mates).
+                        // 忽略正在移走的自身条目（PK/列移动不得自冲突；
+                        // 真实冲突仍通过前缀 mates 触发）。
                         const ignore = if (obe) |*ox| ox.key else null;
                         try checkUnique(self, gpa, x, ignore, &idx_seen);
                         if (self.txn) |*t| try t.registerUnique(x.key[0..x.pfxlen]);
@@ -1436,11 +1428,10 @@ pub const SQL = struct {
                     obe_live = false;
                 }
             }
-            // Vector delta per op: identical keys mean nothing moved.
-            // (Postings are never skipped — NULL rows own null-list keys —
-            // so old/new always exist and compare directly. Handoff flags
-            // disarm each errdefer once ownership transfers into a list;
-            // without them a later failure would double-free.)
+            // 每 op 的向量 delta：相同 key 意味着没有移动。
+            // （postings 从不跳过——NULL 行拥有 null-list key——因此 old/new
+            // 始终存在并直接比较。交接标志在所有权转入列表后解除每个 errdefer；
+            // 没有它们，后续失败会双重释放。）
             for (vec_cents.items) |*vm| {
                 var op_old = try buildVectorPosting(gpa, &schema, vm.def, vm.cents, o.old_row);
                 var old_live = true;
@@ -1511,8 +1502,8 @@ pub const SQL = struct {
         var sink = Sink.init(self);
         defer sink.deinit();
         var n: u64 = 0;
-        // Vector centroids once per statement (missing image = Corruption,
-        // same rule as rowkey-missing in scanTable).
+        // 向量 centroids 每语句一次（缺失镜像 = Corruption，与 scanTable 中
+        // rowkey-missing 相同规则）。
         var vec_cents: std.ArrayList(struct {
             def: *IndexDef,
             cents: [][]f32,
@@ -1538,15 +1529,15 @@ pub const SQL = struct {
             const kk = try value_mod.rowKey(gpa, d.table, &pk);
             defer gpa.free(kk);
             try sink.delete(kk);
-            // Secondary-index entries for the deleted row.
+            // 被删除行的次级索引条目。
             if (schema.indexes.len > 0) {
                 if (scope.bindings.len != schema.cols.len) return error.Corruption;
                 const tmp = try gpa.alloc(Value, schema.cols.len);
                 defer gpa.free(tmp);
                 for (scope.bindings, 0..) |*bd, bi| tmp[bi] = bd.val;
                 for (schema.indexes) |*def| {
-                    if (def.vector != null) continue; // vector dels below
-                    // Explicit handoff (append-free paths only below).
+                    if (def.vector != null) continue; // 下方向量删除
+                    // 显式交接（仅下方无 append 路径）。
                     if (try value_mod.buildIndexEntry(gpa, d.table, &schema, def, tmp)) |be| {
                         var entry = be;
                         defer entry.deinit(gpa);
@@ -1554,8 +1545,8 @@ pub const SQL = struct {
                     }
                 }
                 for (vec_cents.items) |*vm| {
-                    // No transfer here (sink.delete borrows the key; the
-                    // batch dupes it): plain defer frees exactly once.
+                    // 此处无转移（sink.delete 借用 key；batch 复制它）：
+                    // plain defer 恰好释放一次。
                     var live = try buildVectorPosting(gpa, &schema, vm.def, vm.cents, tmp);
                     defer live.deinit(gpa);
                     try sink.delete(live.key);
@@ -1575,9 +1566,8 @@ pub const SQL = struct {
             for (tables.items) |*t| t.deinit(gpa);
             tables.deinit(gpa);
         }
-        // v1 planner: single table without joins may seek; anything else
-        // seq-scans (unqualified columns would be ambiguous across tables,
-        // and a wrong-table seek drops rows — so multi-table never seeks).
+        // v1 planner：无 join 的单表可 seek；其它情况 seq-scan（未限定列在
+        // 多表间歧义，且错表 seek 会丢行——因此多表从不 seek）。
         for (sel.from, 0..) |*tr, ti| {
             const seek_ok = sel.from.len == 1 and ti == 0 and tr.joins.len == 0;
             try self.bindTable(gpa, tr, &tables, if (seek_ok) sel.where_clause else null, if (seek_ok) sel else null);
@@ -1623,7 +1613,7 @@ pub const SQL = struct {
         }
         if (std.mem.eql(u8, tr.table, "sql_indexes")) {
             if (tr.joins.len > 0) return error.UnsupportedJoin;
-            // Views never seek (tiny by construction).
+            // 视图从不 seek（构造上很小）。
             const rows = try self.indexViewRows(gpa, new_alias);
             errdefer {
                 for (rows) |*s| s.deinit(gpa);
@@ -1639,10 +1629,9 @@ pub const SQL = struct {
         }
         var schema = try self.loadSchema(gpa, tr.table);
         errdefer schema.deinit();
-        // Planned seek (single-table only; the WHERE filter still runs
-        // afterwards, so planning can only skip rows, never invent them).
-        // A vector plan narrows the same way and loses to an equality seek
-        // when both match (exact prefix beats approximate lists).
+        // 计划 seek（仅单表；WHERE 过滤仍随后运行，因此规划只能跳过行，
+        // 永不编造）。向量规划同样收窄，并在两者都匹配时败给相等 seek
+        // （精确前缀胜过近似列表）。
         var use: ?IndexUse = null;
         defer if (use) |*u| u.deinit(gpa);
         if (where_clause) |w| {
@@ -1721,8 +1710,8 @@ pub const SQL = struct {
         });
     }
 
-    /// Append one binding with exact cleanup (no errdefer may cross the
-    /// transfer: later failures must not free moved-in parts).
+    /// 追加一个绑定并精确清理（errdefer 不得跨越转移：后续失败不得释放
+    /// 已移入部分）。
     fn appendBinding(
         gpa: std.mem.Allocator,
         blist: *std.ArrayList(Binding),
@@ -1734,7 +1723,7 @@ pub const SQL = struct {
         errdefer gpa.free(t);
         const c = try gpa.dupe(u8, col);
         errdefer gpa.free(c);
-        // `val` moves in on success; freed here only when append fails.
+        // `val` 成功时移入；仅 append 失败时在此释放。
         blist.append(gpa, .{ .table = t, .col = c, .val = val }) catch |e| {
             gpa.free(t);
             gpa.free(c);
@@ -1744,7 +1733,7 @@ pub const SQL = struct {
         };
     }
 
-    /// Read-only catalog view rows (name TEXT, sql TEXT), retagged to alias.
+    /// 只读 catalog 视图行（name TEXT, sql TEXT），重新标记到别名。
     fn catalogRows(self: *SQL, gpa: std.mem.Allocator, alias: []const u8) ![]Scope {
         var out: std.ArrayList(Scope) = .empty;
         errdefer {
@@ -1770,8 +1759,7 @@ pub const SQL = struct {
                 }
                 blist.deinit(gpa);
             }
-            // Values move straight into bindings (no named temporaries with
-            // errdefers that would double-free after the move).
+            // 值直接移入绑定（无具名临时值带 errdefer，那会在移动后双重释放）。
             try appendBinding(gpa, &blist, alias, "name", .{ .text = try gpa.dupe(u8, tname) });
             blen += 1;
             try appendBinding(gpa, &blist, alias, "sql", .{ .text = try renderCreate(gpa, &schema) });
@@ -1781,7 +1769,7 @@ pub const SQL = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// Read-only index view rows (name/is_unique/tbl/cols), retagged.
+    /// 只读索引视图行（name/is_unique/tbl/cols），重新标记。
     fn indexViewRows(self: *SQL, gpa: std.mem.Allocator, alias: []const u8) ![]Scope {
         var out: std.ArrayList(Scope) = .empty;
         errdefer {
@@ -1820,12 +1808,12 @@ pub const SQL = struct {
                 blen += 1;
                 try appendBinding(gpa, &blist, alias, "is_unique", .{ .integer = if (ix.unique) 1 else 0 });
                 blen += 1;
-                // appendBinding takes the value on success and frees it on
-                // failure: no errdefer may cross the move either way.
+                // appendBinding 成功时取值，失败时释放：无论哪种方式 errdefer
+                // 都不得跨越移动。
                 try appendBinding(gpa, &blist, alias, "cols", .{ .text = try colcsv.toOwnedSlice(gpa) });
                 blen += 1;
-                // Vector params (NULL = not a vector index): kind/vmetric
-                // text, vlists/vnprobe integers.
+                // 向量参数（NULL = 非向量索引）：kind/vmetric 文本，
+                // vlists/vnprobe 整数。
                 if (ix.vector) |vd| {
                     try appendBinding(gpa, &blist, alias, "kind", .{ .text = try gpa.dupe(u8, "ivf") });
                     blen += 1;
@@ -1855,9 +1843,8 @@ pub const SQL = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// EXPLAIN: one TEXT column ("plan") describing the access path per
-    /// table. Shares the real planner, so the description cannot drift
-    /// from execution.
+    /// EXPLAIN：每表一个 TEXT 列（"plan"）描述访问路径。共享真实 planner，
+    /// 因此描述不能与执行漂移。
     fn execExplain(self: *SQL, gpa: std.mem.Allocator, ex: *const parse.Explain) !ResultSet {
         const sel = ex.sel;
         var lines: std.ArrayList([]u8) = .empty;
@@ -1865,10 +1852,9 @@ pub const SQL = struct {
             for (lines.items) |l| gpa.free(l);
             lines.deinit(gpa);
         }
-        // ANALYZE executes the SELECT first (read-only by grammar; a
-        // FOR UPDATE inside a transaction locks like a normal SELECT).
-        // Execution errors propagate without any plan lines: actuals only
-        // exist when the query actually ran.
+        // ANALYZE 先执行 SELECT（语法上只读；事务内的 FOR UPDATE 像普通
+        // SELECT 一样锁）。执行错误在没有任何 plan 行的情况下传播：actuals
+        // 仅在查询实际运行时存在。
         var actual_rows: usize = 0;
         var actual_us: i128 = 0;
         var vec_scans0: u64 = 0;
@@ -1882,7 +1868,7 @@ pub const SQL = struct {
             defer rs.deinit();
             const t1 = self.db.nowNs();
             actual_rows = rs.rows.len;
-            // Clamp clock skew (NTP step) instead of printing negative us.
+            // 钳制时钟偏移（NTP 步进）而非打印负 us。
             actual_us = @divTrunc(@max(t1 - t0, 0), 1000);
         }
         if (sel.from.len == 0) {
@@ -1928,8 +1914,8 @@ pub const SQL = struct {
                     try line.print(gpa, " ({s}, metric {s}, nprobe {d}/{d}", .{
                         def.cols[0], vd.metric.name(), vd.nprobe, vd.lists,
                     });
-                    // Quant shown only when active (keeps the common plan
-                    // line stable for existing tests and eyes).
+                    // 仅在活跃时显示 Quant（保持现有测试与肉眼的通用 plan 行
+                    // 稳定）。
                     if (vd.quant != .none) {
                         try line.print(gpa, ", quant {s}", .{vd.quant.name()});
                     }
@@ -1990,7 +1976,7 @@ pub const SQL = struct {
         return .{ .cols = cols, .rows = rows, .allocator = gpa };
     }
 
-    /// Cartesian product of bound tables + WHERE (comma joins are cross).
+    /// 绑定表的笛卡尔积 + WHERE（逗号 join 为 cross）。
     fn buildRows(
         self: *SQL,
         gpa: std.mem.Allocator,
@@ -2039,11 +2025,9 @@ pub const SQL = struct {
         return out;
     }
 
-    /// Projection or aggregation -> working output. Star expansion uses the
-    /// row sample when rows exist, else table schemas (empty tables still
-    /// expose their columns). ORDER BY keys are resolved here (select items
-    /// and aliases are in scope); `rw` owns rewritten alias-substituted
-    /// trees for GROUP BY / HAVING / ORDER BY.
+    /// 投影或聚合 -> 工作输出。Star 展开在有行时用行样本，否则用表 schema
+    /// （空表仍暴露列）。ORDER BY key 在此解析（select items 与别名在作用域）；
+    /// `rw` 拥有 GROUP BY / HAVING / ORDER BY 的重写别名替换树。
     fn project(
         self: *SQL,
         gpa: std.mem.Allocator,
@@ -2085,7 +2069,7 @@ pub const SQL = struct {
                 try out_names.append(gpa, try gpa.dupe(u8, "?column?"));
             }
         }
-        // Alias table for GROUP BY / HAVING / ORDER BY substitution.
+        // 用于 GROUP BY / HAVING / ORDER BY 替换的别名表。
         var aliases: std.ArrayList(AliasDef) = .empty;
         defer aliases.deinit(gpa);
         for (exp.items, 0..) |*e, i| {
@@ -2097,7 +2081,7 @@ pub const SQL = struct {
                 }
             }
         }
-        // Rewrite GROUP BY / HAVING / ORDER BY with alias substitution.
+        // 用别名替换重写 GROUP BY / HAVING / ORDER BY。
         var gkeys: std.ArrayList(*parse.Expr) = .empty;
         defer gkeys.deinit(gpa);
         for (sel.group_by) |gk| try gkeys.append(gpa, try rw.subst(gk, aliases.items));
@@ -2121,14 +2105,12 @@ pub const SQL = struct {
         if (having) |h| {
             if (exprHasAgg(h)) need_agg = true;
         }
-        // FOR UPDATE: single-table plain SELECTs inside a transaction only.
-        // No joins/aggregates/DISTINCT/catalog (row identity would be murky;
-        // Postgres restricts these too). Locks every WHERE-surviving row
-        // pre-LIMIT — a conservative superset of returned rows; over-locking
-        // fails safe (LockConflict aborts, never silently under-locks).
-        // Outside a transaction there is nothing to hold locks: rejected.
+        // FOR UPDATE：仅事务内的单表 plain SELECT。
+        // 无 join/聚合/DISTINCT/catalog（行身份会模糊；Postgres 也限制这些）。
+        // 锁住 LIMIT 前每个 WHERE 存活行——返回行的保守超集；过度锁是安全失败
+        // （LockConflict 中止，从不静默少锁）。事务外无锁可持：拒绝。
         const LockTarget = struct {
-            table: []const u8, // borrowed (schema)
+            table: []const u8, // 借用（schema）
             pk: usize,
         };
         var lock_target: ?LockTarget = null;
@@ -2144,7 +2126,7 @@ pub const SQL = struct {
         }
         const names = try out_names.toOwnedSlice(gpa);
         if (!need_agg) {
-            // `names` ownership moves into the WorkOut on success.
+            // `names` 所有权在成功时移入 WorkOut。
             errdefer {
                 for (names) |n| gpa.free(n);
                 gpa.free(names);
@@ -2155,8 +2137,8 @@ pub const SQL = struct {
                 wrows.deinit(gpa);
             }
             for (rows) |*scope| {
-                // Fail-fast lock before evaluating (single-table scopes
-                // carry schema-order bindings, so pk indexing is exact).
+                // 求值前快速失败锁（单表作用域携带 schema 顺序绑定，
+                // 因此 pk 索引精确）。
                 if (lock_target) |lt| {
                     const t = &(self.txn orelse return error.NoTransaction);
                     const kk = try value_mod.rowKey(gpa, lt.table, &scope.bindings[lt.pk].val);
@@ -2201,7 +2183,7 @@ pub const SQL = struct {
             gpa.free(okeys.keys);
             gpa.free(okeys.descs);
         }
-        // Move names/rows out of agg_out (avoid double free).
+        // 将 names/rows 从 agg_out 移出（避免双重释放）。
         const final = WorkOut{
             .names = agg_out.names,
             .rows = agg_out.rows,
@@ -2210,13 +2192,13 @@ pub const SQL = struct {
             .order_descs = okeys.descs,
             .allocator = gpa,
         };
-        // Disarm agg_out (ownership moved).
+        // 解除 agg_out（所有权已移动）。
         agg_out.names = &.{};
         agg_out.rows = &.{};
         return final;
     }
 
-    /// ORDER BY / DISTINCT / LIMIT-OFFSET -> final ResultSet.
+    /// ORDER BY / DISTINCT / LIMIT-OFFSET -> 最终 ResultSet。
     fn finish(self: *SQL, gpa: std.mem.Allocator, sel: *parse.Select, out: *WorkOut) !ResultSet {
         _ = self;
         if (sel.distinct) {
@@ -2240,7 +2222,7 @@ pub const SQL = struct {
                     gop.key_ptr.* = try gpa.dupe(u8, enc.items);
                     gop.value_ptr.* = {};
                     try kept.append(gpa, w.*);
-                    // Neutralize the source (ownership moved).
+                    // 中和源（所有权已移动）。
                     w.vals = &.{};
                     w.scope.bindings = &.{};
                     w.order = &.{};
@@ -2256,9 +2238,8 @@ pub const SQL = struct {
             out.rows = try kept.toOwnedSlice(gpa);
         }
         if (out.order_keys.len > 0) {
-            // OOM mid-loop must not strand earlier rows' key arrays (the
-            // caller still owns `out` and will deinit it; neutralized rows
-            // free as empty).
+            // 循环中途 OOM 不得搁浅更早行的 key 数组（调用方仍拥有 `out`
+            // 并将 deinit 它；中和的行作为空释放）。
             var nordered: usize = 0;
             errdefer {
                 for (out.rows[0..nordered]) |*w| {
@@ -2283,8 +2264,8 @@ pub const SQL = struct {
                 nordered += 1;
             }
             const ctx = OrderCtx{ .keys = out.order_keys, .descs = out.order_descs };
-            // LIMIT window for the Top-K gate (same values the slicer below
-            // recomputes; hoisted so the gate sees them before sorting).
+            // Top-K 门的 LIMIT 窗口（与下方 slicer 重算的值相同；提升以便门
+            // 在排序前看到它们）。
             const w_offset = sel.offset orelse 0;
             const w_end: usize = w_end_blk: {
                 if (w_offset < 0) break :w_end_blk out.rows.len;
@@ -2296,15 +2277,12 @@ pub const SQL = struct {
                 }
                 break :w_end_blk out.rows.len;
             };
-            // Bounded Top-K: when the wanted window is at most a quarter of
-            // the rows, heap-select O(n log k) instead of full-sorting
-            // O(n log n) — the KNN case (small LIMIT, big table). The first
-            // w_end rows end up in final order; the tail is unspecified
-            // (the slicer only reads [start, end)).
-            // Tie caveat: equal keys order by input position here, while the
-            // full-sort path leaves ties in pdqsort order — both orders are
-            // unspecified, but they are NOT identical. Ordered-output tests
-            // must avoid ties (they do); tie-free data sorts identically.
+            // 有界 Top-K：当所需窗口至多为行数的四分之一时，heap-select
+            // O(n log k) 而非全排序 O(n log n)——KNN 情形（小 LIMIT，大表）。
+            // 前 w_end 行最终有序；尾部未指定（slicer 仅读 [start, end)）。
+            // 平局注意：此处相同 key 按输入位置排序，而全排序路径在 pdqsort
+            // 顺序中保留平局——两者顺序都未指定，但并不相同。有序输出测试
+            // 必须避免平局（它们确实避免）；无平局数据排序相同。
             if (w_end > 0 and w_end <= out.rows.len / 4) {
                 try topKSelect(gpa, out.rows, ctx, w_end);
             } else {
@@ -2365,20 +2343,20 @@ pub const SQL = struct {
     }
 };
 
-// ---- scopes, bindings, work rows ----
+// ---- 作用域、绑定、工作行 ----
 
 const catalog_view_cols: []const []const u8 = &.{ "name", "sql" };
 const indexes_view_cols: []const []const u8 = &.{ "name", "tbl", "is_unique", "cols", "kind", "vmetric", "vlists", "vnprobe", "vquant" };
 
-/// Planned index seek: equality values for an index's leading columns.
-/// The executor still applies the full WHERE afterwards (belt and
-/// suspenders: even a planner bug cannot change results, only speed).
+/// 计划索引 seek：索引前导列的相等值。
+/// executor 之后仍应用完整 WHERE（双保险：即使 planner bug 也不能改变结果，
+/// 只能改变速度）。
 pub const IndexUse = struct {
-    def_index: usize, // into TableSchema.indexes
-    nprefix: usize, // leading columns bound (>= 1)
-    prefix: []Value, // owned equality values (non-null)
+    def_index: usize, // 进入 TableSchema.indexes
+    nprefix: usize, // 绑定的前导列（>= 1）
+    prefix: []Value, // 拥有的相等值（非 null）
 
-    /// Free owned prefix values; leaves the struct undefined.
+    /// 释放拥有的前缀值；使结构体 undefined。
     pub fn deinit(self: *IndexUse, gpa: std.mem.Allocator) void {
         value_mod.freeValues(gpa, self.prefix);
         self.* = undefined;
@@ -2386,12 +2364,12 @@ pub const IndexUse = struct {
 };
 
 const BoundTable = struct {
-    alias: []u8, // owned
-    schema: ?TableSchema, // null for views
-    view_cols: ?[]const []const u8, // borrowed static cols for views
-    rows: []Scope, // owned row scopes
+    alias: []u8, // 拥有
+    schema: ?TableSchema, // 视图为 null
+    view_cols: ?[]const []const u8, // 视图借用的静态列
+    rows: []Scope, // 拥有 row scopes
 
-    /// Free alias, schema, and all owned row scopes.
+    /// 释放别名、schema 与所有拥有的行作用域。
     pub fn deinit(self: *BoundTable, gpa: std.mem.Allocator) void {
         gpa.free(self.alias);
         if (self.schema) |*s| {
@@ -2403,13 +2381,13 @@ const BoundTable = struct {
     }
 };
 
-/// Expanded select item: passthrough column or computed expression.
+/// 展开的 select item：透传列或计算表达式。
 const ExpItem = struct {
-    e: ?*parse.Expr, // null for passthrough
-    alias: ?[]u8, // owned display name (null until named)
+    e: ?*parse.Expr, // 透传为 null
+    alias: ?[]u8, // 拥有 display name (null until named)
     from_col: ?FromCol,
 
-    /// Free owned alias and from_col strings (expr is arena-borrowed).
+    /// 释放拥有的 alias 与 from_col 字符串（expr 为 arena 借用）。
     pub fn deinit(self: *ExpItem, gpa: std.mem.Allocator) void {
         if (self.alias) |a| gpa.free(a);
         if (self.from_col) |*fc| {
@@ -2420,23 +2398,22 @@ const ExpItem = struct {
 };
 
 const FromCol = struct {
-    table: []u8, // owned (alias)
-    name: []u8, // owned
+    table: []u8, // 拥有 (alias)
+    name: []u8, // 拥有
 };
 
-/// Output expression of an expanded item (for alias substitution).
+/// 展开 item 的输出表达式（用于别名替换）。
 fn expItemExpr(e: *ExpItem) *parse.Expr {
-    // Only called for non-passthrough items (e != null). Passthrough
-    // handled by the caller via from_col.
+    // 仅对非透传 item 调用（e != null）。透传由调用方通过 from_col 处理。
     return e.e.?;
 }
 
 const WorkRow = struct {
-    scope: Scope, // eval scope (owned; used by ORDER BY in plain mode)
-    vals: []Value, // output values (owned)
-    order: []Value = &.{}, // order keys (owned, transient)
+    scope: Scope, // 求值作用域（拥有；plain 模式 ORDER BY 使用）
+    vals: []Value, // 输出值（拥有）
+    order: []Value = &.{}, // order key（拥有，瞬态）
 
-    /// Free scope, output values, and order keys.
+    /// 释放作用域、输出值与 order key。
     pub fn deinit(self: *WorkRow, gpa: std.mem.Allocator) void {
         self.scope.deinit(gpa);
         for (self.vals) |*v| v.deinit(gpa);
@@ -2447,19 +2424,18 @@ const WorkRow = struct {
 };
 
 const OrderKey = union(enum) {
-    output: usize, // index into WorkRow.vals
-    scope: *parse.Expr, // evaluated on WorkRow.scope (plain mode only)
-    // Direction travels in the parallel `order_descs` array.
+    output: usize, // WorkRow.vals 的索引
+    scope: *parse.Expr, // 在 WorkRow.scope 上求值（仅 plain 模式）
+    // 方向存储在并行的 `order_descs` 数组中。
 };
 
-/// ORDER BY comparison context (shared by full sort and Top-K selection so
-/// the two paths cannot drift apart).
+/// ORDER BY 比较上下文（全排序与 Top-K 选择共享，使两路径不能漂移）。
 const OrderCtx = struct {
     keys: []OrderKey,
     descs: []bool,
 
-    /// Compare two work rows by ORDER BY keys (false on full tie).
-    /// Shared by full sort and top-k so ordering cannot drift.
+    /// 按 ORDER BY key 比较两个工作行（完全平局时 false）。
+    /// 全排序与 top-k 共享，使排序不能漂移。
     pub fn lessThan(ctx: @This(), a: WorkRow, b: WorkRow) bool {
         for (0..ctx.keys.len) |i| {
             const c = eval_mod.compareValues(&a.order[i], &b.order[i]);
@@ -2470,9 +2446,8 @@ const OrderCtx = struct {
         return false;
     }
 
-    /// Index-level comparison with deterministic input-position tiebreak.
-    /// Used ONLY by topKSelect (the full sort keeps its historical
-    /// tie behavior); see the call-site caveat.
+    /// 带确定性输入位置平局打破的索引级比较。
+    /// 仅 topKSelect 使用（全排序保持其历史平局行为）；见调用点 caveat。
     pub fn lessIdx(self: @This(), rows: []WorkRow, a: usize, b: usize) bool {
         std.debug.assert(rows[a].order.len == self.keys.len);
         std.debug.assert(rows[b].order.len == self.keys.len);
@@ -2488,14 +2463,13 @@ const OrderCtx = struct {
     }
 };
 
-/// Bounded Top-K selection over precomputed `order` keys: permutes `rows`
-/// so the first `k` hold the smallest elements in final order; the tail is
-/// left unspecified. O(n log k) time, O(n) scratch. Requires
-/// 0 < k < rows.len (the caller gates this: full sort wins otherwise).
+/// 对预计算 `order` key 的有界 Top-K 选择：置换 `rows` 使前 `k` 个按最终
+/// 顺序持有最小元素；尾部未指定。O(n log k) 时间，O(n) 临时空间。要求
+/// 0 < k < rows.len（调用方门控：否则全排序胜出）。
 fn topKSelect(gpa: std.mem.Allocator, rows: []WorkRow, ctx: OrderCtx, k: usize) !void {
     std.debug.assert(k > 0 and k < rows.len);
     const n = rows.len;
-    // Max-heap of k indices, root = current worst.
+    // k 个索引的最大堆，根为当前最差。
     var heap = try gpa.alloc(usize, k);
     defer gpa.free(heap);
     for (heap, 0..) |*h, i| h.* = i;
@@ -2511,11 +2485,11 @@ fn topKSelect(gpa: std.mem.Allocator, rows: []WorkRow, ctx: OrderCtx, k: usize) 
             siftDownIdx(ctx, rows, heap, 0);
         }
     }
-    // Winners ascending, then leftovers in original order (deterministic).
+    // 胜者升序，然后 leftovers 按原顺序（确定性）。
     const TKSort = struct {
         ctx: OrderCtx,
         rows: []WorkRow,
-        /// Index-level comparison adapter for top-k's sorted index heap.
+        /// top-k 排序索引堆的索引级比较适配器。
         pub fn lt(self: @This(), a: usize, b: usize) bool {
             return self.ctx.lessIdx(self.rows, a, b);
         }
@@ -2542,7 +2516,7 @@ fn topKSelect(gpa: std.mem.Allocator, rows: []WorkRow, ctx: OrderCtx, k: usize) 
     @memcpy(rows, tmp);
 }
 
-/// Sift-down for the topKSelect max-heap ("max" = sorts last).
+/// topKSelect 最大堆的 sift-down（"max" = 排序最后）。
 fn siftDownIdx(ctx: OrderCtx, rows: []WorkRow, heap: []usize, root: usize) void {
     var i = root;
     while (true) {
@@ -2558,14 +2532,14 @@ fn siftDownIdx(ctx: OrderCtx, rows: []WorkRow, heap: []usize, root: usize) void 
 }
 
 const WorkOut = struct {
-    names: [][]u8, // owned
-    rows: []WorkRow, // owned
+    names: [][]u8, // 拥有
+    rows: []WorkRow, // 拥有
     agg: bool,
     order_keys: []OrderKey,
     order_descs: []bool,
     allocator: std.mem.Allocator,
 
-    /// Free names, rows, and order key arrays.
+    /// 释放 names、rows 与 order key 数组。
     pub fn deinit(self: *WorkOut) void {
         for (self.names) |n| self.allocator.free(n);
         self.allocator.free(self.names);
@@ -2576,24 +2550,24 @@ const WorkOut = struct {
     }
 };
 
-/// Output alias definition for substitution (both borrowed; `exp` outlives
-/// any statement execution, so pointers stay valid throughout).
+/// 替换用的输出别名定义（均借用；`exp` 比任何语句执行活得长，
+/// 因此指针全程有效）。
 const AliasDef = struct {
-    name: []const u8, // borrowed (out_names)
+    name: []const u8, // 借用（out_names）
     target: union(enum) {
         expr: *parse.Expr,
         passthrough: *const FromCol,
     },
 };
 
-/// Rewriter: alias substitution producing gpa-owned shells over
-/// arena-borrowed contents. Freed as a whole after the statement.
+/// 重写器：别名替换，生成 gpa 拥有的 shell，内容为 arena 借用。
+/// 语句后整体释放。
 const Rewriter = struct {
     gpa: std.mem.Allocator,
     nodes: std.ArrayList(*parse.Expr),
     lists: std.ArrayList([]*parse.Expr),
 
-    /// Free all allocated expression shells and lists.
+    /// 释放所有分配的表达式 shell 与列表。
     pub fn deinit(self: *Rewriter) void {
         for (self.nodes.items) |n| self.gpa.destroy(n);
         self.nodes.deinit(self.gpa);
@@ -2616,8 +2590,8 @@ const Rewriter = struct {
         return s;
     }
 
-    /// Substitute output aliases (`WHERE`-style scope rules do NOT apply:
-    /// only GROUP BY / HAVING / ORDER BY call this). Cycles are errors.
+    /// 替换输出别名（`WHERE` 风格作用域规则不适用：
+    /// 仅 GROUP BY / HAVING / ORDER BY 调用此函数）。循环是错误。
     pub fn subst(self: *Rewriter, e: *parse.Expr, aliases: []const AliasDef) !*parse.Expr {
         var stack: std.ArrayList([]const u8) = .empty;
         defer stack.deinit(self.gpa);
@@ -2715,9 +2689,9 @@ fn findAlias(aliases: []const AliasDef, name: []const u8) ?*const AliasDef {
     return null;
 }
 
-// ---- expression evaluation (three-valued) ----
+// ---- 表达式求值（三值）----
 
-// ---- aggregation ----
+// ---- 聚合 ----
 
 fn exprHasAgg(e: *parse.Expr) bool {
     switch (e.*) {
@@ -2740,9 +2714,8 @@ fn exprHasAgg(e: *parse.Expr) bool {
     }
 }
 
-/// Full structural equality (literals by value, columns by name, calls by
-/// name+arity+recursion). Used for GROUP BY matching, ORDER BY select-item
-/// matching and duplicate-aggregate folding.
+/// 完整结构相等（字面量按值，列按名，调用按名+arity+递归）。
+/// 用于 GROUP BY 匹配、ORDER BY select-item 匹配与重复聚合折叠。
 fn exprEql(a: *parse.Expr, b: *parse.Expr) bool {
     const ta = std.meta.activeTag(a.*);
     if (ta != std.meta.activeTag(b.*)) return false;
@@ -2810,14 +2783,14 @@ fn exprEql(a: *parse.Expr, b: *parse.Expr) bool {
 }
 
 const AggState = struct {
-    count: u64 = 0, // non-null args seen
-    rows: u64 = 0, // rows seen (for COUNT(*))
+    count: u64 = 0, // 已见非 null 参数
+    rows: u64 = 0, // 已见行（用于 COUNT(*)）
     sum: f64 = 0,
     has_minmax: bool = false,
     min: Value = .null,
     max: Value = .null,
 
-    /// Free min/max values (sum/count are scalars).
+    /// 释放 min/max 值（sum/count 为标量）。
     pub fn deinit(self: *AggState, gpa: std.mem.Allocator) void {
         self.min.deinit(gpa);
         self.max.deinit(gpa);
@@ -2825,11 +2798,11 @@ const AggState = struct {
 };
 
 const Group = struct {
-    keys: []Value, // owned group-key values
-    members: std.ArrayList(*const Scope), // borrowed
-    states: []AggState, // one per agg item, agg_items order
+    keys: []Value, // 拥有 group-key values
+    members: std.ArrayList(*const Scope), // 借用
+    states: []AggState, // 每个 agg item 一个，agg_items 顺序
 
-    /// Free group keys, member list, and aggregate states.
+    /// 释放分组 key、成员列表与聚合状态。
     pub fn deinit(self: *Group, gpa: std.mem.Allocator) void {
         for (self.keys) |*v| v.deinit(gpa);
         gpa.free(self.keys);
@@ -2839,7 +2812,7 @@ const Group = struct {
     }
 };
 
-/// Run grouping + aggregation. `names` ownership moves into the result.
+/// 运行分组 + 聚合。`names` 所有权移入结果。
 fn aggregate(
     gpa: std.mem.Allocator,
     exp: *std.ArrayList(ExpItem),
@@ -2852,7 +2825,7 @@ fn aggregate(
         for (names) |n| gpa.free(n);
         gpa.free(names);
     }
-    // Collect agg nodes in select-list order, then HAVING order.
+    // 按 select-list 顺序收集 agg 节点，然后 HAVING 顺序。
     var agg_items: std.ArrayList(*parse.Expr) = .empty;
     defer agg_items.deinit(gpa);
     for (exp.items) |*e| {
@@ -2860,7 +2833,7 @@ fn aggregate(
     }
     if (having) |h| try collectAggs(gpa, h, &agg_items);
 
-    // Resolve GROUP BY ordinals to select items (must be non-agg).
+    // 将 GROUP BY 序数解析到 select items（必须非 agg）。
     var keys: std.ArrayList(*parse.Expr) = .empty;
     defer keys.deinit(gpa);
     for (gkeys) |gk| {
@@ -2876,8 +2849,8 @@ fn aggregate(
         }
     }
 
-    // Validate select items: aggs fine, star-expanded bare columns and
-    // composed exprs must be groupable (literals/columns-in-keys/aggs).
+    // 校验 select items：agg 可，star 展开的裸列与组合 expr 必须可分组
+    // （字面量/keys 中的列/agg）。
     for (exp.items) |*e| {
         if (e.from_col) |*fc| {
             var tmp = parse.Expr{ .column = .{ .table = fc.table, .name = fc.name } };
@@ -2930,8 +2903,7 @@ fn aggregate(
         try groups.items[gop.value_ptr.*].members.append(gpa, scope);
     }
 
-    // No GROUP BY + aggregates + empty input still yields one row
-    // (COUNT(*)=0, others NULL).
+    // 无 GROUP BY + 聚合 + 空输入仍产生一行（COUNT(*)=0，其它 NULL）。
     if (groups.items.len == 0 and keys.items.len == 0 and agg_items.items.len > 0) {
         const states = try gpa.alloc(AggState, agg_items.items.len);
         errdefer gpa.free(states);
@@ -2989,7 +2961,7 @@ fn aggregate(
     };
 }
 
-/// Fold one aggregate over group members.
+/// 将一个聚合折叠到分组成员上。
 fn accumAgg(gpa: std.mem.Allocator, a: *const parse.AggExpr, st: *AggState, members: []*const Scope) !void {
     if (a.star) {
         st.rows += members.len;
@@ -3044,8 +3016,8 @@ fn aggResult(a: *const parse.AggExpr, st: *const AggState, gpa: std.mem.Allocato
     };
 }
 
-/// Collect aggregate nodes in visit order. Fallible: a dropped agg on OOM
-/// would silently compute the wrong result, so allocation failure propagates.
+/// 按访问顺序收集聚合节点。可能失败：OOM 时丢弃 agg 会静默计算错误结果，
+/// 因此分配失败传播。
 fn collectAggs(gpa: std.mem.Allocator, e: *parse.Expr, out: *std.ArrayList(*parse.Expr)) !void {
     switch (e.*) {
         .agg => try out.append(gpa, e),
@@ -3072,7 +3044,7 @@ fn collectAggs(gpa: std.mem.Allocator, e: *parse.Expr, out: *std.ArrayList(*pars
     }
 }
 
-/// Group-key position of a bare column, if structurally matched.
+/// 裸列的分组 key 位置（若结构匹配）。
 fn groupKeyIndex(e: *parse.Expr, gkeys: []*parse.Expr) ?usize {
     for (gkeys, 0..) |gk, i| {
         if (exprEql(e, gk)) return i;
@@ -3080,7 +3052,7 @@ fn groupKeyIndex(e: *parse.Expr, gkeys: []*parse.Expr) ?usize {
     return null;
 }
 
-/// Validate one select expression for grouped queries.
+/// 校验分组查询的一个 select 表达式。
 fn requireGroupedExpr(e: *parse.Expr, gkeys: []*parse.Expr) !void {
     switch (e.*) {
         .agg => return,
@@ -3115,9 +3087,8 @@ fn requireGrouped(e: *parse.Expr, gkeys: []*parse.Expr) !void {
     return requireGroupedExpr(e, gkeys);
 }
 
-/// Evaluate an expression in group context: bare grouped columns from keys,
-/// agg nodes from states, literals/arithmetic/logic over those; anything
-/// row-level is rejected.
+/// 在分组上下文中求值表达式：裸分组列来自 keys，agg 节点来自 states，
+/// 字面量/算术/逻辑基于这些；任何行级内容被拒绝。
 fn evalGroupExpr(
     gpa: std.mem.Allocator,
     e: *parse.Expr,
@@ -3245,11 +3216,10 @@ fn evalGroupExpr(
     }
 }
 
-// ---- star expansion + order keys ----
+// ---- star 展开 + order keys ----
 
-/// Expand `*` / `t.*` into passthrough items. With rows, the sample scope
-/// defines the columns; without rows (empty table), schemas do — so empty
-/// tables still expose their columns (and bad `t.*` still errors).
+/// 将 `*` / `t.*` 展开为透传 item。有行时样本作用域定义列；无行时（空表）
+/// 由 schema 定义——因此空表仍暴露列（且坏的 `t.*` 仍报错）。
 fn expandStar(
     gpa: std.mem.Allocator,
     exp: *std.ArrayList(ExpItem),
@@ -3262,7 +3232,7 @@ fn expandStar(
             if (only_table) |t| {
                 if (!std.mem.eql(u8, bd.table, t)) continue;
             }
-            // Duplicate (table, col) pairs cannot occur: aliases unique.
+            // 重复的 (table, col) 对不会发生：别名唯一。
             try exp.append(gpa, .{
                 .e = null,
                 .alias = null,
@@ -3281,7 +3251,7 @@ fn expandStar(
         }
         return;
     }
-    // Schema-driven expansion (no rows).
+    // 由 schema 驱动的展开（无行）。
     var any = false;
     for (tables.items) |*t| {
         if (only_table) |ot| {
@@ -3297,7 +3267,7 @@ fn expandStar(
                 any = true;
             }
         } else {
-            // View columns are fixed per view.
+            // 视图列按视图固定。
             for (t.view_cols orelse catalog_view_cols) |cn| {
                 try exp.append(gpa, .{
                     .e = null,
@@ -3311,12 +3281,12 @@ fn expandStar(
     if (only_table != null and !any) return error.NoSuchTable;
 }
 
-/// Expression of an expanded item (null for passthrough columns).
+/// 展开 item 的表达式（透传列时 null）。
 fn expItemSelectExpr(e: *ExpItem) ?*parse.Expr {
     return e.e;
 }
 
-/// Flatten a top-level AND chain into conjuncts (anything else = one).
+/// 将顶层 AND 链扁平化为合取项（其它 = 一项）。
 fn conjuncts(e: *parse.Expr, out: *std.ArrayList(*parse.Expr), gpa: std.mem.Allocator) !void {
     if (e.* == .binary and e.binary.op == .and_op) {
         try conjuncts(e.binary.l, out, gpa);
@@ -3326,26 +3296,26 @@ fn conjuncts(e: *parse.Expr, out: *std.ArrayList(*parse.Expr), gpa: std.mem.Allo
     try out.append(gpa, e);
 }
 
-/// Planned vector-index use: candidate narrowing for KNN queries.
-/// The IVF scan only chooses CANDIDATES (nprobe posting lists); WHERE,
-/// ORDER BY, DISTINCT, LIMIT all still run afterwards on real rows, so a
-/// plan can only lose recall, never invent or misorder rows.
+/// 计划向量索引使用：KNN 查询的候选收窄。
+/// IVF 扫描仅选择 CANDIDATES（nprobe posting 列表）；WHERE、ORDER BY、
+/// DISTINCT、LIMIT 之后仍对真实行运行，因此规划只能丢失召回，从不编造
+/// 或错序行。
 pub const VectorUse = struct {
-    def_index: usize, // into TableSchema.indexes
-    query: []u8, // owned canonical probe vector
+    def_index: usize, // 进入 TableSchema.indexes
+    query: []u8, // 拥有 canonical probe vector
 
-    /// Free the owned canonical probe vector.
+    /// 释放拥有的规范 probe vector。
     pub fn deinit(self: *VectorUse, gpa: std.mem.Allocator) void {
         gpa.free(self.query);
         self.* = undefined;
     }
 };
 
-/// Plan a vector-index candidate scan for a KNN-shaped SELECT:
-/// single table, no DISTINCT/GROUP BY/HAVING/FOR UPDATE, first ORDER BY key
-/// is `dist(vec_col, 'const literal')` ASC, LIMIT present. Anything else —
-/// joins, DESC, column-column distances, metric/index mismatch, bad limit —
-/// returns null and the exact path runs instead (identical results).
+/// 为 KNN 形状的 SELECT 计划向量索引候选扫描：
+/// 单表，无 DISTINCT/GROUP BY/HAVING/FOR UPDATE，首个 ORDER BY key 为
+/// `dist(vec_col, 'const literal')` ASC，存在 LIMIT。其它情况——join、DESC、
+/// 列-列距离、metric/索引不匹配、坏 limit——返回 null，改为精确路径运行
+/// （相同结果）。
 fn planVectorUse(
     gpa: std.mem.Allocator,
     schema: *const TableSchema,
@@ -3355,32 +3325,30 @@ fn planVectorUse(
     if (sel.from.len != 1) return null;
     if (sel.distinct or sel.group_by.len > 0 or sel.having != null or sel.for_update) return null;
     if (sel.order_by.len == 0) return null;
-    // LIMIT gates planning (without it every row is needed: nothing to
-    // prune). Checked up front: the def loop below must never leak the
-    // parsed probe on a late `return null`.
+    // LIMIT 门控规划（没有它需要每行：无物可修剪）。前置检查：下方 def
+    // 循环在晚 `return null` 时不得泄漏已解析 probe。
     const lim = sel.limit orelse return null;
-    if (lim < 0) return null; // exact path reports BadLimit identically
+    if (lim < 0) return null; // 精确路径同样报告 BadLimit
     const ob = &sel.order_by[0];
     if (ob.desc) return null;
     if (ob.e.* != .func) return null;
     const metric = eval_mod.vecDistanceFunc(ob.e.func.name) orelse return null;
     if (ob.e.func.args.len != 2) return null;
-    // One side must be a plain column of this table, the other a constant.
+    // 一侧必须为本表的 plain 列，另一侧为常量。
     const empty_scope = Scope{ .bindings = &.{} };
     var col_name: ?[]const u8 = null;
     var probe: ?[]u8 = null;
     for (ob.e.func.args) |a| {
         if (a.* == .column) {
             if (a.column.table != null and !std.mem.eql(u8, a.column.table.?, alias)) return null;
-            if (col_name != null) return null; // column-column: exact path
+            if (col_name != null) return null; // 列-列：精确路径
             col_name = a.column.name;
         }
     }
     const cn = col_name orelse return null;
     const ci = schema.colIndex(cn) orelse return null;
     if (schema.cols[ci].ctype != .vector) return null;
-    // Constant side: evaluate once now (failures fall back; the exact path
-    // reproduces the identical error while sorting).
+    // 常量侧：现在求值一次（失败回退；精确路径在排序时重现相同错误）。
     for (ob.e.func.args) |a| {
         if (a.* == .column) continue;
         var cv = eval_mod.evalExpr(gpa, a, &empty_scope) catch return null;
@@ -3391,7 +3359,7 @@ fn planVectorUse(
     }
     const q = probe orelse return null;
     errdefer gpa.free(q);
-    // First metric-matching vector def on this column wins.
+    // 该列上首个 metric 匹配的向量 def 胜出。
     for (schema.indexes, 0..) |*def, di| {
         const vd = def.vector orelse continue;
         if (vd.metric != metric) continue;
@@ -3402,27 +3370,26 @@ fn planVectorUse(
     gpa.free(q);
     return null;
 }
-/// `col = <non-null constant>` conjuncts over any index (schema order
-/// One IVF posting: key under `v/<table>/<iname>/<list>/<pkenc>`,
-/// value carrying the full rowkey (same single-source-of-truth rule as
-/// plain index entries: a posting without its row is Corruption).
+/// `col = <non-null constant>` 合取覆盖任意索引（schema 顺序
+/// 一个 IVF posting：key 位于 `v/<table>/<iname>/<list>/<pkenc>`，
+/// value 携带完整 rowkey（与 plain 索引条目相同的单一真相来源规则：无行的
+/// posting 为 Corruption）。
 pub const VectorPosting = struct {
     key: []u8,
     rowkey: []u8,
 
-    /// Free owned key and row key.
+    /// 释放拥有的 key 与行 key。
     pub fn deinit(self: *VectorPosting, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.rowkey);
     }
 };
 
-/// Build the posting for one row under one vector index. NULL vectors go
-/// to the reserved null list (see vec_index.null_list): they carry no
-/// distance, but ORDER BY sorts them first, so indexed scans must include
-/// them to match the exact path row-for-row. Deterministic in (vector, pk,
-/// centroids): delete/update recompute the identical key. Never skipped:
-/// every row owns exactly one posting per vector index.
+/// 为某行在某向量索引下构建 posting。NULL 向量进入保留的 null list
+/// （见 vec_index.null_list）：它们无距离，但 ORDER BY 将它们排序在前，
+/// 因此索引扫描必须包含它们以逐行匹配精确路径。在 (vector, pk, centroids)
+/// 上确定性：delete/update 重新计算相同 key。从不跳过：每个行每个向量索引
+/// 恰好拥有一个 posting。
 fn buildVectorPosting(
     gpa: std.mem.Allocator,
     schema: *const TableSchema,
@@ -3457,11 +3424,9 @@ fn buildVectorPosting(
     return .{ .key = key, .rowkey = rowkey };
 }
 
-/// Plan an index seek for a single table: longest leading run of
-/// `col = <non-null constant>` conjuncts over any index (schema order
-/// breaks ties). Returns null for a full scan. Constants evaluate with an
-/// empty scope, so any failure (column refs, aggregates, type errors)
-/// simply marks the conjunct unusable — never fatal.
+/// 为单表计划索引 seek：任意索引上 `col = <non-null constant>` 合取的最长
+/// 前导运行（schema 顺序打破平局）。全扫描返回 null。常量在空作用域求值，
+/// 因此任何失败（列引用、聚合、类型错误）仅将该合取标记为不可用——永不致命。
 fn planTableUse(
     gpa: std.mem.Allocator,
     schema: *const TableSchema,
@@ -3495,12 +3460,12 @@ fn planTableUse(
             if (v == .null) {
                 var m = v;
                 m.deinit(gpa);
-                continue; // NULL never equality-matches: unseekable
+                continue; // NULL 从不相等匹配：不可 seek
             }
             if (eq.contains(cref.name)) {
                 var m = v;
                 m.deinit(gpa);
-                continue; // first constant wins; filter decides the rest
+                continue; // 首个常量胜出；其余由 filter 决定
             }
             const k = try gpa.dupe(u8, cref.name);
             errdefer gpa.free(k);
@@ -3536,9 +3501,9 @@ fn planTableUse(
     return .{ .def_index = di, .nprefix = best_k, .prefix = try prefix.toOwnedSlice(gpa) };
 }
 
-/// Resolve ORDER BY items to output indexes or scope expressions.
-/// Ordinal > output alias > select-item structural match > (plain mode)
-/// scope expression. Aggregate mode forbids scope expressions.
+/// 将 ORDER BY item 解析为输出索引或作用域表达式。
+/// 序数 > 输出别名 > select-item 结构匹配 >（plain 模式）作用域表达式。
+/// 聚合模式禁止作用域表达式。
 fn resolveOrderKeys(
     gpa: std.mem.Allocator,
     ob_exprs: []*parse.Expr,
@@ -3580,7 +3545,7 @@ fn resolveOrderKeys(
                         break;
                     }
                 } else if (exp[i].from_col) |*fc| {
-                    // Passthrough column: match column refs textually.
+                    // 透传列：按文本匹配列引用。
                     if (ob.* == .column and std.mem.eql(u8, ob.column.name, fc.name) and
                         (ob.column.table == null or std.mem.eql(u8, ob.column.table.?, fc.table)))
                     {
@@ -3604,7 +3569,7 @@ fn resolveOrderKeys(
     return .{ .keys = try keys.toOwnedSlice(gpa), .descs = try descs.toOwnedSlice(gpa) };
 }
 
-// ---- small helpers ----
+// ---- 小助手 ----
 
 fn freeRow(gpa: std.mem.Allocator, row: []Value) void {
     for (row) |*v| v.deinit(gpa);
@@ -3632,8 +3597,8 @@ fn checkStorable(ctype: parse.ColType, v: *const Value) !void {
             if (ctype != .real) return error.TypeMismatch;
         },
         .text => {
-            // Text is also the vector literal form ('[1,2]'); the actual
-            // parse + dim check happens in coerceForStore.
+            // 文本也是向量字面量形式（'[1,2]'）；实际解析 + 维度检查在
+            // coerceForStore 中发生。
             if (ctype != .text and ctype != .vector) return error.TypeMismatch;
         },
         .blob => {
@@ -3645,8 +3610,8 @@ fn checkStorable(ctype: parse.ColType, v: *const Value) !void {
     }
 }
 
-/// Coerce an evaluated value for storage: int->real allowed; non-finite
-/// reals rejected (NaN/inf would poison ordering and PK encoding).
+/// 将求值后的值强制转换为存储：允许 int->real；拒绝非有限 real（NaN/inf
+/// 会毒化排序与 PK 编码）。
 fn coerceForStore(gpa: std.mem.Allocator, cs: *const ColSchema, v: *const Value) !Value {
     try checkStorable(cs.ctype, v);
     switch (v.*) {
@@ -3656,9 +3621,8 @@ fn coerceForStore(gpa: std.mem.Allocator, cs: *const ColSchema, v: *const Value)
     if (v.* == .integer and cs.ctype == .real) {
         return .{ .real = @floatFromInt(v.integer) };
     }
-    // Vector columns accept '[1,2]' text literals (parsed + dim-checked
-    // here) and already-encoded vecs (re-validated: cross-table
-    // INSERT..SELECT can carry mismatched dims).
+    // 向量列接受 '[1,2]' 文本字面量（在此解析 + 维度检查）与已编码 vec
+    // （重新校验：跨表 INSERT..SELECT 可携带不匹配维度）。
     if (cs.ctype == .vector) {
         if (v.* == .text) {
             const enc = try vec_codec.parseText(gpa, v.text, cs.vec_dims);
@@ -3716,8 +3680,8 @@ fn buildRowFromValues(
     return row;
 }
 
-/// Render a literal for catalog text (text quoted with '' doubling,
-/// blobs as X'..', matching the lexer so output re-parses).
+/// 为 catalog 文本渲染字面量（text 用 '' 加倍引号，blob 为 X'..'，
+/// 匹配 lexer 使输出可重新解析）。
 fn renderLiteral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: *const Value) !void {
     switch (v.*) {
         .null => try out.appendSlice(gpa, "NULL"),
@@ -3740,7 +3704,7 @@ fn renderLiteral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: *const Valu
             }
             try out.append(gpa, '\'');
         },
-        // Canonical '[f, f]' text form (re-parses via parseText).
+        // 规范 '[f, f]' 文本形式（通过 parseText 重新解析）。
         .vec => |s| {
             const d = try vec_codec.decode(s);
             try out.append(gpa, '\'');
@@ -3755,7 +3719,7 @@ fn renderLiteral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: *const Valu
     }
 }
 
-/// Render canonical CREATE TABLE text for the sql_catalog view.
+/// 为 sql_catalog 视图渲染规范 CREATE TABLE 文本。
 fn renderCreate(gpa: std.mem.Allocator, schema: *const TableSchema) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -3792,10 +3756,10 @@ fn renderCreate(gpa: std.mem.Allocator, schema: *const TableSchema) ![]u8 {
 const UpdateOp = struct {
     old_pk: Value,
     new_pk: Value,
-    row: []Value, // new full row
-    old_row: []Value, // pre-update full row (for index maintenance)
+    row: []Value, // 新的完整行
+    old_row: []Value, // 更新前的完整行（用于索引维护）
 
-    /// Free PK values and old/new rows.
+    /// 释放 PK 值与 old/new 行。
     pub fn deinit(self: *UpdateOp, gpa: std.mem.Allocator) void {
         self.old_pk.deinit(gpa);
         self.new_pk.deinit(gpa);

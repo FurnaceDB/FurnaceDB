@@ -1,4 +1,4 @@
-//! WriteBatch: atomic group of mutations, Pebble Batch analogue.
+//! WriteBatch：原子变更组，Pebble Batch 对应物。
 //! 比喻：Batch 是一个快递包裹——要么整包送达,要么整包没到。
 //!
 //! # 为什么批次就是一条 WAL 记录
@@ -57,44 +57,44 @@ const keys = @import("keys.zig");
 const util = @import("util.zig");
 const iterator_mod = @import("iterator.zig");
 
-/// One point mutation inside a `Batch`.
+/// `Batch` 内的一个点变更。
 pub const Op = struct {
     kind: keys.Kind,
     key: []u8,
-    value: []u8, // empty for DEL
-    extra: u64 = 0, // deletesized: deleted value size hint (advisory)
+    value: []u8, // DEL 为空
+    extra: u64 = 0, // deletesized：被删值大小提示（建议性）
 
-    /// True when this op is a tombstone (del/singledel/deletesized); drives skip-value encoding in `encode`/`encodedLen`.
+    /// 此 op 是否为 tombstone（del/singledel/deletesized）；驱动 `encode`/`encodedLen` 的跳过 value 编码。
     pub fn isTombstone(self: *const Op) bool {
         return self.kind == .del or self.kind == .singledel or self.kind == .deletesized;
     }
 
-    /// Release owned key/value buffers of one Op. Obligation: call once per Op before freeing Batch storage; not idempotent.
+    /// 释放一个 Op 的 owned key/value 缓冲区。义务：在释放 Batch 存储前对每个 Op 调用一次；非幂等。
     pub fn deinit(self: *Op, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.value);
     }
 };
 
-/// Range tombstone [start, end) inside a `Batch`.
+/// `Batch` 内的 range tombstone [start, end)。
 pub const RangeDelOp = struct {
     start: []u8,
     end: []u8,
-    /// Release owned start/end buffers of a range tombstone.
+    /// 释放 range tombstone 的 owned start/end 缓冲区。
     pub fn deinit(self: *RangeDelOp, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
     }
 };
 
-/// Range-key update inside a `Batch`.
+/// `Batch` 内的 range-key 更新。
 pub const RangeKeyOp = struct {
     kind: u8, // 1=set,2=unset,3=del
     start: []u8,
     end: []u8,
     suffix: []u8,
     value: []u8,
-    /// Release owned buffers of a range-key update.
+    /// 释放 range-key 更新的 owned 缓冲区。
     pub fn deinit(self: *RangeKeyOp, gpa: std.mem.Allocator) void {
         gpa.free(self.start);
         gpa.free(self.end);
@@ -103,30 +103,29 @@ pub const RangeKeyOp = struct {
     }
 };
 
-/// Atomic group of mutations; commit with `DB.apply`. Use `initIndexed`
-/// when the batch itself must be readable/iterable before commit.
+/// 原子变更组；用 `DB.apply` 提交。当 batch 自身在提交前需要可读/可迭代时使用 `initIndexed`。
 pub const Batch = struct {
     allocator: std.mem.Allocator,
     ops: std.ArrayList(Op),
     log_data: std.ArrayList([]u8),
     range_dels: std.ArrayList(RangeDelOp),
     range_keys: std.ArrayList(RangeKeyOp),
-    seq: keys.SequenceNum, // assigned at commit; 0 = unassigned
+    seq: keys.SequenceNum, // 提交时分配；0 = 未分配
     indexed: bool = false,
 
-    /// Create an empty, unindexed batch (commit-only path). Why: avoids iterator/index overhead; use `initIndexed` only when pre-commit reads are needed.
+    /// 创建空的、未索引的 batch（仅提交路径）。原因：避免 iterator/index 开销；仅在需要提交前读取时使用 `initIndexed`。
     pub fn init(allocator: std.mem.Allocator) Batch {
         return .{ .allocator = allocator, .ops = .empty, .log_data = .empty, .range_dels = .empty, .range_keys = .empty, .seq = 0 };
     }
 
-    /// Create an indexed batch readable via `iter`/`getInBatch` before commit. Trade-off: builds an index; returns `error.NotIndexed` otherwise.
+    /// 创建可通过 `iter`/`getInBatch` 提交前读取的索引 batch。权衡：构建索引；否则返回 `error.NotIndexed`。
     pub fn initIndexed(allocator: std.mem.Allocator) Batch {
         var b = init(allocator);
         b.indexed = true;
         return b;
     }
 
-    /// Release all owned ops/log/range data and invalidate `self`. Obligation: exactly once per Batch; `self` becomes undefined afterwards.
+    /// 释放所有 owned ops/log/range 数据并使 `self` 失效。义务：每个 Batch 恰好一次；之后 `self` 为 undefined。
     pub fn deinit(self: *Batch) void {
         for (self.ops.items) |*o| o.deinit(self.allocator);
         self.ops.deinit(self.allocator);
@@ -139,7 +138,7 @@ pub const Batch = struct {
         self.* = undefined;
     }
 
-    /// Drop all ops, keeping capacity for reuse.
+    /// 丢弃所有 ops，保留容量以便复用。
     pub fn reset(self: *Batch) void {
         for (self.ops.items) |*o| o.deinit(self.allocator);
         self.ops.clearRetainingCapacity();
@@ -152,22 +151,22 @@ pub const Batch = struct {
         self.seq = 0;
     }
 
-    /// Total mutation count (points + range dels + range keys).
+    /// 总变更数（points + range dels + range keys）。
     pub fn len(self: *const Batch) usize {
         return self.ops.items.len + self.range_dels.items.len + self.range_keys.items.len;
     }
 
-    /// True when there is nothing to commit (including log data).
+    /// 无待提交内容时为 true（含 log data）。
     pub fn isEmpty(self: *const Batch) bool {
         return self.ops.items.len == 0 and self.range_dels.items.len == 0 and self.range_keys.items.len == 0 and self.log_data.items.len == 0;
     }
 
-    /// Number of point ops only (excludes range dels/keys and log data). Contract: `len()` = `pointLen()` + range dels + range keys.
+    /// 仅 point ops 数（排除 range dels/keys 与 log data）。契约：`len()` = `pointLen()` + range dels + range keys。
     pub fn pointLen(self: *const Batch) usize {
         return self.ops.items.len;
     }
 
-    /// Stage a SET.
+    /// 登记一个 SET。
     pub fn set(self: *Batch, key: []const u8, value: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .set,
@@ -176,7 +175,7 @@ pub const Batch = struct {
         });
     }
 
-    /// Stage a DEL tombstone.
+    /// 登记一个 DEL tombstone。
     pub fn delete(self: *Batch, key: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .del,
@@ -185,7 +184,7 @@ pub const Batch = struct {
         });
     }
 
-    /// Stage a SingleDelete tombstone (Pebble SingleDelete): only correct if no merge operands for the key intervene; compaction relies on this contract.
+    /// 登记 SingleDelete tombstone（Pebble SingleDelete）：仅当键没有 merge operands 介入时正确；compaction 依赖此契约。
     pub fn singleDelete(self: *Batch, key: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .singledel,
@@ -194,8 +193,8 @@ pub const Batch = struct {
         });
     }
 
-    /// Sized tombstone (Pebble DeleteSized): behaves as DEL for reads while
-    /// recording the deleted value's size for GC accounting.
+    /// Sized tombstone（Pebble DeleteSized）：读时表现为 DEL，
+    /// 同时记录被删值大小供 GC 核算。
     pub fn deleteSized(self: *Batch, key: []const u8, value_size: u64) !void {
         try self.ops.append(self.allocator, .{
             .kind = .deletesized,
@@ -205,7 +204,7 @@ pub const Batch = struct {
         });
     }
 
-    /// Stage a MERGE operand.
+    /// 登记一个 MERGE operand。
     pub fn merge(self: *Batch, key: []const u8, value: []const u8) !void {
         try self.ops.append(self.allocator, .{
             .kind = .merge,
@@ -214,12 +213,12 @@ pub const Batch = struct {
         });
     }
 
-    /// WAL-only payload (not applied to memtable/SST). Mirrors Pebble LogData.
+    /// 仅 WAL 载荷（不应用到 memtable/SST）。对应 Pebble LogData。
     pub fn logData(self: *Batch, data: []const u8) !void {
         try self.log_data.append(self.allocator, try self.allocator.dupe(u8, data));
     }
 
-    /// True range tombstone (stored as keyspan, not eager point DELs).
+    /// 真正的 range tombstone（存为 keyspan，而非 eager point DELs）。
     pub fn deleteRange(self: *Batch, start: []const u8, end: []const u8) !void {
         try self.range_dels.append(self.allocator, .{
             .start = try self.allocator.dupe(u8, start),
@@ -227,7 +226,7 @@ pub const Batch = struct {
         });
     }
 
-    /// Stage a range-key SET.
+    /// 登记 range-key SET。
     pub fn rangeKeySet(self: *Batch, start: []const u8, end: []const u8, suffix: []const u8, value: []const u8) !void {
         try self.range_keys.append(self.allocator, .{
             .kind = 1,
@@ -238,7 +237,7 @@ pub const Batch = struct {
         });
     }
 
-    /// Stage a range-key UNSET.
+    /// 登记 range-key UNSET。
     pub fn rangeKeyUnset(self: *Batch, start: []const u8, end: []const u8, suffix: []const u8) !void {
         try self.range_keys.append(self.allocator, .{
             .kind = 2,
@@ -249,7 +248,7 @@ pub const Batch = struct {
         });
     }
 
-    /// Stage a range-key DELETE.
+    /// 登记 range-key DELETE。
     pub fn rangeKeyDelete(self: *Batch, start: []const u8, end: []const u8) !void {
         try self.range_keys.append(self.allocator, .{
             .kind = 3,
@@ -260,11 +259,10 @@ pub const Batch = struct {
         });
     }
 
-    /// Iterate the batch's own point ops with commit-order semantics: later
-    /// ops shadow earlier ones, merges assemble, tombstones hide. Only
-    /// indexed batches qualify (Pebble: ErrNotIndexed otherwise). Range
-    /// dels/keys and log data are not point-iterable and are skipped. All
-    /// ops are visible regardless of `opts.snapshot` (uncommitted data).
+    /// 以提交顺序语义迭代 batch 自身的 point ops：后 ops 遮蔽前 ops，
+    /// merge assemble，tombstone 隐藏。仅索引 batch 有资格（Pebble：
+    /// 否则 ErrNotIndexed）。range dels/keys 与 log data 不可点迭代且被跳过。
+    /// 所有 ops 无论 `opts.snapshot` 都可见（未提交数据）。
     pub fn iter(self: *const Batch, opts: iterator_mod.IterOptions) !iterator_mod.DBIterator {
         if (!self.indexed) return error.NotIndexed;
         var encs: std.ArrayList([]u8) = .empty;
@@ -291,8 +289,8 @@ pub const Batch = struct {
         return iterator_mod.DBIterator.init(self.allocator, borrowed.items, o);
     }
 
-    /// Indexed-batch read: newest op for key within this batch (or null).
-    /// Returns borrowed kind/value (do not free).
+    /// 索引 batch 读取：batch 内 key 的最新 op（或 null）。
+    /// 返回借用的 kind/value（不要 free）。
     pub fn getInBatch(self: *const Batch, key: []const u8) ?struct { kind: keys.Kind, value: []const u8 } {
         var i = self.ops.items.len;
         while (i > 0) {
@@ -303,7 +301,7 @@ pub const Batch = struct {
         return null;
     }
 
-    /// Append the WAL encoding (points plus extended sections).
+    /// 追加 WAL 编码（points 加扩展段）。
     pub fn encode(self: *const Batch, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         var b4: [4]u8 = undefined;
         std.mem.writeInt(u32, &b4, @intCast(self.ops.items.len), .little);
@@ -322,14 +320,14 @@ pub const Batch = struct {
                 try util.encodeUvarint(list, gpa, o.extra);
             }
         }
-        // Extended sections (forward-compatible: old decoders ignore trailing).
-        // log_data: count + per-blob len+bytes
+        // 扩展段（向前兼容：旧解码器忽略尾部）。
+        // log_data：count + per-blob len+bytes
         try util.encodeUvarint(list, gpa, self.log_data.items.len);
         for (self.log_data.items) |d| {
             try util.encodeUvarint(list, gpa, d.len);
             try list.appendSlice(gpa, d);
         }
-        // range_dels: count + start/end
+        // range_dels：count + start/end
         try util.encodeUvarint(list, gpa, self.range_dels.items.len);
         for (self.range_dels.items) |*r| {
             try util.encodeUvarint(list, gpa, r.start.len);
@@ -337,7 +335,7 @@ pub const Batch = struct {
             try util.encodeUvarint(list, gpa, r.end.len);
             try list.appendSlice(gpa, r.end);
         }
-        // range_keys: count + kind/start/end/suffix[/value]
+        // range_keys：count + kind/start/end/suffix[/value]
         try util.encodeUvarint(list, gpa, self.range_keys.items.len);
         for (self.range_keys.items) |*r| {
             try list.append(gpa, r.kind);
@@ -354,7 +352,7 @@ pub const Batch = struct {
         }
     }
 
-    /// Exact byte length of `encode` output.
+    /// `encode` 输出的精确字节数。
     pub fn encodedLen(self: *const Batch) usize {
         var n: usize = 4 + 8;
         for (self.ops.items) |*o| {
@@ -374,11 +372,11 @@ pub const Batch = struct {
         return n;
     }
 
-    /// Decode a batch produced by `encode` (tolerates older prefixes).
-    /// Two phases: borrowed views are fully validated first (no allocation,
-    /// so any throw is clean), then everything is duped in one fallible pass
-    /// owned by `b`'s errdefer. Unknown point kinds, out-of-range lengths and
-    /// absurd counts yield `error.Corruption`, never a panic or leak.
+    /// 解码 `encode` 产出的 batch（容忍旧前缀）。
+    /// 两阶段：先完全校验借用视图（无分配，因此任何抛出都是干净的），
+    /// 然后在一个可能失败的 pass 中全部 dup，由 `b` 的 errdefer 拥有。
+    /// 未知 point kind、越界长度与荒谬 count 产生 `error.Corruption`，
+    /// 绝不 panic 或泄漏。
     pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Batch {
         const TmpOp = struct { kind: keys.Kind, key: []const u8, value: []const u8, extra: u64 };
         const TmpRange = struct { start: []const u8, end: []const u8 };
@@ -424,9 +422,9 @@ pub const Batch = struct {
             }
             try tmp_ops.append(allocator, .{ .kind = kind, .key = ks, .value = vs, .extra = extra });
         }
-        // Extended sections (tolerate old encodings with no trailing data).
-        // Counts are bounded by the remaining bytes: every entry consumes at
-        // least one, so larger counts are corrupt rather than huge loops.
+        // 扩展段（容忍无尾部数据的旧编码）。
+        // count 受剩余字节限制：每条目至少消耗一个，
+        // 因此更大的 count 是损坏而非巨大循环。
         if (pos < data.len) {
             const nl = try util.decodeUvarint(data[pos..]);
             pos += nl.len;
@@ -489,9 +487,9 @@ pub const Batch = struct {
                 try tmp_rks.append(allocator, .{ .kind = rk_kind, .start = ss, .end = es, .suffix = xs, .value = vs });
             }
         }
-        // Materialize: duplicate borrowed views into owned batch state.
-        // b.deinit (errdefer) owns everything appended so far; each pending
-        // duplicate is freed explicitly if a later step in its group throws.
+        // 物化：将借用视图 dup 成 owned batch 状态。
+        // b.deinit（errdefer）拥有迄今为止追加的一切；每个待处理的
+        // dup 若其组的后续步骤抛出则显式释放。
         for (tmp_ops.items) |t| {
             const kd = try allocator.dupe(u8, t.key);
             const vd = allocator.dupe(u8, t.value) catch |err| {
@@ -575,7 +573,7 @@ test "batch encode/decode roundtrip" {
 
 test "batch decode rejects corrupt inputs" {
     const gpa = std.testing.allocator;
-    // Unknown point kind.
+    // 未知 point kind。
     {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -585,10 +583,10 @@ test "batch decode rejects corrupt inputs" {
         var b8: [8]u8 = undefined;
         std.mem.writeInt(u64, &b8, 0, .little);
         try buf.appendSlice(gpa, &b8);
-        try buf.append(gpa, 99); // unknown kind
+        try buf.append(gpa, 99); // 未知 kind
         try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
     }
-    // Huge key length in a tiny buffer (wrap hazard).
+    // 微小缓冲区中的巨大 key 长度（回绕风险）。
     {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -602,7 +600,7 @@ test "batch decode rejects corrupt inputs" {
         try util.encodeUvarint(&buf, gpa, std.math.maxInt(u64));
         try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
     }
-    // Absurd extended-section count in a tiny buffer.
+    try buf.append(gpa, 1); // set
     {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -615,7 +613,7 @@ test "batch decode rejects corrupt inputs" {
         try util.encodeUvarint(&buf, gpa, std.math.maxInt(u64) - 1);
         try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
     }
-    // Bad range-key kind.
+    // 错误的 range-key kind。
     {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -625,10 +623,10 @@ test "batch decode rejects corrupt inputs" {
         var b8: [8]u8 = undefined;
         std.mem.writeInt(u64, &b8, 0, .little);
         try buf.appendSlice(gpa, &b8);
-        try util.encodeUvarint(&buf, gpa, 0); // no log data
-        try util.encodeUvarint(&buf, gpa, 0); // no range dels
-        try util.encodeUvarint(&buf, gpa, 1); // one range key
-        try buf.append(gpa, 7); // invalid kind
+        try util.encodeUvarint(&buf, gpa, 0); // 无 log data
+        try util.encodeUvarint(&buf, gpa, 0); // 无 range dels
+        try util.encodeUvarint(&buf, gpa, 1); // 一个 range key
+        try buf.append(gpa, 7); // 无效 kind
         try std.testing.expectError(error.Corruption, Batch.decode(gpa, buf.items));
     }
 }
@@ -686,8 +684,8 @@ test "batch iter over own ops" {
     defer b.deinit();
     try b.set("a", "1");
     try b.set("b", "2");
-    try b.set("a", "3"); // shadows
-    try b.delete("b"); // hides
+    try b.set("a", "3"); // 遮蔽
+    try b.delete("b"); // 隐藏
     try b.merge("c", "m1");
     var it = try b.iter(.{});
     defer it.deinit();

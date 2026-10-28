@@ -1,6 +1,6 @@
-//! Filenames: DB file type parsing/formatting.
-//! Mirrors Pebble's filenames.go (CURRENT, MANIFEST, WAL log, SST table,
-//! OPTIONS). zig-modern: pure functions, caller-owned outputs.
+//! 文件名：DB 文件类型解析/格式化。
+//! 对应 Pebble 的 filenames.go（CURRENT、MANIFEST、WAL log、SST table、
+//! OPTIONS）。zig-modern：纯函数，输出由调用方拥有。
 //! 比喻：文件名是库目录的门牌号——不进门就知道谁住哪、能不能拆。
 //!
 //! # 为什么文件名本身就是元数据
@@ -46,7 +46,7 @@
 
 const std = @import("std");
 
-/// Database file kinds recognized by `parse`.
+/// `parse` 识别的数据库文件种类。
 pub const FileType = enum {
     manifest,
     current,
@@ -56,14 +56,14 @@ pub const FileType = enum {
     unknown,
 };
 
-/// Result of parsing a database file basename.
+/// 解析数据库文件 basename 的结果。
 pub const ParsedFile = struct {
     ftype: FileType,
     file_num: u64,
 };
 
-/// Parse a basename like "MANIFEST", "CURRENT", "000123.log", "000123.sst", "OPTIONS".
-/// Classify a database file basename (never fails; unknown -> `.unknown`).
+/// 解析类似 "MANIFEST"、"CURRENT"、"000123.log"、"000123.sst"、"OPTIONS" 的 basename。
+/// 对数据库文件 basename 分类（从不失败；未知 -> `.unknown`）。
 pub fn parse(basename: []const u8) ParsedFile {
     if (std.mem.eql(u8, basename, "MANIFEST")) return .{ .ftype = .manifest, .file_num = 0 };
     if (std.mem.eql(u8, basename, "CURRENT")) return .{ .ftype = .current, .file_num = 0 };
@@ -79,12 +79,12 @@ pub fn parse(basename: []const u8) ParsedFile {
     return .{ .ftype = .unknown, .file_num = 0 };
 }
 
-/// Owned `<num>.sst` basename (caller frees).
+/// 拥有所有权的 `<num>.sst` basename（调用方释放）。
 pub fn formatSst(gpa: std.mem.Allocator, file_num: u64) ![]u8 {
     return std.fmt.allocPrint(gpa, "{d}.sst", .{file_num});
 }
 
-/// Owned `<num>.log` basename (caller frees).
+/// 拥有所有权的 `<num>.log` basename（调用方释放）。
 pub fn formatLog(gpa: std.mem.Allocator, file_num: u64) ![]u8 {
     return std.fmt.allocPrint(gpa, "{d}.log", .{file_num});
 }

@@ -1,11 +1,11 @@
-//! furnacedb CLI: subset of `pebble tool db`.
-//! The command implementations live in `run()`, which writes exclusively
-//! through the injected `out` writer: under `zig build test` the test
-//! runner owns stdout as its IPC channel, so tests must never touch it
-//! directly (they pass a discarding writer). `main` wires stdout.
-//! zig-modern Juicy Main (std.process.Init).
+//! furnacedb CLI：`pebble tool db` 的子集。
+//! 命令实现在 `run()` 中，它只通过注入的
+//! `out` writer 写出：在 `zig build test` 下，test
+//! 运行器拥有 stdout 作为 IPC 通道，因此测试绝不能直接触碰它
+//! （它们传入丢弃 writer）。`main` 连接 stdout。
+//! zig-modern Juicy Main（std.process.Init）。
 //!
-//! Usage:
+//! 用法：
 //!   furnacedb put <dir> <key> <value>
 //!   furnacedb get <dir> <key>
 //!   furnacedb delete <dir> <key>
@@ -61,7 +61,7 @@ fn usageAndExit(io: std.Io) noreturn {
     std.process.exit(2);
 }
 
-/// Process entrypoint (Juicy Main): wire stdout and delegate to `run`; map Usage/KeyNotFound to exit codes.
+/// 进程入口（Juicy Main）：连接 stdout 并委托给 `run`；将 Usage/KeyNotFound 映射为退出码。
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var wbuf: [8192]u8 = undefined;
@@ -78,8 +78,8 @@ pub fn main(init: std.process.Init) !void {
     stdout.interface.flush() catch {};
 }
 
-/// Execute one CLI invocation. `args` includes argv[0] like a real argv.
-/// All human-readable output goes through `out` (never stdout directly).
+/// 执行一次 CLI 调用。`args` 包含 argv[0]，类似真实 argv。
+/// 所有人类可读输出都经由 `out`（绝不直接写 stdout）。
 pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !void {
     if (args.len < 3) return error.Usage;
     const cmd = parseCommand(args[1]) orelse return error.Usage;
@@ -208,10 +208,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             try db.syncAll();
         },
         .vecbench => {
-            // Deterministic vector recall/latency matrix (fixed seed: runs
-            // are comparable across machines and commits). Builds clustered
-            // data, measures exact KNN, builds an IVF index, re-measures:
-            // CSV on stdout: config, recall@k, per-query latency, candidates.
+            // 确定性向量 recall/延迟矩阵（固定 seed：运行
+            // 在不同机器与提交间可比）。构建聚类
+            // 数据，测量精确 KNN，构建 IVF 索引，再测量：
+            // stdout 输出 CSV：config、recall@k、每查询延迟、候选数。
             const n: usize = if (args.len >= 4) try std.fmt.parseInt(usize, args[3], 10) else 2000;
             if (n == 0 or n > 100000) return error.Usage;
             const dims: usize = 8;
@@ -224,7 +224,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             _ = try sqldb.exec(gpa, "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(8));");
             var prng = std.Random.DefaultPrng.init(0xBE4C4);
             var rnd = prng.random();
-            // 8 well-separated centroids on the axes (recall-friendly).
+            // 轴上 8 个分离良好的 centroid（利于 recall）。
             var cents: [8][8]f32 = undefined;
             for (&cents, 0..) |*c, ci| {
                 for (c, 0..) |*x, j| x.* = if (j == ci % 8) 10.0 else 0;
@@ -250,8 +250,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 _ = try sqldb.exec(gpa, stmt.items);
                 inserted += batch;
             }
-            // Fixed probe set (same literals for both rounds → identical
-            // parsed vectors; formatting error is shared, recall unaffected).
+            // 固定 probe 集（两轮相同字面量 → 相同
+            // 解析出的 vector；格式化误差共享，recall 不受影响）。
             var probes: std.ArrayList([]u8) = .empty;
             defer {
                 for (probes.items) |p| gpa.free(p);
@@ -270,7 +270,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
                 try pb.append(gpa, ']');
                 try probes.append(gpa, try pb.toOwnedSlice(gpa));
             }
-            // Round 1: exact baseline (id sets per query).
+            // 第一轮：精确基线（每查询的 id 集合）。
             var baseline: std.ArrayList([]i64) = .empty;
             defer {
                 for (baseline.items) |r| gpa.free(r);
@@ -290,9 +290,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             }
             const t1 = std.Io.Clock.awake.now(io).nanoseconds;
             _ = try sqldb.exec(gpa, "CREATE VECTOR INDEX iv ON docs (emb) LISTS 8;");
-            // Round 2: IVF; recall vs baseline. Denominator honors short
-            // tables (n < k): recall divides by what exact search returned,
-            // not by k — otherwise small-n runs can never reach 1.0.
+            // 第二轮：IVF；与基线比较 recall。分母兼容短
+            // 表（n < k）：recall 除以精确搜索返回的数量，
+            // 而非 k——否则小 n 运行永远无法达到 1.0。
             var hits: usize = 0;
             var denom: usize = 0;
             const t2 = std.Io.Clock.awake.now(io).nanoseconds;
@@ -314,8 +314,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             }
             const t3 = std.Io.Clock.awake.now(io).nanoseconds;
             const m = db.getMetrics();
-            // Sanity: the planner must actually have accelerated (else the
-            // comparison is exact-vs-exact and recall is vacuous).
+            // 健全性：planner 必须真正加速（否则
+            // 比较就是精确对精确，recall 无意义）。
             if (m.vec_index_scans < nq) return error.VectorIndexUnused;
             const exact_us = @divTrunc(t1 - t0, @as(i96, nq) * 1000);
             const ivf_us = @divTrunc(t3 - t2, @as(i96, nq) * 1000);
@@ -359,8 +359,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             var db = try furnace.DB.open(gpa, io, dir, furnace.Options.default());
             defer db.close();
             var sqldb = furnace.sql_exec.SQL.init(db);
-            // Single SELECT prints a header + v|v rows; anything else runs
-            // as an autocommit script printing the affected total.
+            // 单个 SELECT 打印表头 + v|v 行；其他情况作为
+            // 自动提交脚本运行，打印受影响总数。
             var rs: ?furnace.sql_exec.ResultSet = sqldb.query(gpa, stmt.items) catch |err| ret: {
                 if (err == error.NotAQuery) {
                     const n2 = try sqldb.execScript(gpa, stmt.items);
@@ -402,8 +402,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
     }
 }
 
-/// Test helper: run a command with output discarded (never touches stdout,
-// whose ownership belongs to the test runner under `zig build test`).
+/// 测试助手：运行命令并丢弃输出（绝不触碰 stdout，
+// 其所有权属于 `zig build test` 下的测试运行器）。
 fn runQuiet(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var dbuf: [4096]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&dbuf);
@@ -421,7 +421,7 @@ test "cli put/get/delete roundtrip" {
     try runQuiet(gpa, io, &.{ "furnacedb", "put", dirname, "foo", "bar" });
     try runQuiet(gpa, io, &.{ "furnacedb", "delete", dirname, "foo" });
     try std.testing.expectError(error.KeyNotFound, runQuiet(gpa, io, &.{ "furnacedb", "get", dirname, "foo" }));
-    // State asserted directly (stdout chatter is not captured).
+    // 状态直接断言（stdout 唠叨不被捕获）。
     var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
     defer db.close();
     const v = (try db.get("hello")).?;
@@ -442,7 +442,7 @@ test "cli sql verb" {
     defer dir.deleteTree(io, dirname) catch {};
     try runQuiet(gpa, io, &.{ "furnacedb", "sql", dirname, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);" });
     try runQuiet(gpa, io, &.{ "furnacedb", "sql", dirname, "INSERT INTO t VALUES (1, 'a'), (2, 'b');" });
-    // State asserted directly (stdout chatter is not captured).
+    // 状态直接断言（stdout 唠叨不被捕获）。
     var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
     defer db.close();
     var sqldb = furnace.sql_exec.SQL.init(db);
@@ -477,9 +477,9 @@ test "cli compact/checkpoint/ingest flow" {
     try runQuiet(gpa, io, &.{ "furnacedb", "compact", dirname });
     try runQuiet(gpa, io, &.{ "furnacedb", "compact", dirname, "a", "z" });
     try runQuiet(gpa, io, &.{ "furnacedb", "checkpoint", dirname, dst });
-    // Checkpoint carries the data.
+    // Checkpoint 携带数据。
     try runQuiet(gpa, io, &.{ "furnacedb", "get", dst, "a" });
-    // Build an external SST and ingest it through the CLI.
+    // 构建外部 SST 并通过 CLI ingest。
     {
         var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
         defer db.close();
@@ -510,12 +510,12 @@ test "cli vecbench verb prints recall matrix" {
     const dirname = "test-cli-vecbench-001";
     dir.deleteTree(io, dirname) catch {};
     defer dir.deleteTree(io, dirname) catch {};
-    // Small deterministic run through the same runQuiet harness.
+    // 通过相同 runQuiet harness 的小型确定性运行。
     try runQuiet(gpa, io, &.{ "furnacedb", "vecbench", dirname, "120" });
-    // Index and data survive the run (verb closed loudly). Metrics are
-    // per-handle memory state, so this handle cannot see the verb's
-    // counters — assert planning + results instead (the verb itself
-    // already asserted vec_index_scans >= queries internally).
+    // 索引与数据在运行后存活（verb 大声关闭）。Metrics 是
+    // 每 handle 的内存状态，因此此 handle 看不到 verb 的
+    // 计数器——改为断言规划 + 结果（verb 自身
+    // 已在内部断言 vec_index_scans >= queries）。
     var db = try furnace.DB.open(gpa, io, dirname, furnace.Options.default());
     defer db.close();
     var sqldb = furnace.sql_exec.SQL.init(db);

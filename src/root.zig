@@ -1,9 +1,9 @@
-//! furnacedb: FurnaceDB LSM key-value store (zig-modern).
-//! Public API re-exports. Run `zig test src/root.zig` or `zig build test`.
+//! furnacedb：FurnaceDB LSM 键值存储（zig-modern）。
+//! 公共 API 再导出。运行 `zig test src/root.zig` 或 `zig build test`。
 
 const std = @import("std");
 
-// Storage engine layers (bottom-up): encoding -> memory -> log -> tables.
+// 存储引擎分层（自底向上）：编码 -> 内存 -> 日志 -> 表。
 pub const keys = @import("kv/keys.zig");
 pub const util = @import("kv/util.zig");
 pub const backend = @import("kv/backend.zig");
@@ -13,14 +13,14 @@ pub const memtable = @import("kv/memtable.zig");
 pub const wal = @import("kv/wal.zig");
 pub const sstable = @import("kv/sstable.zig");
 pub const manifest = @import("kv/manifest.zig");
-// Database surface and write path.
+// 数据库接口与写入路径。
 pub const batch = @import("kv/batch.zig");
 pub const iterator = @import("kv/iterator.zig");
 pub const db = @import("kv/db.zig");
 pub const compaction = @import("kv/compaction.zig");
 pub const kv = @import("kv/kv.zig");
 pub const options = @import("kv/options.zig");
-// Pluggable policies and codecs.
+// 可插拔策略与编解码器。
 pub const comparer = @import("kv/comparer.zig");
 pub const merger = @import("kv/merger.zig");
 pub const compression = @import("kv/compression.zig");
@@ -28,7 +28,7 @@ pub const snappy = @import("kv/snappy.zig");
 pub const lz4 = @import("kv/lz4.zig");
 pub const zstd = @import("kv/zstd.zig");
 pub const blockprop = @import("kv/blockprop.zig");
-// Supporting infrastructure.
+// 支撑基础设施。
 pub const filenames = @import("kv/filenames.zig");
 pub const vfs = @import("kv/vfs.zig");
 pub const events = @import("kv/events.zig");
@@ -36,8 +36,8 @@ pub const keyspan = @import("kv/keyspan.zig");
 pub const filecache = @import("kv/filecache.zig");
 pub const blob = @import("kv/blob.zig");
 pub const metamorphic = @import("kv/metamorphic.zig");
-// Raft consensus (toydb-inspired): replicated log, node state machine,
-// furnace-backed persistence + state machine, deterministic cluster harness.
+// Raft 共识（toydb 启发）：复制日志、节点状态机、
+// furnace 支撑的持久化 + 状态机、确定性集群测试 harness。
 pub const raft_types = @import("raft/raft_types.zig");
 pub const raft_message = @import("raft/raft_message.zig");
 pub const raft_log = @import("raft/raft_log.zig");
@@ -58,11 +58,11 @@ pub const ring = @import("replication/ring.zig");
 pub const hints = @import("replication/hints.zig");
 pub const chain = @import("replication/chain.zig");
 pub const primary_backup = @import("replication/primary_backup.zig");
-// Vector search (embeddings + ANN): codec/distances leaf.
+// 向量搜索（embeddings + ANN）：编解码/距离 leaf。
 pub const vec_codec = @import("vec/vec_codec.zig");
 pub const vec_index = @import("vec/vec_index.zig");
 
-// Flat re-exports for the most common API surface.
+// 最常见 API 接口的扁平再导出。
 pub const DB = db.DB;
 pub const Options = options.Options;
 pub const WriteOptions = options.WriteOptions;

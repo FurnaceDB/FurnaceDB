@@ -1,8 +1,8 @@
-//! Manifest / Version: LSM levels, file metadata, persistence.
+//! Manifest / Version：LSM level、文件元数据、持久化。
 //! 比喻：MANIFEST 是楼层平面图——CURRENT 是指向当前那张图的便利贴。
-//! 7 levels (0..6). L0 may overlap; L1+ non-overlapping sorted runs.
-//! Persistence: single MANIFEST file with full snapshot encoding +
-//! CURRENT file pointing at it. Simple + crash-safe for this port.
+//! 7 个 level（0..6）。L0 可能重叠；L1+ 非重叠 sorted runs。
+//! 持久化：单 MANIFEST 文件带完整 snapshot 编码 +
+//! CURRENT 文件指向它。此端口简单 + crash-safe。
 //!
 //! # 为什么把“文件集合”做成不可变快照 (Version)
 //!
@@ -76,10 +76,10 @@ const keys = @import("keys.zig");
 const util = @import("util.zig");
 const filenames = @import("filenames.zig");
 
-/// LSM depth: L0 (overlapping) plus L1..L6 sorted runs.
+/// LSM 深度：L0（重叠）加 L1..L6 sorted runs。
 pub const num_levels: usize = 7;
 
-/// Format major version (subset of Pebble's versions; monotonic).
+/// 格式主版本（Pebble 版本的子集；单调）。
 pub const FormatMajorVersion = enum(u64) {
     most_compatible = 1,
     versioned = 3,
@@ -91,7 +91,7 @@ pub const FormatMajorVersion = enum(u64) {
     columnar_blocks = 19,
     _,
 
-    /// Human-readable name (Pebble `String()` analogue).
+    /// 人类可读名称（Pebble `String()` 对应物）。
     pub fn name(self: FormatMajorVersion) []const u8 {
         return switch (self) {
             .most_compatible => "FormatMostCompatible",
@@ -107,16 +107,16 @@ pub const FormatMajorVersion = enum(u64) {
     }
 };
 
-/// Owned metadata for one table file in a version.
+/// version 中一张表文件的 owned 元数据。
 pub const FileMeta = struct {
     file_num: u64,
     size: u64,
-    smallest_enc: []u8, // encoded internal key, owned
+    smallest_enc: []u8, // 编码后的 internal key，owned
     largest_enc: []u8, // owned
     smallest_seq: keys.SequenceNum,
     largest_seq: keys.SequenceNum,
 
-    /// Copy bounds into owned metadata for one table file.
+    /// 将边界拷贝进一张表文件的 owned 元数据。
     pub fn init(
         allocator: std.mem.Allocator,
         file_num: u64,
@@ -136,15 +136,15 @@ pub const FileMeta = struct {
         };
     }
 
-    /// Free owned smallest/largest encoded keys and invalidate self.
+    /// 释放 owned 的 smallest/largest 编码键并使 self 失效。
     pub fn deinit(self: *FileMeta, allocator: std.mem.Allocator) void {
         allocator.free(self.smallest_enc);
         allocator.free(self.largest_enc);
         self.* = undefined;
     }
 
-    /// True iff two encoded key spans intersect by user-key ordering
-    /// (internal seq ignored for overlap purposes).
+    /// 当且仅当两个编码键区间按 user-key 顺序相交时为 true
+    /// （overlap 目的下忽略 internal seq）。
     pub fn overlapsUser(a_small: []const u8, a_large: []const u8, b_small: []const u8, b_large: []const u8) bool {
         const as = keys.InternalKey.decodeBorrowed(a_small) catch return true;
         const al = keys.InternalKey.decodeBorrowed(a_large) catch return true;
@@ -155,25 +155,25 @@ pub const FileMeta = struct {
         return true;
     }
 
-    /// True iff this file's key span intersects the given encoded span.
+    /// 当且仅当此文件的键区间与给定编码区间相交时为 true。
     pub fn overlaps(self: *const FileMeta, smallest_enc: []const u8, largest_enc: []const u8) bool {
         return overlapsUser(self.smallest_enc, self.largest_enc, smallest_enc, largest_enc);
     }
 };
 
-/// One LSM version: the per-level table sets visible to readers.
+/// 一个 LSM version：对读者可见的每 level 表集合。
 pub const Version = struct {
     allocator: std.mem.Allocator,
     levels: [num_levels]std.ArrayList(FileMeta),
 
-    /// Empty version (no files on any level).
+    /// 空 version（任何 level 都无文件）。
     pub fn init(allocator: std.mem.Allocator) Version {
         var v = Version{ .allocator = allocator, .levels = undefined };
         for (0..num_levels) |i| v.levels[i] = .empty;
         return v;
     }
 
-    /// Free all files across all levels and invalidate self.
+    /// 释放所有 level 的所有文件并使 self 失效。
     pub fn deinit(self: *Version) void {
         for (0..num_levels) |i| {
             for (self.levels[i].items) |*f| f.deinit(self.allocator);
@@ -182,29 +182,29 @@ pub const Version = struct {
         self.* = undefined;
     }
 
-    /// Total table count across all levels.
+    /// 所有 level 的表总数。
     pub fn numFiles(self: *const Version) usize {
         var n: usize = 0;
         for (0..num_levels) |i| n += self.levels[i].items.len;
         return n;
     }
 
-    /// Summed table bytes on one level.
+    /// 某 level 的表字节总和。
     pub fn levelSize(self: *const Version, level: usize) u64 {
         var s: u64 = 0;
         for (self.levels[level].items) |*f| s += f.size;
         return s;
     }
 
-    /// Add file to level, keeping L1+ sorted by smallest user key.
-    /// Insert a file (L0 appends; L1+ stays sorted by smallest key).
+    /// 添加文件到 level，保持 L1+ 按 smallest user key 排序。
+    /// 插入文件（L0 追加；L1+ 保持按 smallest key 排序）。
     pub fn addFile(self: *Version, level: usize, meta: FileMeta) !void {
         std.debug.assert(level < num_levels);
         if (level == 0) {
-            // L0: newest first (prepend-ish; append + reverse iteration = newest first)
+            // L0：newest first（追加 + 反向迭代 = newest first）
             try self.levels[0].append(self.allocator, meta);
         } else {
-            // insert sorted by smallest
+            // 按 smallest 插入排序
             var idx: usize = 0;
             const sm = keys.InternalKey.decodeBorrowed(meta.smallest_enc) catch {
                 try self.levels[level].append(self.allocator, meta);
@@ -219,7 +219,7 @@ pub const Version = struct {
         }
     }
 
-    /// Remove a table by number; false when absent.
+    /// 按编号移除表；不存在时 false。
     pub fn removeFile(self: *Version, level: usize, file_num: u64) bool {
         for (self.levels[level].items, 0..) |*f, i| {
             if (f.file_num == file_num) {
@@ -231,8 +231,8 @@ pub const Version = struct {
         return false;
     }
 
-    /// Check overlap of a key range with a level (for placement).
-    /// True iff any file on `level` intersects the given encoded span.
+    /// 检查键区间与 level 的重叠（用于放置）。
+    /// 当且仅当 `level` 上任一文件与给定编码区间相交时为 true。
     pub fn overlapsLevel(self: *const Version, level: usize, smallest_enc: []const u8, largest_enc: []const u8) bool {
         for (self.levels[level].items) |*f| {
             if (f.overlaps(smallest_enc, largest_enc)) return true;
@@ -240,17 +240,17 @@ pub const Version = struct {
         return false;
     }
 
-    // -- encoding: full snapshot --
-    // u64 next_file, u64 last_seq, then per level: u32 count, per file:
-    // file_num u64, size u64, sseq u64, lseq u64,
-    // small_len uvarint + bytes, large_len uvarint + bytes.
+    // -- 编码：完整 snapshot --
+    // u64 next_file, u64 last_seq，然后每 level：u32 count，每文件：
+    // file_num u64, size u64, sseq u64, lseq u64，
+    // small_len uvarint + bytes, large_len uvarint + bytes。
 
-    /// Append the full version snapshot with the default format version.
+    /// 追加完整 version snapshot，使用默认格式版本。
     pub fn encode(self: *const Version, next_file: u64, last_seq: keys.SequenceNum, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         return encodeWithFormat(self, next_file, last_seq, .flushable_ingest, list, gpa);
     }
 
-    /// Append the full version snapshot stamped with `fmt_ver`.
+    /// 追加带 `fmt_ver` 戳的完整 version snapshot。
     pub fn encodeWithFormat(self: *const Version, next_file: u64, last_seq: keys.SequenceNum, fmt_ver: FormatMajorVersion, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         var b8: [8]u8 = undefined;
         std.mem.writeInt(u64, &b8, next_file, .little);
@@ -281,14 +281,14 @@ pub const Version = struct {
                 try list.appendSlice(gpa, f.largest_enc);
             }
         }
-        // crc
+        // crc 校验
         const c = util.maskCrc(util.crc32c(list.items, 0));
         var cb: [4]u8 = undefined;
         std.mem.writeInt(u32, &cb, c, .little);
         try list.appendSlice(gpa, &cb);
     }
 
-    /// Result of `decode`: version plus file/sequence watermarks.
+    /// `decode` 的结果：version 加文件/序号 watermark。
     pub const Decoded = struct {
         version: Version,
         next_file: u64,
@@ -296,10 +296,10 @@ pub const Version = struct {
         format: FormatMajorVersion = .flushable_ingest,
     };
 
-    /// Decode + CRC-verify a snapshot (accepts pre-format-field encodings).
+    /// 解码 + CRC 校验 snapshot（接受无 format 字段的旧编码）。
     pub fn decode(allocator: std.mem.Allocator, data: []const u8) !Decoded {
         if (data.len < 8 + 8 + 8 + 4) return error.Corruption;
-        // verify crc (last 4 bytes)
+        // 校验 crc（最后 4 字节）
         const want = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
         if (util.maskCrc(util.crc32c(data[0 .. data.len - 4], 0)) != want) return error.Corruption;
         var pos: usize = 0;
@@ -307,13 +307,13 @@ pub const Version = struct {
         pos += 8;
         const last_seq = std.mem.readInt(u64, data[pos..][0..8], .little);
         pos += 8;
-        // Back-compat: old encoding has magic here; new encoding has format+magic.
-        // Peek: if the next 8 bytes are the magic, it's an old file.
+        // 向后兼容：旧编码此处为 magic；新编码为 format+magic。
+        // 窥探：若接下来 8 字节是 magic，则为旧文件。
         var fmt: FormatMajorVersion = .flushable_ingest;
         if (pos + 16 <= data.len - 4) {
             const maybe_magic = std.mem.readInt(u64, data[pos..][0..8], .little);
             if (maybe_magic == 0x4d414e4946455354) {
-                // old file, no format field
+                // 旧文件，无 format 字段
             } else {
                 fmt = std.enums.fromInt(FormatMajorVersion, maybe_magic) orelse .flushable_ingest;
                 pos += 8;
@@ -353,8 +353,8 @@ pub const Version = struct {
         return .{ .version = v, .next_file = next_file, .last_seq = last_seq, .format = fmt };
     }
 
-    /// Persist version snapshot to dir/MANIFEST + dir/CURRENT.
-    /// Write MANIFEST + CURRENT snapshots (default format version).
+    /// 持久化 version snapshot 到 dir/MANIFEST + dir/CURRENT。
+    /// 写 MANIFEST + CURRENT snapshot（默认格式版本）。
     pub fn persist(self: *const Version, io: std.Io, dir: std.Io.Dir, dirname: []const u8, next_file: u64, last_seq: keys.SequenceNum, gpa: std.mem.Allocator) !void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
@@ -364,11 +364,11 @@ pub const Version = struct {
         try dir.writeFile(io, .{ .sub_path = mpath, .data = buf.items });
         const cpath = try util.joinPath(gpa, dirname, "CURRENT");
         defer gpa.free(cpath);
-        // CURRENT contains "MANIFEST\n"
+        // CURRENT 包含 "MANIFEST\n"
         try dir.writeFile(io, .{ .sub_path = cpath, .data = "MANIFEST\n" });
     }
 
-    /// Load the persisted snapshot, or null when no database exists yet.
+    /// 加载持久化 snapshot；数据库尚不存在时为 null。
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8) !?Decoded {
         const mpath = try util.joinPath(gpa, dirname, "MANIFEST");
         defer gpa.free(mpath);
@@ -382,14 +382,14 @@ pub const Version = struct {
     }
 };
 
-/// Owned `<dir>/<num>.sst` path (caller frees).
+/// 拥有所有权的 `<dir>/<num>.sst` 路径（调用方释放）。
 pub fn sstPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
     const name = try filenames.formatSst(gpa, file_num);
     defer gpa.free(name);
     return util.joinPath(gpa, dirname, name);
 }
 
-/// Owned `<dir>/<num>.log` path (caller frees).
+/// 拥有所有权的 `<dir>/<num>.log` 路径（调用方释放）。
 pub fn walPath(gpa: std.mem.Allocator, dirname: []const u8, file_num: u64) ![]u8 {
     const name = try filenames.formatLog(gpa, file_num);
     defer gpa.free(name);
@@ -412,7 +412,7 @@ test "version add/remove/sort" {
     try v.addFile(1, try FileMeta.init(gpa, 2, 100, k2[0..9], k2[0..9], 1, 1));
     try v.addFile(1, try FileMeta.init(gpa, 1, 100, k1[0..9], k1[0..9], 1, 1));
     try v.addFile(1, try FileMeta.init(gpa, 3, 100, k3[0..9], k3[0..9], 1, 1));
-    // sorted a,m,z
+    // 排序 a,m,z
     try std.testing.expectEqual(@as(u64, 1), v.levels[1].items[0].file_num);
     try std.testing.expectEqual(@as(u64, 2), v.levels[1].items[1].file_num);
     try std.testing.expect(v.removeFile(1, 2));

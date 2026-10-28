@@ -1,9 +1,9 @@
-//! Chain Replication (van Renesse & Schneider, OSDI '04) over furnace DBs.
+//! 熔炉 DBs 上的链复制（van Renesse & Schneider，OSDI '04）。
 //!
 //! # 为什么选链式复制
 //!
-//! 把"写入顺序"与"读取位置"拆开:写只走一条链 (head→...→tail),读去
-//! 尾 (linearizable,因为尾拥有所有已 ack 的写);便宜节点本地读 stale。
+//! 把“写入顺序”与“读取位置”拆开:只写走一条链(head→...→tail),读去
+//! 尾 (线性化,因为尾拥有所有已 ack 的写); 便宜节点本地读 stale。
 //! 链的代价是写延迟随节点数线性增长,换来的是读强一致与简单的故障
 //! 语义——链上任一节点掉线,写就阻塞,而不是偷偷分叉。
 //!
@@ -12,42 +12,42 @@
 //! 每个节点是一道工序;产品 (写) 从头道开始,一道一道往下传,只有尾
 //! 道产出才算"完成"。任一工序停机,整条线停机 (宁可停,不可半成品)。
 //!
-//! Topology: an ordered chain head -> ... -> tail. Writes enter at the head
-//! and propagate in order; a write is acked only after the TAIL applied it.
-//! Reads go to the tail (linearizable: the tail has every acked write).
-//! Cheaper nodes serve stale reads locally.
+//! 拓扑：有序链头 -> ... -> 尾部。在头部写入 Enter
+//! 并按顺序传播；只有在 TAIL 应用写入后才会确认写入。
+//! 读取到尾部（可线性化：尾部包含每个已确认的写入）。
+//! 更便宜的节点在本地提供过时的读取服务。
 //!
-//! # 物理布局:链与 applied 索引
+//! # 物理布局：链与应用索引
 //!
-//!    head (node 1) ──apply──► node 2 ──apply──► ... ──apply──► tail (node N)
-//!    applied[1] >= applied[2] >= ... >= applied[N]        (prefix 不变量)
-//!    applied[N] == journal tail  (全员存活时)
+//! 头部 (node 1) ──apply──► node 2 ──apply──► ... ──apply──► 尾部 (node N)
+//! Applied[1] >= Applied[2] >= ... >= Applied[N] （前缀不变量）
+//! Applied[N] == 日志尾部 (全员新生儿时)
 //!
-//! 每个节点 store 中的 `\x00__repl__/applied` 是它"抄到第几页"的书签;
-//! journal 是所有节点共用的总账本 (内存, DB 只是影子)。
+//! 每个节点store中的`\x00__repl__/applied`是它“抄到第几页”的书签；
+//! Journal 是所有节点占用的总账本 ( 内存, DB 只是影子)。
 //!
-//! Core invariant (asserted in tests): node states are prefixes of their
-//! predecessor's — `applied[i] <= applied[i-1]` along the chain, and the
-//! tail's applied == journal tail whenever all members are up.
+//! 核心不变量（在测试中断言）：node 状态是它们的前缀
+//! 前任的 — `applied[i] <= applied[i-1]` 沿着链条，以及
+//! 每当所有成员都启动时，tail's Applied ==journal tail。
 //!
-//! Failure model: fail-stop. A down member BLOCKS writes (`error.NodeDown`)
-//! until `reconfigure` excises it or `rejoin` replays it back at the tail.
-//! Writes pre-check whole-chain liveness BEFORE applying anywhere, so a
-//! failure can never leave a half-walked chain (head applied, tail not).
-//! Rejoin requires quiescence (no concurrent writes): single-threaded
-//! harness gives that by construction; production would tail the journal.
+//! 故障模型：故障停止。向下成员BLOCKS 写入 (`error.NodeDown`)
+//! 直到`reconfigure`删除它或者`rejoin`在尾部重放它。
+//! 写入预检查全链活跃度 BEFORE 应用到任何地方，所以
+//! 失败永远不会留下半走的链条（头部应用，尾部不应用）。
+//! 重新加入需要静止（无并发写入）：单线程
+//! 马具通过构造提供了这一点；产量将落后于期刊。
 //!
 //! 明确不做
-//!   - 不做网络分区 fencing (Raft 的事);
-//!   - 不做后台 catch-up 线程 (rejoin 显式回放);
-//!   - 不做自动成员变更 (reconfigure/failover 是 operator 显式调用);
-//!   - 不做部分链写 (全链 liveness 预检, 要么全走、要么不走).
+//! - 不做网络分区击剑（Raft的事）；
+//! - 不做后台追赶线程（重新加入显式回放）；
+//! - 不做自动成员变更（重新配置/故障转移是操作员显式调用）；
+//! - 不做部分链写（全链活跃度预检，或者全走、或者不走）。
 //!
 //! 不变量
-//!   - applied[i] <= applied[i-1] 沿链非增;
-//!   - 全员存活时 tail.applied == journal tail;
-//!   - 写入只在 journal 先 append、再全链 apply 成功后 ack;
-//!   - reconfigure 的 new_epoch 必须严格大于当前代 (EpochRegression).
+//! - Applied[i] <= Applied[i-1] 沿链非增；
+//! - 全员上班时tail.applied == 日志尾部；
+//! - 只写入在journal先append、再全链apply成功后ack;
+//! - 重新配置的new_epoch必须严格大于当前代(EpochRegression)。
 
 const std = @import("std");
 const core = @import("repl_core.zig");
@@ -55,29 +55,29 @@ const kv_mod = @import("../kv/kv.zig");
 const db_mod = @import("../kv/db.zig");
 const util = @import("../kv/util.zig");
 
-/// Node identifier (alias of core.NodeID).
+/// Node 标识符（core.NodeID 的别名）。
 pub const NodeID = core.NodeID;
-/// Op sequence (alias of core.Seq).
+/// 操作序列（core.Seq 的别名）。
 pub const Seq = core.Seq;
 
-/// Write receipt: applied end-to-end through the tail.
+/// 写收据：通过尾部端到端应用。
 pub const Receipt = struct {
     seq: Seq,
     tail: NodeID,
 };
 
-/// Chain of furnace-backed replicas. Owns DBs, dirs and the journal.
+/// 炉背复制品链。拥有DBs、目录和日志。
 pub const ChainCluster = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    base_dir: []u8, // owned
-    order: std.ArrayList(NodeID), // head -> tail, live members only
+    base_dir: []u8, // 拥有的
+    order: std.ArrayList(NodeID), // 头 -> 尾，仅限实时会员
     dbs: std.AutoHashMapUnmanaged(NodeID, *db_mod.DB),
     dirs: std.AutoHashMapUnmanaged(NodeID, []u8),
     down: std.AutoHashMapUnmanaged(NodeID, void),
     journal: core.Journal,
 
-    /// Open `n` replicas (`1..=n`, head=1, tail=n) under `base_dir`.
+    /// 在`base_dir`下打开`n`副本（`1..=n`，head=1，tail=n）。
     pub fn open(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, n: usize) !*ChainCluster {
         std.debug.assert(n >= 1);
         const self = try allocator.create(ChainCluster);
@@ -144,7 +144,7 @@ pub const ChainCluster = struct {
         self.journal.deinit();
     }
 
-    /// Close all DBs and free owned memory (call once).
+    /// 关闭所有DBs并释放拥有的内存（调用一次）。
     pub fn close(self: *ChainCluster) void {
         const alloc = self.allocator;
         self.closeParts();
@@ -152,34 +152,34 @@ pub const ChainCluster = struct {
         alloc.destroy(self);
     }
 
-    /// Current head (first live member), or null if empty.
+    /// 当前头（第一个活动成员），如果为空则为 null。
     pub fn head(self: *ChainCluster) ?NodeID {
         return if (self.order.items.len > 0) self.order.items[0] else null;
     }
 
-    /// Current tail (last live member), or null if empty.
+    /// 当前尾部（最后一个活动成员），如果为空则为 null。
     pub fn tail(self: *ChainCluster) ?NodeID {
         if (self.order.items.len == 0) return null;
         return self.order.items[self.order.items.len - 1];
     }
 
-    /// Is `id` a live chain member right now?
+    /// `id`现在是活链成员吗？
     pub fn isMember(self: *ChainCluster, id: NodeID) bool {
         if (self.down.contains(id)) return false;
         return self.dbs.contains(id);
     }
 
-    /// Applied seq of one node (0 when down/unknown).
+    /// 应用 1 node 的 seq（当关闭/未知时为 0）。
     pub fn appliedIndex(self: *ChainCluster, id: NodeID) Seq {
         const db = self.dbs.get(id) orelse return 0;
         if (self.down.contains(id)) return 0;
         return core.readApplied(kv_mod.fromDb(db), self.allocator) catch 0;
     }
 
-    /// Whole-chain liveness gate. Called BEFORE journaling so a failed
-    /// write leaves no trace: the journal only ever holds fully-propagated
-    /// ops, hence live members can never see a seq gap (`applyOp` would
-    /// reject it loudly instead of diverging silently).
+    /// 全链活跃门。调用BEFORE日记所以失败
+    /// 写不留痕迹：日志只保存完全传播的内容
+    /// ops，因此实时成员永远看不到序列间隙（`applyOp` 会
+    /// 大声拒绝而不是默默地分歧）。
     fn checkLive(self: *ChainCluster) !void {
         if (self.order.items.len == 0) return error.EmptyChain;
         for (self.order.items) |id| {
@@ -187,15 +187,15 @@ pub const ChainCluster = struct {
         }
     }
 
-    /// Walk one op down the whole chain (liveness pre-checked by the
-    /// caller; single-threaded, so it cannot change mid-walk).
+    /// 沿着整个链走一个操作（活动性由
+    /// 呼叫者;单线程，所以它不能在行走过程中改变）。
     fn propagate(self: *ChainCluster, op: *const core.Op) !void {
         for (self.order.items) |id| {
             try core.applyOp(kv_mod.fromDb(self.dbs.get(id).?), op, self.allocator);
         }
     }
 
-    /// Write via the head; acked after the tail applied it.
+    /// 通过头部书写；尾部应用后确认。
     pub fn write(self: *ChainCluster, key: []const u8, value: []const u8) !Receipt {
         try self.checkLive();
         const op = try self.journal.appendSet(key, value);
@@ -203,7 +203,7 @@ pub const ChainCluster = struct {
         return .{ .seq = op.seq, .tail = self.tail().? };
     }
 
-    /// Delete via the head (tombstone walks the chain like any op).
+    /// 通过头部删除（墓碑像任何操作一样沿着链走）。
     pub fn delete(self: *ChainCluster, key: []const u8) !Receipt {
         try self.checkLive();
         const op = try self.journal.appendDel(key);
@@ -211,44 +211,44 @@ pub const ChainCluster = struct {
         return .{ .seq = op.seq, .tail = self.tail().? };
     }
 
-    /// Linearizable read from the tail (sees every acked write).
+    /// 从尾部线性化读取（查看每个已确认的写入）。
     pub fn read(self: *ChainCluster, key: []const u8) !?[]u8 {
         const t = self.tail() orelse return error.EmptyChain;
         if (!self.isMember(t)) return error.NodeDown;
         return core.readLocal(kv_mod.fromDb(self.dbs.get(t).?), self.allocator, key);
     }
 
-    /// Possibly-stale read from any live member.
+    /// 从任何在线成员处读取的内容可能已过时。
     pub fn readStale(self: *ChainCluster, id: NodeID, key: []const u8) !?[]u8 {
         if (!self.isMember(id)) return error.UnknownNode;
         return core.readLocal(kv_mod.fromDb(self.dbs.get(id).?), self.allocator, key);
     }
 
-    /// Crash a member (disk kept for `rejoin`). Blocks writes until
-    /// `reconfigure` or `rejoin`.
+    /// 使成员崩溃（磁盘保留为`rejoin`）。阻止写入直到
+    /// `reconfigure`或`rejoin`。
     pub fn kill(self: *ChainCluster, id: NodeID) !void {
         const kv = self.dbs.fetchRemove(id) orelse return error.UnknownNode;
         kv.value.close();
         try self.down.put(self.allocator, id, {});
     }
 
-    /// Excise down members from the chain (head/tail move as needed).
-    /// Acked writes are preserved: every survivor already applied them
-    /// (receipts require full-chain application).
+    /// 从链条上切除成员（头/尾根据需要移动）。
+    /// 确认的写入被保留：每个幸存者都已经应用了它们
+    /// （收据需要全链申请）。
     ///
-    /// `new_epoch` MUST exceed the journal's current generation
-    /// (`core.Journal.bumpEpoch` enforces): it fences the excised members'
-    /// future writes — any same-seq divergent op they still propagate is
-    /// rejected as `StaleEpoch` instead of forking survivors. Picking the
-    /// epoch is an operator decision (it must be unique across failovers;
-    /// a timestamp or a monotonically increasing generation counter both
-    /// work — the journal only demands strict increase).
+    /// `new_epoch` MUST 超过期刊当前一代
+    /// （`core.Journal.bumpEpoch` 强制执行）：它隔离了被切除成员的
+    /// 未来写入——它们仍然传播的任何相同序列不同的操作是
+    /// 被拒绝为 `StaleEpoch` 而不是分叉幸存者。挑选
+    /// 纪元是操作员决定（在故障转移中它必须是唯一的；
+    /// 时间戳或单调递增的生成计数器两者
+    /// 工作——该杂志只要求严格增加）。
     pub fn reconfigure(self: *ChainCluster, new_epoch: u64) !void {
         try self.journal.bumpEpoch(new_epoch);
-        // Fence live members up front (atomicity across members is NOT
-        // required: a member with the old epoch applies old-generation ops
-        // fine and adopts the new one on first contact — monotonicity is
-        // what matters, and every path here only moves forward).
+        // 预先隔离实时成员（成员之间的原子性是 NOT
+        // 必需：具有旧纪元的成员应用旧代操作
+        // 很好，第一次接触就采用新的——单调性是
+        // 重要的是，这里的每条路都只会向前推进）。
         var it = self.dbs.iterator();
         while (it.next()) |kv| {
             if (self.down.contains(kv.key_ptr.*)) continue;
@@ -264,15 +264,15 @@ pub const ChainCluster = struct {
         if (self.order.items.len == 0) return error.EmptyChain;
     }
 
-    /// Rejoin a killed node at the tail: reopen its DB and replay the
-    /// journal suffix it missed, in order. A node from a NEWER generation
-    /// than the journal (moved disks between clusters — operator error) is
-    /// rejected with `EpochRegression` instead of being silently merged.
-    /// No explicit adoption here: the missed suffix may span generations
-    /// (pre-failover ops first), and per-op monotonic adoption in `applyOp`
-    /// converges it in order. Pre-setting the journal epoch would reject
-    /// those legitimate older-generation ops. Requires quiescence (no
-    /// concurrent writes) — guaranteed by the single-threaded harness.
+    /// 在尾部重新加入已杀死的node：重新打开其DB并重播
+    /// 按顺序错过了期刊后缀。来自NEWER一代的node
+    /// 比日志（在集群之间移动磁盘 - 操作员错误）是
+    /// 用 `EpochRegression` 拒绝，而不是默默地合并。
+    /// 这里没有明确采用：遗漏的后缀可能会跨越几代人
+    /// （首先是故障转移前操作），以及 `applyOp` 中每个操作的单调采用
+    /// 使其按顺序收敛。预设日志纪元会拒绝
+    /// 那些合法的老一代行动。需要静止（无
+    /// 并发写入）——由单线程线束保证。
     pub fn rejoin(self: *ChainCluster, id: NodeID) !void {
         if (self.dbs.contains(id)) return error.AlreadyUp;
         _ = self.down.fetchRemove(id);
@@ -317,8 +317,8 @@ test "chain basic: head writes, tail reads, prefix invariant" {
         const rcpt = try c.write(k, v);
         try std.testing.expectEqual(@as(Seq, i + 1), rcpt.seq);
         try std.testing.expectEqual(@as(NodeID, 3), rcpt.tail);
-        // Prefix invariant after every write: applied non-increasing
-        // head -> tail (here all equal, since the walk is synchronous).
+        // 每次写入后前缀不变：应用非递增
+        // head -> tail（这里都是相等的，因为行走是同步的）。
         var prev: Seq = std.math.maxInt(Seq);
         for (c.order.items) |id| {
             const a = c.appliedIndex(id);
@@ -345,22 +345,22 @@ test "chain down member blocks writes until reconfigure" {
         std.Io.Dir.cwd().deleteTree(io, base) catch {};
     }
     _ = try c.write("k", "v1");
-    // Kill the middle: nothing may half-walk the chain.
+    // 杀掉中间：没有什么可以半途而废。
     try c.kill(2);
     try std.testing.expectError(error.NodeDown, c.write("k", "v2"));
-    // The head applied nothing new: still v1 everywhere reachable.
+    // 头部没有应用任何新内容：仍然是 v1 无处不在。
     const h = try c.readStale(1, "k");
     defer if (h) |x| gpa.free(x);
     try std.testing.expectEqualStrings("v1", h.?);
     try std.testing.expect(!c.isMember(2));
-    // Excise node 2: chain is [1,3], writes resume, acked data intact.
+    // Excise node 2：链是[1,3]，写入简历，确认数据完好无损。
     try c.reconfigure(2);
     try std.testing.expectEqual(@as(usize, 2), c.order.items.len);
     _ = try c.write("k", "v2");
     const got = try c.read("k");
     defer if (got) |x| gpa.free(x);
     try std.testing.expectEqualStrings("v2", got.?);
-    // The excised node rejoins at the tail and converges via replay.
+    // 被切除的node在尾部重新加入并通过重放汇聚。
     try c.rejoin(2);
     try std.testing.expectEqual(@as(?NodeID, 2), c.tail());
     const back = try c.readStale(2, "k");
@@ -379,7 +379,7 @@ test "chain head and tail failover" {
     }
     _ = try c.write("a", "1");
     _ = try c.write("b", "2");
-    // Kill the head: reconfigure promotes node 2, acked writes intact.
+    // 杀掉头：重新配置提升node 2，acked写入完好。
     try c.kill(1);
     try c.reconfigure(2);
     try std.testing.expectEqual(@as(?NodeID, 2), c.head());
@@ -387,16 +387,16 @@ test "chain head and tail failover" {
     defer if (a) |x| gpa.free(x);
     try std.testing.expectEqualStrings("1", a.?);
     _ = try c.write("c", "3");
-    // Kill the tail: reads move to the new tail with full history.
-    // Second failover needs a HIGHER generation (same-epoch repeats are
-    // operator bugs, rejected by bumpEpoch).
+    // 杀死尾部：读取移动到具有完整历史记录的新尾部。
+    // 第二次故障转移需要 HIGHER 生成（同一纪元重复是
+    // 操作员错误，被bumpEpoch拒绝）。
     try c.kill(3);
     try c.reconfigure(3);
     try std.testing.expectEqual(@as(?NodeID, 2), c.tail());
     const cc = try c.read("c");
     defer if (cc) |x| gpa.free(x);
     try std.testing.expectEqualStrings("3", cc.?);
-    // Rejoin both: full convergence at the tail end ([2,1,3]).
+    // 重新加入两者：在尾部完全收敛（[2,1,3]）。
     try c.rejoin(1);
     try c.rejoin(3);
     try std.testing.expectEqual(@as(usize, 3), c.order.items.len);
@@ -416,11 +416,11 @@ test "chain rejoin converges across generations" {
     }
     _ = try c.write("k", "v1");
     try c.kill(3);
-    // Failover fences forward: survivors adopt generation 2.
+    // 故障转移围栏向前推进：幸存者采用第 2 代。
     try c.reconfigure(2);
     _ = try c.write("k", "v2");
-    // Rejoin replays across the generation boundary (epoch-1 prefix +
-    // epoch-2 suffix) and adopts the current generation.
+    // 跨代边界重新加入重播（epoch-1 前缀 +
+    // epoch-2 后缀）并采用当前一代。
     try c.rejoin(3);
     const back = try c.readStale(3, "k");
     defer if (back) |x| gpa.free(x);
@@ -428,7 +428,7 @@ test "chain rejoin converges across generations" {
     const db3 = c.dbs.get(3).?;
     try std.testing.expectEqual(@as(u64, 2), try core.readEpoch(kv_mod.fromDb(db3), gpa));
     try std.testing.expectEqual(@as(u64, 2), c.journal.epoch);
-    // Regressing the generation is an operator bug: loud.
+    // 回归生成是一个操作员错误：大声。
     try std.testing.expectError(error.EpochRegression, c.reconfigure(2));
     try std.testing.expectError(error.EpochRegression, c.reconfigure(1));
 }
@@ -444,8 +444,8 @@ test "chain rejoin rejects future-generation disks" {
     }
     _ = try c.write("k", "v1");
     try c.kill(3);
-    // Simulate moved disks / operator error: the dead node's store claims
-    // a generation from the future.
+    // 模拟移动磁盘/操作员错误：死亡node的商店声明
+    // 来自未来的一代人。
     const dirname = try c.nodeDirName(3);
     defer gpa.free(dirname);
     {

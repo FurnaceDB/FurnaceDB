@@ -1,70 +1,70 @@
-//! Deterministic Raft cluster simulator (toydb `testscripts/node` analogue).
+//! 确定性 Raft 集群模拟器（toydb `testscripts/node` 模拟）。
 //!
-//! Owns N nodes, each with its own furnace DB + state machine + Raft node.
-//! Time advances in explicit `tick` rounds (inbox drain, timers, delivery),
-//! links can drop or isolate nodes, and nodes can be killed/restarted from
-//! their on-disk state. No threads, no sockets, no wall clock: every
-//! scenario test below is fully deterministic.
+//! 拥有 N 个节点，每个节点都有自己的熔炉 DB + 状态机 + Raft node。
+//! 明确的 `tick` 轮时间推进（收件箱耗尽、计时器、投递），
+//! 链接可以删除或隔离节点，节点可以被杀死/重新启动
+//! 他们的磁盘状态。没有线程，没有插座，没有挂钟：每个
+//! 下面的场景测试是完全确定性的。
 //!
 //! # 为什么需要一个确定性模拟器
 //!
-//! Raft 的难点不在单节点逻辑，而在多节点交互 + 崩溃 + 网络分区的
-//! 组合爆炸。直接用真实 socket 测试，时序非确定，bug 无法复现、无法
-//! 缩小。Cluster 把 N 个 Node 放进同一进程，用显式 `tick` 推进逻辑
-//! 时钟，所有消息经 `deliver()` 受 `down`/`isolated` 控制，同一 seed
-//! 下场景可无限重放、逐步调试。它既是测试 oracle，也是生产时序的镜像：
-//! `tick_ms` 与 Node.now_ms 走同一条代码路径，生产 pump 只需保证间隔
-//! `<= tick_ms`，liveness 才不会退化（safety 永不受 pump 速度影响）。
+//! Raft的难点不在单节点逻辑，而在多节点交互 + 崩溃 + 分区的网络
+//! 组合爆炸。直接用真实socket测试，相互现非确定，bug无法复、无法
+//! 缩小。集群把N个Node一个进程，用显式`tick`推进逻辑
+//! 时钟，所有消息经`deliver()`受`down`/`isolated`控制，相同种子
+//! 接下来的场景可以无限重放、逐步调试。它既是测试oracle，也是生产程序的场景：
+//! `tick_ms`与Node.now_ms走同一条代码路径，生产泵保证间隔
+//! `<= tick_ms`，活性才不会损伤（安全永远不会受泵速影响）。
 //!
 //! # 比喻
 //!
 //! 像一个"沙盘推演室"：所有节点是棋子，时钟是发令枪，链路开关是闸门。
-//! 想复现某次脑裂，只需记下 seed 与操作序列重新跑一遍，就能把现场
+//! 想要复现某次脑裂，只需记下种子与操作序列重新跑一遍，就能把现场
 //! 从头到尾重演。真实网络只是同一套规则的"慢速版"。
 //!
 //! # 明确不做
 //!
-//! - 不做并发/多线程：所有节点串行 tick，无数据竞争；线程安全问题
-//!   由 `raft_net` 单独承担。
-//! - 不模拟网络延迟/乱序：消息在同一 tick 内尽力投递；延迟由超时
-//!   自然覆盖，乱序不模拟（Raft 只要求 at-most-once + 丢失容忍）。
-//! - 不做成员变更的网络引导：`joinNode` 要求调用方先 `saveVoters`，
-//!   Cluster 只编排节点的打开/关闭。
-//! - 不拥有 `base_dir` 之外的清理：测试自己 `deleteTree`。
-//! - 不在 Cluster 内写业务 oracle 之外的逻辑：它只提供推进与观测。
+//! - 不做矩阵/多线程：所有节点链tick，无数据竞争；线程安全问题
+//! 由`raft_net`单独承受。
+//! - 不模拟网络延迟/乱序：消息在同一个tick内最大化投递延迟；延迟由超时引起
+//! 自然覆盖，乱序不模拟（Raft只要求最多一次+缺失耐受）。
+//! - 不做成员变更的网络引导：`joinNode` 要求调用方先`saveVoters`，
+//! Cluster 只编排节点的打开/关闭。
+//! - 不拥有`base_dir` 外部的清理：测试自己`deleteTree`。
+//! - 不在集群内写业务oracle外部的逻辑：它只提供推进与落地。
 //!
 //! # 不变量
 //!
-//! - ids 固定为 `1..size`；成员关系静态全连接（`down` 不移除 slot，
-//!   `restart` 复用原目录）。
-//! - `now_ms` 单调递增，每次 `tick()` 恰好 `+tick_ms`。
-//! - 消息只在 `tick()` 的投递阶段跨节点；Node 本身从不直接互调。
-//! - `down` 节点的 outbox 被丢弃；`isolated` 双向丢弃。
-//! - `leader()` 只有在恰有一个活节点自认为 leader 时返回 Some，避免
-//!   把 split-brain 误报为单 leader。
-//! - `waitApplied` 以 leader 的当前 voter 集合为准，removed/joining 节点
-//!   不参与 quorum 计数。
+//! - ids 固定为`1..size`；成员关系静态全连接（`down` 不移除槽位，
+//! `restart`复用原目录）。
+//! - `now_ms`单调递增，每次`tick()`正好`+tick_ms`。
+//! - 消息只在`tick()` 的投递阶段跨节点；Node 本身从不直接互调。
+//! - `down` 节点的发件箱被丢弃；`isolated` 丢弃。
+//! - `leader()`正好有一个活节点自认为leader时返回一些，避免
+//! 把裂脑误报为单leader。
+//! - `waitApplied` 以leader 的当前 voter 集合同类，已移除/加入 节点
+//! 不参与quorum计数。
 //!
 //! # 布局 (ASCII)
 //!
-//!    Cluster
+//! 簇
 //!    +------------------+----------------------------------+
-//!    | allocator / io   | base_dir (owned)                 |
-//!    | config / seed    | size (1..size)                   |
-//!    | now_ms           | logical clock (ms)               |
-//!    | nodes            | HashMap<NodeID, *Node>           |
-//!    | stores / dbs     | HashMap<NodeID, *...>            |
-//!    | dirs             | HashMap<NodeID, []u8>            |
-//!    | down / isolated  | HashMap<NodeID, void>            |
-//!    | next_req_id      | client request id counter        |
+//! |分配器/io | base_dir（拥有）|
+//! |配置/种子|尺寸（1..尺寸）|
+//! | now_ms |逻辑时钟（毫秒）|
+//! |节点 | HashMap<NodeID，*Node> |
+//! |商店/数据库| HashMap<NodeID, *...>            |
+//! |目录 | HashMap<NodeID，[]u8> |
+//! |下/隔离| HashMap<NodeID，无效> |
+//! | next_req_id |客户端请求 ID 计数器 |
 //!    +------------------+----------------------------------+
 //!
-//!    tick() 一轮:
-//!      now_ms += tick_ms
-//!      for live nodes: node.tick(now_ms)        // drain inbox + timers
-//!      for each node: takeOutbox -> deliver()  // drop if down/isolated
+//! tick() 脉冲：
+//! now_ms += tick_ms
+//! 对于活动节点：node.tick(now_ms) // 清空收件箱 + 计时器
+//! 对于每个node：takeOutbox -> Deliver() // 如果关闭/隔离则丢弃
 //!
-//!    kill/restart: 关闭句柄但保留目录；restart 从磁盘恢复。
+//! 杀死/重新启动：关闭句柄但保留目录；重新启动从磁盘恢复。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -81,15 +81,15 @@ pub const Index = types.Index;
 pub const Node = node_mod.Node;
 pub const Config = node_mod.Config;
 
-/// Deterministic in-process Raft cluster: N nodes on one logical clock,
-/// with kill/restart/isolate/heal controls. Test oracle + timing mirror.
+/// 确定性进程内Raft集群：一个逻辑时钟上有N个节点，
+/// 具有终止/重新启动/隔离/治愈控制。测试oracle+定时镜像。
 pub const Cluster = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    base_dir: []u8, // owned
+    base_dir: []u8, // 拥有的
     seed: u64,
     config: Config,
-    size: usize, // fixed cluster membership count (ids 1..=size)
+    size: usize, // 固定集群成员计数（ids 1..=大小）
     nodes: std.AutoHashMapUnmanaged(NodeID, *Node),
     stores: std.AutoHashMapUnmanaged(NodeID, *store_mod.FurnaceStateMachine),
     dbs: std.AutoHashMapUnmanaged(NodeID, *db_mod.DB),
@@ -97,12 +97,12 @@ pub const Cluster = struct {
     down: std.AutoHashMapUnmanaged(NodeID, void),
     isolated: std.AutoHashMapUnmanaged(NodeID, void),
     next_req_id: u64,
-    /// Deterministic logical clock (ms): every `tick()` advances all live
-    /// nodes by exactly `config.tick_ms`. Same code path as wall time on
-    /// TCP — the simulator IS the timing oracle for production.
+    /// 确定性逻辑时钟（毫秒）：每个`tick()` 都实时推进
+    /// 节点恰好是`config.tick_ms`。与 wall time 相同的代码路径
+    /// TCP — 模拟器 IS 用于生产的计时预言机。
     now_ms: i64 = 0,
 
-    /// Create `n` nodes (`1..=n`) with identical config under `base_dir`.
+    /// 在`base_dir`下创建具有相同配置的`n`节点(`1..=n`)。
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -112,9 +112,9 @@ pub const Cluster = struct {
         seed: u64,
     ) !*Cluster {
         std.debug.assert(n >= 1);
-        // Own every allocation before create so a single cleanup point
-        // suffices: two overlapping errdefers here used to double-destroy
-        // on open failure (latent until a failing-open test existed).
+        // 在创建之前拥有每个分配，因此只有一个清理点
+        // 就足够了：这里两个重叠的 errdefers 用于双重销毁
+        // 开放失败（潜伏直到开放失败测试存在）。
         const base = try allocator.dupe(u8, base_dir);
         const self = allocator.create(Cluster) catch |e| {
             allocator.free(base);
@@ -158,8 +158,8 @@ pub const Cluster = struct {
         return util.joinPath(self.allocator, self.base_dir, name);
     }
 
-    /// Static membership: every node peers with all ids except itself,
-    /// regardless of liveness (down/restarted nodes keep their slot).
+    /// 静态成员资格：每个 node 节点都具有除自身之外的所有 id，
+    /// 无论活跃度如何（关闭/重新启动的节点保留其插槽）。
     fn peerList(self: *Cluster, id: NodeID) ![]NodeID {
         var out: std.ArrayList(NodeID) = .empty;
         errdefer out.deinit(self.allocator);
@@ -180,9 +180,9 @@ pub const Cluster = struct {
             else => |e| return e,
         };
         try self.dirs.put(gpa, id, dirname);
-        // Paired with the `free(dirname)` errdefer above: unlink first,
-        // then the outer errdefer frees the buffer exactly once (it runs
-        // on every failure path, whether or not the put succeeded).
+        // 与上面的 `free(dirname)` errdefer 配对：首先取消链接，
+        // 然后外部 errdefer 释放缓冲区一次（它运行
+        // 在每个失败路径上，无论 put 是否成功）。
         errdefer _ = self.dirs.fetchRemove(id);
         const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
         errdefer db.close();
@@ -216,16 +216,16 @@ pub const Cluster = struct {
         self.isolated.deinit(self.allocator);
     }
 
-    /// Release every node/store/directory owned by the cluster and free the
-    /// cluster object itself.
-    /// Why: close is the single owner-release path; leaking it leaks every
-    /// node handle plus its on-disk directory. Called by tests and by
-    /// NetNode teardown; the directory itself is left for the caller to
-    /// delete (Cluster never owns cleanup outside base_dir).
-    /// Contract: after close `self` is poisoned (`undefined`) and must not
-    /// be touched; no errors (best-effort, nodes already closed).
-    /// Interaction: closes each `raft_node.Node`, frees stores/dbs/dirs and
-    /// the allocator-owned base_dir.
+    /// 释放集群拥有的每个node/store/directory并释放
+    /// 集群对象本身。
+    /// 原因：close 是唯一的所有者释放路径；泄漏它泄漏每个
+    /// node 句柄及其磁盘目录。由测试和调用
+    /// NetNode拆解；目录本身留给调用者
+    /// 删除（集群从不拥有 base_dir 之外的清理）。
+    /// 契约：关闭后`self`中毒（`undefined`）并且不得
+    /// 被感动；没有错误（尽力而为，节点已关闭）。
+    /// 交互：关闭每个`raft_node.Node`，释放stores/dbs/dirs和
+    /// 分配者拥有的base_dir。
     pub fn close(self: *Cluster) void {
         self.closeParts();
         self.allocator.free(self.base_dir);
@@ -238,9 +238,9 @@ pub const Cluster = struct {
         return self.nodes.contains(id) and !self.down.contains(id);
     }
 
-    /// One deterministic round: advance the logical clock, tick every live
-    /// node at the new time, then deliver all outboxes subject to
-    /// down/isolated drops.
+    /// 一轮确定性回合：推进逻辑时钟，勾选每个直播
+    /// node 在新时间，然后递送所有发件箱
+    /// 向下/孤立的滴。
     pub fn tick(self: *Cluster) !void {
         self.now_ms += @as(i64, self.config.tick_ms);
         var it = self.nodes.iterator();
@@ -259,7 +259,7 @@ pub const Cluster = struct {
             var out = kv.value_ptr.*.takeOutbox();
             defer out.deinit(self.allocator);
             for (out.items) |*e| {
-                // Transfer ownership into deliver(); it either routes or frees.
+                // 将所有权转移到 Deliver() 中；它要么路由，要么释放。
                 var env = e.*;
                 e.* = undefined;
                 try self.deliver(&env);
@@ -267,13 +267,13 @@ pub const Cluster = struct {
         }
     }
 
-    /// Advance the deterministic cluster by exactly `n` rounds.
-    /// Why: convenience for test harnesses; semantically n calls to
-    /// `tick()`, preserving clock increments and delivery ordering, so a
-    /// scenario can be expressed as "run N rounds" without a manual loop.
-    /// Contract: n == 0 is a no-op; any tick error propagates immediately.
-    /// Interaction: drives every live node via `raft_node.Node.tick` and
-    /// delivers outboxes through the same down/isolated filters as `tick`.
+    /// 将确定性集群精确推进 `n` 轮。
+    /// 原因：测试工具方便；语义上的 n 次调用
+    /// `tick()`，保留时钟增量和交付顺序，所以
+    /// 场景可以表示为“运行 N 轮”，无需手动循环。
+    /// 合约：n == 0 是无操作；任何刻度错误都会立即传播。
+    /// 互动：通过`raft_node.Node.tick`驱动每个实时node和
+    /// 通过与 `tick` 相同的向下/隔离过滤器发送发件箱。
     pub fn tickN(self: *Cluster, n: usize) !void {
         var i: usize = 0;
         while (i < n) : (i += 1) try self.tick();
@@ -299,21 +299,21 @@ pub const Cluster = struct {
         };
     }
 
-    /// Live leader id, if exactly one node considers itself leader.
+    /// 实时leader id，如果恰好有一个node 认为自己是leader。
     pub fn leader(self: *Cluster) ?NodeID {
         var found: ?NodeID = null;
         var it = self.nodes.iterator();
         while (it.next()) |kv| {
             if (!self.isUp(kv.key_ptr.*)) continue;
             if (!kv.value_ptr.*.isLeader()) continue;
-            if (found != null) return null; // split brain: no single leader
+            if (found != null) return null; // 脑裂：没有一个leader
             found = kv.key_ptr.*;
         }
         return found;
     }
 
-    /// Summed Raft counters over live nodes (killed nodes take their share
-    /// with them; use lower bounds, not exact values, in assertions).
+    /// 对活动节点上的 Raft 计数器进行求和（被杀死的节点占据其份额
+    /// 和他们在一起；在断言中使用下限，而不是精确值）。
     pub fn raftMetrics(self: *Cluster) node_mod.RaftMetrics {
         var acc = node_mod.RaftMetrics{};
         var it = self.nodes.iterator();
@@ -324,7 +324,7 @@ pub const Cluster = struct {
         return acc;
     }
 
-    /// Tick until a single leader emerges (bounded; deterministic).
+    /// 勾选直到出现单个leader（有界；确定性）。
     pub fn runUntilLeader(self: *Cluster, max_rounds: usize) !NodeID {
         var i: usize = 0;
         while (i < max_rounds) : (i += 1) {
@@ -334,7 +334,7 @@ pub const Cluster = struct {
         return error.NoLeader;
     }
 
-    /// Propose a write command on the current leader.
+    /// 建议对当前leader 执行写入命令。
     pub fn propose(self: *Cluster, command: []const u8) !struct { leader: NodeID, index: Index, id: u64 } {
         const lid = self.leader() orelse return error.NoLeader;
         const node = self.nodes.get(lid).?;
@@ -347,17 +347,17 @@ pub const Cluster = struct {
         return .{ .leader = lid, .index = idx, .id = id };
     }
 
-    /// Result of a membership proposal (named: anonymous struct returns are
-    /// distinct types and cannot unify across wrappers).
+    /// 成员资格提案的结果（名为：匿名结构返回为
+    /// 不同的类型并且不能跨包装器统一）。
     pub const ConfResult = struct { leader: NodeID, index: Index };
 
-    /// Propose a single-step voter add on the current leader (link the new
-    /// node's transport first — see `joinNode`).
+    /// 提议在当前leader上添加单步voter（链接新的
+    /// node 的传输优先 - 请参阅`joinNode`）。
     pub fn proposeConfAdd(self: *Cluster, node: NodeID, addr: []const u8) !ConfResult {
         return self.proposeConf(.add, node, addr);
     }
 
-    /// Propose a single-step voter remove on the current leader.
+    /// 建议对当前leader进行单步voter删除。
     pub fn proposeConfRemove(self: *Cluster, node: NodeID) !ConfResult {
         return self.proposeConf(.remove, node, "");
     }
@@ -374,11 +374,11 @@ pub const Cluster = struct {
         return .{ .leader = lid, .index = idx };
     }
 
-    /// Add a node to the cluster transport as a NON-VOTER, persisting
-    /// `initial_voters` (the current membership) as its config: it follows
-    /// the log passively — never campaigns — until a committed conf change
-    /// adds it. This mirrors production join semantics (the fresh node
-    /// must not invent a self-vote for a cluster that has not admitted it).
+    /// 将 node 添加到集群传输作为 NON-VOTER，持久化
+    /// `initial_voters`（当前成员资格）作为其配置：如下
+    /// log 被动地——从不竞选——直到conf 做出承诺的改变
+    /// 补充道。这反映了生产连接语义（新鲜的node
+    /// 不得为尚未承认的集群发明自投票）。
     pub fn joinNode(self: *Cluster, id: NodeID, initial_voters: []const types.Voter) !void {
         if (self.nodes.contains(id)) return error.AlreadyUp;
         _ = self.down.fetchRemove(id);
@@ -392,8 +392,8 @@ pub const Cluster = struct {
         };
         try self.dirs.put(gpa, id, dirname);
         errdefer _ = self.dirs.fetchRemove(id);
-        // Seed the voter table on disk first: Node.open prefers persisted
-        // voters over its args, so the node opens WITHOUT a self-vote.
+        // 首先在磁盘上为 voter 表播种：Node.open 更喜欢持久化
+        // 选民对其参数进行投票，因此node 开启WITHOUT 自我投票。
         {
             const db = try db_mod.DB.open(gpa, self.io, dirname, db_mod.Options.forTests());
             defer db.close();
@@ -414,13 +414,13 @@ pub const Cluster = struct {
         try self.nodes.put(gpa, id, node);
     }
 
-    /// Snapshot of the current leader's voter list (owned; sorted).
+    /// 当前leader 的voter 列表的Snapshot（拥有；已排序）。
     pub fn currentVoters(self: *Cluster, gpa: std.mem.Allocator) ![]types.Voter {
         const lid = self.leader() orelse return error.NoLeader;
         return self.nodes.get(lid).?.voters(gpa);
     }
 
-    /// Tick until some live node has committed `index`.
+    /// 勾选直到某些node 已提交`index`。
     pub fn waitCommitted(self: *Cluster, index: Index, max_rounds: usize) !void {
         var i: usize = 0;
         while (i < max_rounds) : (i += 1) {
@@ -434,15 +434,15 @@ pub const Cluster = struct {
         return error.Timeout;
     }
 
-    /// Tick until every voter of the leader's CURRENT config applied
-    /// `index` (bounded).
+    /// 勾选直到应用leader的CURRENT配置的每个voter
+    /// `index`（有界）。
     ///
-    /// Membership-aware on purpose: after a conf change, removed nodes no
-    /// longer receive entries (their applied_index freezes) and joining
-    /// nodes are still catching up, so "every live node" is both too
-    /// strict (removed laggards time it out) and too loose (a joining
-    /// non-voter could satisfy the quorum count). The leader is the
-    /// authority on the committed config; a quorum of IT must have applied.
+    /// 有意的成员意识：在conf更改后，删除节点否
+    /// 不再接收条目（他们的 applied_index 冻结）并加入
+    /// 节点仍在追赶，所以“每个直播node”也是如此
+    /// 严格（删除落后者超时）和太宽松（加入
+    /// 非voter可以满足quorum计数）。 leader 是
+    /// 已提交配置的权限； IT 中的 quorum 必须已申请。
     pub fn waitApplied(self: *Cluster, index: Index, max_rounds: usize) !void {
         var i: usize = 0;
         while (i < max_rounds) : (i += 1) {
@@ -468,7 +468,7 @@ pub const Cluster = struct {
         return error.Timeout;
     }
 
-    /// Full linearizable read from the current leader (bounded).
+    /// 从当前leader（有界）进行完全线性化读取。
     pub fn readOnLeader(self: *Cluster, command: []const u8, max_rounds: usize) ![]u8 {
         const lid = self.leader() orelse return error.NoLeader;
         const node = self.nodes.get(lid).?;
@@ -489,7 +489,7 @@ pub const Cluster = struct {
                 if (!self.isUp(kv.key_ptr.*)) continue;
                 var resps = kv.value_ptr.*.takeResponses();
                 defer resps.deinit(self.allocator);
-                // Every drained response is consumed exactly once.
+                // 每个耗尽的响应都被消耗一次。
                 for (resps.items) |*r| {
                     defer r.deinit(self.allocator);
                     if (outcome != .pending or r.id != id) continue;
@@ -516,7 +516,7 @@ pub const Cluster = struct {
         return error.Timeout;
     }
 
-    /// Crash a node: close handles, keep its directory for restart.
+    /// 崩溃node：关闭句柄，保留其目录以供重新启动。
     pub fn kill(self: *Cluster, id: NodeID) !void {
         const kv = self.nodes.fetchRemove(id) orelse return error.UnknownNode;
         kv.value.close();
@@ -527,7 +527,7 @@ pub const Cluster = struct {
         try self.down.put(self.allocator, id, {});
     }
 
-    /// Restart a killed node from its on-disk state.
+    /// 从磁盘状态重新启动被杀死的node。
     pub fn restart(self: *Cluster, id: NodeID) !void {
         if (self.nodes.contains(id)) return error.AlreadyUp;
         _ = self.down.fetchRemove(id);
@@ -548,31 +548,31 @@ pub const Cluster = struct {
         try self.nodes.put(gpa, id, node);
     }
 
-    /// Symmetrically partition one node away (drops both directions).
+    /// 对称地将一个node分开（两个方向都丢弃）。
     pub fn isolate(self: *Cluster, id: NodeID) !void {
         try self.isolated.put(self.allocator, id, {});
     }
 
-    /// Reconnect a previously isolated node by removing it from the
-    /// isolated set.
-    /// Why: heal is the inverse of `isolate`; once removed, both directions
-    /// of message flow resume on the next `tick`/`deliver`.
-    /// Contract: no-op if `id` was never isolated; never fails; does not
-    /// resurrect a killed node (use `restart` for that).
-    /// Interaction: only mutates the `isolated` map; node liveness (`down`)
-    /// is untouched.
+    /// 通过将之前隔离的 node 从
+    /// 孤立的集合。
+    /// 为什么：heal 是`isolate` 的倒数；一旦移除，两个方向
+    /// message 流在下一个 `tick`/`deliver` 上恢复。
+    /// 契约：如果`id`从未被隔离，则无操作；永不失败；不
+    /// 复活被杀死的node（使用`restart`）。
+    /// 交互：仅改变`isolated`地图； node 活跃度 (`down`)
+    /// 未受影响。
     pub fn heal(self: *Cluster, id: NodeID) void {
         _ = self.isolated.fetchRemove(id);
     }
 
-    /// Drain one node's completed client responses (caller frees list shell;
-    /// entries are moved out and must be deinited by the caller).
+    /// 耗尽一个node已完成的客户端响应（调用者释放列表外壳；
+    /// 条目被移出并且必须由调用者定义）。
     pub fn takeResponses(self: *Cluster, id: NodeID) std.ArrayList(message.ClientResponse) {
         const node = self.nodes.get(id) orelse return .empty;
         return node.takeResponses();
     }
 
-    /// Direct (possibly stale) read from one node's state machine.
+    /// 从一个node 的状态机直接（可能是过时的）读取。
     pub fn readLocal(self: *Cluster, id: NodeID, command: []const u8) ![]u8 {
         const store = self.stores.get(id) orelse return error.UnknownNode;
         var sm = store.stateMachine();
@@ -580,17 +580,17 @@ pub const Cluster = struct {
     }
 };
 
-// Loopback-fast timing (NOT production): same wall-clock behavior as the
-// old 10/20/4-tick config at ~2ms pumps. Production defaults in Config
-// stay WAN-sane; the simulator is timing-agnostic either way.
+// 环回快速定时（NOT 生产）：与挂钟行为相同
+// 旧的 10/20/4-tick 配置约为 2ms 泵。 Config 中的生产默认值
+// 保持WAN-理智；无论哪种方式，模拟器都是与时间无关的。
 const test_config: Config = .{
     .election_timeout_min_ms = 40,
     .election_timeout_max_ms = 80,
     .heartbeat_interval_ms = 10,
     .max_append_entries = 100,
-    .snapshot_threshold = 0, // disabled unless a test opts in
-    // Snapshot resends need to fit inside test deadlines (production
-    // default is tens of seconds); logical clock here, so 200ms = 20 ticks.
+    .snapshot_threshold = 0, // 除非测试选择加入，否则禁用
+    // Snapshot 重新发送需要在测试截止日期内完成（生产
+    // 默认是几十秒）；这里是逻辑时钟，所以 200ms = 20 个时钟周期。
     .snapshot_retry_ms = 200,
 };
 
@@ -648,7 +648,7 @@ test "cluster single node elects and serves" {
     defer gpa.free(got);
     try std.testing.expect(got[0] == 1);
     try std.testing.expectEqualStrings("world", got[2..]);
-    // Status from the leader.
+    // 来自leader 的状态。
     const node = c.nodes.get(lid).?;
     try node.clientStatus(types.local_client, 999);
     try c.tickN(5);
@@ -660,12 +660,12 @@ test "cluster single node elects and serves" {
     try std.testing.expectEqual(@as(usize, 1), resps.items.len);
     try std.testing.expect(resps.items[0].response == .status);
     try std.testing.expectEqual(lid, resps.items[0].response.status.leader);
-    // Metrics observed the same story: one election won, entries applied,
-    // one read served, heartbeats flowing (single node still ticks them).
+    // 指标观察到同样的故事：一次选举获胜，条目被应用，
+    // 一读完，心跳就流淌（单node仍然在打勾）。
     const m = c.raftMetrics();
     try std.testing.expectEqual(@as(u64, 1), m.elections_won);
     try std.testing.expect(m.elections_started >= 1);
-    try std.testing.expect(m.entries_applied >= 2); // noop + write
+    try std.testing.expect(m.entries_applied >= 2); // noop + 写
     try std.testing.expectEqual(@as(u64, 1), m.reads_served);
 }
 
@@ -679,7 +679,7 @@ test "cluster three nodes elect one leader" {
         std.Io.Dir.cwd().deleteTree(io, base) catch {};
     }
     const lid = try c.runUntilLeader(100);
-    // Exactly one leader, all terms agree.
+    // 恰好是一个leader，所有条款都一致。
     var leaders: usize = 0;
     var term: u64 = 0;
     var it = c.nodes.iterator();
@@ -693,7 +693,7 @@ test "cluster three nodes elect one leader" {
     }
     try std.testing.expectEqual(@as(usize, 1), leaders);
     _ = lid;
-    // Followers know the leader after heartbeats.
+    // 追随者在心跳后知道leader。
     try c.tickN(8);
     var it2 = c.nodes.iterator();
     while (it2.next()) |kv| {
@@ -713,7 +713,7 @@ test "cluster replicates to all nodes" {
     }
     _ = try c.runUntilLeader(100);
     try writeKeys(c, gpa, 0, 10);
-    // Every node (including followers, read directly) converged.
+    // 每个node（包括关注者，直接阅读）汇聚。
     var id: NodeID = 1;
     while (id <= 3) : (id += 1) {
         const v = (try readKey(c, gpa, id, "k007")).?;
@@ -732,8 +732,8 @@ test "cluster forwards follower client requests" {
         std.Io.Dir.cwd().deleteTree(io, base) catch {};
     }
     const lid = try c.runUntilLeader(100);
-    try c.tickN(8); // let followers learn the leader
-    // Pick a follower and inject a client request envelope as the harness.
+    try c.tickN(8); // 让关注者了解leader
+    // 选择一个follower并注入客户端请求envelope作为线束。
     var fid: NodeID = 1;
     while (fid <= 3) : (fid += 1) {
         if (fid != lid) break;
@@ -748,7 +748,7 @@ test "cluster forwards follower client requests" {
         .term = follower.term,
         .message = .{ .client_request = .{ .reply_to = types.local_client, .id = 4242, .request = .{ .write = try gpa.dupe(u8, op) } } },
     });
-    // Run until the follower completes the forwarded write.
+    // 运行直到follower完成转发的写入。
     var done = false;
     var i: usize = 0;
     while (i < 200 and !done) : (i += 1) {
@@ -786,7 +786,7 @@ test "cluster re-elects after leader kill and heals on restart" {
     const lid2 = try c.runUntilLeader(150);
     try std.testing.expect(lid2 != lid1);
     try writeKeys(c, gpa, 5, 5);
-    // Restart the old leader; it must catch up without diverging.
+    // 重新启动旧的leader；它必须赶上而不偏离。
     try c.restart(lid1);
     try c.tickN(120);
     var id: NodeID = 1;
@@ -795,7 +795,7 @@ test "cluster re-elects after leader kill and heals on restart" {
         defer gpa.free(v);
         try std.testing.expectEqualStrings("v9", v);
     }
-    // Exactly one leader again.
+    // 又是一个leader。
     try std.testing.expect(c.leader() != null);
 }
 
@@ -810,18 +810,18 @@ test "cluster minority stalls while majority proceeds" {
     }
     const lid = try c.runUntilLeader(100);
     try writeKeys(c, gpa, 0, 3);
-    // Isolate a follower: majority keeps committing.
+    // 隔离follower：majority 不断提交。
     var fid: NodeID = 1;
     while (fid <= 3) : (fid += 1) {
         if (fid != lid) break;
     }
     try c.isolate(fid);
     try writeKeys(c, gpa, 3, 4);
-    // Isolated node is stale.
+    // 孤立的node 已经过时了。
     const stale = try readKey(c, gpa, fid, "k006");
     try std.testing.expect(stale == null);
     if (stale) |s| gpa.free(s);
-    // Heal: stale node converges (terms settle first).
+    // 治愈：陈旧的node收敛（条款首先解决）。
     c.heal(fid);
     try c.tickN(150);
     const v = (try readKey(c, gpa, fid, "k006")).?;
@@ -843,18 +843,18 @@ test "cluster snapshot transfers to lagging follower" {
     defer c.close();
     const lid = try c.runUntilLeader(100);
     try writeKeys(c, gpa, 0, 5);
-    // Isolate a follower, then advance the majority past snapshots.
+    // 隔离follower，然后推进majority过去的快照。
     var fid: NodeID = 1;
     while (fid <= 3) : (fid += 1) {
         if (fid != lid) break;
     }
     try c.isolate(fid);
     try writeKeys(c, gpa, 5, 40);
-    // Leader compacted its log via snapshots.
+    // Leader通过快照压缩了它的log。
     const leader = c.nodes.get(c.leader().?).?;
     try std.testing.expect(leader.log.base_index > 0);
     c.heal(fid);
-    // Lagging follower converges (snapshot install + catch-up).
+    // 滞后follower 收敛（snapshot 安装 + 追赶）。
     try c.tickN(300);
     var id: NodeID = 1;
     while (id <= 3) : (id += 1) {
@@ -864,7 +864,7 @@ test "cluster snapshot transfers to lagging follower" {
     }
     const healed = c.nodes.get(fid).?;
     try std.testing.expect(healed.log.base_index > 0);
-    // Kill + restart the leader: snapshot state must survive the restart.
+    // 终止+重新启动leader：snapshot 状态必须在重新启动后继续存在。
     const lid3 = c.leader().?;
     try c.kill(lid3);
     try c.restart(lid3);
@@ -891,31 +891,31 @@ test "cluster conf change adds a voter end-to-end" {
     }
     _ = try c.runUntilLeader(100);
     try writeKeys(c, gpa, 0, 3);
-    // A joining node starts as a NON-voter seeded with the live config: it
-    // follows passively and never campaigns for a cluster it is not in.
+    // 加入node以NON-voter开始，并以实时配置为种子：
+    // 被动地跟随并且从不为它不属于的集群活动。
     const voters = try c.currentVoters(gpa);
     defer Node.freeVoters(gpa, voters);
     try c.joinNode(4, voters);
     const joined = c.nodes.get(4).?;
     try std.testing.expect(!joined.isVoter());
-    // Single-step add commits and activates everywhere.
+    // 单步添加提交并在各处激活。
     const add = try c.proposeConfAdd(4, "10.0.0.4:9004");
     try c.waitCommitted(add.index, 300);
     try c.waitApplied(add.index, 300);
-    // waitApplied may return on the OLD config before node 4 has the entry
-    // (the leader starts replicating only after applying the add itself):
-    // tick until the new voter has applied its own admission.
+    // waitApplied 可能会在node 4 拥有该条目之前返回OLD 配置
+    // （leader 仅在应用添加本身后才开始复制）：
+    // 勾选直到新的voter 申请了自己的许可。
     var spins: usize = 0;
     while (!joined.isVoter() and spins < 300) : (spins += 1) try c.tick();
     try std.testing.expect(joined.isVoter());
     try std.testing.expectEqual(@as(usize, 4), c.nodes.get(c.leader().?).?.clusterSize());
-    // The new voter replicates and serves reads.
+    // 新的voter复制并提供读取服务。
     try writeKeys(c, gpa, 3, 3);
     const v = (try readKey(c, gpa, 4, "k005")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("v5", v);
-    // Membership (with the conf addr) survives a restart: persisted voters
-    // win over boot-time peer args.
+    // 成员资格（带有conf地址）在重新启动后仍然存在：持久的选民
+    // 赢得启动时对等参数。
     try c.kill(4);
     try c.restart(4);
     try c.tickN(60);
@@ -946,16 +946,16 @@ test "cluster conf change removes a follower and it stays out" {
     try c.waitApplied(rm.index, 300);
     try std.testing.expectEqual(@as(usize, 2), c.nodes.get(lid).?.clusterSize());
     try std.testing.expect(!c.nodes.get(lid).?.voter_addrs.contains(fid));
-    // The removed node stops receiving as soon as the removal commits on
-    // the leader (commit info only flows to current voters), so it may
-    // never learn about its own removal — standard Raft leaves it running
-    // but toothless: the up-to-dateness rule denies it every vote (any
-    // voter that committed the removal has a longer log), so it can only
-    // bump terms, never win. Operators decommission it; do that here.
+    // 一旦删除提交，被删除的 node 就会停止接收
+    // leader（commit信息仅流向当前选民），因此可能
+    // 永远不会了解它自己的删除 - 标准 Raft 让它继续运行
+    // 但没有牙齿：最新规则否认它的每一次投票（任何
+    // 提交删除的 voter 具有更长的 log)，因此它只能
+    // 撞条款，永远赢不了。运营商将其退役；在这里做。
     try c.kill(fid);
     try c.tickN(120);
     try std.testing.expect(c.leader() != null);
-    // The surviving pair still commits.
+    // 幸存的两人仍然承诺。
     try writeKeys(c, gpa, 3, 2);
 }
 
@@ -972,7 +972,7 @@ test "cluster leader removing itself hands off to the survivors" {
     try writeKeys(c, gpa, 0, 3);
     const rm = try c.proposeConfRemove(lid);
     try c.waitCommitted(rm.index, 300);
-    // It steps down on apply (client abort visible); survivors elect.
+    // 它在 apply 上下降（客户端中止可见）；幸存者选举。
     try c.tickN(120);
     const old = c.nodes.get(lid).?;
     try std.testing.expect(!old.isLeader());
@@ -1002,7 +1002,7 @@ test "cluster snapshot install carries membership to a new voter" {
     const add = try c.proposeConfAdd(4, "10.0.0.4:9004");
     try c.waitCommitted(add.index, 300);
     try c.waitApplied(add.index, 300);
-    // Kill the new voter while the majority compacts past its position.
+    // 当majority压缩超过其位置时，杀死新的voter。
     try c.kill(4);
     try writeKeys(c, gpa, 3, 40);
     const leader = c.nodes.get(c.leader().?).?;
@@ -1030,18 +1030,18 @@ test "cluster dedups retried client writes" {
     const op = try store_mod.encodeSet(gpa, "dk", "dv");
     defer gpa.free(op);
     const idx = try leader.propose(op, types.local_client, 9001);
-    // Retry while in flight: refused loudly, not appended.
+    // 飞行中重试：大声拒绝，不附加。
     try std.testing.expectError(error.RequestInFlight, leader.propose(op, types.local_client, 9001));
     try c.waitCommitted(idx, 200);
     try c.waitApplied(idx, 200);
-    // Discard the answer (simulates a shed/lost client response).
+    // 丢弃答案（模拟丢失/丢失的客户端响应）。
     {
         var lost = leader.takeResponses();
         defer lost.deinit(gpa);
         for (lost.items) |*r| r.deinit(gpa);
     }
-    // A retry with the SAME id but a DIFFERENT command replays the cached
-    // outcome: same index, zero new log entries, nothing re-applied.
+    // 使用 SAME id 重试，但 DIFFERENT 命令会重播缓存的内容
+    // 结果：相同index，零新log 条目，没有重新应用。
     const op2 = try store_mod.encodeSet(gpa, "dk2", "nope");
     defer gpa.free(op2);
     const last_before = leader.log.lastIndex();
@@ -1074,9 +1074,9 @@ test "cluster dedups retried forwarded requests" {
     const follower = c.nodes.get(fid).?;
     const leader = c.nodes.get(lid).?;
     const last_before = leader.log.lastIndex();
-    // Inject the same client request twice before any tick: the follower
-    // forwards once (the in-window retry is presumed in flight) and the
-    // leader's dedup backstops any duplicate — one log entry, one answer.
+    // 在任何刻度之前注入相同的客户端请求两次：follower
+    // 转发一次（假定在飞行中进行窗口内重试）并且
+    // leader 的重复数据删除可阻止任何重复 — 一个 log 条目，一个答案。
     var copies: usize = 0;
     while (copies < 2) : (copies += 1) {
         const env = message.Envelope{
@@ -1098,8 +1098,8 @@ test "cluster dedups retried forwarded requests" {
     try std.testing.expectEqual(@as(usize, 1), resps.items.len);
     try std.testing.expectEqual(@as(u64, 777), resps.items[0].id);
     for (resps.items) |*r| r.deinit(gpa);
-    // The leader deduped the in-flight duplicate (the follower may also
-    // have suppressed it). At least one node saw a duplicate.
+    // leader 删除了正在运行的重复项（follower 也可能
+    // 已经压制了）。至少有一个node看到了重复的内容。
     try std.testing.expect(leader.metrics.requests_deduped + follower.metrics.requests_deduped >= 1);
     const v = (try readKey(c, gpa, fid, "fk")).?;
     defer gpa.free(v);
@@ -1141,8 +1141,8 @@ test "cluster uncommitted write is lost on leader failover" {
     const op = try store_mod.encodeSet(gpa, "q", "1");
     defer gpa.free(op);
     const p = try c.propose(op);
-    // Kill the leader before any replication round runs: the write reached
-    // only one node, so the new majority must NOT observe it as committed.
+    // 在任何复制轮运行之前杀死leader：写入已达到
+    // 只有一个node，因此新的majority 必须NOT 将其视为已提交。
     try c.kill(lid);
     const lid2 = try c.runUntilLeader(150);
     try std.testing.expect(lid2 != lid);
@@ -1150,7 +1150,7 @@ test "cluster uncommitted write is lost on leader failover" {
     defer gpa.free(q);
     const got = try c.readOnLeader(q, 200);
     defer gpa.free(got);
-    try std.testing.expect(got[0] == 0); // absent: never committed
+    try std.testing.expect(got[0] == 0); // 缺席：从未承诺
     _ = p;
 }
 
@@ -1167,15 +1167,15 @@ test "cluster two nodes commit only with both" {
     const op = try store_mod.encodeSet(gpa, "q", "1");
     defer gpa.free(op);
     const p = try c.propose(op);
-    // With the follower reachable the write commits normally.
+    // 当 follower 可达时，写入会正常提交。
     try c.waitCommitted(p.index, 200);
     try c.waitApplied(p.index, 200);
     const other: NodeID = if (lid == 1) 2 else 1;
     const v = (try readKey(c, gpa, other, "q")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("1", v);
-    // Isolating the follower stalls further commits (upper median would
-    // wrongly commit on the leader alone).
+    // 隔离 follower 会拖延进一步的提交（上中位数会
+    // 仅在 leader 上错误地commit）。
     try c.isolate(other);
     const op2 = try store_mod.encodeSet(gpa, "q", "2");
     defer gpa.free(op2);
@@ -1188,10 +1188,10 @@ test "cluster two nodes commit only with both" {
     try c.waitCommitted(p2.index, 200);
 }
 
-// Deterministic chaos: seeded faults (kill/restart/partition) interleaved
-// with writes, then full convergence + metrics assertions. Faults are
-// bounded (max one node down) so a majority always exists somewhere; every
-// fallible step has a round cap, so the test cannot hang.
+// 确定性混沌：种子故障（终止/重新启动/分区）交错
+// 进行写入，然后完全收敛+指标断言。故障有
+// 有界（最多向下一个node），因此majority总是存在于某处；每一个
+// 容易出错的步骤有一个圆帽，因此测试无法悬挂。
 test "cluster chaos converges with metrics" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1201,7 +1201,7 @@ test "cluster chaos converges with metrics" {
     defer dir.deleteTree(io, base) catch {};
     var cfg = test_config;
     cfg.snapshot_threshold = 16;
-    // Seed sweep: FURNACE_SEED=0 keeps the baked-in scenario bit-identical.
+    // 种子扫描：FURNACE_SEED=0 保持烘焙场景位相同。
     const seed = util.testSeed(io, gpa);
     var c = try Cluster.open(gpa, io, base, 3, cfg, if (seed == 0) 20240 else seed);
     defer c.close();
@@ -1218,7 +1218,7 @@ test "cluster chaos converges with metrics" {
         }
     };
     var rng = Prng{ .s = if (seed == 0) 0xC0FFEE else seed *% 0x9e3779b97f4a7c15 };
-    // Acked writes every node must eventually show (key -> owned value).
+    // Acked 写入每个 node 最终必须显示（键 -> 拥有的值）。
     var expected: std.StringHashMapUnmanaged([]u8) = .empty;
     defer {
         var it = expected.iterator();
@@ -1228,10 +1228,10 @@ test "cluster chaos converges with metrics" {
         }
         expected.deinit(gpa);
     }
-    // Every key ever proposed (acked or not): used only for cross-node
-    // convergence, never for exact values. A timed-out write may still have
-    // reached a majority and commit later, so exact assertions on unacked
-    // writes are unsound; agreement across nodes is the real invariant.
+    // 曾经提出的每个密钥（已确认或未确认）：仅用于跨node
+    // 收敛，绝不是为了精确值。超时的写入可能仍然有
+    // 后来达到了majority和commit，所以对未确认的确切断言
+    // 写入不健全；节点间的一致才是真正的不变量。
     var touched: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var it2 = touched.iterator();
@@ -1253,7 +1253,7 @@ test "cluster chaos converges with metrics" {
     var isolated: [3]bool = .{ false, false, false };
     var ver: usize = 0;
 
-    // Phase 1: elect, then 10 acked writes.
+    // 第 1 阶段：选举，然后 10 次确认写入。
     _ = try c.runUntilLeader(200);
     var kidx: usize = 0;
     while (kidx < 10) : (kidx += 1) {
@@ -1271,15 +1271,15 @@ test "cluster chaos converges with metrics" {
         try noteTouched(gpa, &touched, k);
     }
 
-    // Phase 2: 120 seeded chaos rounds over a DISJOINT key range
-    // (ck100+): timed-out writes may commit later, so chaos keys get
-    // convergence assertions only — never exact ones that could collide
-    // with phase-1/3 pinned keys.
+    // 第 2 阶段：DISJOINT 键范围内的 120 轮种子混沌
+    // (ck100+): 超时写入可能会commit 稍后，所以混乱的键得到
+    // 仅收敛断言——从不精确那些可能发生冲突的断言
+    // 带 1/3 相固定键。
     var round: usize = 0;
     var key_cursor: usize = 100;
     const nkeys = 20;
     while (round < 120) : (round += 1) {
-        // Deterministic leader kill once, mid-chaos, to force re-election.
+        // 确定性leader在混乱中杀死一次，以强制重新选举。
         if (round == 60) {
             if (c.leader()) |lid| {
                 if (down_count == 0) {
@@ -1291,8 +1291,8 @@ test "cluster chaos converges with metrics" {
         }
         const r = rng.below(100);
         if (r < 30) {
-            // Write (fire-and-wait briefly; touched always, exact never:
-            // a timed-out write may still commit later).
+            // 写（短暂地等待；总是接触，从不准确：
+            // 超时写入稍后仍可能commit）。
             const k = 100 + (key_cursor % nkeys);
             key_cursor += 1;
             ver += 1;
@@ -1307,15 +1307,15 @@ test "cluster chaos converges with metrics" {
                 try c.tickN(2);
                 continue;
             };
-            // Touched regardless of outcome; exact value recorded only if acked
-            // (a timed-out write may still commit later — see note above).
+            // 无论结果如何都感动；仅在确认时才记录准确值
+            // （超时写入稍后仍可能commit - 请参阅上面的注释）。
             try noteTouched(gpa, &touched, ks);
             c.waitApplied(p.index, 25) catch {
                 try c.tickN(2);
                 continue;
             };
-            // Acked: replace any previous expectation (owned copies only;
-            // the stack buffers `ks`/`vs` never enter the map).
+            // 已确认：替换任何先前的期望（仅限拥有的副本；
+            // 堆栈缓冲区`ks`/`vs` 永远不会进入映射）。
             if (expected.fetchRemove(ks)) |old| {
                 gpa.free(old.key);
                 gpa.free(old.value);
@@ -1323,7 +1323,7 @@ test "cluster chaos converges with metrics" {
             try expected.put(gpa, try gpa.dupe(u8, ks), try gpa.dupe(u8, vs));
             try c.tickN(2);
         } else if (r < 40) {
-            // Kill (at most one down at a time).
+            // 杀死（一次最多击倒一个）。
             if (down_count > 0) {
                 try c.tickN(2);
                 continue;
@@ -1341,7 +1341,7 @@ test "cluster chaos converges with metrics" {
             down_count += 1;
             try c.tickN(3);
         } else if (r < 50) {
-            // Restart a down node.
+            // 重新启动node。
             var id: ?NodeID = null;
             var i: usize = 0;
             while (i < 3) : (i += 1) {
@@ -1357,7 +1357,7 @@ test "cluster chaos converges with metrics" {
             }
             try c.tickN(3);
         } else if (r < 60) {
-            // Isolate a random up, non-isolated node.
+            // 隔离一个随机向上的、非隔离的node。
             var cands: [3]NodeID = .{ 0, 0, 0 };
             var nc: usize = 0;
             var i: usize = 0;
@@ -1375,7 +1375,7 @@ test "cluster chaos converges with metrics" {
             }
             try c.tickN(3);
         } else if (r < 70) {
-            // Heal a random isolated node.
+            // 治愈一个随机孤立的node。
             var cands: [3]NodeID = .{ 0, 0, 0 };
             var nc: usize = 0;
             var i: usize = 0;
@@ -1396,7 +1396,7 @@ test "cluster chaos converges with metrics" {
         }
     }
 
-    // Phase 3: heal + restart everything, elect, settle, verify.
+    // 第三阶段：治愈+重新开始一切，选择，解决，验证。
     {
         var i: usize = 0;
         while (i < 3) : (i += 1) {
@@ -1413,17 +1413,17 @@ test "cluster chaos converges with metrics" {
         }
     }
     _ = try c.runUntilLeader(300);
-    // Phase 2.5: deterministic snapshot drill. Isolate one follower for
-    // 30 acked writes (> snapshot threshold 16), then heal it: its
-    // next_index ends up behind the leader's compacted base, forcing a
-    // real snapshot transfer on catch-up. Without this, fast timing heals
-    // every lag via AppendEntries and the snapshot counters below stay
-    // zero — the drill keeps the "chaos exercises snapshots" proof
-    // deterministic instead of timing-lucky.
+    // 阶段 2.5：确定性 snapshot 演练。隔离一个follower
+    // 30 次确认写入（> snapshot 阈值 16），然后修复它：其
+    // next_index最终位于leader的压实底座后面，迫使
+    // 真正的snapshot 追赶转移。没有这个，快速的时机就能治愈
+    // 通过 AppendEntries 和下面的 snapshot 计数器保持的每个滞后
+    // 零——演习保留了“混沌练习快照”的证据
+    // 确定性的而不是时机幸运的。
     {
-        // Precondition (established by phase 3 just above): all nodes up,
-        // one real quorum-backed leader. Isolate a follower for 30 acked
-        // writes while the other two keep committing.
+        // 前提条件（由上面第 3 阶段建立）：所有节点均已启动，
+        // 一个真正的quorum支持的leader。隔离 follower 30 个确认
+        // 当另外两个人继续写的时候，就继续写。
         const lid = c.leader() orelse return error.NoLeader;
         var lagger: NodeID = 0;
         var id: NodeID = 1;
@@ -1474,7 +1474,7 @@ test "cluster chaos converges with metrics" {
         try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, v));
         try noteTouched(gpa, &touched, k);
     }
-    // One linearizable read (also proves reads_served moves).
+    // 一次线性化读取（也证明 reads_served 移动）。
     {
         const q = try store_mod.encodeGet(gpa, "ck000");
         defer gpa.free(q);
@@ -1482,7 +1482,7 @@ test "cluster chaos converges with metrics" {
         defer gpa.free(got);
         try std.testing.expect(got[0] == 1);
     }
-    // Quiesce: every node applies everything anyone applied.
+    // 停顿：每个node都会应用任何人应用的所有内容。
     {
         var max_applied: u64 = 0;
         var it = c.nodes.iterator();
@@ -1491,9 +1491,9 @@ test "cluster chaos converges with metrics" {
         }
         try c.waitApplied(max_applied, 300);
     }
-    // Settle: "all >= max" is NOT enough — the leader can apply beyond max
-    // while followers catch up, and reads taken in that window diverge on
-    // a healthy cluster. Wait until applied indexes stop moving entirely.
+    // 解决：“all >= max”就NOT足够了——leader可以apply超出max
+    // 当追随者追赶上来时，在该窗口中获取的阅读内容出现分歧
+    // 一个健康的集群。等到应用的索引完全停止移动。
     {
         var quiet: usize = 0;
         var rounds: usize = 0;
@@ -1517,8 +1517,8 @@ test "cluster chaos converges with metrics" {
         }
         try std.testing.expect(quiet == 3);
     }
-    // Full convergence over every touched key: AUDIT all mismatches
-    // first (deterministic forensic record), assert after.
+    // 每个触摸键的完全收敛：AUDIT所有不匹配
+    // 首先（确定性取证记录），然后断言。
     {
         var mismatches: usize = 0;
         var tit = touched.iterator();
@@ -1549,7 +1549,7 @@ test "cluster chaos converges with metrics" {
         }
         try std.testing.expectEqual(@as(usize, 0), mismatches);
     }
-    // Exact values only for acked writes.
+    // 精确值仅适用于已确认的写入。
     {
         var eit = expected.iterator();
         while (eit.next()) |kv| {
@@ -1560,10 +1560,10 @@ test "cluster chaos converges with metrics" {
             try std.testing.expectEqualStrings(kv.value_ptr.*, got.?);
         }
     }
-    // Metrics moved on every axis.
+    // 指标在每个轴上移动。
     {
         const m = c.raftMetrics();
-        try std.testing.expect(m.elections_won >= 2); // initial + post-kill
+        try std.testing.expect(m.elections_won >= 2); // 初始+杀后
         try std.testing.expect(m.elections_started >= m.elections_won);
         try std.testing.expect(m.heartbeats_sent > 0);
         try std.testing.expect(m.appends_sent > 0);
@@ -1580,17 +1580,17 @@ test "cluster splits batches by byte budget and converges" {
     const dir = std.Io.Dir.cwd();
     dir.deleteTree(io, base) catch {};
     var cfg = test_config;
-    cfg.max_append_entries = 100; // count cap never binds here...
-    cfg.max_command_bytes = 256; // ...single ~209B commands fit...
-    cfg.max_append_bytes = 300; // ...but two never fit (273B each est.)
+    cfg.max_append_entries = 100; // 计数上限永远不会绑定在这里......
+    cfg.max_command_bytes = 256; // ...单个 ~209B 命令适合...
+    cfg.max_append_bytes = 300; // ...但两个永远不适合（每个预计 273B）
     var c = try Cluster.open(gpa, io, base, 3, cfg, 92);
     defer {
         c.close();
         dir.deleteTree(io, base) catch {};
     }
     _ = try c.runUntilLeader(100);
-    // Ten ~209B commands: each replication round carries exactly one, so
-    // convergence needs several rounds — all must still arrive, in order.
+    // 十个~209B命令：每个复制轮只携带一个，所以
+    // 收敛需要几轮——所有轮次都必须按顺序到达。
     var i: usize = 0;
     while (i < 10) : (i += 1) {
         var kb: [32]u8 = undefined;
@@ -1620,7 +1620,7 @@ test "node open rejects incoherent size config" {
     defer dir.deleteTree(io, base) catch {};
     var cfg = test_config;
     cfg.max_command_bytes = 1 << 20;
-    cfg.max_append_bytes = 1 << 10; // budget < cap: can never make progress
+    cfg.max_append_bytes = 1 << 10; // 预算<上限：永远无法取得进展
     try std.testing.expectError(error.InvalidConfig, Cluster.open(gpa, io, base, 1, cfg, 93));
 }
 
@@ -1630,7 +1630,7 @@ test "cluster rejects oversized and reserved commands at admission" {
     const base = "test-raft-admit-001";
     const dir = std.Io.Dir.cwd();
     dir.deleteTree(io, base) catch {};
-    // Small custom cap: rejection paths don't need megabytes to prove.
+    // 小自定义上限：拒绝路径不需要兆字节来证明。
     var cfg = test_config;
     cfg.max_command_bytes = 1024;
     var c = try Cluster.open(gpa, io, base, 3, cfg, 91);
@@ -1639,26 +1639,26 @@ test "cluster rejects oversized and reserved commands at admission" {
         dir.deleteTree(io, base) catch {};
     }
     _ = try c.runUntilLeader(100);
-    // Oversized: nothing appended, log untouched, loud error.
+    // 超大：没有附加任何内容，log 未受影响，大声错误。
     const big = try gpa.alloc(u8, 1025);
     defer gpa.free(big);
     @memset(big, 'x');
     try std.testing.expectError(error.CommandTooLarge, c.propose(big));
-    // Reserved first byte (persist-magic guard): loud, never appended.
+    // 保留的第一个字节（持久魔法防护）：大声，从不附加。
     const forged = [_]u8{ types.reserved_cmd_byte, 1, 2, 3 };
     try std.testing.expectError(error.ReservedCommand, c.propose(&forged));
-    // Cluster healthy afterwards: normal writes flow.
+    // 之后集群健康：正常写入流程。
     try writeKeys(c, gpa, 0, 3);
 }
 
 test "cluster admits exactly-at-cap commands with default config" {
-    // Boundary proof at the real 8MB default, on a single node (one copy
-    // in memory instead of three — same admission code path). The command
-    // is a VALID KV write sized to exactly the cap: encodeSet framing is
-    // 1 (kind) + 1 + key + L + value with L = uvarint length of the value
-    // length, so value_len = cap - 3 - key.len - L. Deliberately NOT raw
-    // bytes: those would fail in the state machine and log a warn, and
-    // warn-level output fails `zig build test` by runner policy.
+    // 真实 8MB 默认值的边界证明，在单个 node 上（一份副本
+    // 在内存中而不是三个 - 相同的准入代码路径）。命令
+    // 是 VALID KV 写入大小正好等于上限：encodeSet 框架是
+    // 1 (kind) + 1 + key + L + value 其中 L = uvarint 值的长度
+    // 长度，所以value_len = cap - 3 - key.len - L。故意NOT原始
+    // bytes：这些将在状态机中失败并log警告，并且
+    // 根据运行程序策略，警告级别输出失败`zig build test`。
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const base = "test-raft-admit-002";

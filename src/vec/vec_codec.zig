@@ -1,54 +1,54 @@
-//! Canonical vector codec + distances (leaf module: `std` only).
+//! Canonical vector 编解码 + 距离（leaf 模块：仅 `std`）。
 //!
-//! Canonical bytes: dims u16 LE ++ dims x f32 LE. Every stored vector,
-//! query literal and index payload uses exactly this layout, so `eql` is
-//! byte equality and cross-module handoffs never re-interpret floats.
+//! Canonical bytes：dims u16 LE ++ dims x f32 LE。每个存储的 vector、
+//! query 字面量与 index payload 都使用此布局，因此 `eql` 是
+//! 字节相等，跨模块交接绝不重新解释浮点。
 //!
-//! Strictness rules (fail loud, never silent):
-//! - dims must be in `1..=max_dims` (caps worst-case alloc at 16 KiB).
-//! - only finite floats are encodable (NaN/Inf break index ordering and
-//!   distance invariants; rejected at parse AND encode).
-//! - distance operands must share dims, else `error.DimensionMismatch`.
-//! - truncated/garbage bytes decode to `error.Corruption`, never panic.
-//! - cosine with a zero-norm operand is `error.ZeroNorm` (no silent 0.0).
+//! 严格性规则（大声失败，绝不静默）：
+//! - dims 必须在 `1..=max_dims`（将最坏分配限制在 16 KiB）。
+//! - 仅有限浮点可编码（NaN/Inf 会破坏索引顺序与
+//!   距离不变量；在 parse 与 encode 时都拒绝）。
+//! - 距离操作数必须共享 dims，否则 `error.DimensionMismatch`。
+//! - 截断/垃圾 bytes 解码为 `error.Corruption`，绝不 panic。
+//! - cosine 操作数为零范数时为 `error.ZeroNorm`（不静默返回 0.0）。
 //!
-//! Module interactions: consumed by `vec_index` (centroid images) and
-//! `sql_exec`/`sql_eval` (distance + literal parsing); this is the leaf
-//! codec both depend on, so byte layout changes here ripple everywhere.
+//! 模块交互：被 `vec_index`（centroid 图像）与
+//! `sql_exec`/`sql_eval`（距离 + 字面量解析）；这是 leaf
+//! 编解码器，两者都依赖它，因此此处的字节布局改动会波及各处。
 
 const std = @import("std");
 
-/// Inclusive dimension cap (4096 x f32 = 16 KiB worst case).
+/// 包含性的维度上限（4096 x f32 = 16 KiB 最坏情况）。
 pub const max_dims: u16 = 4096;
 
-/// Decoded view over canonical bytes. The payload stays `u8` on purpose:
-/// `u8` buffers carry no alignment guarantee, so float access is always
-/// bytewise (`at`) — reinterpret-casting would panic on unaligned inputs
-/// (arena slices, subslices, host-fed buffers).
+/// canonical bytes 的解码视图。payload 故意保持 `u8`：
+/// `u8` 缓冲区不保证对齐，因此浮点访问始终
+/// 按字节（`at`）——重新解释转换会在未对齐输入上 panic
+///（arena 切片、子切片、宿主喂入的缓冲区）。
 pub const Decoded = struct {
     dims: u16,
     payload: []const u8, // dims x f32 LE
 
-    /// Read component i bytewise (little-endian f32); caller must ensure i < dims.
-    /// Why bytewise: Decoded.payload is u8 with no alignment guarantee.
+    /// 按字节读取分量 i（little-endian f32）；调用方需确保 i < dims。
+    /// 为何按字节：Decoded.payload 是 u8，无对齐保证。
     pub fn at(self: *const Decoded, i: usize) f32 {
         std.debug.assert(i < self.dims);
         return @bitCast(std.mem.readInt(u32, self.payload[i * 4 ..][0..4], .little));
     }
 };
 
-/// Byte length of a canonical vector.
+/// canonical vector 的字节长度。
 pub fn encodedLen(dims: u16) usize {
     return 2 + @as(usize, dims) * 4;
 }
 
-/// Validate dims range.
+/// 校验 dims 范围。
 pub fn checkDims(dims: usize) !u16 {
     if (dims == 0 or dims > max_dims) return error.BadVector;
     return @intCast(dims);
 }
 
-/// Encode finite floats to owned canonical bytes.
+/// 将有限浮点编码为自有 canonical bytes。
 pub fn encode(gpa: std.mem.Allocator, data: []const f32) ![]u8 {
     const dims = try checkDims(data.len);
     for (data) |x| {
@@ -62,7 +62,7 @@ pub fn encode(gpa: std.mem.Allocator, data: []const f32) ![]u8 {
     return out;
 }
 
-/// Decode canonical bytes with full validation (borrowed view).
+/// 解码 canonical bytes 并完整校验（借用视图）。
 pub fn decode(buf: []const u8) !Decoded {
     if (buf.len < 2) return error.Corruption;
     const dims = std.mem.readInt(u16, buf[0..2], .little);
@@ -71,9 +71,9 @@ pub fn decode(buf: []const u8) !Decoded {
     return .{ .dims = dims, .payload = buf[2..] };
 }
 
-/// Parse a text literal like `'[1, 2.5, -3]'` to owned canonical bytes.
-/// Strict: brackets required, comma-separated finite ASCII floats, exact
-/// dims when `expect_dims` is given, no trailing garbage.
+/// 将文本字面量如 `'[1, 2.5, -3]'` 解析为自有 canonical bytes。
+/// 严格：需要括号、逗号分隔的有限 ASCII 浮点、精确
+/// dims 在给定 `expect_dims` 时检查，无尾部垃圾。
 pub fn parseText(gpa: std.mem.Allocator, text: []const u8, expect_dims: ?u16) ![]u8 {
     const t = std.mem.trim(u8, text, " \t\n\r");
     if (t.len < 2 or t[0] != '[' or t[t.len - 1] != ']') return error.BadVector;
@@ -83,8 +83,8 @@ pub fn parseText(gpa: std.mem.Allocator, text: []const u8, expect_dims: ?u16) ![
     if (inner.len > 0) {
         var it = std.mem.splitScalar(u8, inner, ',');
         while (it.next()) |part| {
-            // Cap parts up front: a megabyte-long literal must fail fast,
-            // not after materializing millions of floats.
+            // 先限制 parts 数量：兆字节级字面量必须快速失败，
+            // 而非在物化数百万浮点之后。
             if (vals.items.len >= max_dims) return error.BadVector;
             const p = std.mem.trim(u8, part, " \t\n\r");
             if (p.len == 0) return error.BadVector;
@@ -106,7 +106,7 @@ fn pair(a: []const u8, b: []const u8) !struct { x: Decoded, y: Decoded } {
     return .{ .x = da, .y = db };
 }
 
-/// Squared Euclidean distance (monotone with Euclidean; avoids sqrt).
+/// 平方欧氏距离（与欧氏距离单调；避免 sqrt）。
 pub fn l2sq(a: []const u8, b: []const u8) !f64 {
     const p = try pair(a, b);
     var acc: f64 = 0;
@@ -118,7 +118,7 @@ pub fn l2sq(a: []const u8, b: []const u8) !f64 {
     return acc;
 }
 
-/// Cosine distance (1 - cosine similarity). Zero-norm operand is an error.
+/// Cosine 距离（1 - cosine 相似度）。零范数操作数是错误。
 pub fn cosine(a: []const u8, b: []const u8) !f64 {
     const p = try pair(a, b);
     var dot: f64 = 0;
@@ -136,8 +136,8 @@ pub fn cosine(a: []const u8, b: []const u8) !f64 {
     return 1.0 - dot / (@sqrt(na) * @sqrt(nb));
 }
 
-/// Negative inner product (as a distance: smaller = more similar, so
-/// ORDER BY ASC works uniformly across all three metrics).
+/// 负内积（作为距离：更小 = 更相似，因此
+/// ORDER BY ASC 对所有三种 metric 统一有效）。
 pub fn negInner(a: []const u8, b: []const u8) !f64 {
     const p = try pair(a, b);
     var dot: f64 = 0;
@@ -146,15 +146,15 @@ pub fn negInner(a: []const u8, b: []const u8) !f64 {
     return -dot;
 }
 
-/// Supported distance metrics (matches SQL function names 1:1).
+/// 支持的距离 metric（与 SQL 函数名 1:1 对应）。
 pub const Metric = enum {
     l2,
     cosine,
     ip,
 
-    /// Parse a metric name (case-insensitive aliases); null on unknown.
-    /// Why: SQL surface names map 1:1 to Metric variants; unknown metric is
-    /// a query-time error surfaced as null to the caller, never a panic.
+    /// 解析 metric 名（大小写不敏感别名）；未知返回 null。
+    /// 为何：SQL 表面名 1:1 映射到 Metric 变体；未知 metric 是
+    /// 查询期错误以 null 返回给调用方，绝不 panic。
     pub fn parse(s: []const u8) ?Metric {
         if (std.ascii.eqlIgnoreCase(s, "l2") or std.ascii.eqlIgnoreCase(s, "l2sq") or
             std.ascii.eqlIgnoreCase(s, "euclidean")) return .l2;
@@ -164,7 +164,7 @@ pub const Metric = enum {
         return null;
     }
 
-    /// Canonical short name for storage/display (always lowercase).
+    /// 存储/显示用 canonical 短名（始终小写）。
     pub fn name(self: Metric) []const u8 {
         return switch (self) {
             .l2 => "l2",
@@ -173,9 +173,9 @@ pub const Metric = enum {
         };
     }
 
-    /// Dispatch distance computation to the metric's implementation.
-    /// Contract: operands must share dims (DimensionMismatch otherwise) and
-    /// cosine rejects zero-norm operands (ZeroNorm); see vec_codec distances.
+    /// 将距离计算分派到 metric 的实现。
+    /// 契约：操作数必须共享 dims（否则 DimensionMismatch），且
+    /// cosine 拒绝零范数操作数（ZeroNorm）；见 vec_codec 距离。
     pub fn distance(self: Metric, a: []const u8, b: []const u8) !f64 {
         return switch (self) {
             .l2 => l2sq(a, b),
@@ -219,7 +219,7 @@ test "decode rejects garbage without panicking" {
     for (bad_cases) |c| {
         try std.testing.expectError(error.Corruption, decode(c));
     }
-    // Random truncation / mutation fuzz over a valid encoding.
+    // 对有效编码进行随机截断/变异 fuzz。
     const enc = try encode(gpa, &[_]f32{ 1, 2, 3, 4 });
     defer gpa.free(enc);
     var prng = std.Random.DefaultPrng.init(0xC0DEC);
@@ -234,7 +234,7 @@ test "decode rejects garbage without panicking" {
         }
         const r = decode(buf[0..n]);
         if (r) |d| {
-            // Accepted only if structurally intact.
+            // 仅在结构完整时接受。
             try std.testing.expectEqual(encodedLen(d.dims), n);
         } else |e| {
             try std.testing.expectEqual(error.Corruption, e);
@@ -247,19 +247,19 @@ test "parseText strictness" {
     const good = try parseText(gpa, "[1, 2.5, -3]", 3);
     defer gpa.free(good);
     try std.testing.expectEqual(@as(u16, 3), (try decode(good)).dims);
-    // Leading/trailing whitespace is trimmed: valid.
+    // 首尾空白被 trim：合法。
     const padded = try parseText(gpa, "  [1,2,3]  ", null);
     defer gpa.free(padded);
-    // Everything else in this list must fail loudly.
+    // 此列表其余情况都必须大声失败。
     for ([_][]const u8{ "", "1,2,3", "[1,2", "[1,,2]", "[,]", "[nan]", "[NaN]", "[inf]", "[-inf]", "[1, x]", "[]", "[1,2] trailing", "[[1,2]]" }) |t| {
         if (parseText(gpa, t, null)) |v| {
             gpa.free(v);
             return error.TestUnexpectedResult;
         } else |_| {}
     }
-    // Empty vector rejected (dims 0).
+    // 空 vector 被拒绝（dims 0）。
     try std.testing.expectError(error.BadVector, parseText(gpa, "[]", null));
-    // Dim expectation enforced.
+    // 强制 dims 期望。
     try std.testing.expectError(error.DimensionMismatch, parseText(gpa, "[1,2]", 3));
 }
 
@@ -269,21 +269,21 @@ test "distances on known values" {
     defer gpa.free(a);
     const b = try encode(gpa, &[_]f32{ 0, 4 });
     defer gpa.free(b);
-    // 3-4-5 triangle.
+    // 3-4-5 直角三角形。
     try std.testing.expectApproxEqAbs(@as(f64, 25), try l2sq(a, b), 1e-6);
-    // Orthogonal unit-ish: cosine distance 1.
+    // 正交 unit-ish：cosine 距离 1。
     try std.testing.expectApproxEqAbs(@as(f64, 1), try cosine(a, b), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 0), try negInner(a, b), 1e-6);
     const c = try encode(gpa, &[_]f32{ 6, 0 });
     defer gpa.free(c);
-    // Same direction: cosine 0, l2 9.
+    // 同方向：cosine 0，l2 9。
     try std.testing.expectApproxEqAbs(@as(f64, 0), try cosine(a, c), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 9), try l2sq(a, c), 1e-6);
-    // Dim mismatch is loud.
+    // dims 不匹配会大声报错。
     const d = try encode(gpa, &[_]f32{ 1, 2, 3 });
     defer gpa.free(d);
     try std.testing.expectError(error.DimensionMismatch, l2sq(a, d));
-    // Zero vector cosine is loud, l2 is fine ([3,0] vs [0,0] -> 9).
+    // 零 vector 的 cosine 大声报错，l2 正常（[3,0] vs [0,0] -> 9）。
     const z = try encode(gpa, &[_]f32{ 0, 0 });
     defer gpa.free(z);
     try std.testing.expectError(error.ZeroNorm, cosine(a, z));
@@ -298,24 +298,24 @@ test "metric parse roundtrip" {
     try std.testing.expect(Metric.parse("manhattan") == null);
 }
 
-/// Scalar quantization mode (centroid images; row storage stays f32).
-/// `none` is bit-exact; `sq8` stores one byte per dim (4x smaller images)
-/// with bounded error (half a bin per component). New modes extend this
-/// enum; unknown tags decode to Corruption, never silent misread.
+/// 标量 quantization 模式（centroid 图像；行存储仍为 f32）。
+/// `none` 为 bit-exact；`sq8` 每 dim 存一字节（图像小 4 倍）
+/// 有界误差（每分量半 bin）。新模式扩展此
+/// enum；未知 tag 解码为 Corruption，绝不静默误读。
 pub const Quant = enum(u8) {
     none = 0,
     sq8 = 1,
 
-    /// Parse a quantization mode name (case-insensitive); null on unknown.
-    /// Why: catalog stores the tag as text; unknown mode is rejected at
-    /// parse, never silently coerced.
+    /// 解析 quantization 模式名（大小写不敏感）；未知返回 null。
+    /// 为何：catalog 以文本存储 tag；未知模式在
+    /// parse，绝不静默强制转换。
     pub fn parse(s: []const u8) ?Quant {
         if (std.ascii.eqlIgnoreCase(s, "none")) return .none;
         if (std.ascii.eqlIgnoreCase(s, "sq8") or std.ascii.eqlIgnoreCase(s, "scalar8")) return .sq8;
         return null;
     }
 
-    /// Canonical short name for storage/display (always lowercase).
+    /// 存储/显示用 canonical 短名（始终小写）。
     pub fn name(self: Quant) []const u8 {
         return switch (self) {
             .none => "none",
@@ -324,10 +324,10 @@ pub const Quant = enum(u8) {
     }
 };
 
-/// Encode floats with scalar quantization: dims u16 LE ++ min f32 LE ++
-/// scale f32 LE ++ dims x u8. `scale == 0` means a constant vector (all
-/// bytes must then be 0). Same strictness as `encode` (finite-only,
-/// dims-checked).
+/// 用标量量化编码浮点：dims u16 LE ++ min f32 LE ++
+/// scale f32 LE ++ dims x u8。`scale == 0` 表示常量 vector（所有
+/// bytes 必须全为 0）。与 `encode` 相同严格性（仅有限值、
+/// dims 已校验）。
 pub fn sq8Encode(gpa: std.mem.Allocator, data: []const f32) ![]u8 {
     const dims = try checkDims(data.len);
     for (data) |x| {
@@ -355,15 +355,15 @@ pub fn sq8Encode(gpa: std.mem.Allocator, data: []const f32) ![]u8 {
     return out;
 }
 
-/// Decoded SQ8 view (borrows the input; `at()` dequantizes on the fly).
+/// 解码后的 SQ8 视图（借用输入；`at()` 即时反量化）。
 pub const Sq8Decoded = struct {
     dims: u16,
     lo: f32,
     span: f32,
     codes: []const u8,
 
-    /// Dequantize component i on the fly (half-open bin); constant vectors
-    /// (span 0) return lo for every component.
+    /// 即时反量化分量 i（半开 bin）；常量 vector
+    ///（span 0）每个分量返回 lo。
     pub fn at(self: *const Sq8Decoded, i: usize) f32 {
         std.debug.assert(i < self.dims);
         if (self.span == 0) return self.lo;
@@ -371,7 +371,7 @@ pub const Sq8Decoded = struct {
     }
 };
 
-/// Decode an SQ8 image with full validation (borrowed view).
+/// 解码 SQ8 图像并完整校验（借用视图）。
 pub fn sq8Decode(buf: []const u8) !Sq8Decoded {
     if (buf.len < 10) return error.Corruption;
     const dims = std.mem.readInt(u16, buf[0..2], .little);
@@ -395,7 +395,7 @@ test "sq8 roundtrips within half a bin" {
     for (data, 0..) |x, i| {
         try std.testing.expectApproxEqAbs(x, d.at(i), bin / 2 + 1e-6);
     }
-    // Constant vector: exact, scale zero.
+    // 常量 vector：精确，scale 为零。
     const same = try sq8Encode(gpa, &[_]f32{ 7, 7, 7 });
     defer gpa.free(same);
     const ds = try sq8Decode(same);
@@ -410,7 +410,7 @@ test "sq8 rejects garbage and non-finite" {
     for ([_][]const u8{ &.{}, &.{ 2, 0, 0 }, &.{ 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } }) |c| {
         try std.testing.expectError(error.Corruption, sq8Decode(c));
     }
-    // NaN header floats are corruption, not silent poison.
+    // NaN 头部浮点是 corruption，不是静默毒药。
     var bad = try sq8Encode(gpa, &[_]f32{ 1, 2 });
     defer gpa.free(bad);
     std.mem.writeInt(u32, bad[2..6], @as(u32, @bitCast(std.math.nan(f32))), .little);

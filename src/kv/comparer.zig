@@ -1,6 +1,6 @@
-//! Comparer: pluggable key ordering + prefix extraction.
-//! Mirrors Pebble's comparer.go (DefaultComparer + custom comparers).
-//! zig-modern: function-pointer struct, no globals, explicit allocator.
+//! 比较器：可插拔的键排序 + 前缀提取。
+//! 对应 Pebble 的 comparer.go（DefaultComparer + 自定义比较器）。
+//! zig-modern：函数指针结构体，无全局变量，显式 allocator。
 //!
 //! # 为什么键顺序要可插拔
 //!
@@ -52,27 +52,27 @@
 
 const std = @import("std");
 
-/// Pluggable key ordering + prefix extraction (Pebble Comparer analogue).
+/// 可插拔的键排序 + 前缀提取（Pebble Comparer 对应物）。
 pub const Comparer = struct {
-    /// Stable identity name; persisted in manifest for open-time validation.
+    /// 稳定的身份名称；持久化到 manifest 用于打开时校验。
     name: []const u8,
-    /// Total order over encoded keys.
+    /// 编码键上的全序。
     compare: *const fn (a: []const u8, b: []const u8) std.math.Order,
-    /// Index of the trailer boundary within an encoded key.
+    /// 编码键内 trailer 边界的索引。
     split: *const fn (key: []const u8) usize,
-    /// Prefix used for bloom filters / prefix compression.
+    /// 用于 bloom filter / 前缀压缩的前缀。
     prefix: *const fn (key: []const u8) []const u8,
-    /// Optional index separator generator (null => store keys verbatim).
+    /// 可选的索引分隔符生成器（null => 原样存键）。
     separator: ?*const fn (a: []const u8, b: []const u8, dst: *std.ArrayList(u8), gpa: std.mem.Allocator) std.mem.Allocator.Error!void = null,
-    /// Optional successor generator for seeking (null => not supported).
+    /// 可选的 successor 生成器用于 seek（null => 不支持）。
     successor: ?*const fn (key: []const u8, dst: *std.ArrayList(u8), gpa: std.mem.Allocator) std.mem.Allocator.Error!void = null,
 
-    /// Equality under this comparer's order.
+    /// 在此比较器顺序下的相等。
     pub fn equal(self: *const Comparer, a: []const u8, b: []const u8) bool {
         return self.compare(a, b) == .eq;
     }
 
-    /// Strict less-than under this comparer's order.
+    /// 在此比较器顺序下的严格小于。
     pub fn less(self: *const Comparer, a: []const u8, b: []const u8) bool {
         return self.compare(a, b) == .lt;
     }
@@ -90,7 +90,7 @@ fn fullPrefix(key: []const u8) []const u8 {
     return key;
 }
 
-/// Bytewise comparer selected by default (`comparer_name` unset/unknown).
+/// 默认选用的字节序比较器（`comparer_name` 未设置/未知时）。
 pub const default_comparer: Comparer = .{
     .name = "leveldb.BytewiseComparator",
     .compare = bytewiseCompare,
@@ -98,7 +98,7 @@ pub const default_comparer: Comparer = .{
     .prefix = fullPrefix,
 };
 
-/// Split function for a fixed-N-byte prefix comparer.
+/// 固定 N 字节前缀比较器的 split 函数。
 pub fn fixedPrefixSplit(comptime n: usize) *const fn ([]const u8) usize {
     const S = struct {
         fn f(key: []const u8) usize {
@@ -108,7 +108,7 @@ pub fn fixedPrefixSplit(comptime n: usize) *const fn ([]const u8) usize {
     return S.f;
 }
 
-/// Prefix extractor for a fixed-N-byte prefix comparer.
+/// 固定 N 字节前缀比较器的前缀提取器。
 pub fn fixedPrefixFn(comptime n: usize) *const fn ([]const u8) []const u8 {
     const S = struct {
         fn f(key: []const u8) []const u8 {
@@ -118,7 +118,7 @@ pub fn fixedPrefixFn(comptime n: usize) *const fn ([]const u8) []const u8 {
     return S.f;
 }
 
-/// Example: 4-byte fixed prefix comparer.
+/// 示例：4 字节固定前缀比较器。
 pub const fixed4_comparer: Comparer = .{
     .name = "test.Fixed4Prefix",
     .compare = bytewiseCompare,
@@ -126,15 +126,15 @@ pub const fixed4_comparer: Comparer = .{
     .prefix = fixedPrefixFn(4),
 };
 
-/// Resolve a comparer by name. Unknown names fail open to the default
-/// comparer (same policy as `merger.resolve`); use `tryResolve` +
-/// `Options.validate` when you want typos to fail loudly. Single source
-/// of truth: `Options.comparer()` delegates here.
+/// 按名称解析比较器。未知名称 fail-open 到默认比较器
+/// （与 `merger.resolve` 同策略）；若希望拼写错误大声失败，
+/// 使用 `tryResolve` + `Options.validate`。单一事实来源：
+/// `Options.comparer()` 委托到这里。
 pub fn resolve(name: []const u8) *const Comparer {
     return tryResolve(name) orelse &default_comparer;
 }
 
-/// Strict lookup: null when `name` matches no known comparer.
+/// 严格查找：`name` 不匹配任何已知比较器时返回 null。
 pub fn tryResolve(name: []const u8) ?*const Comparer {
     if (std.mem.eql(u8, name, fixed4_comparer.name)) return &fixed4_comparer;
     if (std.mem.eql(u8, name, default_comparer.name)) return &default_comparer;

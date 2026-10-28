@@ -1,6 +1,6 @@
-//! Internal keys, sequence numbers and comparators.
+//! Internal key、序号与比较器。
 //! 比喻：trailer 是键的身份证后缀——一眼看出版本新旧,不必拆开档案。
-//! Mirrors Pebble's internal/base + internal/keyspan concepts in zig-modern style.
+//! 以 zig-modern 风格对应 Pebble 的 internal/base + internal/keyspan 概念。
 //!
 //! # 为什么内部键 = 用户键 + 8 字节 trailer
 //!
@@ -64,13 +64,13 @@ const std = @import("std");
 
 pub const SequenceNum = u64;
 
-/// Largest assignable sequence number (upper 56 bits of the trailer).
+/// 可分配的最大序号（trailer 的高 56 位）。
 pub const kMaxSequenceNum: SequenceNum = (std.math.maxInt(u64) >> 8);
 pub const kZeroSequenceNum: SequenceNum = 0;
-/// Snapshot / read-your-own sentinel: larger than any assigned seq.
+/// Snapshot / read-your-own 哨兵：大于任何已分配 seq。
 pub const kMaxVisibleSeq: SequenceNum = kMaxSequenceNum;
 
-/// Internal record kinds (Pebble InternalKeyKind subset).
+/// 内部记录种类（Pebble InternalKeyKind 子集）。
 pub const Kind = enum(u8) {
     set = 1,
     merge = 2,
@@ -80,29 +80,29 @@ pub const Kind = enum(u8) {
     deletesized = 7,
     _,
 
-    /// Map a raw ValueType byte to `Kind`, or null for unknown. Why: keeps on-disk value types decodable without a lookup table; null rejects corruption.
+    /// 将 raw ValueType 字节映射为 `Kind`，未知返回 null。原因：无需查表即可解码磁盘 value type；null 拒绝损坏。
     pub fn fromInt(v: u8) ?Kind {
         return std.enums.fromInt(Kind, v);
     }
 };
 
-/// Encoded trailer length in bytes appended to every internal key.
+/// 追加到每个 internal key 的编码 trailer 长度（字节）。
 pub const trailer_len: usize = 8;
 
-/// Compare two user keys bytewise.
-/// Bytewise user-key ordering.
+/// 按字节比较两个 user key。
+/// 字节序的 user-key 排序。
 pub fn compareUser(a: []const u8, b: []const u8) std.math.Order {
     return std.mem.order(u8, a, b);
 }
 
-/// Pack seq + kind into trailer.
-/// Pack `(seq, kind)` into the 8-byte trailer word.
+/// 将 seq + kind 打包进 trailer。
+/// 将 `(seq, kind)` 打包进 8 字节 trailer word。
 pub fn packTrailer(seq: SequenceNum, kind: Kind) u64 {
     std.debug.assert(seq <= kMaxSequenceNum);
     return (seq << 8) | @as(u64, @intFromEnum(kind));
 }
 
-/// Split an 8-byte trailer word into seq + kind. Contract: kind defaults to `.set` if the low byte is unknown (forward-compat).
+/// 将 8 字节 trailer word 拆成 seq + kind。契约：低字节未知时 kind 默认 `.set`（前向兼容）。
 pub fn unpackTrailer(trailer: u64) struct { seq: SequenceNum, kind: Kind } {
     const kind_int: u8 = @truncate(trailer & 0xff);
     const seq: SequenceNum = trailer >> 8;
@@ -110,40 +110,40 @@ pub fn unpackTrailer(trailer: u64) struct { seq: SequenceNum, kind: Kind } {
     return .{ .seq = seq, .kind = kind };
 }
 
-/// Write packed trailer into `buf` (little-endian). Obligation: `buf` must be at least 8 bytes; used by every internal-key encoder.
+/// 将打包的 trailer 写入 `buf`（小端）。义务：`buf` 至少 8 字节；每个 internal-key 编码器都用。
 pub fn encodeTrailer(buf: *[8]u8, seq: SequenceNum, kind: Kind) void {
     std.mem.writeInt(u64, buf, packTrailer(seq, kind), .little);
 }
 
-/// Owned internal key.
+/// 拥有所有权的 internal key。
 pub const InternalKey = struct {
     user_key: []u8,
     seq: SequenceNum,
     kind: Kind,
 
-    /// Allocate an owned internal key (user_key duped). Failure: OutOfMemory. Interaction: pairs with `deinit`.
+    /// 分配拥有所有权的 internal key（user_key 被拷贝）。失败：OutOfMemory。协作：与 `deinit` 配对。
     pub fn init(allocator: std.mem.Allocator, user_key: []const u8, seq: SequenceNum, kind: Kind) !InternalKey {
         const duped = try allocator.dupe(u8, user_key);
         return .{ .user_key = duped, .seq = seq, .kind = kind };
     }
 
-    /// Free owned user_key and invalidate self.
+    /// 释放拥有的 user_key 并使 self 失效。
     pub fn deinit(self: *InternalKey, allocator: std.mem.Allocator) void {
         allocator.free(self.user_key);
         self.* = undefined;
     }
 
-    /// Deep-copy an internal key into fresh allocation.
+    /// 将 internal key 深拷贝到新分配。
     pub fn clone(self: *const InternalKey, allocator: std.mem.Allocator) !InternalKey {
         return init(allocator, self.user_key, self.seq, self.kind);
     }
 
-    /// Encoded size = user_key.len + 8 (trailer).
+    /// 编码大小 = user_key.len + 8（trailer）。
     pub fn encodedLen(self: *const InternalKey) usize {
         return self.user_key.len + trailer_len;
     }
 
-    /// Allocate and return the encoded internal key (user + trailer). Caller owns result.
+    /// 分配并返回编码后的 internal key（user + trailer）。调用方拥有结果。
     pub fn encode(self: *const InternalKey, allocator: std.mem.Allocator) ![]u8 {
         const out = try allocator.alloc(u8, self.encodedLen());
         @memcpy(out[0..self.user_key.len], self.user_key);
@@ -151,7 +151,7 @@ pub const InternalKey = struct {
         return out;
     }
 
-    /// Decode from encoded form (borrows nothing; allocates user_key).
+    /// 从编码形式解码（不借用；分配 user_key）。
     pub fn decode(allocator: std.mem.Allocator, enc: []const u8) !InternalKey {
         if (enc.len < trailer_len) return error.InvalidKey;
         const ulen = enc.len - trailer_len;
@@ -160,7 +160,7 @@ pub const InternalKey = struct {
         return init(allocator, enc[0..ulen], u.seq, u.kind);
     }
 
-    /// Decode without allocating (returns slices into enc).
+    /// 不分配解码（返回指向 enc 的切片）。
     pub fn decodeBorrowed(enc: []const u8) !struct { user_key: []const u8, seq: SequenceNum, kind: Kind } {
         if (enc.len < trailer_len) return error.InvalidKey;
         const ulen = enc.len - trailer_len;
@@ -169,7 +169,7 @@ pub const InternalKey = struct {
         return .{ .user_key = enc[0..ulen], .seq = u.seq, .kind = u.kind };
     }
 
-    /// Total order: user asc, seq desc, kind desc.
+    /// 全序：user 升序，seq 降序，kind 降序。
     pub fn compare(a: *const InternalKey, b: *const InternalKey) std.math.Order {
         const u = compareUser(a.user_key, b.user_key);
         if (u != .eq) return u;
@@ -180,7 +180,7 @@ pub const InternalKey = struct {
         return if (ka > kb) std.math.Order.lt else std.math.Order.gt;
     }
 
-    /// Compare two encoded internal keys without decoding/allocation. Why: hot path in SSTable binary search; malformed inputs sort as extremes rather than erroring.
+    /// 不解码/不分配地比较两个编码 internal key。原因：SSTable 二分查找的热路径；畸形输入按极值排序而非报错。
     pub fn compareEncoded(a_enc: []const u8, b_enc: []const u8) std.math.Order {
         const a = decodeBorrowed(a_enc) catch return .lt;
         const b = decodeBorrowed(b_enc) catch return .gt;
@@ -193,44 +193,43 @@ pub const InternalKey = struct {
         return if (ka > kb) std.math.Order.lt else std.math.Order.gt;
     }
 
-    /// Is `self` visible at `snapshot` (self.seq <= snapshot)?
+    /// `self` 在 `snapshot` 下是否可见（self.seq <= snapshot）？
     pub fn visible(self: *const InternalKey, snapshot: SequenceNum) bool {
         return self.seq <= snapshot;
     }
 };
 
-/// Default bytewise comparator (Pebble DefaultComparer analogue).
+/// 默认字节序比较器（Pebble DefaultComparer 对应物）。
 pub const DefaultComparator = struct {
-    /// Bytewise user-key comparison used as the default comparator.
+    /// 默认比较器使用的字节序 user-key 比较。
     pub fn compare(a: []const u8, b: []const u8) std.math.Order {
         return compareUser(a, b);
     }
 
-    /// Comparator identity string (persisted in metadata for cross-implementation checks).
+    /// 比较器身份字符串（持久化到元数据用于跨实现校验）。
     pub fn name() []const u8 {
         return "leveldb.BytewiseComparator";
     }
 };
 
-/// Borrowed merge-chain segment from one LSM level (see `MemTable.getChain`).
-/// A point read folds segments newest-level-first until one terminates: a
-/// merge-only segment continues the search into deeper levels, while a
-/// SET/DEL segment ends it. Slices borrow from the level's storage.
+/// 来自一个 LSM level 的借用 merge-chain 段（见 `MemTable.getChain`）。
+/// 点查按 newest-level-first 折叠段落直到一个终止：仅 merge 的段
+/// 继续向更深 level 搜索，而 SET/DEL 段结束搜索。切片借用 level 的存储。
 pub const Chain = struct {
-    merges: std.ArrayList([]const u8) = .empty, // borrowed operands, newest-first
-    base: ?[]const u8 = null, // borrowed SET value
-    deleted: bool = false, // terminated by a tombstone
-    terminated: bool = false, // hit a SET or DEL in this level
+    merges: std.ArrayList([]const u8) = .empty, // 借用的 operands，newest-first
+    base: ?[]const u8 = null, // 借用的 SET value
+    deleted: bool = false, // 由 tombstone 终止
+    terminated: bool = false, // 在此 level 命中 SET 或 DEL
 
-    /// Free the borrowed-merge list storage (not the borrowed slices).
+    /// 释放借用的 merge 列表存储（不是借用的切片）。
     pub fn deinit(self: *Chain, allocator: std.mem.Allocator) void {
         self.merges.deinit(allocator);
     }
 };
 
-/// Borrowed point-lookup hit shared by the memtable index backends
-/// (`skiplist.SkipList.get`, `rbtree.RBTree.get`). Slices borrow from the
-/// index; the named type keeps the two backends switch-compatible.
+/// memtable 索引 backend 共享的借用点查命中
+/// （`skiplist.SkipList.get`、`rbtree.RBTree.get`）。切片借用索引；
+/// 命名类型保持两种 backend switch 兼容。
 pub const VersionHit = struct {
     enc_key: []const u8,
     value: []const u8,
@@ -253,10 +252,10 @@ test "internal key ordering: user asc, seq desc" {
     defer b.deinit(gpa);
     var c = try InternalKey.init(gpa, "bar", 100, .set);
     defer c.deinit(gpa);
-    // same user, higher seq sorts first (lt)
+    // 同一 user，更高 seq 排在前面（lt）
     try std.testing.expectEqual(std.math.Order.lt, InternalKey.compare(&a, &b));
     try std.testing.expectEqual(std.math.Order.gt, InternalKey.compare(&b, &a));
-    // user ordering dominates
+    // user 排序占主导
     try std.testing.expectEqual(std.math.Order.gt, InternalKey.compare(&a, &c));
 }
 
@@ -276,7 +275,7 @@ test "internal key encode/decode roundtrip" {
 test "kind fromInt" {
     try std.testing.expectEqual(Kind.set, Kind.fromInt(1).?);
     try std.testing.expectEqual(Kind.del, Kind.fromInt(4).?);
-    // Non-exhaustive enum: unknown values map to `._` tag, never null.
+    // 非穷尽 enum：未知值映射到 `._` tag，永不为 null。
     const unknown = Kind.fromInt(99).?;
     try std.testing.expect(@intFromEnum(unknown) == 99);
 }

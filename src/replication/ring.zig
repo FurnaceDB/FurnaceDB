@@ -1,104 +1,104 @@
-//! riak_core-style placement for furnace replication: a consistent-hash
-//! ring, vnode ownership, preference lists, quorum arithmetic, coverage
-//! order, and ownership-handoff migration helpers.
+//! 用于熔炉复制的 riak_core 式放置：一致哈希
+//! 环、vnode 所有权、偏好列表、quorum 算术、覆盖范围
+//! 订单和所有权移交迁移助手。
 //!
-//! # 为什么需要"环" (consistent-hash ring)
+//! #为什么需要“环”（一致哈希环）
 //!
-//! "哪个节点拥有哪个 key"必须是确定性函数,不能靠 gossip/查表——否则
-//! 节点视图稍有不同就会把同一 key 写到两处。环把 key 哈希到 partition,
-//! partition 固定拥有者;成员变更时只移动受影响的 partition,不是全量
-//! 重分。Raft 拥有成员 (谁是 voter);环只消费已提交的 voter 集,派生
+//! "哪个节点拥有哪个 key"必须是确定性函数,不能靠八卦/查表——否则
+//! 节点视图有不同就会把相同的key写到两处。环把key的哈希到分区，
+//! partition 固定拥有者;成员变更时只移动出行的partition,不是全量
+//! 重分。Raft拥有成员(谁是voter);环只消费已提交的voter集,派生
 //! 放置——共识与放置分离,各管各的。
 //!
 //! # 比喻:图书馆的分区目录
 //!
-//! 每个 partition 是书架分区,每个 owner 是管理员。目录 (环) 决定"书
-//! 应该放哪个分区、由谁管";书 (数据) 本身不动,搬书是显式 handoff。
-//! 管理员 (voter) 变更时只重排目录,不搬书——搬书另走流程。
+//! 每个分区是书架分区，每个所有者是管理员。目录 (环) 决定"书
+//! 应该放哪个分​​区、由谁管”；书（数据）本身不动，搬书是显式的交接。
+//! 管理员 (voter) 变更时只重排目录，不搬书——搬书另走流程。
 //!
-//! What this is: the *control plane* for "which node owns which key".
-//! Raft owns membership (who is a voter); the ring consumes a confirmed
-//! voter set — via `buildFromVoters`/`syncMembership` — and derives
-//! placement deterministically. Every key hashes to a partition
-//! (`partitionForKey`); each partition has exactly one owner vnode; the
-//! first N distinct owners walking forward from that partition form the
-//! preference list (the `preflist` riak_core coordinators use).
+//! 这是什么：“哪个node拥有哪个密钥”的*控制平面*。
+//! Raft 拥有会员资格（voter）；戒指消耗确认
+//! voter 设置 — 通过 `buildFromVoters`/`syncMembership` — 并导出
+//! 确定性的放置。每个键都散列到一个分区
+//! (`partitionForKey`);每个分区只有一个所有者 vnode；这
+//! 从该分区向前走的前 N ​​个不同所有者形成
+//! 偏好列表（`preflist` riak_core 协调员使用）。
 //!
-//! # 物理布局:环与 handoff
+//! # 物理布局：环与handoff
 //!
-//!    partition 0..P-1, owners[p] = owner vnode for partition p
-//!    partitionForKey(key) = Wyhash(key) % P
-//!    preferenceList(key) = 前 N 个 distinct owner, 从 partitionForKey 起顺时针
+//! 分区 0..P-1，owners[p] = 分区 p 的所有者 vnode
+//! partitionForKey(key) = Wyhash(key) % P
+//! preferenceList(key) = 前N个不同所有者，从partitionForKey起顺时针
 //!
-//!    Move { partition, from, to }: 单位 handoff, from != to
-//!    HandoffBatch { keys: []KV, stats }   keys 为 new_owner 应收的 key 集
-//!    PagedBatch { batch, next:?[]u8 }     next = 最后 TAKEN key (cursor 只前进)
+//! Move {partition, from, to }：单位切换，from != to
+//! HandoffBatch {keys: []KV, stats }keys 为new_owner应收的key集
+//! PagedBatch { batch, next:?[]u8 } next = 最后TAKEN key (光标只前进)
 //!
-//!    reserved 控制键 (\x00 前缀) 永不迁移, 计入 skipped_reserved
+//! 保留控制键 (\x00 出口) 永不迁移, 计入 skipped_reserved
 //!
-//! Data movement is explicit two-phase copy/verify/delete over a
-//! caller-chosen key namespace (`collectHandoffKeys`, `applyHandoffKeys`,
-//! `verifyHandoffKeys`, `deleteHandoffKeys`), or streaming page-by-page
-//! (`collectHandoffKeysPaged`, `migrateHandoffPaged`) with key+byte budgets
-//! and resume cursors. There is no cross-store atomic move — the API forces
-//! the safe order instead of pretending.
-//! Reserved control keys (`0x00` prefix: Raft/replication metadata) are
-//! never migrated; they are counted (`skipped_reserved`), never silently
-//! skipped.
+//! 数据移动是显式的两阶段复制/验证/删除
+//! 调用者选择的键命名空间（`collectHandoffKeys`、`applyHandoffKeys`、
+//! `verifyHandoffKeys`、`deleteHandoffKeys`)，或逐页流式传输
+//! (`collectHandoffKeysPaged`, `migrateHandoffPaged`) 带有键+字节预算
+//! 并恢复光标。不存在跨商店原子移动——API 力量
+//! 安全秩序而不是假装。
+//! 保留的控制键（`0x00`前缀：Raft/复制元数据）是
+//! 从未迁移过；他们被计数（`skipped_reserved`），从不默默无闻
+//! 跳过了。
 //!
-//! What this is NOT: gossip, background anti-entropy threads, vector
-//! clocks, or a new storage engine. Quorum here means parameter checks
-//! plus ack counting plus alive preflists (`Quorum`, `acksMet`,
-//! `requireAliveTargets`); value reconciliation stays with the existing
-//! journals and Raft. A down mark is explicit (`markDown`/`markUp`):
-//! unknown nodes fail loudly, and `syncMembership` prunes marks for
-//! departed members so no stale "down" survives a reconfiguration.
+//! 这是什么NOT：八卦、后台反熵线程、向量
+//! 时钟，或新的存储引擎。 Quorum这里表示参数检查
+//! 加上 ack 计数加上活动预列表（`Quorum`、`acksMet`、
+//! `requireAliveTargets`);价值协调保持在现有水平
+//! 期刊和Raft。向下标记是明确的 (`markDown`/`markUp`)：
+//! 未知节点大声失败，`syncMembership` 修剪标记
+//! 离开的成员，因此没有陈旧的“下降”在重新配置中幸存下来。
 //!
-//! Failure model: fail-stop plus explicit down marks. Liveness detection
-//! itself (who is down) is the caller's job — same split as the rest of
-//! this tree, where Raft owns partitions and these protocols assume a
-//! stable, explicitly-updated membership view.
+//! 故障模型：故障停止加上显式下降标记。活体检测
+//! 本身（谁宕机了）是调用者的工作——与其余部分相同的分配
+//! 这棵树，其中 Raft 拥有分区，并且这些协议假设
+//! 稳定、明确更新的成员资格视图。
 //!
 //! # Quorum 算术 (riak_core N/R/W)
 //!
-//!    Quorum { n, r, w }   r + w > n  (构造时强制, 否则 WeakQuorum)
-//!    acksMet(acks, need) = acks >= need (need==0 视为未满足)
+//! Quorum { n, r, w } r + w > n (构造时强制，否则WeakQuorum)
+//! acksMet(acks, need) = acks >= need (need==0 视为未满足)
 //!
 //! 明确不做
-//!   - 不做 gossip / 后台 anti-entropy 线程 / 向量时钟;
+//! - 不做闲话/后台反熵线程/闹时钟；
 //!   - 不做新存储引擎 (只做放置控制面);
-//!   - 不做跨 store 原子移动 (API 强制 copy→verify→delete 顺序);
-//!   - 不做 liveness 推断 (down 标记显式, unknown 节点 loud fail);
-//!   - 不做 ring 扩缩容的自动数据重平衡 beyond claimOwners.
+//! - 不做跨存储原子移动（API 强制复制→验证→删除顺序）；
+//! - 不做活跃度推断（向下标记显式，未知节点大声失败）；
+//! - 不要做超出claimOwners的扩缩容的自动数据平衡。
 //!
 //! 不变量
-//!   - owners.len == partitions, 每个 partition 恰好一个 owner;
-//!   - Move 只列 from != to 的 partition;
-//!   - preferenceList 返回 distinct owners, 顺时针;
-//!   - syncMembership/commitPlan 只在 stage 通过后才改 live ring;
-//!   - down 标记只保留仍为 owner 的成员 (commitPlan 修剪);
-//!   - cursor 只前进, 分页必终止.
+//! - owners.len == 分区，每个分区恰好有一个所有者；
+//! - 将只列从 != 移动到 的分区；
+//! - preferenceList 返回不同的所有者，顺时针；
+//! - syncMembership/commitPlan只在舞台上通过后才改现场环；
+//! - 向下标记只保留仍为所有者的成员(commitPlan修剪);
+//! - 光标只前进，分页必终止。
 
 const std = @import("std");
 const kv_mod = @import("../kv/kv.zig");
 const raft_types = @import("../raft/raft_types.zig");
 
-/// Node identifier (opaque u64; 0 is never a valid member).
+/// Node 标识符（不透明 u64；0 永远不是有效成员）。
 pub const NodeID = u64;
-/// Ring partition index (0..partitions-1).
+/// 环分区index (0..partitions-1)。
 pub const Partition = u32;
 
-/// Upper bound on ring partitions: keeps `owners` (one id per partition)
-/// and handoff plans bounded. riak_core defaults to 64; 4096 leaves ample
-/// headroom without letting a typo allocate gigabytes.
-/// Hard cap on ring partitions (bounds owners/handoff plans).
+/// 环形分区的上限：保留`owners`（每个分区一个ID）
+/// 和交接计划有限。 riak_core 默认为 64； 4096 叶充足
+/// 预留空间，不会因为拼写错误而分配千兆字节。
+/// 环分区的硬上限（边界所有者/切换计划）。
 pub const max_partitions: u32 = 4096;
-/// Default partition count (riak_core-ish).
+/// 默认分区计数（riak_core-ish）。
 pub const default_partitions: u32 = 64;
-/// Default replica count N.
+/// 默认副本数 N。
 pub const default_replicas: u8 = 3;
-/// Quorum arithmetic is parameter-only; cap N where preflist buffers stay
-/// small and quorum math stays meaningful.
+/// Quorum 算术仅包含参数； cap N 预列表缓冲区所在的位置
+/// 小而quorum数学仍然有意义。
 pub const max_replicas: u8 = 32;
 
 fn sortIds(ids: []NodeID) void {
@@ -109,9 +109,9 @@ fn sortIds(ids: []NodeID) void {
     }.lt);
 }
 
-/// Validate a voter set before it becomes placement truth: empty, zero,
-/// and duplicated ids are all operator/config bugs, rejected loudly.
-/// Returns the owned, ascending-sorted ids for deterministic assignment.
+/// 在 voter 集成为放置真理之前验证它：空、零、
+/// 重复的 id 都是操作员/配置错误，大声拒绝。
+/// 返回确定性分配所拥有的、升序排序的 id。
 fn sortedVoters(gpa: std.mem.Allocator, voters: []const NodeID) ![]NodeID {
     if (voters.len == 0) return error.EmptyMembership;
     const out = try gpa.dupe(NodeID, voters);
@@ -138,52 +138,52 @@ fn hashPartition(p: Partition) u64 {
     return std.hash.Wyhash.hash(0, &b);
 }
 
-/// Partition for a key: stable hash modulo the ring size. Empty keys hash
-/// fine (they still land somewhere deterministic); placement never rejects
-/// a key — validation lives at the membership/quorum layer instead.
+/// 键的分区：以环大小为模的稳定哈希。空键哈希
+/// 很好（它们仍然落在确定性的地方）；安置从不拒绝
+/// 密钥 - 验证位于membership/quorum 层。
 pub fn partitionForKey(key: []const u8, partitions: u32) Partition {
     std.debug.assert(partitions > 0);
     const h = std.hash.Wyhash.hash(0, key);
     return @intCast(h % @as(u64, partitions));
 }
 
-/// A (partition, old owner, new owner) triple: the unit of an ownership
-/// handoff. `from == to` never appears — the plan lists only moves.
+/// A（分区、旧所有者、新所有者）三元组：所有权的单位
+/// 不可触摸。 `from == to` 永远不会出现——该计划只列出了移动。
 pub const Move = struct {
     partition: Partition,
     from: NodeID,
     to: NodeID,
 };
 
-/// A proposed owner table plus the moves it implies, computed without
-/// touching the live ring. See `Ring.stageMembership`/`commitPlan`.
+/// 提议的所有者表及其暗示的移动，无需计算
+/// 触摸带电环。请参阅`Ring.stageMembership`/`commitPlan`。
 pub const StagedPlan = struct {
     partitions: u32,
-    owners: []NodeID, // len == partitions once staged (empty after commit)
-    moves: []Move, // ascending partitions (empty after commit)
+    owners: []NodeID, // len == 暂存后的分区（commit后为空）
+    moves: []Move, // 升序分区（commit后为空）
 
-    /// Free staged owners/moves (no-op after commit).
+    /// 免费分阶段所有者/移动（commit后无操作）。
     pub fn deinit(self: *StagedPlan, gpa: std.mem.Allocator) void {
-        // Length guards: a committed plan holds `&.{} static empties,
-        // which must never be freed.
+        // 长度守卫：承诺的计划包含 `&.{} 静态空，
+        // 永远不能被释放。
         if (self.owners.len > 0) gpa.free(self.owners);
         if (self.moves.len > 0) gpa.free(self.moves);
         self.* = undefined;
     }
 };
 
-/// The ring: placement truth plus explicit liveness marks. `owners` has
-/// exactly `partitions` entries; `down` holds explicitly-marked members.
+/// 戒指：放置真相加上明确的活性标记。 `owners` 有
+/// 正好`partitions`条目； `down` 保存明确标记的成员。
 pub const Ring = struct {
     allocator: std.mem.Allocator,
     partitions: u32,
     owners: []NodeID,
     down: std.AutoHashMapUnmanaged(NodeID, void),
 
-    /// Build a fresh ring: every partition goes to a deterministic owner
-    /// derived from the sorted voter set. Deterministic, not minimal-move:
-    /// membership changes rebuild and `planHandoff` lists every difference
-    /// (completeness over cleverness; the handoff path makes moves safe).
+    /// 构建一个新的环：每个分区都属于确定的所有者
+    /// 从排序的 voter 集合派生。确定性的，而不是最小移动：
+    /// 成员资格变更重建并`planHandoff`列出所有差异
+    /// （完整性胜过聪明；切换路径使移动安全）。
     pub fn build(gpa: std.mem.Allocator, partitions: u32, voters: []const NodeID) !Ring {
         if (partitions == 0 or partitions > max_partitions) return error.BadPartitionCount;
         try checkVoters(gpa, voters);
@@ -205,10 +205,10 @@ pub const Ring = struct {
         };
     }
 
-    /// Build directly from Raft-confirmed voters (addresses are opaque to
-    /// placement, exactly as they are to consensus). This is the intended
-    /// Raft -> ring seam: pass `Node.voters()` output after the conf entry
-    /// commits, never a speculative peer list.
+    /// 直接从 Raft 确认的选民构建（地址对于
+    /// 放置，完全按照共识放置）。这是预期的
+    /// Raft -> 环缝：在conf条目后传递`Node.voters()`输出
+    /// 提交，绝不是推测性的同行列表。
     pub fn buildFromVoters(
         gpa: std.mem.Allocator,
         partitions: u32,
@@ -223,28 +223,28 @@ pub const Ring = struct {
         return Ring.build(gpa, partitions, ids);
     }
 
-    /// Free owners and down map.
+    /// 免费业主和下图。
     pub fn deinit(self: *Ring) void {
         self.allocator.free(self.owners);
         self.down.deinit(self.allocator);
         self.* = undefined;
     }
 
-    /// Replace the voter set (the Raft-membership entry point): stable
-    /// claim keeps every owner that remains a member, hands orphaned
-    /// partitions to the least-loaded members, and rebalances toward the
-    /// canonical balance; down-marks for departed members are pruned.
-    /// Returns the ownership moves the handoff path must execute.
-    /// `self` is untouched when this fails (`stage` then `commit`).
+    /// 替换 voter 集（Raft-成员资格入口点）：稳定
+    /// 索赔让每个仍然是会员的所有者都成为孤儿
+    /// 分区到负载最小的成员，然后重新平衡
+    /// 规范平衡； down-marks for departed members are pruned.
+    /// 返回切换路径必须执行的所有权移动。
+    /// 当失败时，`self` 保持不变（`stage` 然后`commit`）。
     pub fn syncMembership(self: *Ring, gpa: std.mem.Allocator, voters: []const NodeID) ![]Move {
         var staged = try self.stageMembership(gpa, voters);
         errdefer staged.deinit(gpa);
         return self.commitPlan(&staged);
     }
 
-    /// Preview a membership change WITHOUT touching the live ring (riak
-    /// "cluster plan"): the proposed owner table plus the moves it implies,
-    /// both owned by the caller. Inspect, then `commitPlan` — or drop it.
+    /// 预览会员变更 WITHOUT 触摸直播环 (riak
+    /// “集群计划”）：提议的所有者表及其暗示的移动，
+    /// 两者都归调用者所有。检查，然后`commitPlan`——或者放弃它。
     pub fn stageMembership(self: *const Ring, gpa: std.mem.Allocator, voters: []const NodeID) !StagedPlan {
         const members = try sortedVoters(gpa, voters);
         defer gpa.free(members);
@@ -267,21 +267,21 @@ pub const Ring = struct {
         };
     }
 
-    /// Adopt a staged plan (riak "cluster commit"): the live ring takes the
-    /// proposed owners, down-marks for departed members are pruned, and the
-    /// plan's moves are handed to the caller for the handoff path. The plan
-    /// is consumed (safe to `deinit` afterwards — it frees nothing twice).
-    /// Cannot fail: adoption is pointer swaps plus map removals only.
+    /// 采用分阶段计划（riak“集群commit”）：现场环采取
+    /// 提议的所有者、已离职成员的降分被修剪，并且
+    /// 计划的动作将被传递给呼叫者以进行切换路径。计划
+    /// 被消耗（之后`deinit`是安全的——它不会释放任何东西两次）。
+    /// 不能失败：采用只是指针交换加上映射删除。
     pub fn commitPlan(self: *Ring, plan: *StagedPlan) []Move {
         std.debug.assert(plan.partitions == self.partitions);
         std.debug.assert(plan.owners.len == self.partitions);
         self.allocator.free(self.owners);
         self.owners = plan.owners;
         plan.owners = &.{};
-        // Prune liveness marks for departed members: a stale "down" for a
-        // node that no longer exists would otherwise poison every future
-        // alive-preflist that overlaps it. Restart-after-remove keeps the
-        // iteration valid (no allocation, no failure).
+        // 修剪已故成员的活力标记：陈旧的“下降”
+        // node 不再存在将会毒害每一个未来
+        // 与其重叠的活动预列表。删除后重新启动保留
+        // 迭代有效（无分配，无失败）。
         var clean = false;
         while (!clean) {
             clean = true;
@@ -299,7 +299,7 @@ pub const Ring = struct {
         return moves;
     }
 
-    /// True iff `id` owns at least one partition.
+    /// 正确，当且仅当`id` 拥有至少一个分区。
     pub fn containsOwner(self: *const Ring, id: NodeID) bool {
         for (self.owners) |o| {
             if (o == id) return true;
@@ -307,19 +307,19 @@ pub const Ring = struct {
         return false;
     }
 
-    /// Owner of partition `p` (Bounds-checked).
+    /// 分区`p` 的所有者（边界检查）。
     pub fn owner(self: *const Ring, p: Partition) !NodeID {
         if (p >= self.partitions) return error.BadPartition;
         return self.owners[p];
     }
 
-    /// Owner vnode for `key` (no allocation).
+    /// `key` 的所有者 vnode（未分配）。
     pub fn ownerForKey(self: *const Ring, key: []const u8) NodeID {
         return self.owners[partitionForKey(key, self.partitions)];
     }
 
-    /// Distinct owners, ascending: the ring's live voter set as placement
-    /// sees it (down marks included — liveness is the caller's filter).
+    /// 不同的所有者，升序：戒指的实时voter设置为放置
+    /// 看到它（包括打分——活跃度是调用者的过滤器）。
     pub fn distinctOwners(self: *const Ring, gpa: std.mem.Allocator) ![]NodeID {
         var out: std.ArrayList(NodeID) = .empty;
         errdefer out.deinit(gpa);
@@ -332,9 +332,9 @@ pub const Ring = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// Partitions currently owned by `id` (ascending). Unknown owners fail
-    /// loudly instead of returning an empty list that looks like "owns
-    /// nothing".
+    /// 当前由 `id`（升序）拥有的分区。未知所有者失败
+    /// 大声地而不是返回一个看起来像“拥有”的空列表
+    /// 没有什么”。
     pub fn partitionsOwnedBy(self: *const Ring, gpa: std.mem.Allocator, id: NodeID) ![]Partition {
         if (!self.containsOwner(id)) return error.UnknownOwner;
         var out: std.ArrayList(Partition) = .empty;
@@ -345,11 +345,11 @@ pub const Ring = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    /// Preference list for `key`: the first `out.len` distinct owners
-    /// walking forward from the key's partition (wrapping). Returns how
-    /// many were written; fewer than requested means the ring simply has
-    /// fewer distinct owners — the caller decides whether that is fatal
-    /// (`requirePreferenceList`) or a degraded fallback set.
+    /// `key`的偏好列表：第一个`out.len`不同所有者
+    /// 从钥匙的分区向前走（包装）。返回方式
+    /// 写了很多；少于要求的数量意味着戒指只是有
+    /// 更少的不同所有者——调用者决定这是否是致命的
+    /// (`requirePreferenceList`) 或降级后备集。
     pub fn preferenceList(self: *const Ring, key: []const u8, out: []NodeID) !usize {
         if (out.len == 0) return error.EmptyPreference;
         const start = partitionForKey(key, self.partitions);
@@ -370,9 +370,9 @@ pub const Ring = struct {
         return count;
     }
 
-    /// Preference list skipping explicitly-down members (riak_core
-    /// "fallback" replicas): the coordinator's read/write set when the
-    /// primary owner is unavailable.
+    /// 优先列表跳过明确向下的成员 (riak_core
+    /// “后备”副本）：协调器的读/写集
+    /// 主要所有者不可用。
     pub fn alivePreferenceList(self: *const Ring, key: []const u8, out: []NodeID) !usize {
         if (out.len == 0) return error.EmptyPreference;
         const start = partitionForKey(key, self.partitions);
@@ -394,9 +394,9 @@ pub const Ring = struct {
         return count;
     }
 
-    /// Strict preference list of exactly `n` distinct owners, or a loud
-    /// error. Use for the coordinator's N set; use the lenient form for
-    /// degraded/fallback paths that handle short lists explicitly.
+    /// 完全`n`不同所有者的严格偏好列表，或者响亮的
+    /// 错误。用于协调者的N集合；使用宽松的形式
+    /// 显式处理短列表的降级/后备路径。
     pub fn requirePreferenceList(self: *const Ring, key: []const u8, n: usize, out: []NodeID) ![]NodeID {
         if (n == 0) return error.BadQuorum;
         if (out.len < n) return error.SmallBuffer;
@@ -405,7 +405,7 @@ pub const Ring = struct {
         return out[0..n];
     }
 
-    /// Strict preference list of exactly `n` ALIVE owners.
+    /// `n` ALIVE 所有者的严格偏好列表。
     pub fn requireAliveTargets(self: *const Ring, key: []const u8, n: usize, out: []NodeID) ![]NodeID {
         if (n == 0) return error.BadQuorum;
         if (out.len < n) return error.SmallBuffer;
@@ -414,41 +414,41 @@ pub const Ring = struct {
         return out[0..n];
     }
 
-    /// Mark a member down (explicit liveness input, never inferred here).
-    /// Unknown ids fail loudly: a typo must not create a phantom outage.
+    /// 标记一个成员（显式的活跃度输入，此处从未推断）。
+    /// 未知的 ID 会严重失败：拼写错误不得造成幻象中断。
     pub fn markDown(self: *Ring, id: NodeID) !void {
         if (!self.containsOwner(id)) return error.UnknownNode;
         try self.down.put(self.allocator, id, {});
     }
 
-    /// Clear a down mark. Unknown ids fail loudly for the same reason:
-    /// callers that "heal everything" should iterate members explicitly.
+    /// 清除向下标记。由于同样的原因，未知的 ID 会失败：
+    /// “治愈一切”的调用者应该明确地迭代成员。
     pub fn markUp(self: *Ring, id: NodeID) !void {
         if (!self.containsOwner(id)) return error.UnknownNode;
         _ = self.down.remove(id);
     }
 
-    /// True iff `id` is an owner and not marked down.
+    /// 正确，当且仅当 `id` 是所有者且未标记。
     pub fn isUp(self: *const Ring, id: NodeID) bool {
         return self.containsOwner(id) and !self.down.contains(id);
     }
 
-    /// Full-ring scan order starting at `start` (coverage queries, repair
-    /// sweeps): every partition exactly once, wrapping. Programmer-error
-    /// inputs assert; runtime inputs go through validated constructors.
+    /// 从`start`开始的全环扫描顺序（覆盖查询、修复
+    /// 扫描）：每个分区恰好一次，环绕。程序员错误
+    /// 输入断言；运行时输入通过经过验证的构造函数。
     pub const Coverage = struct {
         partitions: u32,
         cursor: u32,
         remaining: u32,
 
-        /// Start a full-ring scan at `start`.
+        /// 在`start` 处开始全环扫描。
         pub fn init(partitions: u32, start: u32) Coverage {
             std.debug.assert(partitions > 0);
             std.debug.assert(start < partitions);
             return .{ .partitions = partitions, .cursor = start, .remaining = partitions };
         }
 
-        /// Next partition in coverage order (null when done).
+        /// 按覆盖顺序排列的下一个分区（完成后为空）。
         pub fn next(self: *Coverage) ?Partition {
             if (self.remaining == 0) return null;
             const p = self.cursor;
@@ -460,10 +460,10 @@ pub const Ring = struct {
     };
 };
 
-/// Ownership moves between two same-shape rings: every partition whose
-/// owner differs, exactly once, in ascending partition order. Different
-/// shapes fail loudly — resizing the ring is a distinct, explicit
-/// operation, never an accident of comparing mismatched rings.
+/// 所有权在两个形状相同的环之间移动：每个分区
+/// 所有者按升序分区顺序仅不同一次。不同的
+/// 形状明显失败——调整戒指的大小是一个独特的、明确的
+/// 操作时，不会出现比较不匹配环的意外情况。
 pub fn planHandoff(gpa: std.mem.Allocator, old: *const Ring, new: *const Ring) ![]Move {
     if (old.partitions != new.partitions) return error.RingMismatch;
     var out: std.ArrayList(Move) = .empty;
@@ -479,22 +479,22 @@ pub fn planHandoff(gpa: std.mem.Allocator, old: *const Ring, new: *const Ring) !
     return out.toOwnedSlice(gpa);
 }
 
-/// Stable claim for a membership change: keep every owner that remains a
-/// member, hand orphaned partitions (whose owner left) to the least-loaded
-/// members, then rebalance toward the canonical balance (first
-/// `P % n` members hold one extra). Deterministic in every tie-break
-/// (ascending member id, ascending partition), so all nodes compute the
-/// identical table from the identical voter set — no gossip needed.
+/// 会员资格变更的稳定主张：保留每个仍然是会员的所有者
+/// 成员，将孤立分区（其所有者离开）手动分配给负载最少的分区
+/// 成员，然后重新平衡到规范平衡（首先
+/// `P % n`会员可额外持有一张）。每次抢七都具有确定性
+/// （成员 id 升序，分区升序），因此所有节点都计算
+/// 来自相同voter组的相同桌子——不需要八卦。
 ///
-/// Minimal-move in the precise sense: no partition whose owner is still a
-/// member changes hands unless balance demands it. Each rebalance step
-/// moves one partition from an over-target member to an under-target one,
-/// shrinking total deviation by exactly 2, so the loop terminates.
+/// 精确意义上的最小移动：没有​​所有者仍然是的分区
+/// 除非平衡需要，否则成员易手。每个重新平衡步骤
+/// 将一个分区从超出目标的成员移动到低于目标的成员，
+/// 将总偏差精确缩小 2，因此循环终止。
 fn claimOwners(
     gpa: std.mem.Allocator,
     partitions: u32,
     old_owners: []const NodeID,
-    members: []const NodeID, // sorted, validated, non-empty
+    members: []const NodeID, // 已排序、已验证、非空
 ) ![]NodeID {
     std.debug.assert(members.len > 0);
     std.debug.assert(old_owners.len == partitions);
@@ -502,8 +502,8 @@ fn claimOwners(
     const np: usize = partitions;
     const owners = try gpa.dupe(NodeID, old_owners);
     errdefer gpa.free(owners);
-    // Orphan partitions whose owner left (0 is never a valid NodeID, so it
-    // is a safe "unclaimed" sentinel inside this function only).
+    // 所有者离开的孤立分区（0 永远不是有效的 NodeID，因此它
+    // 仅在此函数内是一个安全的“无人认领”哨兵）。
     for (owners) |*o| {
         if (std.mem.indexOfScalar(NodeID, members, o.*) == null) o.* = 0;
     }
@@ -519,9 +519,9 @@ fn claimOwners(
         if (o == 0) continue;
         counts[std.mem.indexOfScalar(NodeID, members, o).?] += 1;
     }
-    // Orphans, ascending partition, to the least-loaded under-target
-    // member (tie: lowest member). An orphan implies total deficit, so a
-    // recipient always exists.
+    // 孤儿，升序分区，到负载最少的目标
+    // 成员（并列：最低成员）。孤儿意味着完全赤字，所以
+    // 接收者总是存在的。
     for (owners) |*o| {
         if (o.* != 0) continue;
         var best: ?usize = null;
@@ -529,14 +529,14 @@ fn claimOwners(
             if (counts[j] >= targets[j]) continue;
             if (best == null or counts[j] < counts[best.?]) best = j;
         }
-        const j = best orelse unreachable; // deficit exists: see above
+        const j = best orelse unreachable; // 存在赤字：见上文
         o.* = members[j];
         counts[j] += 1;
     }
-    // Rebalance over-target donors into under-target recipients. Donor and
-    // recipient are re-picked every step (counts move), ties go to the
-    // lowest member id, and the moved partition is always the donor's
-    // lowest-numbered one.
+    // 将超出目标的捐助者重新平衡为低于目标的接受者。捐助者和
+    // 每一步都会重新挑选收件人（计算移动次数），领带转到
+    // 最低的成员 ID，移动的分区始终是捐赠者的
+    // 编号最小的一个。
     while (true) {
         var donor: ?usize = null;
         var recip: ?usize = null;
@@ -555,17 +555,17 @@ fn claimOwners(
     return owners;
 }
 
-/// Quorum parameters (riak_core N/R/W): N replicas coordinate, W acks
-/// complete a write, R matching reads complete a read. `r + w > n` is
-/// required so every read quorum overlaps every write quorum
-/// (read-your-write); weaker settings fail loudly at construction, never
-/// as a surprising stale read in production.
+/// Quorum参数（riak_core N/R/W）：N个副本坐标，W acks
+/// 完成一次写入，R 匹配的读取完成一次读取。 `r + w > n` 是
+/// 必需的，以便每次读取 quorum 与每次写入 quorum 重叠
+/// （读你写的）；较弱的设置在施工时会严重失败，永远不会
+/// 作为生产中令人惊讶的陈旧读物。
 pub const Quorum = struct {
     n: u8,
     r: u8,
     w: u8,
 
-    /// Validate N/R/W (r+w>n required).
+    /// 验证 N/R/W（需要 r+w>n）。
     pub fn init(n: u8, r: u8, w: u8) !Quorum {
         if (n == 0 or n > max_replicas) return error.BadQuorum;
         if (r == 0 or r > n or w == 0 or w > n) return error.BadQuorum;
@@ -574,43 +574,43 @@ pub const Quorum = struct {
     }
 };
 
-/// Ack counting for a coordinator round: `need == 0` is a caller bug and
-/// counts as unmet (the constructors above never produce it).
+/// 协调器回合的确认计数：`need == 0` 是调用者错误，并且
+/// 算作未满足（上面的构造函数从不产生它）。
 pub fn acksMet(acks: usize, need: usize) bool {
     if (need == 0) return false;
     return acks >= need;
 }
 
-/// Per-namespace quorum overrides (riak bucket-properties idea, minus the
-/// buckets): hot keys get strong settings, cold data cheaper ones. Lookup
-/// is longest-prefix match, falling back to `default`. Prefixes are owned;
-/// empty prefixes are rejected (that spelling is `default`).
+/// 每个命名空间 quorum 覆盖（riak 存储桶属性想法，减去
+/// 存储桶）：热键获得强设置，冷数据更便宜。抬头
+/// 是最长前缀匹配，回退到`default`。前缀是拥有的；
+/// 空前缀将被拒绝（拼写为`default`）。
 pub const QuorumPolicy = struct {
     allocator: std.mem.Allocator,
     default: Quorum,
     overrides: std.ArrayList(QuorumOverride),
 
-    /// One prefix override (prefix owned).
+    /// 一个前缀覆盖（拥有的前缀）。
     pub const QuorumOverride = struct {
-        prefix: []u8, // owned
+        prefix: []u8, // 拥有的
         quorum: Quorum,
     };
 
-    /// Empty policy with `default`.
+    /// 带有 `default` 的空策略。
     pub fn init(allocator: std.mem.Allocator, default: Quorum) QuorumPolicy {
         return .{ .allocator = allocator, .default = default, .overrides = .empty };
     }
 
-    /// Free owned prefixes.
+    /// 免费拥有的前缀。
     pub fn deinit(self: *QuorumPolicy) void {
         for (self.overrides.items) |*o| self.allocator.free(o.prefix);
         self.overrides.deinit(self.allocator);
         self.* = undefined;
     }
 
-    /// Set (or replace) the quorum for `prefix`. The `Quorum` value arrives
-    /// pre-validated (`Quorum.init` is the only constructor), so this
-    /// cannot install a weak setting by accident.
+    /// 将quorum 设置（或替换）为`prefix`。 `Quorum` 值到达
+    /// 预先验证（`Quorum.init` 是唯一的构造函数），所以这
+    /// 不能意外安装弱设置。
     pub fn set(self: *QuorumPolicy, prefix: []const u8, quorum: Quorum) !void {
         if (prefix.len == 0) return error.BadPrefix;
         for (self.overrides.items) |*o| {
@@ -624,8 +624,8 @@ pub const QuorumPolicy = struct {
         try self.overrides.append(self.allocator, .{ .prefix = owned, .quorum = quorum });
     }
 
-    /// Longest-prefix match, else `default`. Ties cannot happen (exact
-    /// prefix keys are unique in the list).
+    /// 最长前缀匹配，否则`default`。平局不可能发生（确切地说
+    /// 前缀键在列表中是唯一的）。
     pub fn forKey(self: *const QuorumPolicy, key: []const u8) Quorum {
         var best: ?Quorum = null;
         var best_len: usize = 0;
@@ -639,11 +639,11 @@ pub const QuorumPolicy = struct {
     }
 };
 
-/// Fold over the whole ring in coverage order (map-reduce without the
-/// framework): `f` sees every `(partition, owner)` exactly once, threading
-/// an accumulator. The caller owns whatever the callback needs (e.g. a
-/// map of owner -> store); this function only guarantees the visitation
-/// contract. Errors abort the fold loudly with whatever prefix completed.
+/// 按覆盖顺序折叠整个环（地图缩小，无需
+/// 框架）：`f` 只看到每个 `(partition, owner)` 一次，线程
+/// 一个累加器。调用者拥有回调所需的任何内容（e.g.a
+/// 业主地图 -> 商店）；该功能仅保证访问
+/// 合同。无论完成什么前缀，错误都会大声中止折叠。
 pub fn foldRing(
     comptime Ctx: type,
     ring: *const Ring,
@@ -660,10 +660,10 @@ pub fn foldRing(
     return acc;
 }
 
-/// Whole-ring fingerprint over a namespace: XOR of every partition digest.
-/// A cheap inequality pre-check before the per-partition
-/// `divergentPartitions` walk — equal fingerprints mean converged (up to
-/// XOR's limits, documented on `partitionDigest`), different means repair.
+/// 命名空间上的全环指纹：每个分区摘要的XOR。
+/// 在每个分区之前进行廉价的不平等预检查
+/// `divergentPartitions` walk — 相等的指纹意味着收敛（最多
+/// XOR的限制，记录在`partitionDigest`），不同的修复方式。
 pub fn ringFingerprint(
     store: kv_mod.KvStore,
     gpa: std.mem.Allocator,
@@ -678,38 +678,38 @@ pub fn ringFingerprint(
     return acc;
 }
 
-/// Reserved control-key prefix (`0x00...`): Raft metadata, replication
-/// applied-index/epoch keys. Placement covers every key, but migration
-/// never moves control state — it is counted, never silently skipped.
+/// 保留的控制键前缀 (`0x00...`)：Raft 元数据、复制
+/// 应用了-index/epoch 密钥。布局涵盖了所有关键，但迁移除外
+/// 从不移动控制状态——它被计数，从不默默地跳过。
 fn isReserved(key: []const u8) bool {
     return key.len > 0 and key[0] == 0;
 }
 
-/// Counts for one handoff pass.
+/// 算作一次交接传球。
 pub const HandoffStats = struct {
     scanned: usize = 0,
     collected: usize = 0,
     skipped_reserved: usize = 0,
 };
 
-/// Owned key set for one handoff destination: keys under `prefix` whose
-/// current owner is `new_owner`. Collection copies out of the scan (the
-/// scan shell is freed whole), so failure paths are trivially exact.
+/// 一个切换目的地的拥有密钥集：`prefix` 下的密钥，其
+/// 当前所有者是`new_owner`。扫描件中的收藏副本（
+/// 扫描外壳被整个释放），因此故障路径非常精确。
 pub const HandoffBatch = struct {
     keys: []kv_mod.KV,
     stats: HandoffStats,
 
-    /// Free owned keys.
+    /// 免费拥有钥匙。
     pub fn deinit(self: *HandoffBatch, gpa: std.mem.Allocator) void {
         kv_mod.freeKVs(gpa, self.keys);
         self.* = undefined;
     }
 };
 
-/// Collect the keys `new_owner` must receive from `source`, restricted to
-/// `prefix` (a caller-chosen namespace; empty scans everything the backend
-/// exposes). Unknown owners fail loudly; reserved keys are counted in
-/// `skipped_reserved` and left in place.
+/// 收集 `new_owner` 必须从 `source` 收到的密钥，仅限于
+/// `prefix`（调用者选择的命名空间；空扫描后端的所有内容
+/// 暴露）。未知的所有者大声失败；保留键计入
+/// `skipped_reserved` 并留在原地。
 pub fn collectHandoffKeys(
     gpa: std.mem.Allocator,
     source: kv_mod.KvStore,
@@ -718,10 +718,10 @@ pub fn collectHandoffKeys(
     prefix: []const u8,
 ) !HandoffBatch {
     if (!ring.containsOwner(new_owner)) return error.UnknownOwner;
-    // Copy (never move) out of the scan: the scan shell owns every entry,
-    // so ANY failure path frees the scan whole — no per-entry ownership
-    // bookkeeping to get wrong. One memcpy per migrated key; handoff is
-    // rare, correctness is not the place to save it.
+    // 从扫描中复制（切勿移动）：扫描外壳拥有每个条目，
+    // 所以 ANY 故障路径释放了整个扫描 - 没有每个条目的所有权
+    // 簿记容易出错。每个迁移的密钥一个 memcpy；切换是
+    // 罕见的是，正确性不是保存它的地方。
     const all = try source.scan(gpa, prefix);
     defer {
         for (all) |*e| {
@@ -752,8 +752,8 @@ pub fn collectHandoffKeys(
     return .{ .keys = try out.toOwnedSlice(gpa), .stats = stats };
 }
 
-/// Copy a batch to the destination in ONE backend batch (atomic per the
-/// `KvStore` contract: the receiver gets all of it or none of it).
+/// 将批次复制到 ONE 后端批次中的目标（每个原子
+/// `KvStore` 合约：接收者要么得到全部，要么得不到）。
 pub fn applyHandoffKeys(dest: kv_mod.KvStore, gpa: std.mem.Allocator, batch: *const HandoffBatch) !void {
     const writes = try gpa.alloc(kv_mod.Write, batch.keys.len);
     defer gpa.free(writes);
@@ -763,10 +763,10 @@ pub fn applyHandoffKeys(dest: kv_mod.KvStore, gpa: std.mem.Allocator, batch: *co
     try dest.apply(writes);
 }
 
-/// Verify every batched key is present with identical bytes on the
-/// destination. First mismatch fails loudly (`NotReplicated` vs
-/// `Mismatch`); the source is untouched either way — verification always
-/// precedes deletion.
+/// 验证每个批处理的密钥在密钥上是否存在相同的字节
+/// 目的地。第一次不匹配失败了（`NotReplicated` vs
+/// `Mismatch`);无论哪种方式，来源都不会受到影响——始终进行验证
+/// 在删除之前。
 pub fn verifyHandoffKeys(dest: kv_mod.KvStore, gpa: std.mem.Allocator, batch: *const HandoffBatch) !void {
     for (batch.keys) |*kv| {
         const got = try dest.get(gpa, kv.key);
@@ -776,10 +776,10 @@ pub fn verifyHandoffKeys(dest: kv_mod.KvStore, gpa: std.mem.Allocator, batch: *c
     }
 }
 
-/// Collect one partition's keys under `prefix` (same ownership rules as
-/// `collectHandoffKeys`, including the reserved-key count). Repair uses
-/// this: unlike ownership handoff, repair keeps the source — copy plus
-/// verify, no delete.
+/// 收集`prefix`下的一个分区的密钥（与以下相同的所有权规则
+/// `collectHandoffKeys`，包括保留键计数）。修复用途
+/// 这：与所有权移交不同，修复保留源 - 复制加
+/// 验证，不删除。
 pub fn collectPartitionKeys(
     gpa: std.mem.Allocator,
     source: kv_mod.KvStore,
@@ -818,12 +818,12 @@ pub fn collectPartitionKeys(
     return .{ .keys = try out.toOwnedSlice(gpa), .stats = stats };
 }
 
-/// Order-free digest of one partition's live user keys under `prefix`:
-/// XOR of per-key hashes. Keys are unique per store, so each (key, value)
-/// contributes exactly once; equal live sets give equal digests,
-/// regardless of write order. Reserved keys are excluded (control plane
-/// has its own checks). Two stores that agree on every partition have
-/// converged over this namespace — that is the repair target.
+/// `prefix` 下一个分区的实时用户密钥的无序摘要：
+/// XOR 每个键的哈希值。每个商店的键都是唯一的，因此每个（键，值）
+/// 仅贡献一次；相同的直播集给出相同的摘要，
+/// 与写入顺序无关。排除保留键（控制平面
+/// 有自己的检查）。两个在每个分区上都达成​​一致的商店有
+/// 汇聚在这个命名空间上——这就是修复目标。
 pub fn partitionDigest(
     store: kv_mod.KvStore,
     gpa: std.mem.Allocator,
@@ -843,11 +843,11 @@ pub fn partitionDigest(
     return acc;
 }
 
-/// Partitions (ascending) whose digests differ between two stores: the
-/// repair set. Empty means converged over this namespace. Repair is
-/// `collectPartitionKeys` + `applyHandoffKeys` + `verifyHandoffKeys` per
-/// listed partition — the same tested path as ownership handoff, minus
-/// the delete.
+/// 两个存储之间的摘要不同的分区（升序）：
+/// 维修套装。空意味着在这个命名空间上聚合。修复是
+/// `collectPartitionKeys` + `applyHandoffKeys` + `verifyHandoffKeys` 每
+/// 列出的分区 — 与所有权移交相同的测试路径，减去
+/// 删除。
 pub fn divergentPartitions(
     gpa: std.mem.Allocator,
     a: kv_mod.KvStore,
@@ -866,9 +866,9 @@ pub fn divergentPartitions(
     return out.toOwnedSlice(gpa);
 }
 
-/// Delete a VERIFIED batch from the source in one backend batch. Callers
-/// must `verifyHandoffKeys` first: deleting an unverified batch could drop
-/// keys the destination never received.
+/// 在一个后端批次中从源中删除VERIFIED 批次。来电者
+/// 必须首先`verifyHandoffKeys`：删除未经验证的批次可能会丢失
+/// 目的地从未收到的密钥。
 pub fn deleteHandoffKeys(source: kv_mod.KvStore, gpa: std.mem.Allocator, batch: *const HandoffBatch) !void {
     const writes = try gpa.alloc(kv_mod.Write, batch.keys.len);
     defer gpa.free(writes);
@@ -878,31 +878,31 @@ pub fn deleteHandoffKeys(source: kv_mod.KvStore, gpa: std.mem.Allocator, batch: 
     try source.apply(writes);
 }
 
-/// Per-page budget for streaming migration: at most `max_keys` collected
-/// keys, and (when `max_bytes > 0`) at most that many key+value bytes.
-/// `max_keys == 0` is a caller bug (`error.BadLimit`, like `scanPage`).
-/// Budgets bound apply-batch size, pacing granularity, and resume points —
-/// they ride on `scanPage`, whose transient-memory note applies here too.
+/// 流式迁移每页预算：最多收集`max_keys`
+/// 键，并且（当 `max_bytes > 0` 时）至多键+值字节。
+/// `max_keys == 0` 是一个调用者错误（`error.BadLimit`，如`scanPage`）。
+/// 预算限制apply-批量大小、节奏粒度和恢复点 —
+/// 他们骑在`scanPage`上，其短暂记忆注释也适用于此。
 pub const PageLimit = struct {
     max_keys: usize,
-    max_bytes: usize = 0, // 0 = no byte cap
+    max_bytes: usize = 0, // 0 = 无字节上限
 
-    /// Reject max_keys==0.
+    /// 拒绝max_keys==0。
     pub fn validate(self: PageLimit) !void {
         if (self.max_keys == 0) return error.BadLimit;
     }
 };
 
-/// One streaming-migration page: a batch plus the resume cursor. `next`
-/// is the last TAKEN key when the page took any (unexamined tail is
-/// revisited next page), else the page end (a fully-filtered page is
-/// skipped whole); null means the stream is exhausted. Either way the
-/// cursor only moves forward, so pagination always terminates.
+/// 一个流式迁移页面：一批加上恢复光标。 `next`
+/// 是页面采取任何操作时的最后一个 TAKEN 键（未经检查的尾部是
+/// 重新访问下一页），否则页面结束（完全过滤的页面是
+/// 整个跳过）； null 表示流已耗尽。无论哪种方式
+/// 光标仅向前移动，因此分页始终终止。
 pub const PagedBatch = struct {
     batch: HandoffBatch,
     next: ?[]u8,
 
-    /// Free batch and cursor.
+    /// 免费批处理和光标。
     pub fn deinit(self: *PagedBatch, gpa: std.mem.Allocator) void {
         self.batch.deinit(gpa);
         if (self.next) |n| gpa.free(n);
@@ -910,9 +910,9 @@ pub const PagedBatch = struct {
     }
 };
 
-/// Collect one page of `new_owner`'s keys under `prefix`, resuming after
-/// `start_after`. Same ownership/filter rules as `collectHandoffKeys`,
-/// plus `PageLimit` caps. Unknown owners and empty limits fail loudly.
+/// 收集`prefix`下一页`new_owner`的密钥，然后继续
+/// `start_after`。与`collectHandoffKeys`相同的所有权/过滤规则，
+/// 加上 `PageLimit` 大写字母。未知的所有者和空的限制会大声失败。
 pub fn collectHandoffKeysPaged(
     gpa: std.mem.Allocator,
     source: kv_mod.KvStore,
@@ -935,10 +935,10 @@ pub fn collectHandoffKeysPaged(
     var bytes: usize = 0;
     var next: ?[]u8 = null;
     errdefer if (next) |x| gpa.free(x);
-    // Cursor rule (correctness-critical): resume past the last TAKEN key
-    // when this page took any, else past the page end. Resuming past the
-    // last EXAMINED key would skip matching keys that a limit cut off
-    // mid-page (found by the paged-migration test: 8 wanted, 3 moved).
+    // 光标规则（正确性关键）：恢复最后一个 TAKEN 键
+    // 当此页面有任何内容时，否则超出页面末尾。恢复过去
+    // 最后一个 EXAMINED 键将跳过限制切断的匹配键
+    // 中间页（通过分页迁移测试发现：8 个需要，3 个已移动）。
     while (out.items.len < limit.max_keys and
         (limit.max_bytes == 0 or bytes < limit.max_bytes))
     {
@@ -947,9 +947,9 @@ pub fn collectHandoffKeysPaged(
             gpa.free(page);
             break;
         }
-        // The scan shell owns every entry; entries are COPIED out (never
-        // moved), so this defer frees the page whole on every path and no
-        // per-entry bookkeeping can go wrong.
+        // 扫描外壳拥有每个条目；条目COPIED 输出（从不
+        // 移动），所以这个延迟释放了每个路径上的整个页面，并且没有
+        // 每个条目的簿记可能会出错。
         defer {
             for (page) |*e| {
                 gpa.free(e.key);
@@ -968,7 +968,7 @@ pub fn collectHandoffKeysPaged(
             if (out.items.len >= limit.max_keys or
                 (limit.max_bytes > 0 and bytes >= limit.max_bytes))
             {
-                break; // limit hit: unexamined tail is revisited next page
+                break; // 限制命中：下一页重新审视未经检查的尾部
             }
             const k = try gpa.dupe(u8, kv.key);
             errdefer gpa.free(k);
@@ -978,14 +978,14 @@ pub fn collectHandoffKeysPaged(
             bytes += k.len + v.len;
             stats.collected += 1;
             took_any = true;
-            last_taken = k; // owned by `out`; duped below before use
+            last_taken = k; // 由`out`拥有；使用前受骗如下
         }
         stats.scanned += page.len;
         const cursor_src = last_taken orelse page[page.len - 1].key;
         const new_after = try gpa.dupe(u8, cursor_src);
         if (after) |x| gpa.free(x);
         after = new_after;
-        if (!took_any) continue; // whole page filtered: keep scanning
+        if (!took_any) continue; // 整页过滤：继续扫描
         if (out.items.len >= limit.max_keys or
             (limit.max_bytes > 0 and bytes >= limit.max_bytes))
         {
@@ -999,19 +999,19 @@ pub fn collectHandoffKeysPaged(
     };
 }
 
-/// Totals across a streaming migration (pages, keys, key+value bytes).
+/// 流式迁移的总计（页、键、键+值字节）。
 pub const MigrateStats = struct {
     pages: usize = 0,
     keys: usize = 0,
     bytes: usize = 0,
 };
 
-/// Migrate a whole namespace in bounded pages: per page, copy, verify,
-/// then delete (the same safe order as the one-shot path, but resumable:
-/// a crash between pages loses nothing — completed pages are verified
-/// replicas, the cursor restarts from `start_after`). Returns when a page
-/// reports exhaustion. Any verification failure aborts loudly with the
-/// source intact for the failed page.
+/// 迁移有界页面中的整个命名空间：每页、复制、验证、
+/// 然后删除（与一次性路径相同的安全顺序，但可恢复：
+/// 页面之间的崩溃不会丢失任何内容 - 已验证完整的页面
+/// 副本，游标从 `start_after` 重新启动）。当页面返回时
+/// 报告精疲力尽。任何验证失败都会大声中止
+/// 失败页面的源完好无损。
 pub fn migrateHandoffPaged(
     dest: kv_mod.KvStore,
     source: kv_mod.KvStore,
@@ -1069,8 +1069,8 @@ test "ring buildFromVoters mirrors raft membership" {
     var v3 = raft_types.Voter{ .id = 2, .addr = try gpa.dupe(u8, "") };
     defer v3.deinit(gpa);
     const vs = [_]raft_types.Voter{ v1, v2, v3 };
-    // NOTE: buildFromVoters borrows ids only; the caller's Voters stay owned
-    // by the caller (mirrors Node.voters/freeVoters discipline).
+    // NOTE：buildFromVoters仅借用id；呼叫者的选民保持所有权
+    // 由调用者（镜像Node.voters/freeVoters纪律）。
     var ring = try Ring.buildFromVoters(gpa, 16, &vs);
     defer ring.deinit();
     const owners = try ring.distinctOwners(gpa);
@@ -1089,7 +1089,7 @@ test "placement is deterministic and preflists walk forward" {
     var b = try Ring.build(gpa, 32, &voters);
     defer b.deinit();
     try std.testing.expectEqualSlices(NodeID, a.owners, b.owners);
-    // Same key, same owner, every time; the owner is always a voter.
+    // 每次都使用相同的钥匙，相同的所有者；所有者始终是voter。
     const keys = [_][]const u8{ "", "k", "user/1", "user/2", "a-very-long-key-xxxxxxxxxxxxxxxx" };
     for (keys) |k| {
         const o1 = a.ownerForKey(k);
@@ -1100,7 +1100,7 @@ test "placement is deterministic and preflists walk forward" {
         const n = try a.preferenceList(k, &buf);
         try std.testing.expectEqual(@as(usize, 3), n);
         try std.testing.expectEqual(o1, buf[0]);
-        // Distinct owners, in ring order.
+        // 不同的所有者，按顺序排列。
         try std.testing.expect(buf[0] != buf[1] and buf[1] != buf[2] and buf[0] != buf[2]);
         const strict = try a.requirePreferenceList(k, 3, &buf);
         try std.testing.expectEqual(@as(usize, 3), strict.len);
@@ -1118,10 +1118,10 @@ test "syncMembership is stable, balanced, complete, and prunes" {
     const before = try gpa.dupe(NodeID, ring.owners);
     defer gpa.free(before);
     try ring.markDown(2);
-    // Join: existing members may shed AND (when the hash bootstrap left
-    // them under target) receive — balance is the goal, not "only the
-    // joiner moves". What must hold: moves stay inside the membership,
-    // sources match the pre-change owners, and the joiner gains to target.
+    // 加入：现有成员可能会失去AND（当散列引导程序离开时）
+    // 他们在目标下）收到 - 平衡是目标，而不仅仅是“
+    // 加入者移动”。必须保持什么：移动保留在成员内部，
+    // 来源与变更前的所有者相匹配，加入者的收益与目标相匹配。
     const moves = try ring.syncMembership(gpa, &[_]NodeID{ 1, 2, 3, 4 });
     defer gpa.free(moves);
     try std.testing.expect(moves.len > 0);
@@ -1131,28 +1131,28 @@ test "syncMembership is stable, balanced, complete, and prunes" {
         try std.testing.expect(m.to == 1 or m.to == 2 or m.to == 3 or m.to == 4);
         try std.testing.expectEqual(before[m.partition], m.from);
     }
-    // Determinism: the same change stages identically twice.
+    // 决定论：相同的变化发生两次相同的阶段。
     var staged = try ring.stageMembership(gpa, &[_]NodeID{ 1, 2, 3, 4 });
     defer staged.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 0), staged.moves.len); // already applied: no-op
+    try std.testing.expectEqual(@as(usize, 0), staged.moves.len); // 已应用：无操作
     var counts = [_]usize{ 0, 0, 0, 0 };
     for (ring.owners) |o| counts[o - 1] += 1;
-    // Canonical balance for 12/4: exactly 3 each.
+    // 12/4 的标准平衡：每个恰好 3 个。
     for (counts) |c| try std.testing.expectEqual(@as(usize, 3), c);
-    // Completeness: the plan lists exactly the changed partitions.
+    // 完整性：计划准确列出了更改的分区。
     var listed: usize = 0;
     for (before, 0..) |o, p| {
         if (o != ring.owners[p]) listed += 1;
     }
     try std.testing.expectEqual(moves.len, listed);
-    // Down marks for members survive; leave prunes the departed.
+    // 会员生存的降分；留下修剪逝去的人。
     try std.testing.expect(ring.down.contains(2));
     const mid = try gpa.dupe(NodeID, ring.owners);
     defer gpa.free(mid);
     const moves2 = try ring.syncMembership(gpa, &[_]NodeID{ 1, 2, 4 });
     defer gpa.free(moves2);
-    // Leave: every orphan (previously owned by 3) moves exactly once
-    // with from == 3, and nothing ever targets the departed member.
+    // 离开：每个孤儿（之前由 3 个拥有）只移动一次
+    // 与 from == 3 一样，没有任何东西会针对已离职的成员。
     var orphans: usize = 0;
     for (mid, 0..) |o, p| {
         if (o != 3) continue;
@@ -1172,14 +1172,14 @@ test "syncMembership is stable, balanced, complete, and prunes" {
         try std.testing.expectEqual((try ring.owner(m.partition)), m.to);
     }
     try std.testing.expect(!ring.down.contains(3));
-    // Balance again for 12/3: exactly 4 each.
+    // 再次平衡 12/3：正好各 4 个。
     var counts2 = [_]usize{ 0, 0, 0, 0, 0 };
     for (ring.owners) |o| counts2[o - 1] += 1;
     try std.testing.expectEqual(@as(usize, 4), counts2[0]);
     try std.testing.expectEqual(@as(usize, 4), counts2[1]);
     try std.testing.expectEqual(@as(usize, 0), counts2[2]);
     try std.testing.expectEqual(@as(usize, 4), counts2[3]);
-    // Mismatched shapes still fail loudly.
+    // 不匹配的形状仍然会严重失败。
     var other = try Ring.build(gpa, 16, &[_]NodeID{ 1, 2 });
     defer other.deinit();
     try std.testing.expectError(error.RingMismatch, planHandoff(gpa, &ring, &other));
@@ -1193,15 +1193,15 @@ test "stage previews without touching, commit adopts" {
     defer gpa.free(before);
     var staged = try ring.stageMembership(gpa, &[_]NodeID{ 1, 2, 3 });
     defer staged.deinit(gpa);
-    // Staging changed nothing live...
+    // 舞台表演没有改变现场...
     try std.testing.expectEqualSlices(NodeID, before, ring.owners);
     try std.testing.expectEqual(@as(u32, 8), staged.partitions);
     try std.testing.expectEqual(@as(usize, 8), staged.owners.len);
-    // ...but the preview already names real moves against this ring.
+    // ...但预览已经列出了针对此戒指的实际动作。
     for (staged.moves) |m| {
         try std.testing.expectEqual(before[m.partition], m.from);
     }
-    // Commit adopts the preview verbatim and hands over the moves.
+    // Commit逐字采用预览并移交动作。
     const want_moves = staged.moves.len;
     const want_owners = try gpa.dupe(NodeID, staged.owners);
     defer gpa.free(want_owners);
@@ -1214,8 +1214,8 @@ test "stage previews without touching, commit adopts" {
     }
     var staged2 = try ring.stageMembership(gpa, &[_]NodeID{ 1, 2, 3 });
     defer staged2.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 0), staged2.moves.len); // already there: no-op plan
-    // Hostile membership inputs fail at stage time, live ring untouched.
+    try std.testing.expectEqual(@as(usize, 0), staged2.moves.len); // 已经在那里：无操作计划
+    // 敌对的会员输入在舞台时间失败，现场环未受影响。
     const steady = try gpa.dupe(NodeID, ring.owners);
     defer gpa.free(steady);
     try std.testing.expectError(error.EmptyMembership, ring.stageMembership(gpa, &.{}));
@@ -1230,8 +1230,8 @@ test "alive preflists skip down members and fail loudly when short" {
     try ring.markDown(1);
     try ring.markDown(2);
     var buf: [3]NodeID = undefined;
-    // Only node 3 can serve: asking for 2 is an honest error, not a
-    // silently short list.
+    // 只有 node 3 可以服务：要求 2 是一个诚实的错误，而不是一个
+    // 默默地列出了简短的名单。
     try std.testing.expectError(error.NotEnoughReplicas, ring.requireAliveTargets("any-key", 2, &buf));
     const one = try ring.requireAliveTargets("any-key", 1, &buf);
     try std.testing.expectEqual(@as(usize, 1), one.len);
@@ -1246,7 +1246,7 @@ test "quorum parameters reject weak and malformed settings" {
     try std.testing.expectEqual(@as(u8, 3), q.n);
     try std.testing.expect(acksMet(2, 2));
     try std.testing.expect(!acksMet(1, 2));
-    try std.testing.expect(!acksMet(5, 0)); // need==0 is a caller bug: unmet
+    try std.testing.expect(!acksMet(5, 0)); // need==0 是一个调用者错误：未满足
     try std.testing.expectError(error.BadQuorum, Quorum.init(0, 1, 1));
     try std.testing.expectError(error.BadQuorum, Quorum.init(3, 0, 3));
     try std.testing.expectError(error.BadQuorum, Quorum.init(3, 4, 1));
@@ -1264,7 +1264,7 @@ test "quorum policy matches longest prefix, else default" {
     try std.testing.expectEqual(@as(u8, 3), pol.forKey("hot/k").w);
     try std.testing.expectEqual(@as(u8, 4), pol.forKey("hot/vip/k").r);
     try std.testing.expectEqual(@as(u8, 2), pol.forKey("cold/k").w);
-    // Replace, don't duplicate.
+    // 替换，不要重复。
     try pol.set("hot/", try Quorum.init(3, 2, 2));
     try std.testing.expectEqual(@as(u8, 2), pol.forKey("hot/k").w);
     try std.testing.expectEqual(@as(usize, 2), pol.overrides.items.len);
@@ -1335,16 +1335,16 @@ test "paged migration moves a namespace in bounded chunks with resume" {
         const v = try std.fmt.bufPrint(&vb, "v{d:0>2}", .{i});
         try src.put(k, v);
     }
-    // One manual page first: bounded take plus a resume cursor.
+    // 首先是一个手册页：有界镜头加上恢复光标。
     var first = try collectHandoffKeysPaged(gpa, src, &ring, 2, "u/", null, .{ .max_keys = 3 });
     defer first.deinit(gpa);
     try std.testing.expect(first.batch.keys.len <= 3);
-    try std.testing.expect(first.next != null); // more keys remain
+    try std.testing.expect(first.next != null); // 还剩下更多钥匙
     for (first.batch.keys) |*kv| {
         try std.testing.expectEqual(@as(NodeID, 2), ring.ownerForKey(kv.key));
     }
-    // Full driver run from scratch: every key owned by 2 moves exactly
-    // once, in bounded pages, and the source keeps nothing of 2's.
+    // 完整的驱动程序从头开始运行：每个键都由 2 个动作所拥有
+    // 一次，在有界页面中，并且源不保留任何 2。
     const stats = try migrateHandoffPaged(dst, src, gpa, &ring, 2, "u/", .{ .max_keys = 3 });
     try std.testing.expect(stats.pages >= 1);
     var want: usize = 0;
@@ -1361,7 +1361,7 @@ test "paged migration moves a namespace in bounded chunks with resume" {
     for (rest) |*kv| {
         try std.testing.expect(ring.ownerForKey(kv.key) != 2);
     }
-    // Hostile limits fail loudly.
+    // 敌对的限制大声失败。
     try std.testing.expectError(error.BadLimit, collectHandoffKeysPaged(gpa, src, &ring, 2, "u/", null, .{ .max_keys = 0 }));
     try std.testing.expectError(error.UnknownOwner, collectHandoffKeysPaged(gpa, src, &ring, 9, "u/", null, .{ .max_keys = 3 }));
 }
@@ -1385,18 +1385,18 @@ test "anti-entropy finds exactly the divergent partitions and repairs them" {
         try a.put(k, v);
         try b.put(k, v);
     }
-    // Converged stores: empty repair set.
+    // 融合商店：空修理集。
     const clean = try divergentPartitions(gpa, a, b, &ring, "u/");
     defer gpa.free(clean);
     try std.testing.expectEqual(@as(usize, 0), clean.len);
-    // Tamper one key on b and drop another: exactly their partitions list.
+    // 篡改 b 上的一个键并删除另一个键：正是它们的分区列表。
     try b.put("u/k03", "evil");
     try b.del("u/k07");
     const bad = try divergentPartitions(gpa, a, b, &ring, "u/");
     defer gpa.free(bad);
-    // Exactly the tampered keys' partitions, in ascending order (the two
-    // keys must land apart; if a hash change ever collides them, this
-    // fails loudly and new keys get picked — never silently weakens).
+    // 确切地说，被篡改的密钥的分区按升序排列（两个
+    // 钥匙必须分开；如果哈希更改与它们发生冲突，这
+    // 大声失败并选择新的钥匙 - 永远不会默默地削弱）。
     const p3 = partitionForKey("u/k03", 8);
     const p7 = partitionForKey("u/k07", 8);
     try std.testing.expect(p3 != p7);
@@ -1407,8 +1407,8 @@ test "anti-entropy finds exactly the divergent partitions and repairs them" {
         }
     }.lt);
     try std.testing.expectEqualSlices(Partition, &want, bad);
-    // Repair each listed partition from a (copy+verify, no delete) and
-    // converge. A delete on b is a divergence too: repair restores it.
+    // 修复每个列出的分区（复制+验证，不删除）和
+    // 收敛。 b 上的删除也是一个分歧：修复可以恢复它。
     for (bad) |p| {
         var batch = try collectPartitionKeys(gpa, a, &ring, p, "u/");
         defer batch.deinit(gpa);
@@ -1418,7 +1418,7 @@ test "anti-entropy finds exactly the divergent partitions and repairs them" {
     const clean2 = try divergentPartitions(gpa, a, b, &ring, "u/");
     defer gpa.free(clean2);
     try std.testing.expectEqual(@as(usize, 0), clean2.len);
-    // Hostile partition indexes fail loudly.
+    // 敌对分区索引失败的声音很大。
     try std.testing.expectError(error.BadPartition, partitionDigest(a, gpa, &ring, 8, "u/"));
     try std.testing.expectError(error.BadPartition, collectPartitionKeys(gpa, a, &ring, 99, "u/"));
 }
@@ -1439,7 +1439,7 @@ test "ownership handoff copies, verifies, then deletes one namespace" {
     defer dst_mem.deinit();
     const src = src_mem.store();
     const dst = dst_mem.store();
-    // Seed namespaced user keys plus control state that must never move.
+    // 种子命名空间用户密钥加上永远不能移动的控制状态。
     var i: usize = 0;
     while (i < 24) : (i += 1) {
         var kb: [16]u8 = undefined;
@@ -1451,8 +1451,8 @@ test "ownership handoff copies, verifies, then deletes one namespace" {
     try src.put("\x00__raft__/term", "t");
     try src.put("other/k", "untouched");
 
-    // Migrate what node 3 (the joiner) now owns: copy, verify, delete.
-    // Keys still owned by 1/2 stay exactly where they are.
+    // 迁移node 3（加入者）现在拥有的内容：复制、验证、删除。
+    // 1/2 仍然拥有的钥匙仍保留在原来的位置。
     var batch = try collectHandoffKeys(gpa, src, &new, 3, "u/");
     defer batch.deinit(gpa);
     try std.testing.expect(batch.stats.collected > 0);
@@ -1460,15 +1460,15 @@ test "ownership handoff copies, verifies, then deletes one namespace" {
     try applyHandoffKeys(dst, gpa, &batch);
     try verifyHandoffKeys(dst, gpa, &batch);
     try deleteHandoffKeys(src, gpa, &batch);
-    // Postconditions: nothing owned by 3 remains at the source;
-    // everything collected verifies at the destination; control and
-    // foreign-namespace keys never moved.
+    // 后置条件： 3 拥有的任何内容都不会保留在源中；
+    // 收集到的所有物品均在目的地进行验证；控制和
+    // 外部命名空间键从未移动。
     const rest = try src.scan(gpa, "u/");
     defer kv_mod.freeKVs(gpa, rest);
     for (rest) |*kv| {
         try std.testing.expect(new.ownerForKey(kv.key) != 3);
     }
-    // Untouched keys plus moved keys account for the whole namespace.
+    // 未触及的键加上移动的键占据了整个命名空间。
     const at_dst = try dst.scan(gpa, "u/");
     defer kv_mod.freeKVs(gpa, at_dst);
     try std.testing.expectEqual(@as(usize, 24), rest.len + at_dst.len);

@@ -1,4 +1,4 @@
-//! Raft core scalar types (toydb `raft` module analogue).
+//! Raft 核心标量类型（toydb `raft` 模块对应物）。
 //! 比喻：这些类型是 Raft 的“字母表”——整套协议只认这几个编号,
 //! 就像国际象棋只认王后/车/象,规则复杂但棋子种类极少。
 //!
@@ -31,77 +31,76 @@
 //! # ConfChange 物理布局 (偏移/字节宽, wire 与 persist 共用)
 //!
 //!    +--------+----------+-----------------+-----------------+
-//!    | op     | node     | addrlen (varint)| addr (addrlen)  |
-//!    | 1 B    | 8 B LE   | 1~10 B          | addrlen B       |
+//! |操作| node |地址长度（变体）|地址（地址长度）|
+//! | 1 乙 | 8 B LE | 1~10乙 |地址长度 B |
 //!    +--------+----------+-----------------+-----------------+
-//!    0        1          9                 9+varint  ... EOF
+//! 0 1 9 9+varint ... EOF
 //!
 //!    op: 1 = add, 2 = remove. add 要求 addr 非空且 <= 256 字节;
 //!    remove 要求 addr 为空。node == 0 永远非法。
 //!
 //! # Entry 物理布局 (内存; wire/persist 各有 framing,见对应模块)
 //!
-//!    Entry { index: u64, term: u64, command: ?[]u8, conf: ?ConfChange }
+//! 条目 { index: u64, term: u64, 命令: ?[]u8, conf: ?ConfChange }
 //!    载荷三选一: command==null && conf==null => noop (leader 选举标记);
 //!                command!=null            => 已复制的客户端 op;
 //!                conf!=null               => 成员变更 (command 必为 null)。
 
 const std = @import("std");
 
-/// Address of a cluster member (`1..=cluster_size`).
+/// 集群成员地址（`1..=cluster_size`）。
 pub const NodeID = u64;
 
-/// Reserved pseudo-ID meaning "the local test client", used as `reply_to`
-/// for client requests injected directly into a node.
+/// 保留的伪 ID，表示“本地测试客户端”，用作直接注入节点的客户端请求的 `reply_to`。
 pub const local_client: NodeID = 0;
 
-/// Monotonic term number (`0` = pre-vote).
+/// 单调递增的任期号（`0` = pre-vote）。
 pub const Term = u64;
 
-/// 1-based log position (`0` = "no entry / null index").
+/// 1-based 日志位置（`0` = “无条目 / null index”）。
 pub const Index = u64;
 
-/// Read-index sequence number for linearizable reads.
+/// 线性化读取的读索引序列号。
 pub const ReadSequence = u64;
 
-/// Client request identifier assigned by the harness (toydb uses UUIDs;
-/// a cluster-wide counter is enough for deterministic simulation).
+/// 由 harness 分配的客户端请求标识符（toydb 使用 UUID；
+/// 对确定性仿真而言，集群级计数器已足够）。
 pub const RequestID = u64;
 
-/// Membership-change operation: exactly one voter per entry (etcd-style
-/// single-step; overlapping changes are rejected at propose time because
-/// concurrent majorities can elect two leaders).
+/// 成员变更操作：每个条目恰好一个 voter（etcd 风格
+/// 单步；重叠变更在 propose 时被拒绝，因为
+/// 并发多数派可能选出两个 leader）。
 pub const ConfOp = enum(u8) {
     add = 1,
     remove = 2,
 };
 
-/// Maximum address bytes in a conf change (operator-provided "ip:port"
-/// text, opaque to consensus; the transport validates parseability).
-/// Caps log bloat from a malicious/buggy leader stuffing addresses.
+/// conf change 中地址的最大字节数（操作员提供的 "ip:port"
+/// 文本，对 consensus 不透明；传输层校验可解析性）。
+/// 限制恶意/有 bug 的 leader 塞地址导致的日志膨胀。
 pub const max_conf_addr: usize = 256;
 
-/// One membership change (owned addr). Serialized forms (wire has=2,
-/// persist magic row) share this layout: op u8 ++ node u64 LE ++
-/// addrlen uvarint ++ addr. Strict on both ends: add requires a non-empty
-/// address, remove requires an empty one, node 0 is never valid.
+/// 一次成员变更（owned addr）。序列化形式（wire has=2，
+/// persist magic row）共享此布局：op u8 ++ node u64 LE ++
+/// addrlen uvarint ++ addr。两端严格：add 要求非空地址，
+/// remove 要求空地址，node 0 永不合法。
 pub const ConfChange = struct {
     op: ConfOp,
     node: NodeID,
-    addr: []u8, // owned; meaningful (non-empty) only for add
+    addr: []u8, // owned; 仅 add 时有意义（非空）
 
-    /// Free owned addr and poison self.
+    /// 释放 owned addr 并 poison self。
     pub fn deinit(self: *ConfChange, allocator: std.mem.Allocator) void {
         allocator.free(self.addr);
         self.* = undefined;
     }
 
-    /// Deep copy (owned addr).
+    /// 深拷贝（owned addr）。
     pub fn clone(self: *const ConfChange, allocator: std.mem.Allocator) !ConfChange {
         return .{ .op = self.op, .node = self.node, .addr = try allocator.dupe(u8, self.addr) };
     }
 
-    /// Owned encoded bytes (for wire/persist payloads).
+    /// owned 的编码字节（用于 wire/persist 载荷）。
     pub fn encode(self: *const ConfChange, allocator: std.mem.Allocator) ![]u8 {
         if (self.node == 0) return error.Corruption;
         if (self.addr.len > max_conf_addr) return error.Corruption;
@@ -113,7 +112,7 @@ pub const ConfChange = struct {
         var nb: [8]u8 = undefined;
         std.mem.writeInt(u64, &nb, self.node, .little);
         try out.appendSlice(allocator, &nb);
-        // uvarint writer (no util import in this leaf module).
+        // uvarint writer（本叶子模块无 util 导入）。
         var n = self.addr.len;
         while (n >= 0x80) {
             try out.append(allocator, @as(u8, @truncate(n & 0x7f)) | 0x80);
@@ -124,7 +123,7 @@ pub const ConfChange = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    /// Decode + validate into an owned value.
+    /// 解码 + 校验为 owned 值。
     pub fn decode(allocator: std.mem.Allocator, buf: []const u8) !ConfChange {
         if (buf.len < 10) return error.Corruption;
         const op: ConfOp = std.enums.fromInt(ConfOp, buf[0]) orelse return error.Corruption;
@@ -150,44 +149,44 @@ pub const ConfChange = struct {
     }
 };
 
-/// One voting member + its dial address (owned addr, opaque to consensus).
+/// 一个投票成员及其拨号地址（owned addr，对 consensus 不透明）。
 pub const Voter = struct {
     id: NodeID,
-    addr: []u8, // owned; empty in the simulator (in-process delivery)
+    addr: []u8, // owned; 模拟器中为空（进程内投递）
 
-    /// Free owned addr and poison self.
+    /// 释放 owned addr 并 poison self。
     pub fn deinit(self: *Voter, allocator: std.mem.Allocator) void {
         allocator.free(self.addr);
         self.* = undefined;
     }
 };
 
-/// Reserved first byte for client-submitted commands. The persisted Raft
-/// log uses this prefix for internal records (membership changes); a
-/// client command starting with it would be misread after a restart, so
-/// `Node.appendAndReplicate` rejects such commands loudly at admission.
-/// Never valid in user traffic (the KV codecs emit leading kinds 0/1/2).
+/// 客户端提交命令保留的首字节。持久化的 Raft
+/// 日志用此前缀表示内部记录（成员变更）；若客户端命令
+/// 以此前缀开头，重启后会被误读，因此 `Node.appendAndReplicate`
+/// 在准入时大声拒绝此类命令。
+/// 用户流量中永远不合法（KV codecs 发出的 leading kinds 为 0/1/2）。
 pub const reserved_cmd_byte: u8 = 0xFF;
 
-/// One replicated log entry. Exactly one payload arm is set: noop (both
-/// null), op (command), or membership change (conf). The `conf` default
-/// keeps every existing constructor compiling; validation (`validate`)
-/// runs at append/decode boundaries so no invalid combination travels.
+/// 一条复制日志条目。恰好一个载荷分支被设置：noop（两者
+/// 皆 null）、op（command）或成员变更（conf）。`conf` 默认值
+/// 使所有现有构造器都能编译；校验（`validate`）
+/// 在 append/decode 边界运行，因此不会有非法组合传播。
 pub const Entry = struct {
     index: Index,
     term: Term,
-    command: ?[]u8, // owned; null = noop (when conf is also null)
-    conf: ?ConfChange = null, // owned; set = membership change
+    command: ?[]u8, // owned; null = noop（conf 也为 null 时）
+    conf: ?ConfChange = null, // owned; 设置 = 成员变更
 
-    /// Both-arms-set is a bug (noop/op/conf are exclusive); runs at
-    /// append/decode boundaries so no invalid combination travels.
-    /// (Empty-but-present commands keep their legacy meaning: they flow
-    /// to the state machine, which rejects them loudly.)
+    /// both-arms-set 是 bug（noop/op/conf 互斥）；在
+    /// append/decode 边界运行，因此不会有非法组合传播。
+    /// （空但存在的 command 保留其旧语义：它们流向
+    /// 状态机，状态机大声拒绝它们。）
     pub fn validate(self: *const Entry) !void {
         if (self.command != null and self.conf != null) return error.Corruption;
     }
 
-    /// Deep copy.
+    /// 深拷贝。
     pub fn clone(self: *const Entry, allocator: std.mem.Allocator) !Entry {
         return .{
             .index = self.index,
@@ -197,14 +196,14 @@ pub const Entry = struct {
         };
     }
 
-    /// Free owned command/conf and poison self.
+    /// 释放 owned command/conf 并 poison self。
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         if (self.command) |c| allocator.free(c);
         if (self.conf) |*cf| cf.deinit(allocator);
         self.* = undefined;
     }
 
-    /// True for membership-change entries.
+    /// 是否为成员变更条目。
     pub fn isConf(self: *const Entry) bool {
         return self.conf != null;
     }
@@ -237,20 +236,20 @@ test "conf change codec roundtrips with validation" {
     try std.testing.expectEqual(ConfOp.add, back.op);
     try std.testing.expectEqual(@as(NodeID, 4), back.node);
     try std.testing.expectEqualStrings("127.0.0.1:9004", back.addr);
-    // Empty addr on add, nonempty on remove, node 0: all corruption.
+    // add 时空地址、remove 时非空地址、node 0：全部 corruption。
     var bad_add = ConfChange{ .op = .add, .node = 1, .addr = try gpa.dupe(u8, "") };
     defer bad_add.deinit(gpa);
     try std.testing.expectError(error.Corruption, bad_add.encode(gpa));
     for ([_][]const u8{ &.{}, &.{1}, &.{ 9, 1, 0, 0, 0, 0, 0, 0, 0, 0 }, &.{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }) |t| {
         try std.testing.expectError(error.Corruption, ConfChange.decode(gpa, t));
     }
-    // Truncated address and trailing garbage both fail closed.
+    // 截断的地址与尾部垃圾都会 fail closed。
     const trunc = [_]u8{ 1, 2, 0, 0, 0, 0, 0, 0, 0, 5, 'a', 'b' };
     try std.testing.expectError(error.Corruption, ConfChange.decode(gpa, &trunc));
     const trailing = try std.mem.concat(gpa, u8, &.{ enc, "zz" });
     defer gpa.free(trailing);
     try std.testing.expectError(error.Corruption, ConfChange.decode(gpa, trailing));
-    // Entry arms are exclusive.
+    // Entry 的各分支互斥。
     var both = Entry{ .index = 1, .term = 1, .command = try gpa.dupe(u8, "x"), .conf = .{ .op = .add, .node = 2, .addr = try gpa.dupe(u8, "a") } };
     defer both.deinit(gpa);
     try std.testing.expectError(error.Corruption, both.validate());

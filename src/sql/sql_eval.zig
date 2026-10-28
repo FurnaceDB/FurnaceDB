@@ -289,7 +289,7 @@ pub fn likeMatch(s: []const u8, pat: []const u8) bool {
 }
 
 /// evalIn: evaluate `x IN (...)` / `NOT IN` with three-valued semantics.
-/// A definite equality wins; otherwise NULL if any operand was NULL, else false.
+/// 一旦存在确定相等就胜出；否则若任一操作数为 NULL 则为 NULL，否则为 false。
 pub fn evalIn(
     gpa: std.mem.Allocator,
     e: *parse.Expr,

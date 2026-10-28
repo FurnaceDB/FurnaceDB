@@ -1,58 +1,58 @@
-//! Synchronous primary-backup replication over furnace DBs.
+//! 通过熔炉 DBs 进行同步主备复制。
 //!
-//! # 为什么主备 (primary-backup)
+//! #为什么主备（主备）
 //!
-//! 一个主节点执行写并按序转发给备;写按 ack 策略确认,读走主 (稳定主
-//! 下 linearizable) 或任意节点 (stale)。比链式复制更少跳数:主直接扇
-//! 出到备,延迟 O(1) 而非 O(N),代价是主是单点——主挂了要 failover。
+//! 一个主节点执行写并按顺序转发给备;写按策略确认,读走主(稳定主
+//! 下线性化）或任意节点（stale）。比链式复制更少跳数：主直接扇区
+//! 出到备，延迟O(1)又O(N)，代价是主是单点——主挂了要故障转移。
 //!
 //! # 比喻:主管与副主管
 //!
-//! 主管 (primary) 决定一切并抄送副主管 (backup);副主管只记录,不决策。
-//! 主管出事,副主管里"抄得最全"的接任——这就是 promote-max。
+//! 主管 (primary) 决定一切并抄送副主管 (backup); 副主管只记录,不决策。
+//! 主管出事，副主管里“抄得最全”的接任——这就是promote-max。
 //!
-//! One primary executes writes and forwards them in order to backups.
-//! A write is acked per the ack policy; reads go to the primary
-//! (linearizable under a stable primary) or to any node (stale).
+//! 一个主节点执行写入并转发它们以进行备份。
+//! 根据确认策略对写入进行确认；读取到初级
+//! （在稳定的初级下可线性化）或任何node（陈旧）。
 //!
-//! Ack policies (chosen at `open`, fixed for the cluster lifetime):
-//! * `.all` — every member applied (down member blocks writes with
-//!   `error.NodeDown` until `rejoin`). Zero acked-write loss on failover,
-//!   lowest availability: the classic CP corner.
-//! * `.majority` — primary + enough backups for 2-of-3 applied. Survives
-//!   one failure without blocking, but failover MUST promote the live
-//!   backup with the highest applied seq (`failover` does exactly that).
+//! Ack 策略（在 `open` 选择，在集群生命周期内固定）：
+//! * `.all` — 应用的每个成员（向下成员块写入
+//! `error.NodeDown` 直到 `rejoin`)。故障转移时零确认写入丢失，
+//! 最低可用性：经典的CP角。
+//! * `.majority` — 主要 + 足够的备份，可供 3 中的 2 所应用。幸存下来
+//! 一次失败不阻塞，但故障转移MUST促进直播
+//! 使用最高应用的 seq 进行备份（`failover` 正是这样做的）。
 //!
-//! # 物理布局:ack 计数与 applied 索引
+//! # 物理布局：ack计数与应用索引
 //!
-//!    primary applied seq S  ──fan-out──►  backup1 applied (<=S)
-//!                                      └►  backup2 applied (<=S)
-//!    acked 当且仅当 live backups 数 + 1 >= need
-//!      .all:      need = 3 (全员)
-//!      .majority: need = 2 (主 + 1 备)
+//! 主要应用的 seq S ──扇出──► 备份 1 应用 (<=S)
+//! └► 已应用备份2 (<=S)
+//! acked 当且仅当实时备份数 + 1 >= need
+//! .all：需要= 3（全体成员）
+//! .majority: 需要 = 2 (主 + 1 备)
 //!
-//! Why promote-max is safe (single failure, in-order delivery): an acked
-//! write sits on the primary plus some backup B. If the primary dies, B is
-//! live; the promoted node has applied >= B's seq, and in-order delivery
-//! means "applied N" implies "has 1..N" — so it has every acked write.
-//! Two simultaneous failures break this (documented, tested as an error,
-//! never as silent loss).
+//! 为什么promote-max是安全的（单一失败，按顺序交付）：一个确认
+//! 写入位于主节点和一些备份 B 上。如果主节点死亡，B 会被删除
+//! 居住;提升的node已应用> = B的seq，并且按顺序交付
+//! 意味着“应用 N”意味着“有 1..N”——因此它具有每个已确认的写入。
+//! 两个同时发生的故障打破了这一点（记录、测试为错误，
+//! 从来没有像无声的损失）。
 //!
-//! Failure model: fail-stop (same as `chain.zig`). A partitioned ex-primary
-//! plus a new primary would split-brain; these protocols have no fencing
-//! tokens — Raft (`raft_*`) owns partitions.
+//! 故障模型：故障停止（与`chain.zig`相同）。分区前小学
+//! 再加上一个新的初级会出现裂脑；这些协议没有防护
+//! 令牌 — Raft (`raft_*`) 拥有分区。
 //!
 //! 明确不做
-//!   - 不做网络分区 fencing (Raft 的事);
-//!   - 不做自动 failover (failover 是 operator 显式调用);
-//!   - 不做部分 ack 后继续 (NoQuorum 就是 loudly 拒绝);
-//!   - 不做多主 (primary 唯一, kill 后 null 直到 failover).
+//! - 不做网络分区击剑（Raft的事）；
+//! - 不做自动故障转移（故障转移是操作员显式调用）；
+//! - 不做部分 ack 后继续 (NoQuorum 就是大声拒绝);
+//! - 不做多主（primary 唯一，kill 后 null 直到故障转移）。
 //!
 //! 不变量
-//!   - primary 唯一或 null, 永不出现两个 primary;
-//!   - acked 写在单故障下 survivor 必然持有 (promote-max);
-//!   - applied 索引只单调递增, 与 journal 前缀一致;
-//!   - epoch 只单调递增 (EpochRegression).
+//! -primary 唯一或 null，从不出现两个primary；
+//! - 确认在单故障下写幸存者必然持有（promote-max）；
+//! - 应用索引只单调递增，与期刊相邻一致；
+//! - epoch只单调递增(EpochRegression)。
 
 const std = @import("std");
 const core = @import("repl_core.zig");
@@ -60,30 +60,30 @@ const kv_mod = @import("../kv/kv.zig");
 const db_mod = @import("../kv/db.zig");
 const util = @import("../kv/util.zig");
 
-/// Node identifier (alias of core.NodeID).
+/// Node 标识符（core.NodeID 的别名）。
 pub const NodeID = core.NodeID;
-/// Op sequence (alias of core.Seq).
+/// 操作序列（core.Seq 的别名）。
 pub const Seq = core.Seq;
 
-/// Ack policy, fixed at `open`.
+/// 确认策略，固定为`open`。
 pub const AckPolicy = enum {
-    /// Every member applied (down member blocks writes).
+    /// 每个成员都应用（向下成员块写入）。
     all,
-    /// Primary + majority of 3 applied (survives one failure).
+    /// 应用了主要 + majority 3 个（在一次失败后幸存下来）。
     majority,
 };
 
-/// Write receipt: durable per the ack policy.
+/// 写收据：根据确认策略持久。
 pub const Receipt = struct {
     seq: Seq,
     primary: NodeID,
 };
 
-/// Primary-backup cluster. Owns DBs, dirs and the journal.
+/// 主备集群。拥有DBs、目录和日志。
 pub const PBCluster = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    base_dir: []u8, // owned
+    base_dir: []u8, // 拥有的
     primary: ?NodeID,
     dbs: std.AutoHashMapUnmanaged(NodeID, *db_mod.DB),
     dirs: std.AutoHashMapUnmanaged(NodeID, []u8),
@@ -91,7 +91,7 @@ pub const PBCluster = struct {
     policy: AckPolicy,
     journal: core.Journal,
 
-    /// Open 3 replicas (`1..=3`, primary=1) under `base_dir`.
+    /// 在`base_dir`下打开3个副本（`1..=3`，主=1）。
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -159,7 +159,7 @@ pub const PBCluster = struct {
         self.journal.deinit();
     }
 
-    /// Close all DBs and free owned memory (call once).
+    /// 关闭所有DBs并释放拥有的内存（调用一次）。
     pub fn close(self: *PBCluster) void {
         const alloc = self.allocator;
         self.closeParts();
@@ -167,7 +167,7 @@ pub const PBCluster = struct {
         alloc.destroy(self);
     }
 
-    /// Live primary, if any (null after `kill(primary)` until `failover`).
+    /// 活动主要，如果有的话（`kill(primary)`之后为空，直到`failover`）。
     pub fn livePrimary(self: *PBCluster) ?NodeID {
         const p = self.primary orelse return null;
         if (self.down.contains(p)) return null;
@@ -175,14 +175,14 @@ pub const PBCluster = struct {
         return p;
     }
 
-    /// Applied seq of one node (0 when down/unknown).
+    /// 应用 1 node 的 seq（当关闭/未知时为 0）。
     pub fn appliedIndex(self: *PBCluster, id: NodeID) Seq {
         const db = self.dbs.get(id) orelse return 0;
         if (self.down.contains(id)) return 0;
         return core.readApplied(kv_mod.fromDb(db), self.allocator) catch 0;
     }
 
-    /// Live backup ids (excludes primary and down nodes), ascending.
+    /// 实时备份 ID（不包括主节点和故障节点），升序。
     fn liveBackups(self: *PBCluster, buf: *[3]NodeID) []NodeID {
         var n: usize = 0;
         var id: NodeID = 1;
@@ -196,11 +196,11 @@ pub const PBCluster = struct {
         return buf[0..n];
     }
 
-    /// Policy gate, checked BEFORE journaling: a refused write leaves no
-    /// trace anywhere (not even on the primary), so the journal only ever
-    /// holds ops applied on all live members — live nodes can never see a
-    /// seq gap. `.all` with any member down refuses with `error.NodeDown`;
-    /// `.majority` only needs a live primary (2-of-3 follows).
+    /// 策略门，检查BEFORE日志：拒绝写入留下没有
+    /// 跟踪任何地方（甚至不在主数据库上），因此日志只
+    /// 保留应用于所有活动成员的操作 - 活动节点永远看不到
+    /// 序列间隙。 `.all` 任何成员向下拒绝`error.NodeDown`；
+    /// `.majority` 只需要一个实时主选（接下来是 3 个中的 2 个）。
     fn checkPolicy(self: *PBCluster) !NodeID {
         const p = self.livePrimary() orelse return error.NoPrimary;
         if (self.policy == .all) {
@@ -212,15 +212,15 @@ pub const PBCluster = struct {
         return p;
     }
 
-    /// Replicated write: primary applies first, then live backups in order;
-    /// ack per policy. Down backups (majority policy) miss the op and catch
-    /// up via `rejoin` replay; live members move in lockstep.
+    /// 复制写入：首先应用主库，然后按顺序应用实时备份；
+    /// 每个策略确认。向下备份（majority 策略）错过操作并捕获
+    /// 通过`rejoin`重播；现场成员步调一致。
     pub fn write(self: *PBCluster, key: []const u8, value: []const u8) !Receipt {
         const p = try self.checkPolicy();
         const op = try self.journal.appendSet(key, value);
         try core.applyOp(kv_mod.fromDb(self.dbs.get(p).?), op, self.allocator);
         var buf: [3]NodeID = undefined;
-        var acked: usize = 1; // primary applied
+        var acked: usize = 1; // 主要应用
         for (self.liveBackups(&buf)) |id| {
             try core.applyOp(kv_mod.fromDb(self.dbs.get(id).?), op, self.allocator);
             acked += 1;
@@ -233,7 +233,7 @@ pub const PBCluster = struct {
         return .{ .seq = op.seq, .primary = p };
     }
 
-    /// Replicated delete.
+    /// 重复删除。
     pub fn delete(self: *PBCluster, key: []const u8) !Receipt {
         const p = try self.checkPolicy();
         const op = try self.journal.appendDel(key);
@@ -252,35 +252,35 @@ pub const PBCluster = struct {
         return .{ .seq = op.seq, .primary = p };
     }
 
-    /// Linearizable read from the live primary (stable-primary assumption).
+    /// 从实时主库中线性化读取（稳定主库假设）。
     pub fn read(self: *PBCluster, key: []const u8) !?[]u8 {
         const p = self.livePrimary() orelse return error.NoPrimary;
         return core.readLocal(kv_mod.fromDb(self.dbs.get(p).?), self.allocator, key);
     }
 
-    /// Possibly-stale read from any live node.
+    /// 从任何实时 node 读取的内容可能已过时。
     pub fn readStale(self: *PBCluster, id: NodeID, key: []const u8) !?[]u8 {
         if (self.down.contains(id)) return error.UnknownNode;
         const db = self.dbs.get(id) orelse return error.UnknownNode;
         return core.readLocal(kv_mod.fromDb(db), self.allocator, key);
     }
 
-    /// Crash a node (disk kept for `rejoin`).
+    /// 使node崩溃（为`rejoin`保留的磁盘）。
     pub fn kill(self: *PBCluster, id: NodeID) !void {
         const kv = self.dbs.fetchRemove(id) orelse return error.UnknownNode;
         kv.value.close();
         try self.down.put(self.allocator, id, {});
     }
 
-    /// Failover: promote the live backup with the highest applied seq,
-    /// fencing the generation forward first. Preserves every acked write
-    /// under a single failure (see header). `new_epoch` plays the same
-    /// role as in `ChainCluster.reconfigure`: superseded-generation writes
-    /// from the ex-primary are rejected, not merged.
+    /// 故障转移：提升具有最高应用 seq 的实时备份，
+    /// 首先击剑一代人。保留每个已确认的写入
+    /// 在单一故障下（参见标题）。 `new_epoch` 玩得一样
+    /// `ChainCluster.reconfigure` 中的角色：被取代的一代写入
+    /// 来自前初选的被拒绝，而不是合并。
     pub fn failover(self: *PBCluster, new_epoch: u64) !NodeID {
         try self.journal.bumpEpoch(new_epoch);
-        // Fence live members to the new generation (same reasoning as
-        // ChainCluster.reconfigure: monotonicity over atomicity).
+        // 将现场成员隔离到新一代（与
+        // ChainCluster.reconfigure：单调性高于原子性）。
         var fit = self.dbs.iterator();
         while (fit.next()) |kv| {
             if (self.down.contains(kv.key_ptr.*)) continue;
@@ -304,10 +304,10 @@ pub const PBCluster = struct {
         return winner;
     }
 
-    /// Rejoin a killed node: reopen and replay the missed suffix in order
-    /// (same EpochRegression guard as the chain path: moved disks fail
-    /// loudly instead of merging; no pre-set — per-op monotonic adoption
-    /// converges cross-generation suffixes).
+    /// 重新加入被杀死的node：重新打开并按顺序重播错过的后缀
+    /// （与链路径相同的 EpochRegression 防护：移动的磁盘失败
+    /// 大声而不是合并；没有预设——每个操作单调采用
+    /// 收敛跨代后缀）。
     pub fn rejoin(self: *PBCluster, id: NodeID) !void {
         if (self.dbs.contains(id)) return error.AlreadyUp;
         _ = self.down.fetchRemove(id);
@@ -350,7 +350,7 @@ test "pb all: writes hit every node, primary reads" {
         const rcpt = try c.write(k, v);
         try std.testing.expectEqual(@as(Seq, i + 1), rcpt.seq);
         try std.testing.expectEqual(@as(NodeID, 1), rcpt.primary);
-        // All-policy: every node applied before the ack.
+        // 全策略：每个 node 在确认之前应用。
         var id: NodeID = 1;
         while (id <= 3) : (id += 1) {
             try std.testing.expectEqual(@as(Seq, i + 1), c.appliedIndex(id));
@@ -376,10 +376,10 @@ test "pb all blocks on down backup until rejoin" {
     }
     _ = try c.write("k", "v1");
     try c.kill(3);
-    // Refuse rather than ack partially: the classic sync-replication
-    // availability hit, surfaced as an error, never silent divergence.
+    // 拒绝而不是部分确认：经典的同步复制
+    // 可用性受到打击，以错误的形式出现，从来没有无声的分歧。
     try std.testing.expectError(error.NodeDown, c.write("k", "v2"));
-    // Atomic refusal: nothing applied anywhere, journal untouched.
+    // 原子拒绝：任何地方都没有应用任何内容，日志未受影响。
     try std.testing.expectEqual(@as(Seq, 1), c.appliedIndex(1));
     try std.testing.expectEqual(@as(Seq, 1), c.journal.lastSeq());
     try c.rejoin(3);
@@ -407,15 +407,15 @@ test "pb majority survives one failure, failover keeps acked writes" {
         const v = try std.fmt.bufPrint(&vb, "mv{d}", .{i});
         _ = try c.write(k, v);
     }
-    // One backup down: majority writes still ack.
+    // 一项备份下来：majority 仍然写入 ack。
     try c.kill(3);
     _ = try c.write("mk006", "mv6");
-    // Primary dies: promote the max-applied live backup; every acked
-    // write survives (single-failure argument in the header).
+    // Primary die：提升max-applied live backup；每个确认
+    // write 仍然存在（标头中的单一失败参数）。
     try c.kill(1);
     try std.testing.expect(c.livePrimary() == null);
     const p1 = try c.failover(2);
-    try std.testing.expect(p1 == 2); // node 2 saw everything
+    try std.testing.expect(p1 == 2); // node 2 看到了一切
     var j: usize = 0;
     while (j < 7) : (j += 1) {
         var kb: [32]u8 = undefined;
@@ -426,7 +426,7 @@ test "pb majority survives one failure, failover keeps acked writes" {
         defer if (got) |x| gpa.free(x);
         try std.testing.expectEqualStrings(want, got.?);
     }
-    // Both dead nodes rejoin and converge.
+    // 两个死亡节点重新连接并汇聚。
     try c.rejoin(1);
     try c.rejoin(3);
     try std.testing.expectEqual(c.appliedIndex(2), c.appliedIndex(1));
@@ -455,9 +455,9 @@ test "pb chaos: receipts survive faults under majority" {
     };
     const seed = util.testSeed(io, gpa);
     var rng = Prng{ .s = if (seed == 0) 0x9BAC0A05 else seed *% 0x9e3779b97f4a7c15 };
-    // Exact expectations for acked ops (owned key -> owned value; empty
-    // value marks an acked delete). Keys are used once, so later timed-out
-    // attempts can never overwrite a receipted value.
+    // 对已确认操作的确切期望（拥有的密钥 -> 拥有的值；空
+    // 值标记已确认删除）。密钥使用一次，因此稍后超时
+    // 尝试永远不会覆盖收到的值。
     var expected: std.StringHashMapUnmanaged([]u8) = .empty;
     defer {
         var it = expected.iterator();
@@ -477,8 +477,8 @@ test "pb chaos: receipts survive faults under majority" {
     var cursor: usize = 0;
     var round: usize = 0;
     while (round < 80) : (round += 1) {
-        // Scripted double fault at round 50: primary + backup down, the
-        // write must fail LOUDLY (no partial ack), then both rejoin.
+        // 第 50 轮的脚本双故障：主 + 备份故障，
+        // 写入必须失败LOUDLY（无部分确认），然后两者重新加入。
         if (round == 50) {
             try c.kill(1);
             try c.kill(3);
@@ -497,8 +497,8 @@ test "pb chaos: receipts survive faults under majority" {
             down_count = 0;
             continue;
         }
-        // Two deterministic failovers; receipts must survive. Generations
-        // strictly increase (same-epoch repeats are operator bugs).
+        // 两次确定性故障转移；收据必须保留。几代人
+        // 严格增加（同一纪元重复是操作员错误）。
         if (round == 30 or round == 65) {
             if (c.livePrimary() != null) _ = try c.failover(if (round == 30) 2 else 3);
         }
@@ -515,7 +515,7 @@ test "pb chaos: receipts survive faults under majority" {
             };
             try expected.put(gpa, try gpa.dupe(u8, k), try gpa.dupe(u8, v));
             try touched.put(gpa, try gpa.dupe(u8, k), {});
-            // Read-your-receipt on the primary.
+            // 阅读主设备上的收据。
             const got = try c.read(k);
             defer if (got) |x| gpa.free(x);
             try std.testing.expectEqualStrings(v, got.?);
@@ -549,13 +549,13 @@ test "pb chaos: receipts survive faults under majority" {
                 down_count -= 1;
             }
         } else if (op < 85) {
-            // Spot-check: a live node's applied never exceeds the journal.
+            // 抽查：实时node的应用永远不会超过日志。
             const id: NodeID = @intCast(rng.below(3) + 1);
             if (c.dbs.contains(id) and !c.down.contains(id)) {
                 try std.testing.expect(c.appliedIndex(id) <= c.journal.lastSeq());
             }
         }
-        // Primary honesty: livePrimary agrees with the primary field.
+        // 主要诚实：livePrimary 同意主要领域。
         if (c.livePrimary()) |p| {
             try std.testing.expectEqual(c.primary.?, p);
         } else {
@@ -563,7 +563,7 @@ test "pb chaos: receipts survive faults under majority" {
             try std.testing.expect(c.down.contains(p));
         }
     }
-    // Rejoin stragglers, then verify everything.
+    // 重新加入掉队者，然后验证一切。
     {
         var id: NodeID = 1;
         while (id <= 3) : (id += 1) {
@@ -616,16 +616,16 @@ test "pb failover fences the generation forward" {
     try c.kill(1);
     const p = try c.failover(2);
     try std.testing.expect(p == 2 or p == 3);
-    // Every live member adopted the fenced generation.
+    // 每个活着的成员都收养了被围栏的一代。
     var id: NodeID = 1;
     while (id <= 3) : (id += 1) {
         if (c.down.contains(id)) continue;
         const db = c.dbs.get(id).?;
         try std.testing.expectEqual(@as(u64, 2), try core.readEpoch(kv_mod.fromDb(db), gpa));
     }
-    // ...and replication still flows under the fenced generation
-    // (adopt-forward converges; exact fork rejection is covered in
-    // repl_core with a coincidentally-right seq).
+    // ...复制仍然在受保护的一代下进行
+    // （采用前向收敛；精确的分叉拒绝包含在
+    // repl_core 具有巧合正确的 seq）。
     _ = try c.write("k", "v2");
     const back = try c.read("k");
     defer if (back) |x| gpa.free(x);

@@ -11,8 +11,8 @@
 //!   [, ...] [WHERE e] [GROUP BY e, ...] [HAVING e]
 //!   [ORDER BY e [ASC|DESC], ...] [LIMIT n [OFFSET m | , m]]`
 //!
-//! All AST memory comes from one arena (`Parsed.arena`): a single `deinit`
-//! frees the whole tree. The executor copies anything it persists.
+//! 所有 AST 内存都来自同一个 arena（`Parsed.arena`）：一次 `deinit`
+//! 即释放整棵树。执行器会拷贝它要持久化的任何内容。
 
 const std = @import("std");
 const lex = @import("sql_lex.zig");

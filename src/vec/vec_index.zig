@@ -1,48 +1,48 @@
-//! IVF vector-index layout, training and assignment (pure: `std` only).
+//! IVF vector 索引布局、训练与赋值（pure：仅 `std`）。
 //!
-//! Design: one posting list per centroid, stored as LSM-native prefix keys
-//! so list scans are plain prefix scans and all writes ride the SQL `Sink`
-//! (atomic, txn-aware) like ordinary secondary-index entries.
+//! 设计：每个 centroid 一个 posting list，以 LSM 原生前缀 key 存储
+//! 因此 list 扫描是普通前缀扫描，所有写入经由 SQL `Sink`
+//! （原子、txn-aware）类似普通二级索引条目。
 //!
-//! Key layout under the reserved `\x00__vec__/` prefix (never shared with
-//! SQL data/index scans, so vector keys can neither pollute nor be swept
-//! by them):
-//! * `c/<table>/<iname>`                         centroids image
+//! Key 布局位于保留的 `\x00__vec__/` 前缀下（从不与
+//! SQL 数据/索引扫描，因此 vector key 既不会污染也不会被
+//! 被它们波及）：
+//! * `c/<table>/<iname>`                         centroid 图像
 //! * `p/<table>/<iname>/<list BE u32>/<pkenc>`    posting -> rowkey bytes
-//!   (list `0xFFFFFFFF` is the reserved NULL-vector list)
+//!   （list `0xFFFFFFFF` 是保留的 NULL-vector list）
 //!
-//! Centroids image: nlists uvarint ++ dims u16 LE ++ quant u8 ++ payload.
-//! Centroids change only via REINDEX (atomic swap with rebuilt postings);
-//! delete/update maintenance recomputes the identical key from the row
-//! alone, so posting keys stay valid between rebuilds.
+//! Centroid 图像：nlists uvarint ++ dims u16 LE ++ quant u8 ++ payload。
+//! Centroid 仅通过 REINDEX 变更（原子交换并重建 postings）；
+//! delete/update 维护从行重新计算相同 key
+//! 因此 posting key 在重建之间保持有效。
 //!
-//! Training is seeded-deterministic (SplitMix64, fixed seed): same data +
-//! same params = same centroids on every machine, every run. Empty tables
-//! get deterministic pseudo-centroids (documented: bulk-load BEFORE
-//! CREATE VECTOR INDEX for best recall).
+//! 训练是种子确定性的（SplitMix64，固定 seed）：相同数据 +
+//! 相同参数 = 每台机器、每次运行相同 centroid。空表
+//! 得到确定性伪 centroid（文档：bulk-load BEFORE
+//! CREATE VECTOR INDEX 以获得最佳 recall）。
 
 const std = @import("std");
 const vec_codec = @import("vec_codec.zig");
 
-/// Reserved prefix isolating vector internals from all other keyspaces.
+/// 保留前缀，将 vector 内部与所有其他 keyspace 隔离。
 pub const vec_pfx: []const u8 = "\x00__vec__/";
 
-/// Posting list reserved for NULL-vector rows. NULLs have no distance, but
-/// the engine sorts NULL first in ORDER BY — so an IVF candidate scan must
-/// include them, or indexed queries would silently drop rows the exact path
-/// returns first (not a recall tradeoff: a wrong-row bug). The null list is
-/// scanned alongside the nprobe lists on every accelerated query; ORDER BY
-/// placement stays exact because candidates are always re-sorted.
+/// 为 NULL-vector 行保留的 posting list。NULL 无距离，但
+/// 引擎在 ORDER BY 中 NULL 排最前——因此 IVF 候选扫描必须
+/// 包含它们，否则索引查询会静默丢弃精确路径
+/// 返回 first（不是 recall 取舍：是错行 bug）。null list
+/// 在每次加速查询中与 nprobe lists 一起扫描；ORDER BY
+/// 放置保持精确，因为候选总是重新排序。
 pub const null_list: u32 = std.math.maxInt(u32);
 
-/// Fixed training seed: determinism beats randomness here (reproducible
-/// indexes, reproducible tests, reproducible bugs).
+/// 固定训练 seed：此处确定性胜过随机（可复现
+/// 索引、可复现测试、可复现 bug）。
 pub const train_seed: u64 = 0x564543544F524156; // "VECTORAV" bytes
 
-/// Hard caps (key-space sanity + OOM guards).
+/// 硬上限（key 空间健全性 + OOM 防护）。
 pub const max_lists: u32 = 4096;
 
-/// SplitMix64: tiny deterministic PRNG for training init.
+/// SplitMix64：用于训练初始化的微小确定性 PRNG。
 const SplitMix64 = struct {
     s: u64,
     fn next(self: *SplitMix64) u64 {
@@ -53,12 +53,12 @@ const SplitMix64 = struct {
         return z ^ (z >> 31);
     }
     fn unit(self: *SplitMix64) f64 {
-        // [0,1): top 53 bits.
+        // [0,1)：取高 53 位。
         return @as(f64, @floatFromInt(self.next() >> 11)) / 9007199254740992.0;
     }
 };
 
-/// `c/<table>/<iname>` centroids-image key (owned).
+/// `c/<table>/<iname>` centroid 图像 key（自有）。
 pub fn centroidsKey(gpa: std.mem.Allocator, table: []const u8, iname: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -70,7 +70,7 @@ pub fn centroidsKey(gpa: std.mem.Allocator, table: []const u8, iname: []const u8
     return out.toOwnedSlice(gpa);
 }
 
-/// `p/<table>/<iname>/` posting-list family prefix (owned).
+/// `p/<table>/<iname>/` posting-list family 前缀（自有）。
 pub fn postingFamily(gpa: std.mem.Allocator, table: []const u8, iname: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -83,7 +83,7 @@ pub fn postingFamily(gpa: std.mem.Allocator, table: []const u8, iname: []const u
     return out.toOwnedSlice(gpa);
 }
 
-/// One list's scan prefix: family + list BE u32 + '/' (owned).
+/// 单个 list 的扫描前缀：family + list BE u32 + '/'（自有）。
 pub fn postingPrefix(gpa: std.mem.Allocator, table: []const u8, iname: []const u8, list: u32) ![]u8 {
     const fam = try postingFamily(gpa, table, iname);
     defer gpa.free(fam);
@@ -97,7 +97,7 @@ pub fn postingPrefix(gpa: std.mem.Allocator, table: []const u8, iname: []const u
     return out.toOwnedSlice(gpa);
 }
 
-/// Full posting key: list prefix + pk encoding (owned).
+/// 完整 posting key：list 前缀 + pk 编码（自有）。
 pub fn postingKey(gpa: std.mem.Allocator, table: []const u8, iname: []const u8, list: u32, pkenc: []const u8) ![]u8 {
     const pfx = try postingPrefix(gpa, table, iname, list);
     defer gpa.free(pfx);
@@ -108,14 +108,14 @@ pub fn postingKey(gpa: std.mem.Allocator, table: []const u8, iname: []const u8, 
     return out.toOwnedSlice(gpa);
 }
 
-/// Encode centroids (each dims-long f32) to the image layout (owned):
-/// nlists uvarint ++ dims u16 LE ++ quant u8 ++ payload. The quant tag is
-/// self-describing so a reader never guesses precision; decode cross-checks
-/// it against the catalog definition (divergence = Corruption, loud).
+/// 将 centroid（每行 dims 长的 f32）编码为图像布局（自有）：
+/// nlists uvarint ++ dims u16 LE ++ quant u8 ++ payload。quant tag 是
+/// 自描述，使 reader 绝不猜测精度；解码交叉校验
+/// 与 catalog 定义交叉校验（分歧 = Corruption，大声）。
 pub fn encodeCentroids(gpa: std.mem.Allocator, dims: u16, centroids: []const []const f32, quant: vec_codec.Quant) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    // uvarint writer (vec_codec has none; keep this file std-only).
+    // uvarint writer（vec_codec 没有；保持此文件仅 std）。
     var n = centroids.len;
     while (n >= 0x80) {
         try out.append(gpa, @as(u8, @truncate(n & 0x7f)) | 0x80);
@@ -145,9 +145,9 @@ pub fn encodeCentroids(gpa: std.mem.Allocator, dims: u16, centroids: []const []c
     return out.toOwnedSlice(gpa);
 }
 
-/// Decode a centroids image with full validation: owned f32 matrix
-/// (each row separately allocated; free rows then the slice). Quantized
-/// rows dequantize on load, so training/assignment always see f32.
+/// 解码 centroid 图像并完整校验：自有 f32 矩阵
+///（每行单独分配；先释放行再释放切片）。量化
+/// 行在加载时反量化，因此训练/赋值始终看到 f32。
 pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16, expect_lists: u32, expect_quant: vec_codec.Quant) ![][]f32 {
     var pos: usize = 0;
     var n: usize = 0;
@@ -158,8 +158,8 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
         pos += 1;
         n |= @as(usize, b & 0x7f) << shift;
         if (b < 0x80) break;
-        // u32 needs at most 5 bytes: a continuation past shift 28 means
-        // overflow (checked BEFORE incrementing: u5 itself would wrap).
+        // u32 最多 5 字节：shift 28 后的继续位意味着
+        // 溢出（在递增前检查：u5 自身会回绕）。
         if (shift == 28) return error.Corruption;
         shift += 7;
     }
@@ -172,11 +172,11 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
     if (pos + 1 > buf.len) return error.Corruption;
     const quant: vec_codec.Quant = std.enums.fromInt(vec_codec.Quant, buf[pos]) orelse return error.Corruption;
     pos += 1;
-    // Catalog/image divergence (or a hostile tag) fails here, never as a
-    // silent precision change.
+    // catalog/图像分歧（或恶意 tag）在此失败，绝不作为
+    // 静默精度变化。
     if (quant != expect_quant) return error.Corruption;
-    // Exact-size images are length-checked upfront (trailing garbage is
-    // corruption); sq8 rows have fixed size (10 + dims), checked per row.
+    // 精确大小图像预先做长度检查（尾部垃圾是
+    // corruption）；sq8 行固定大小（10 + dims），逐行检查。
     if (quant == .none) {
         const need = @as(usize, n) * dims * 4;
         if (buf.len - pos != need) return error.Corruption;
@@ -199,9 +199,9 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
                 }
             },
             .sq8 => {
-                // One fixed-size sq8 row image per centroid (10 + dims).
-                // Slice exactly: sq8Decode demands exact length, and the
-                // remainder holds the following rows.
+                // 每个 centroid 一个固定大小 sq8 行图像（10 + dims）。
+                // 精确切片：sq8Decode 要求精确长度，且
+                // 剩余部分容纳后续行。
                 if (buf.len - pos < 10 + dims) return error.Corruption;
                 const qd = try vec_codec.sq8Decode(buf[pos .. pos + 10 + dims]);
                 if (qd.dims != dims) return error.Corruption;
@@ -216,10 +216,10 @@ pub fn decodeCentroids(gpa: std.mem.Allocator, buf: []const u8, expect_dims: u16
     return out.toOwnedSlice(gpa);
 }
 
-/// Release a centroid matrix produced by `train`/`decodeCentroids`: frees
-/// each row then the outer slice. Caller must not use the matrix after.
-/// Why centralized: rows are individually allocated, so a single free would
-/// leak them (allocator-specific lifetime contract).
+/// 释放 `train`/`decodeCentroids` 产出的 centroid 矩阵：释放
+/// 每行再释放外层切片。调用方使用后不得再用矩阵。
+/// 为何集中：行单独分配，因此单次 free 会
+/// 会泄漏它们（allocator 特定的生命周期契约）。
 pub fn freeCentroids(gpa: std.mem.Allocator, centroids: [][]f32) void {
     for (centroids) |r| gpa.free(r);
     gpa.free(centroids);
@@ -263,19 +263,19 @@ fn metricDist(metric: vec_codec.Metric, a: []const f32, b: []const f32) !f64 {
     };
 }
 
-/// Nearest centroid index for one vector (owned f32 row).
-/// A zero-norm cosine encounter scores +inf (never nearest unless
-/// everything is): assignment is internal routing, not a user-visible
-/// value — inventing no error here keeps queries alive, while the SQL
-/// cosine function itself stays loud (see vec_codec).
+/// 单个 vector 的最近 centroid 索引（自有 f32 行）。
+/// 零范数 cosine 遇到时计分 +inf（除非
+/// everything is）：赋值是内部路由，不是用户可见
+/// 值——此处不发明错误以保持查询存活，而 SQL
+/// cosine 函数本身保持大声（见 vec_codec）。
 pub fn assign(metric: vec_codec.Metric, centroids: []const []const f32, vec: []const f32) !u32 {
     if (centroids.len == 0) return error.Corruption;
     var best: u32 = 0;
     var best_d: f64 = std.math.inf(f64);
     for (centroids, 0..) |c, i| {
         if (c.len != vec.len) return error.DimensionMismatch;
-        // Exhaustive (not bare): if a future metric adds an error
-        // variant, this switch fails to compile until routing is decided.
+        // 穷尽（非裸）：若未来 metric 增加错误
+        // 变体，此 switch 在路由决定前无法编译。
         const d = metricDist(metric, c, vec) catch |e| switch (e) {
             error.ZeroNorm => std.math.inf(f64),
         };
@@ -287,13 +287,13 @@ pub fn assign(metric: vec_codec.Metric, centroids: []const []const f32, vec: []c
     return best;
 }
 
-/// Scored list id for nprobe selection.
+/// nprobe 选择用的得分 list id。
 const Scored = struct {
     d: f64,
     i: u32,
 };
 
-/// nprobe nearest lists for a query (owned, ascending distance).
+/// 查询的 nprobe 个最近 list（自有，按距离升序）。
 pub fn nearestLists(
     gpa: std.mem.Allocator,
     metric: vec_codec.Metric,
@@ -307,8 +307,8 @@ pub fn nearestLists(
     defer scored.deinit(gpa);
     for (centroids, 0..) |c, i| {
         if (c.len != query.len) return error.DimensionMismatch;
-        // Zero-norm cosine -> +inf (same routing rule as assign;
-        // exhaustive switch, see assign).
+        // 零范数 cosine -> +inf（与 assign 相同路由规则；
+        // 穷尽 switch，见 assign）。
         const d = metricDist(metric, c, query) catch |e| switch (e) {
             error.ZeroNorm => std.math.inf(f64),
         };
@@ -325,9 +325,9 @@ pub fn nearestLists(
     return out;
 }
 
-/// Train `lists` centroids over canonical vectors (borrowed). Deterministic:
-/// k-means++ seeding + Lloyd iterations, all from `train_seed`. Empty input
-/// yields deterministic pseudo-centroids (documented bulk-load guidance).
+/// 在 canonical vector（借用）上训练 `lists` 个 centroid。确定性：
+/// k-means++ 种子 + Lloyd 迭代，全部来自 `train_seed`。空输入
+/// 产生确定性伪 centroid（文档化的 bulk-load 指南）。
 pub fn train(
     gpa: std.mem.Allocator,
     metric: vec_codec.Metric,
@@ -337,7 +337,7 @@ pub fn train(
 ) ![][]f32 {
     if (lists == 0 or lists > max_lists) return error.BadVectorIndex;
     if (dims == 0 or dims > vec_codec.max_dims) return error.BadVectorIndex;
-    // Materialize rows as f32 (validates every input vector).
+    // 将行物化为 f32（校验每个输入 vector）。
     var rows: std.ArrayList([]f32) = .empty;
     defer {
         for (rows.items) |r| gpa.free(r);
@@ -353,7 +353,7 @@ pub fn train(
         try rows.append(gpa, row);
     }
     var rng = SplitMix64{ .s = train_seed };
-    // Centroid storage (owned working set).
+    // Centroid 存储（自有 working set）。
     var cents: std.ArrayList([]f32) = .empty;
     errdefer {
         for (cents.items) |r| gpa.free(r);
@@ -361,9 +361,9 @@ pub fn train(
     }
     const nl: usize = lists;
     if (rows.items.len == 0) {
-        // No data: deterministic pseudo-centroids (unit-ish for cosine,
-        // uniform(-1,1) otherwise). Recall depends on later data matching
-        // this draw — bulk-load before CREATE for real quality.
+        // 无数据：确定性伪 centroid（cosine 用 unit-ish，
+        // 否则 uniform(-1,1)）。Recall 取决于后续数据匹配
+        // 此次抽取——CREATE 前 bulk-load 以获得真实质量。
         var i: usize = 0;
         while (i < nl) : (i += 1) {
             const row = try gpa.alloc(f32, dims);
@@ -382,13 +382,13 @@ pub fn train(
         }
         return cents.toOwnedSlice(gpa);
     }
-    // k-means++ seeding.
+    // k-means++ 种子。
     {
         const first = rng.next() % rows.items.len;
         try cents.append(gpa, try gpa.dupe(f32, rows.items[first]));
     }
     while (cents.items.len < nl) {
-        // Squared-distance-weighted draw (k-means++ D^2).
+        // 平方距离加权抽取（k-means++ D^2）。
         var total: f64 = 0;
         for (rows.items) |r| {
             var best: f64 = std.math.inf(f64);
@@ -418,7 +418,7 @@ pub fn train(
                 }
             }
         }
-        // Duplicate seeds collapse (identical pick twice): nudge deterministically.
+        // 重复 seed 折叠（相同 pick 两次）：确定性微调。
         var dup = false;
         for (cents.items) |c| {
             if (std.mem.eql(u8, std.mem.sliceAsBytes(c), std.mem.sliceAsBytes(pick))) {
@@ -436,7 +436,7 @@ pub fn train(
             try cents.append(gpa, try gpa.dupe(f32, pick));
         }
     }
-    // Lloyd iterations (capped; early stop on zero moves).
+    // Lloyd 迭代（有上限；零移动时早停）。
     var iter: usize = 0;
     while (iter < 25) : (iter += 1) {
         var counts = try gpa.alloc(usize, nl);
@@ -473,7 +473,7 @@ pub fn train(
 
 test "train separates obvious clusters deterministically" {
     const gpa = std.testing.allocator;
-    // Two tight clusters on the x axis.
+    // x 轴上两个紧密聚类。
     var raw: std.ArrayList([]u8) = .empty;
     defer {
         for (raw.items) |v| gpa.free(v);
@@ -489,17 +489,17 @@ test "train separates obvious clusters deterministically" {
     defer freeCentroids(gpa, c1);
     const c2 = try train(gpa, .l2, 2, raw.items, 2);
     defer freeCentroids(gpa, c2);
-    // Deterministic: identical runs, identical centroids.
+    // 确定性：相同运行、相同 centroid。
     try std.testing.expectEqual(c1.len, c2.len);
     for (c1, c2) |a, b| {
         try std.testing.expectEqualSlices(f32, a, b);
     }
-    // Separated: one centroid near 0, one near 100.
+    // 已分离：一个 centroid 近 0，一个近 100。
     const lo = @min(c1[0][0], c1[1][0]);
     const hi = @max(c1[0][0], c1[1][0]);
     try std.testing.expect(lo < 1);
     try std.testing.expect(hi > 99);
-    // Assignment agrees: nearby points share a list.
+    // 赋值一致：邻近点共享同一 list。
     const q = try vec_codec.encode(gpa, &[_]f32{ 0.02, 0 });
     defer gpa.free(q);
     const qd = try vec_codec.decode(q);
@@ -531,19 +531,19 @@ test "centroid image roundtrips with validation" {
     const back = try decodeCentroids(gpa, img, 2, 2, .none);
     defer freeCentroids(gpa, back);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 2 }, back[0]);
-    // Wrong expectations and truncation fail loudly.
+    // 错误期望与截断大声报错。
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 3, 2, .none));
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 2, 3, .none));
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img[0 .. img.len - 1], 2, 2, .none));
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, &[_]u8{ 9, 9, 9 }, 2, 2, .none));
-    // Quant divergence between catalog and image is loud, never silent.
+    // catalog 与图像的 quant 分歧大声报错，绝不静默。
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, img, 2, 2, .sq8));
 }
 
 test "sq8 centroid images are 4x smaller within tolerance" {
     const gpa = std.testing.allocator;
-    // 32 dims: payload dominates the 10B/row sq8 header (at dims=3 the
-    // header would outweigh the savings — measured, not assumed).
+    // 32 dims：payload 主导每行 10B 的 sq8 头（dims=3 时
+    // 头会超过节省——测量而非假设）。
     var c0: [64]f32 = undefined;
     var c1: [64]f32 = undefined;
     for (&c0, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) - 32;
@@ -553,11 +553,11 @@ test "sq8 centroid images are 4x smaller within tolerance" {
     defer gpa.free(full);
     const small = try encodeCentroids(gpa, 64, &cents, .sq8);
     defer gpa.free(small);
-    // Exact byte math: full = 4 + 2*64*4 = 516, sq8 = 4 + 2*(10+64) = 152.
+    // 精确字节计算：full = 4 + 2*64*4 = 516，sq8 = 4 + 2*(10+64) = 152。
     try std.testing.expect(small.len * 3 < full.len);
     const back = try decodeCentroids(gpa, small, 64, 2, .sq8);
     defer freeCentroids(gpa, back);
-    // Half-a-bin tolerance per component (span/255/2).
+    // 每分量半 bin 容差（span/255/2）。
     for (cents, back) |want, got| {
         var lo = want[0];
         var hi = want[0];
@@ -568,11 +568,11 @@ test "sq8 centroid images are 4x smaller within tolerance" {
         const tol = (hi - lo) / 255.0 / 2.0 + 1e-4;
         for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, tol);
     }
-    // Truncation and tag tampering fail loudly.
+    // 截断与 tag 篡改大声报错。
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, small[0 .. small.len - 1], 64, 2, .sq8));
     const tampered = try gpa.dupe(u8, small);
     defer gpa.free(tampered);
-    // Flip the quant tag byte (position: 1 + 2 for nlists=2 single byte).
+    // 翻转 quant tag 字节（位置：nlists=2 单字节时为 1 + 2）。
     tampered[3] = 7;
     try std.testing.expectError(error.Corruption, decodeCentroids(gpa, tampered, 64, 2, .sq8));
 }

@@ -424,8 +424,8 @@ pub fn encodeIndexCols(list: *std.ArrayList(u8), gpa: std.mem.Allocator, colvals
 }
 
 /// Index entry key: `x/<table>/<iname>/<tagged col vals>/<pkenc>`.
-/// The trailing pk encoding disambiguates non-unique duplicates. The entry
-/// VALUE carries the full row key, so readers never parse entry keys.
+/// 尾部的 pk 编码用于区分非唯一重复项。entry 的 VALUE 携带完整行键，
+/// 因此读取方永远不必解析 entry 键。
 pub fn indexEntryKey(
     gpa: std.mem.Allocator,
     table: []const u8,

@@ -1,13 +1,13 @@
-//! Snappy block-format compression (compatible with golang/snappy,
-//! as used by Pebble/RocksDB table blocks). Raw block encoding only
-//! (no stream identifier/header). zig-modern: explicit allocator,
-//! unmanaged lists, no globals.
+//! Snappy block-format 压缩（兼容 golang/snappy，
+//! 供 Pebble/RocksDB 表块使用）。仅 raw block 编码
+//! （无 stream identifier/header）。zig-modern：显式 allocator，
+//! unmanaged 列表，无全局变量。
 
 const std = @import("std");
 
-/// Hostile-input bound on a single decoded block (our blocks are KBs;
+/// 单个解码 block 的 hostile 输入上界（我们的 block 为 KB 级；
 ///
-/// anything larger is treated as corruption, never allocated).
+/// 更大者视为损坏，绝不分配）。
 const max_decode_bytes: usize = 1 << 30;
 const max_hash_table_bits: u6 = 14;
 const max_hash_table_size: usize = @as(usize, 1) << max_hash_table_bits;
@@ -16,7 +16,7 @@ const min_non_literal_block_size: usize = 1 + 4 + input_margin;
 const max_hash_table_cap: usize = max_hash_table_size;
 
 fn hash4(u: u32, shift: u5) usize {
-    // Snappy hash: (u * 0x1e35a7bd) >> shift, table size 1<<14.
+    // Snappy hash：(u * 0x1e35a7bd) >> shift，表大小 1<<14。
     return @as(usize, (u *% 0x1e35a7bd) >> shift);
 }
 
@@ -48,12 +48,12 @@ fn emitCopyLessThan64(out: *std.ArrayList(u8), gpa: std.mem.Allocator, offset: u
     std.debug.assert(length <= 64);
     std.debug.assert(offset < 65536);
     if (length < 12 and offset < 2048) {
-        // 1-byte copy: 3-bit len-4, 11-bit offset (high 3 in tag, low 8 next).
+        // 1-byte copy：3 位 len-4，11 位 offset（高 3 位在 tag，低 8 位在下一字节）。
         const tag: u8 = @as(u8, @intCast(((length - 4) << 5) | (((offset >> 8) & 0x7) << 2) | 1));
         try out.append(gpa, tag);
         try out.append(gpa, @truncate(offset & 0xff));
     } else {
-        // 2-byte copy: 6-bit len-1, 16-bit LE offset.
+        // 2-byte copy：6 位 len-1，16 位 LE offset。
         const tag: u8 = @as(u8, @intCast(((length - 1) << 2) | 2));
         try out.append(gpa, tag);
         try out.appendSlice(gpa, &[_]u8{ @truncate(offset & 0xff), @truncate((offset >> 8) & 0xff) });
@@ -61,7 +61,7 @@ fn emitCopyLessThan64(out: *std.ArrayList(u8), gpa: std.mem.Allocator, offset: u
 }
 
 fn emitCopyLong(out: *std.ArrayList(u8), gpa: std.mem.Allocator, offset: usize, length: usize) !void {
-    // Emit 64-byte chunks with 2-byte copies, then remainder.
+    // 以 2-byte copy 发射 64 字节块，然后余数。
     var remaining = length;
     while (remaining >= 68) {
         try emitCopyLessThan64(out, gpa, offset, 64);
@@ -76,12 +76,12 @@ fn emitCopyLong(out: *std.ArrayList(u8), gpa: std.mem.Allocator, offset: usize, 
     }
 }
 
-/// Compress using Snappy block format. Returns owned buffer:
-/// varint(uncompressed_len) ++ elements.
+/// 使用 Snappy block 格式压缩。返回拥有所有权的缓冲区：
+/// varint(uncompressed_len) ++ elements。
 pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    // Preamble: uncompressed length as varint.
+    // 前导：未压缩长度 varint。
     var v = input.len;
     while (v >= 0x80) {
         try out.append(allocator, @as(u8, @truncate(v & 0x7f)) | 0x80);
@@ -95,13 +95,13 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     }
 
     const shift: u5 = 32 - max_hash_table_bits;
-    // Heap-allocated: 32KB is too large for (fiber) stacks.
+    // 堆分配：32KB 对（fiber）栈太大。
     const table = try allocator.alloc(u16, max_hash_table_size);
     defer allocator.free(table);
     @memset(table, 0);
-    // next_emit tracks start of pending literal run.
+    // next_emit 跟踪待处理 literal run 的起点。
     var next_emit: usize = 0;
-    // next_hash: skip-ahead (snappy "skip" optimization for incompressible data).
+    // next_hash：skip-ahead（snappy 对不可压数据的 "skip" 优化）。
     var skip: usize = 32;
     var next_hash: usize = 1;
     var s: usize = 1;
@@ -110,11 +110,11 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     while (s < limit) {
         const cur = load32(input, s);
         var candidate: usize = 0;
-        // Step 1: find candidate in hash table.
+        // 步骤 1：在 hash 表中找候选。
         var h = hash4(cur, shift);
         candidate = table[h];
         table[h] = @truncate(s);
-        // Step 2: skip-ahead if no match (fast path for incompressible).
+        // 步骤 2：无匹配则 skip-ahead（不可压数据的快速路径）。
         if (candidate == 0 or load32(input, candidate) != cur) {
             s += 1;
             if (s >= next_hash) {
@@ -122,12 +122,12 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 s = next_hash + skip;
                 next_hash = s;
             } else {
-                // s already incremented; hash next position lazily below.
+                // s 已递增；下方惰性 hash 下一位置。
             }
             continue;
         }
-        // Step 3: found 4-byte match; extend backwards/forwards.
-        // Extend backwards (at most to next_emit).
+        // 步骤 3：找到 4 字节匹配；向后/向前扩展。
+        // 向后扩展（最多到 next_emit）。
         const orig_c: usize = candidate;
         var a = s;
         var b = candidate;
@@ -135,27 +135,27 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             a -= 1;
             b -= 1;
         }
-        // Emit literal [next_emit, a).
+        // 发射 literal [next_emit, a)。
         if (a > next_emit) {
             try emitLiteral(&out, allocator, input[next_emit..a]);
         }
-        // Extend forwards from the ORIGINAL match point (s, orig_c).
-        // Total copy covers [a, s+fwd) with source [b, ...); its length is
-        // backwards extension (s-a) plus forward run from s.
+        // 从原始匹配点 (s, orig_c) 向前扩展。
+        // 总拷贝覆盖 [a, s+fwd)，源为 [b, ...)；长度为
+        // 向后扩展 (s-a) 加上从 s 起的向前 run。
         var fwd: usize = 4;
         while (s + fwd < input.len and orig_c + fwd < input.len and input[s + fwd] == input[orig_c + fwd]) {
             fwd += 1;
-            // Cap single copy at 1<<20 to keep encoder simple (spec allows more
-            // via repeated copies; emitCopyLong chunks anyway).
+            // 单次 copy 上限 1<<20 以保持编码器简单（spec 允许更多
+            // 通过重复 copy；反正 emitCopyLong 会分块）。
             if (fwd >= (1 << 20)) break;
         }
         const match_len = (s - a) + fwd;
         const offset = s - orig_c;
         std.debug.assert(offset == a - b);
-        // Snappy requires offset > 0 and < 65536 for 1/2-byte copies; fall back
-        // to 4-byte copy encoding for huge offsets (rare).
+        // Snappy 要求 1/2-byte copy 的 offset > 0 且 < 65536；回退
+        // 到 4-byte copy 编码处理巨大 offset（罕见）。
         if (offset == 0 or offset >= 65536) {
-            // Emit as literal covering the run (safe fallback).
+            // 作为覆盖该 run 的 literal 发射（安全回退）。
             try emitLiteral(&out, allocator, input[a .. a + match_len]);
             next_emit = a + match_len;
             s = next_emit + 1;
@@ -170,7 +170,7 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         }
         next_emit = a + match_len;
         s = next_emit;
-        // Insert hash for position s-1 (helps next iteration, like ref impl).
+        // 为位置 s-1 插入 hash（帮助下一轮迭代，如参考实现）。
         if (s < limit) {
             h = hash4(load32(input, s - 1), shift);
             table[h] = @truncate(s - 1);
@@ -184,12 +184,12 @@ pub fn encode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Snappy decoding failures.
+/// Snappy 解码失败。
 pub const DecodeError = error{ Corruption, TooLarge };
 
-/// Decode Snappy block format. Returns owned uncompressed buffer.
+/// 解码 Snappy block 格式。返回拥有所有权的未压缩缓冲区。
 pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    // Read preamble varint.
+    // 读取 preamble varint。
     var pos: usize = 0;
     var uncompressed_len: usize = 0;
     var shift: u6 = 0;
@@ -238,7 +238,7 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 pos += 1;
                 if (offset == 0 or offset > written) return error.Corruption;
                 if (written + length > uncompressed_len) return error.Corruption;
-                // Overlapping copy must be byte-wise (memmove semantics).
+                // 重叠拷贝必须按字节（memmove 语义）。
                 var i: usize = 0;
                 while (i < length) : (i += 1) {
                     out[written] = out[written - offset];
@@ -284,7 +284,7 @@ test "snappy empty" {
     const gpa = std.testing.allocator;
     const enc = try encode(gpa, "");
     defer gpa.free(enc);
-    try std.testing.expectEqual(@as(usize, 1), enc.len); // just preamble 0
+    try std.testing.expectEqual(@as(usize, 1), enc.len); // 仅 preamble 0
     const dec = try decode(gpa, enc);
     defer gpa.free(dec);
     try std.testing.expectEqual(@as(usize, 0), dec.len);
@@ -325,7 +325,7 @@ test "snappy roundtrip binary" {
 }
 
 test "snappy known vector (literal-only)" {
-    // Preamble len=3 + tag(len-1=2 => 2<<2=8) + "foo" = 00 03? preamble=3 -> 0x03.
+    // preamble len=3 + tag(len-1=2 => 2<<2=8) + "foo" = 00 03? preamble=3 -> 0x03。
     const gpa = std.testing.allocator;
     const raw = [_]u8{ 0x03, 0x08, 'f', 'o', 'o' };
     const dec = try decode(gpa, &raw);
@@ -335,7 +335,7 @@ test "snappy known vector (literal-only)" {
 
 test "snappy oversized preamble is rejected" {
     const gpa = std.testing.allocator;
-    // Claims 2 GiB output from a 6-byte input: must fail, never allocate.
+    // 声称 6 字节输入解出 2 GiB：必须失败，绝不分配。
     const raw = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x08 };
     try std.testing.expectError(error.TooLarge, decode(gpa, &raw));
 }

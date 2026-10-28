@@ -1,27 +1,27 @@
-//! Compaction file building: pure CPU helpers extracted from `db.zig`.
+//! Compaction 文件构建：从 `db.zig` 提取出的纯 CPU 辅助。
 //!
-//! Why this file exists: `db.zig` (the 2700-line orchestrator) used to own
-//! both compaction *scheduling* (which levels, which files, manifest edits,
-//! threading) and compaction *file building* (size-rolled SST images from a
-//! sorted survivor slice). The latter is pure — no file numbers, no I/O, no
-//! version edits, safe to run on a worker — so it lives here, independently
-//! testable with zero DB state. `db.zig` keeps orchestration and calls in.
+//! 本文件存在的原因：`db.zig`（2700 行 orchestrator）曾同时拥有
+//! compaction *调度*（哪些 level、哪些文件、manifest 编辑、
+//! 线程）与 compaction *文件构建*（从排序后的 survivor 切片生成
+//! size-rolled SST 镜像）。后者是纯的——无文件号、无 I/O、无版本编辑，
+//! 可安全在 worker 上运行——因此放这里，零 DB 状态即可独立测试。
+//! `db.zig` 保留调度并调用之。
 
 const std = @import("std");
 const keys = @import("keys.zig");
 const sstable = @import("sstable.zig");
 const compression_mod = @import("compression.zig");
 
-/// One sorted survivor entry owned by the caller's allocator.
+/// 由调用方 allocator 拥有的一个排序 survivor 条目。
 pub const Entry = struct {
     enc: []u8,
     val: []u8,
 };
 
-/// One finished SSTable image plus its file-metadata inputs, all owned by
-/// the allocator passed to `buildChunkFiles`. The caller (`db.zig`
-/// `publishBuiltFiles`) consumes these: bounds are duped into the version,
-/// bytes are freed after writing.
+/// 一个完成的 SSTable 镜像及其文件元数据输入，全部由传给
+/// `buildChunkFiles` 的 allocator 拥有。调用方（`db.zig` 的
+/// `publishBuiltFiles`）消费它们：边界 dup 进 version，
+/// 字节在写入后释放。
 pub const BuiltFile = struct {
     bytes: []u8,
     smallest: []u8,
@@ -29,7 +29,7 @@ pub const BuiltFile = struct {
     sseq: keys.SequenceNum,
     lseq: keys.SequenceNum,
 
-    /// Free bytes/smallest/largest owned buffers of a built file.
+    /// 释放 built 文件的 bytes/smallest/largest owned 缓冲区。
     pub fn deinit(self: *BuiltFile, gpa: std.mem.Allocator) void {
         gpa.free(self.bytes);
         gpa.free(self.smallest);
@@ -38,9 +38,9 @@ pub const BuiltFile = struct {
     }
 };
 
-/// Knobs for `buildChunkFiles`, projected from `Options` by the caller.
-/// A param object (not four loose args) so new knobs don't churn every
-/// call site and worker-slot struct.
+/// `buildChunkFiles` 的旋钮，由调用方从 `Options` 投影。
+/// 用参数对象（而非四个散落参数）以便新增旋钮不 churn 每个
+/// 调用点与 worker-slot 结构。
 pub const BuildOptions = struct {
     block_size: usize,
     compression: compression_mod.Compression,
@@ -48,8 +48,8 @@ pub const BuildOptions = struct {
     target_file_size: usize,
 };
 
-/// Build size-rolled SSTable images for a sorted survivor slice.
-/// Appends to `out`; on error, entries appended by this call are freed.
+/// 为排序后的 survivor 切片构建 size-rolled SSTable 镜像。
+/// 追加到 `out`；出错时释放本调用追加的条目。
 pub fn buildChunkFiles(
     alloc: std.mem.Allocator,
     opts: BuildOptions,
@@ -129,9 +129,9 @@ pub fn buildChunkFiles(
     }
 }
 
-/// Split sorted survivor indices into <= parts contiguous chunks, snapping
-/// splits forward to user boundaries so no user group straddles files.
-/// Returns owned bound offsets starting with 0 and ending with kept.len.
+/// 将排序后的 survivor 索引切分为 <= parts 个连续 chunk，把切分点
+/// 向前对齐到 user 边界，使没有 user 组跨文件。
+/// 返回 owned 的边界偏移，以 0 开头、以 kept.len 结尾。
 pub fn chunkBounds(
     allocator: std.mem.Allocator,
     owned: []Entry,
@@ -175,14 +175,14 @@ test "chunkBounds snaps splits to user boundaries" {
         }
         owned.deinit(gpa);
     }
-    // Two entries for "a", two for "b" (newest-first per user group).
+    // "a" 两条、"b" 两条（每 user 组 newest-first）。
     for ([_]struct { k: []const u8, s: u64 }{ .{ .k = "a", .s = 2 }, .{ .k = "a", .s = 1 }, .{ .k = "b", .s = 2 }, .{ .k = "b", .s = 1 } }) |e| {
         try owned.append(gpa, try makeEntry(gpa, e.k, e.s));
     }
     const kept = [_]usize{ 0, 1, 2, 3 };
     var bounds = try chunkBounds(gpa, owned.items, &kept, 2);
     defer bounds.deinit(gpa);
-    // Must split between user groups, never inside one.
+    // 必须在 user 组之间切分，绝不切在组内。
     try std.testing.expectEqualSlices(usize, &[_]usize{ 0, 2, 4 }, bounds.items);
 }
 
@@ -210,7 +210,7 @@ test "buildChunkFiles rolls by size with valid bounds" {
         for (out.items) |*f| f.deinit(gpa);
         out.deinit(gpa);
     }
-    // Tiny target forces multiple output files.
+    // 极小目标迫使产生多个输出文件。
     try buildChunkFiles(gpa, .{ .block_size = 256, .compression = .none, .zstd_level = 3, .target_file_size = 16 }, owned.items, kept.items, &out);
     try std.testing.expect(out.items.len > 1);
     for (out.items) |f| {
@@ -222,27 +222,25 @@ test "buildChunkFiles rolls by size with valid bounds" {
 }
 
 // ---------------------------------------------------------------------------
-// Version GC policy: which entries of one user-key version chain survive a
-// compaction (moved verbatim from db.zig: pure over the entry slice, zero DB
-// state, unit-tested below without opening a database).
+// Version GC 策略：一个 user-key 版本链的哪些条目在
+// compaction 中存活（原样从 db.zig 移动：纯函数作用于 entry 切片，零 DB
+// 状态，下方无需打开数据库即可单元测试）。
 // ---------------------------------------------------------------------------
 
-/// No-snapshot GC for one user group [i, j) (seq desc): appends survivor
-/// indices to kept_idx. Walks newest-first through merge operands to the
-/// terminator and keeps the merges plus the terminator; a DEL terminator
-/// survives alone so it keeps shadowing lower levels and the merges above
-/// it. Merge-only groups keep every operand.
-/// Snapshot-aware group GC for one user-key version chain [i..j)
-/// (newest-first). Keeps every version newer than `oldest`, plus the
-/// visible chain at `oldest` (newest SET/DEL-terminated run at or below
-/// it, merges included); drops the rest.
+/// 无 snapshot 的 GC，处理一个 user 组 [i, j)（seq 降序）：把 survivor
+/// 索引追加到 kept_idx。从最新开始遍历 merge operands 到终止符，
+/// 保留 merges 与终止符；DEL 终止符单独存活，以便继续遮蔽更低 level
+/// 及其上的 merges。仅 merge 的组保留所有 operands。
+/// 带 snapshot 的组 GC，处理一个 user-key 版本链 [i..j)
+/// （newest-first）。保留比 `oldest` 更新的所有版本，加上在 `oldest`
+/// 处的可见链（其上或等于它的 newest SET/DEL 终止 run，含 merges）；
+/// 其余丢弃。
 ///
-/// Soundness: a dropped version sits below a terminator visible to the
-/// oldest snapshot, hence invisible to every snapshot >= oldest (chain
-/// reads always terminate at it first). Merge chains stay intact
-/// because the whole visible chain is kept; tombstone shadowing matches
-/// `gcGroupNoSnaps` (merges above a tombstone stay dropped). Rangedel
-/// records are never terminators (same as the no-snapshot path).
+/// 正确性：被丢弃的版本位于对最老 snapshot 可见的终止符之下，因此
+/// 对所有 >= oldest 的 snapshot 不可见（chain 读总是先终止于它）。
+/// Merge chain 保持完整，因为整个可见链被保留；tombstone 遮蔽与
+/// `gcGroupNoSnaps` 一致（tombstone 上的 merges 仍被丢弃）。Rangedel
+/// 记录从不是终止符（与无 snapshot 路径相同）。
 pub fn gcGroupWithSnap(
     gpa: std.mem.Allocator,
     owned: []Entry,
@@ -254,7 +252,7 @@ pub fn gcGroupWithSnap(
     try gcGroupWithSnapFree(gpa, owned, kept_idx, i, j, oldest);
 }
 
-/// Snapshot-unaware group GC: keep the newest terminator (and merges above a SET) or all merges if no terminator; drops shadowed older versions.
+/// 无 snapshot 的组 GC：保留最新终止符（以及 SET 上的 merges），若无终止符则保留所有 merges；丢弃被遮蔽的旧版本。
 pub fn gcGroupNoSnaps(
     gpa: std.mem.Allocator,
     owned: []Entry,
@@ -289,8 +287,8 @@ pub fn gcGroupNoSnaps(
     }
 }
 
-/// Free-function core of `DB.gcGroupWithSnap` (pure over the entry slice;
-/// unit-testable without a database).
+/// `DB.gcGroupWithSnap` 的自由函数核心（纯函数，作用于 entry 切片；
+/// 无需数据库即可单元测试）。
 pub fn gcGroupWithSnapFree(
     gpa: std.mem.Allocator,
     owned: []Entry,
@@ -338,7 +336,7 @@ pub const GcCase = struct {
     kind: keys.Kind,
 };
 
-/// Build a newest-first test group (all owned; caller frees via list).
+/// 构建 newest-first 测试组（全部 owned；调用方经 list 释放）。
 fn gcTestGroup(gpa: std.mem.Allocator, cases: []const GcCase) !std.ArrayList(Entry) {
     var out: std.ArrayList(Entry) = .empty;
     errdefer {
@@ -380,49 +378,49 @@ fn gcKept(gpa: std.mem.Allocator, cases: []const GcCase, oldest: keys.SequenceNu
 
 test "gc with snap drops shadowed history, keeps visible chain" {
     const gpa = std.testing.allocator;
-    // SET@12, SET@8, SET@5, oldest 10: keep 12 + visible 8, drop 5.
+    // SET@12, SET@8, SET@5, oldest 10：保留 12 + 可见的 8，丢弃 5。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .set }, .{ .seq = 8, .kind = .set }, .{ .seq = 5, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
     }
-    // Merge chain intact: MERGE@12, MERGE@8, SET@5 -> all kept.
+    // Merge chain 完整：MERGE@12, MERGE@8, SET@5 -> 全部保留。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .merge }, .{ .seq = 8, .kind = .merge }, .{ .seq = 5, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, kept);
     }
-    // Tombstone terminates: DEL@9, SET@5 -> tombstone only.
+    // Tombstone 终止：DEL@9, SET@5 -> 仅 tombstone。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 9, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{0}, kept);
     }
-    // Newer merge + tombstone below: MERGE@12, DEL@9, SET@5 -> [0,1].
+    // 更新的 merge + 下方 tombstone：MERGE@12, DEL@9, SET@5 -> [0,1]。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .merge }, .{ .seq = 9, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
     }
-    // Boundary: SET@10 == oldest is visible, SET@5 drops.
+    // 边界：SET@10 == oldest 可见，SET@5 丢弃。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 10, .kind = .set }, .{ .seq = 5, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{0}, kept);
     }
-    // All newer: nothing drops.
+    // 全部更新：无丢弃。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .set }, .{ .seq = 11, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
     }
-    // Newer tombstone + older base: DEL@12, SET@5 -> both kept.
+    // 更新的 tombstone + 更旧 base：DEL@12, SET@5 -> 两者保留。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 12, .kind = .del }, .{ .seq = 5, .kind = .set } }, 10);
         defer gpa.free(kept);
         try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept);
     }
-    // Merge-only history below horizon stays whole.
+    // horizon 之下的仅 merge 历史保持完整。
     {
         const kept = try gcKept(gpa, &.{ .{ .seq = 8, .kind = .merge }, .{ .seq = 6, .kind = .merge } }, 10);
         defer gpa.free(kept);

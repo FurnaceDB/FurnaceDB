@@ -1,7 +1,7 @@
-//! Deterministic skiplist backing the MemTable.
-//! Keys are encoded internal keys (user ++ trailer), ordered by
-//! Pebble internal order (user asc, seq desc). Values are opaque bytes.
-//! zig-modern: unmanaged ArrayLists, explicit allocator, xorshift height.
+//! 作为 MemTable 后端的确定性跳表。
+//! 键为编码后的 internal key（user ++ trailer），按
+//! Pebble internal 顺序排序（user 升序，seq 降序）。值为不透明字节。
+//! zig-modern：unmanaged ArrayList、显式 allocator、xorshift 高度。
 //!
 //! # 为什么 memtable 用跳表
 //!
@@ -66,41 +66,41 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 
-/// Maximum tower height for skiplist nodes.
+/// 跳表节点的最大塔高度。
 pub const max_height: usize = 12;
 
 fn orderEncoded(a: []const u8, b: []const u8) std.math.Order {
     return keys.InternalKey.compareEncoded(a, b);
 }
 
-/// One skiplist tower holding an owned encoded key and value.
+/// 持有拥有所有权的编码键与值的跳表塔。
 pub const Node = struct {
-    /// Owned encoded internal key.
-    key: []u8, // encoded internal key, owned
-    /// Owned value (may be empty for tombstones).
-    value: []u8, // owned (may be empty for tombstones)
-    /// Tower height (1..max_height).
+    /// 拥有所有权的编码 internal key。
+    key: []u8, // 编码后的 internal key，拥有所有权
+    /// 拥有所有权的值（tombstone 可为空）。
+    value: []u8, // 拥有所有权（tombstone 可为空）
+    /// 塔高度（1..max_height）。
     height: usize,
-    /// Per-level forward links.
+    /// 每层前向链接。
     next: [max_height]?*Node,
 };
 
-/// Deterministic skiplist keyed by encoded internal keys.
+/// 以编码后的 internal key 为键的确定性跳表。
 pub const SkipList = struct {
-    /// Allocator for nodes and owned buffers.
+    /// 节点与拥有所有权缓冲区的 allocator。
     allocator: std.mem.Allocator,
-    /// Sentinel head node (height=max_height).
+    /// 哨兵 head 节点（height=max_height）。
     head: *Node,
-    /// Current maximum used height.
+    /// 当前最大已用高度。
     height: usize,
-    /// Number of data nodes.
+    /// 数据节点数。
     len: usize,
-    /// xorshift PRNG state for deterministic heights.
+    /// 确定性高度的 xorshift PRNG 状态。
     prng: u64,
-    /// Approximate memory footprint (flush trigger).
+    /// 近似内存占用（flush 触发）。
     approx_size: usize,
 
-    /// Empty list with deterministic xorshift heights.
+    /// 带确定性 xorshift 高度的空列表。
     pub fn init(allocator: std.mem.Allocator) !SkipList {
         const head = try allocator.create(Node);
         head.* = .{
@@ -119,7 +119,7 @@ pub const SkipList = struct {
         };
     }
 
-    /// Free all nodes/keys/values and invalidate self.
+    /// 释放所有节点/键/值并使 self 失效。
     pub fn deinit(self: *SkipList) void {
         var cur = self.head.next[0];
         while (cur) |n| {
@@ -134,7 +134,7 @@ pub const SkipList = struct {
     }
 
     fn randHeight(self: *SkipList) usize {
-        // xorshift64* ; p=1/4 branching like LevelDB for shorter towers.
+        // xorshift64*；分支概率 1/4，类似 LevelDB 以获得更短的塔。
         var h: usize = 1;
         while (h < max_height) {
             self.prng ^= self.prng >> 12;
@@ -166,14 +166,14 @@ pub const SkipList = struct {
         return cand;
     }
 
-    /// Insert or replace. Takes ownership of copies (dupes inputs).
-    /// Insert or replace one encoded entry (inputs are duped).
+    /// 插入或替换。接管拷贝的所有权（拷贝输入）。
+    /// 插入或替换一个编码条目（输入会被拷贝）。
     pub fn put(self: *SkipList, enc_key: []const u8, value: []const u8) !void {
         var prev: [max_height]*Node = undefined;
         const cand = self.findGreaterOrEqual(enc_key, &prev);
         if (cand) |n| {
             if (std.mem.eql(u8, n.key, enc_key)) {
-                // replace value
+                // 替换值
                 self.approx_size -= n.value.len;
                 const nv = try self.allocator.dupe(u8, value);
                 self.allocator.free(n.value);
@@ -207,7 +207,7 @@ pub const SkipList = struct {
         self.approx_size += nk.len + nv.len + @sizeOf(Node);
     }
 
-    /// Seek encoding for (user_key, maxSeq): sorts before all versions of user_key.
+    /// (user_key, maxSeq) 的 seek 编码：排序在 user_key 的所有版本之前。
     const UserSeek = struct {
         enc: []const u8,
         owned: ?[]u8,
@@ -229,14 +229,14 @@ pub const SkipList = struct {
         return .{ .enc = b, .owned = b };
     }
 
-    /// Find newest entry for user_key with seq <= snapshot.
-    /// Returns borrowed key/value (do not free).
-    /// Find newest entry for user_key with seq <= snapshot.
-    /// Returns borrowed key/value (do not free). Long-key heap fallback
-    /// propagates OOM loudly instead of answering "not found".
+    /// 查找 user_key 中 seq <= snapshot 的最新条目。
+    /// 返回借用的 key/value（不要 free）。
+    /// 查找 user_key 中 seq <= snapshot 的最新条目。
+    /// 返回借用的 key/value（不要 free）。长 key 堆回退
+    /// 大声传播 OOM 而非回答 "not found"。
     pub fn get(self: *SkipList, user_key: []const u8, snapshot: keys.SequenceNum) !?keys.VersionHit {
-        // Seek to (user_key, maxSeq) which sorts before all versions of user_key.
-        // Then scan forward while user matches and pick first visible.
+        // seek 到 (user_key, maxSeq)，排序在 user_key 的所有版本之前。
+        // 然后向前扫描，当 user 匹配时选第一个可见。
         var buf: [1024]u8 = undefined;
         var seek = try self.userSeekKey(user_key, &buf);
         defer seek.deinit(self.allocator);
@@ -252,9 +252,9 @@ pub const SkipList = struct {
         return null;
     }
 
-    /// Chain-aware tombstone shadowing: walks visible versions newest-first,
-    /// through merge operands, until a SET (false) or DEL/SINGLEDEL (true).
-    /// A lone newest MERGE above a tombstone still counts as shadowed.
+    /// 链感知的 tombstone 遮蔽：从最新可见版本开始遍历，
+    /// 经过 merge operands，直到 SET（false）或 DEL/SINGLEDEL（true）。
+    /// 最新处单独的 MERGE 位于 tombstone 之上仍算被遮蔽。
     pub fn isShadowed(self: *SkipList, user_key: []const u8, snapshot: keys.SequenceNum) !bool {
         var buf: [1024]u8 = undefined;
         var seek = try self.userSeekKey(user_key, &buf);
@@ -283,45 +283,45 @@ pub const SkipList = struct {
         return false;
     }
 
-    /// Forward cursor over internal-key order.
+    /// internal-key 顺序的前向游标。
     pub const Iterator = struct {
-        /// Owning list.
+        /// 拥有的列表。
         list: *SkipList,
-        /// Current node (null => exhausted).
+        /// 当前节点（null => 耗尽）。
         cur: ?*Node,
 
-        /// Position at the first entry.
+        /// 定位到第一项。
         pub fn seekToFirst(self: *Iterator) void {
             self.cur = self.list.head.next[0];
         }
 
-        /// Position at the first entry >= `enc_key`.
+        /// 定位到第一项 >= `enc_key`。
         pub fn seek(self: *Iterator, enc_key: []const u8) void {
             self.cur = self.list.findGreaterOrEqual(enc_key, null);
         }
 
-        /// False once the cursor steps past the last entry.
+        /// 游标越过最后一项后为 false。
         pub fn valid(self: *const Iterator) bool {
             return self.cur != null;
         }
 
-        /// Advance one entry.
+        /// 前进一步。
         pub fn next(self: *Iterator) void {
             if (self.cur) |n| self.cur = n.next[0];
         }
 
-        /// Borrowed encoded key at the cursor.
+        /// 游标处借用的编码键。
         pub fn key(self: *const Iterator) []const u8 {
             return self.cur.?.key;
         }
 
-        /// Borrowed value at the cursor.
+        /// 游标处借用的值。
         pub fn value(self: *const Iterator) []const u8 {
             return self.cur.?.value;
         }
     };
 
-    /// Cursor positioned at the first entry.
+    /// 游标定位到第一项。
     pub fn iterator(self: *SkipList) Iterator {
         return .{ .list = self, .cur = self.head.next[0] };
     }
@@ -332,7 +332,7 @@ test "skiplist put/get ordering" {
     var sl = try SkipList.init(gpa);
     defer sl.deinit();
 
-    // insert v1 seq=1, v2 seq=2 for same key
+    // 为同一键插入 v1 seq=1、v2 seq=2
     {
         var enc: [16]u8 = undefined;
         @memcpy(enc[0..3], "foo");
@@ -359,7 +359,7 @@ test "skiplist put/get ordering" {
     try std.testing.expect((try sl.get("foo", 0)) == null);
     try std.testing.expectEqualStrings("bar-v", (try sl.get("bar", 99)).?.value);
 
-    // iterator is globally sorted
+    // iterator 全局有序
     var it = sl.iterator();
     var count: usize = 0;
     var prev: ?[]const u8 = null;

@@ -1,4 +1,4 @@
-//! In-memory replicated Raft log (toydb `raft/log.rs` analogue, minus storage).
+//! 内存中的 Raft 复制日志（toydb `raft/log.rs` 对应物，不含存储）。
 //! 比喻：RaftLog 是“带书签的笔记本”——前面被剪掉的页 (快照前缀)
 //! 用 base_index/base_term 记下“书签”,后面追加的页按顺序编号;
 //! 不能撕掉已读 (committed) 的页,也不能给旧页改编号。
@@ -36,17 +36,17 @@
 //!
 //! # 内存布局 (偏移/字节宽)
 //!
-//!    RaftLog {
+//! RaftLog {
 //!      allocator   : *Allocator            (指针)
-//!      entries     : ArrayList<Entry>      (ptr + len + cap)
+//! 条目：ArrayList<条目>（ptr + len + cap）
 //!      base_index  : u64                   (最后被压缩掉的 index; 0 = 无)
 //!      base_term   : u64                   (base_index 的任期; 0 = 无)
 //!      commit_index: u64                   (已提交的最高 index)
 //!    }
 //!
 //!    entries 数组 (内存):
-//!      [0]      [1]      ...   [n-1]
-//!      index=base_index+1  ...  index=base_index+n
+//! [0] [1] ... [n-1]
+//! index=base_index+1 ...index=base_index+n
 //!      每个 Entry: { index:u64, term:u64, command:?[]u8, conf:?ConfChange }
 //!
 //!    映射: 逻辑 index i -> 物理下标 i - base_index - 1 (当 i > base_index)。
@@ -60,42 +60,41 @@ pub const Term = types.Term;
 pub const Index = types.Index;
 pub const Entry = types.Entry;
 
-/// In-memory log image with snapshot base.
+/// 带快照 base 的内存日志 image。
 pub const RaftLog = struct {
     allocator: std.mem.Allocator,
-    entries: std.ArrayList(Entry), // entries[0].index == base_index + 1
-    base_index: Index, // last compacted index (0 = none)
-    base_term: Term, // term of base_index (0 = none)
+    entries: std.ArrayList(Entry), // 条目[0].index == base_index + 1
+    base_index: Index, // 最后压缩index（0 = 无）
+    base_term: Term, // term 共 base_index（0 = 无）
     commit_index: Index,
 
-    /// Create an empty log with no snapshot prefix (base 0) and no commits.
-    /// Why: a fresh node starts with an empty history; base_index=0 means
-    /// "nothing compacted", matching Index 0 = null index.
+    /// 创建空日志，无快照前缀 (base 0) 且无提交。
+    /// 原因：新节点从空历史开始；base_index=0 表示“未压缩任何内容”，
+    /// 与 Index 0 = null index 一致。
     pub fn init(allocator: std.mem.Allocator) RaftLog {
         return .{ .allocator = allocator, .entries = .empty, .base_index = 0, .base_term = 0, .commit_index = 0 };
     }
 
-    /// Release every owned entry payload and the backing array, then poison
-    /// `self` so use-after-free trips in debug.
+    /// 释放所有拥有的条目载荷及底层数组，然后 poison `self` 以便调试时 use-after-free 触发。
     pub fn deinit(self: *RaftLog) void {
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.deinit(self.allocator);
         self.* = undefined;
     }
 
-    /// Index of the last entry, or `base_index` when empty.
+    /// 最后一条条目的索引；空时为 `base_index`。
     pub fn lastIndex(self: *const RaftLog) Index {
         if (self.entries.items.len == 0) return self.base_index;
         return self.entries.items[self.entries.items.len - 1].index;
     }
 
-    /// Term of the last entry, or `base_term` when empty.
+    /// 最后一条条目的任期；空时为 `base_term`。
     pub fn lastTerm(self: *const RaftLog) Term {
         if (self.entries.items.len == 0) return self.base_term;
         return self.entries.items[self.entries.items.len - 1].term;
     }
 
-    /// True iff index/term match a stored entry (index 0 always matches).
+    /// 当且仅当 index/term 匹配已存储条目（index 0 永远匹配）。
     pub fn has(self: *const RaftLog, index: Index, term: Term) bool {
         if (index == 0) return true;
         if (index == self.base_index) return term == self.base_term;
@@ -103,7 +102,7 @@ pub const RaftLog = struct {
         return e.term == term;
     }
 
-    /// Borrowed entry at `index`, or null (including compacted-away prefix).
+    /// 借用的 index 处条目，或 null（包括已被压缩掉的前缀）。
     pub fn get(self: *const RaftLog, index: Index) ?*const Entry {
         if (index <= self.base_index) return null;
         const pos = index - self.base_index - 1;
@@ -111,7 +110,7 @@ pub const RaftLog = struct {
         return &self.entries.items[pos];
     }
 
-    /// Append one entry at the current term; returns its index.
+    /// 在当前任期追加一条条目；返回其 index。
     pub fn append(self: *RaftLog, term: Term, command: ?[]const u8) !Index {
         std.debug.assert(term > 0);
         const idx = self.lastIndex() + 1;
@@ -121,9 +120,9 @@ pub const RaftLog = struct {
         return idx;
     }
 
-    /// Append a membership-change entry, TAKING ownership of `conf.addr`
-    /// (already-owned buffer, no re-dupe). The entry is validated on encode;
-    /// callers validate shape up front (see Node.proposeConfChange).
+    /// 追加一条成员变更条目，接管 `conf.addr` 的所有权
+    /// （已是 owned 缓冲区，不再 dupe）。条目在 encode 时校验；
+    /// 调用方应在前置阶段校验形状（见 Node.proposeConfChange）。
     pub fn appendConf(self: *RaftLog, term: Term, conf: types.ConfChange) !Index {
         std.debug.assert(term > 0);
         const idx = self.lastIndex() + 1;
@@ -135,29 +134,28 @@ pub const RaftLog = struct {
         return idx;
     }
 
-    /// Advance the commit index (never regresses; entry must exist).
+    /// 推进 commit index（从不回退；条目必须存在）。
     pub fn commit(self: *RaftLog, index: Index) void {
         std.debug.assert(index > 0);
         std.debug.assert(self.get(index) != null or index == self.base_index);
         if (index > self.commit_index) self.commit_index = index;
     }
 
-    /// Merge leader entries starting at `first_index`: skip the identical
-    /// prefix, then overwrite and truncate the tail. Asserts the toydb rules:
-    /// first index touches the log, no term regression vs base, and committed
-    /// entries are never replaced.
+    /// 合并从 `first_index` 起的 leader 条目：跳过相同前缀，
+    /// 然后覆盖并截断尾部。断言 toydb 规则：
+    /// first index 触及日志、base 无任期回退、已提交条目永不被替换。
     pub fn splice(self: *RaftLog, first_index: Index, new_entries: []const Entry) !void {
         if (new_entries.len == 0) return;
         std.debug.assert(first_index >= 1);
         std.debug.assert(first_index <= self.lastIndex() + 1);
-        // Skip entries identical to what we already store.
+        // 跳过与已存储完全相同的条目。
         var start: usize = 0;
         while (start < new_entries.len) {
             const idx = first_index + start;
             const existing = self.get(idx) orelse break;
             if (existing.term != new_entries[start].term) break;
             if (idx <= self.commit_index) {
-                // Committed entries must be identical, never replaced.
+                // 已提交条目必须完全相同，永不被替换。
                 const a = existing.command orelse &.{};
                 const b = new_entries[start].command orelse &.{};
                 std.debug.assert(std.mem.eql(u8, a, b));
@@ -165,28 +163,27 @@ pub const RaftLog = struct {
             }
             start += 1;
         }
-        if (start == new_entries.len) return; // fully redundant
+        if (start == new_entries.len) return; // 完全冗余
         const cut_at = first_index + start;
         std.debug.assert(cut_at > self.commit_index);
-        // Truncate tail from cut_at onward.
+        // 从 cut_at 起截断尾部。
         while (self.lastIndex() >= cut_at) {
             var tail = self.entries.pop().?;
             tail.deinit(self.allocator);
         }
-        // Append the divergent suffix (duped; caller retains ownership).
+        // 追加发散的后缀（已 dupe；调用方保留所有权）。
         for (new_entries[start..]) |*e| {
-            // Deep clone EVERY payload arm (command or conf): copying only
-            // `command` silently turned replicated membership entries into
-            // noops on the follower — the leader applied the config, the
-            // follower never did (found by the conf-change cluster test).
+            // 深拷贝 EVERY 载荷分支（command 或 conf）：只拷贝 `command`
+            // 会静默地把复制的成员变更条目变成 noop——leader 应用了配置，
+            // follower 永远没有（由 conf-change 集群测试发现）。
             var cloned = try e.clone(self.allocator);
             errdefer cloned.deinit(self.allocator);
             try self.entries.append(self.allocator, cloned);
         }
     }
 
-    /// Drop entries through `last_index` (inclusive) after a snapshot.
-    /// The snapshot's own index/term become the new base.
+    /// 快照后丢弃 through `last_index`（含）的条目。
+    /// 快照自身的 index/term 成为新的 base。
     pub fn compact(self: *RaftLog, last_index: Index, last_term: Term) void {
         std.debug.assert(last_index >= self.base_index);
         std.debug.assert(last_index <= self.lastIndex());
@@ -207,7 +204,7 @@ test "log append/get/has basics" {
     var log = RaftLog.init(gpa);
     defer log.deinit();
     try std.testing.expectEqual(@as(Index, 0), log.lastIndex());
-    try std.testing.expect(log.has(0, 99)); // null index always matches
+    try std.testing.expect(log.has(0, 99)); // null index 永远匹配
     const idx1 = try log.append(1, "a");
     const idx2 = try log.append(1, null);
     try std.testing.expectEqual(@as(Index, 1), idx1);
@@ -219,7 +216,7 @@ test "log append/get/has basics" {
     try std.testing.expectEqualStrings("a", log.get(1).?.command.?);
     log.commit(1);
     try std.testing.expectEqual(@as(Index, 1), log.commit_index);
-    log.commit(1); // idempotent, never regresses
+    log.commit(1); // 幂等，从不回退
     try std.testing.expectEqual(@as(Index, 1), log.commit_index);
 }
 
@@ -231,7 +228,7 @@ test "log splice replaces divergent tail" {
     _ = try log.append(1, "b");
     _ = try log.append(2, "c");
     log.commit(1);
-    // Identical prefix is skipped; divergent suffix overwrites.
+    // 相同前缀被跳过；发散后缀覆盖。
     var incoming = [_]Entry{
         .{ .index = 2, .term = 1, .command = try gpa.dupe(u8, "b") },
         .{ .index = 3, .term = 3, .command = try gpa.dupe(u8, "c2") },
@@ -243,7 +240,7 @@ test "log splice replaces divergent tail" {
     try std.testing.expectEqual(@as(Term, 3), log.lastTerm());
     try std.testing.expectEqualStrings("c2", log.get(3).?.command.?);
     try std.testing.expect(log.get(4).?.command == null);
-    // Committed entry untouched.
+    // 已提交条目未动。
     try std.testing.expectEqualStrings("a", log.get(1).?.command.?);
 }
 
@@ -252,8 +249,8 @@ test "log splice deep-copies conf entries" {
     var log = RaftLog.init(gpa);
     defer log.deinit();
     _ = try log.append(1, null);
-    // A replicated membership entry must keep its conf arm through the
-    // copy (a command-only copy silently downgraded it to a noop).
+    // 复制的成员变更条目必须在拷贝过程中保留 conf 分支
+    // （只拷贝 command 会静默地把它降级为 noop）。
     {
         var incoming = [_]Entry{
             .{ .index = 2, .term = 1, .command = null, .conf = .{ .op = .add, .node = 7, .addr = try gpa.dupe(u8, "10.0.0.7:1") } },
@@ -261,14 +258,14 @@ test "log splice deep-copies conf entries" {
         defer for (&incoming) |*e| e.deinit(gpa);
         try log.splice(2, &incoming);
     }
-    // Reading after the source was freed proves the deep copy.
+    // 源被释放后仍可读，证明为深拷贝。
     const stored = log.get(2).?;
     try std.testing.expect(stored.conf != null);
     try std.testing.expectEqual(types.ConfOp.add, stored.conf.?.op);
     try std.testing.expectEqual(@as(types.NodeID, 7), stored.conf.?.node);
     try std.testing.expectEqualStrings("10.0.0.7:1", stored.conf.?.addr);
     try std.testing.expect(stored.command == null);
-    // Redundant re-splice is a no-op, not a double free.
+    // 冗余的 re-splice 是 no-op，不是 double free。
     {
         var again = [_]Entry{
             .{ .index = 2, .term = 1, .command = null, .conf = .{ .op = .add, .node = 7, .addr = try gpa.dupe(u8, "10.0.0.7:1") } },
@@ -291,8 +288,8 @@ test "log compact advances base" {
     try std.testing.expectEqual(@as(Index, 2), log.base_index);
     try std.testing.expectEqual(@as(Term, 2), log.base_term);
     try std.testing.expect(log.get(1) == null);
-    try std.testing.expect(log.get(2) == null); // compacted away
-    try std.testing.expect(log.has(2, 2)); // base matches
+    try std.testing.expect(log.get(2) == null); // 压实
+    try std.testing.expect(log.has(2, 2)); // 基础匹配
     try std.testing.expect(!log.has(2, 1));
     try std.testing.expectEqualStrings("c", log.get(3).?.command.?);
     const idx4 = try log.append(2, "d");

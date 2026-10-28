@@ -1,5 +1,5 @@
-//! Furnace-backed Raft state machine (toydb `raft/state.rs` KV test machine,
-//! production-grade here): applies replicated KV ops to a furnace DB.
+//! Furnace-backed Raft 状态机（toydb `raft/state.rs` KV 测试状态机，
+//! 本端口为生产级）：把复制来的 KV op 应用到 furnace DB。
 //! 比喻：FurnaceStateMachine 是 Raft 与 furnace DB 之间的“翻译官”——
 //! 把复制来的命令翻译成 KV 操作落盘,再把读请求翻译成查询; applied_index
 //! 是它的“书签”,崩溃后按书签续读,永远不重复、不跳过。
@@ -37,61 +37,61 @@
 //!
 //! # Op 编码物理布局 (偏移/字节宽)
 //!
-//!    set:  +------+----------+-----+----------+-----+
-//!          | kind | keylen   | key | vallen   | val |
-//!          | 1 B  | uvarint  | ... | uvarint  | ... |
+//! 设置：+------+----------+-----+----------+-----+
+//! |善良|凯伦 |关键|瓦伦 |值|
+//! | 1 乙 |乌瓦林特 | ... |乌瓦林特 | ... |
 //!          +------+----------+-----+----------+-----+
-//!          kind = 1
+//! 种类 = 1
 //!
-//!    del:  +------+----------+-----+
-//!          | kind | keylen   | key |
-//!          | 1 B  | uvarint  | ... |
+//! 删除：+-----+----------+-----+
+//! |善良|凯伦 |关键|
+//! | 1 乙 |乌瓦林特 | ... |
 //!          +------+----------+-----+
-//!          kind = 2
+//! 种类 = 2
 //!
-//!    get:  +------+----------+-----+
-//!          | kind | keylen   | key |
-//!          | 1 B  | uvarint  | ... |
+//! 得到：+--------+----------+-----+
+//! |善良|凯伦 |关键|
+//! | 1 乙 |乌瓦林特 | ... |
 //!          +------+----------+-----+
 //!          kind = 0 (仅客户端读,从不复制)
 //!
 //! # Write result 物理布局 (8 字节)
 //!
-//!    applied index u64 LE
+//! 应用index u64 LE
 //!
 //! # Read result 物理布局
 //!
 //!    +--------+----------------+
-//!    | found  | [vallen+value] |
-//!    | 1 B    | uvarint + ...  |
+//! |发现 | [瓦伦+值] |
+//! | 1 乙 | uvarint + ... |
 //!    +--------+----------------+
 //!    found==0 时无后续字节。
 //!
 //! # Snapshot 镜像物理布局
 //!
 //!    +-----------+---------+----------+---------------------------+
-//!    | applied   | count   | records  | (EOF)                     |
-//!    | 8 B LE    | 4 B LE  | count *  |
+//! |应用 |计数|记录| (EOF) |
+//! | 8 B LE | 4 B LE |计数 * |
 //!    +-----------+---------+----------+---------------------------+
-//!    record = keylen uvarint + key + vallen uvarint + value
+//! 记录 = keylen uvarint + key + vallen uvarint + 值
 //!    仅包含非 raft 前缀的用户键;raft 内部键 (hs/commit/log/...) 由
 //!    persist 模块单独恢复,不入快照。
 //!
 //! # applied 键物理布局 (raft 前缀下, 8 字节)
 //!
 //!    +----------+
-//!    | applied  |
-//!    | 8 B LE   |
+//! |应用|
+//! | 8 B LE |
 //!    +----------+
-//!    0          8 (EOF)
+//! 0 8 (EOF)
 //!
-//! Op encoding (always >= 1 byte, so empty command bytes unambiguously mean
-//! the leader-election noop):
-//! * write: kind u8 (`1`=set, `2`=del) + key_len uvarint + key + [val_len + value]
-//! * read:  kind u8 (`0`=get) + key_len uvarint + key
-//! * write result: applied index u64LE; read result: found u8 + [val].
-//! The applied index is persisted under the raft prefix atomically with each
-//! apply batch, so replays after a crash are idempotent and safe.
+//! Op 编码（总是 >= 1 字节,因此空命令字节无歧义地表示
+//! leader 选举 noop）：
+//! * 写入：kind u8 (`1`=set, `2`=del) + key_len uvarint + key + [val_len + value]
+//! * 读取：kind u8 (`0`=get) + key_len uvarint + key
+//! * 写入结果：应用indexu64LE；读取结果：找到u8 + [val]。
+//! applied index 在每个 apply 批中原子地持久化在 raft 前缀下,
+//! 因此崩溃后的重放幂等且安全。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -109,7 +109,7 @@ pub const OpKind = enum(u8) {
     _,
 };
 
-/// Encode a point write op (owned).
+/// 编码 point write op（owned）。
 pub fn encodeSet(allocator: std.mem.Allocator, key: []const u8, value: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -121,7 +121,7 @@ pub fn encodeSet(allocator: std.mem.Allocator, key: []const u8, value: []const u
     return out.toOwnedSlice(allocator);
 }
 
-/// Encode a point delete op (owned).
+/// 编码 point delete op（owned）。
 pub fn encodeDel(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -131,7 +131,7 @@ pub fn encodeDel(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Encode a point read command (owned).
+/// 编码 point read command（owned）。
 pub fn encodeGet(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -143,8 +143,8 @@ pub fn encodeGet(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
 
 const DecodedOp = struct {
     kind: OpKind,
-    key: []const u8, // borrowed
-    value: []const u8, // borrowed (empty for del)
+    key: []const u8, // 借来的
+    value: []const u8, // 借用（del 为空）
 };
 
 fn decodeOp(cmd: []const u8) !DecodedOp {
@@ -168,7 +168,7 @@ fn decodeOp(cmd: []const u8) !DecodedOp {
     return .{ .kind = kind, .key = key, .value = value };
 }
 
-/// Applied-index key under the raft prefix.
+/// raft 前缀下的 applied-index 键。
 fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -177,19 +177,19 @@ fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// State machine applying replicated ops to a borrowed key-value store.
-/// Takes the `KvStore` interface (not `*db.DB`): production passes
-/// `kv.fromDb(db)`, unit tests pass a `MemStore`.
-/// All handles borrow; the cluster owns the backend and the store.
+/// 状态机：把复制的 op 应用到借用的 key-value store。
+/// 接受 `KvStore` 接口（而非 `*db.DB`）：生产环境传
+/// `kv.fromDb(db)`，单元测试传 `MemStore`。
+/// 所有句柄均为借用；cluster 拥有 backend 与 store。
 pub const FurnaceStateMachine = struct {
-    /// Owns snapshot buffers returned to callers.
+    /// 拥有返回给调用方的 snapshot 缓冲区。
     allocator: std.mem.Allocator,
-    /// Borrowed KV backend (production: kv.fromDb; tests: MemStore).
+    /// 借用的 KV backend（生产：kv.fromDb；测试：MemStore）。
     store: kv_mod.KvStore,
-    /// Highest applied log index (recovered on open).
+    /// 最高已应用日志 index（打开时恢复）。
     applied_index: Index,
 
-    /// Open against an existing store, recovering the applied index.
+    /// 对已有 store 打开，恢复 applied index。
     pub fn open(allocator: std.mem.Allocator, store: kv_mod.KvStore) !*FurnaceStateMachine {
         const self = try allocator.create(FurnaceStateMachine);
         errdefer allocator.destroy(self);
@@ -204,14 +204,14 @@ pub const FurnaceStateMachine = struct {
         return self;
     }
 
-    /// Destroy self (does not close the borrowed store).
+    /// 销毁 self（不关闭借用的 store）。
     pub fn close(self: *FurnaceStateMachine) void {
         const alloc = self.allocator;
         self.* = undefined;
         alloc.destroy(self);
     }
 
-    /// Adapt to the generic StateMachine vtable used by Node.
+    /// 适配 Node 使用的通用 StateMachine vtable。
     pub fn stateMachine(self: *FurnaceStateMachine) node_mod.StateMachine {
         return .{
             .ctx = self,
@@ -249,16 +249,16 @@ pub const FurnaceStateMachine = struct {
     }
 
     fn applyEntry(self: *FurnaceStateMachine, entry: *const types.Entry) ![]u8 {
-        // Noop (leader-election marker): just advance.
+        // Noop（leader 选举标记）：仅推进。
         if (entry.command == null) {
             try self.setApplied(entry.index);
             return try self.allocator.alloc(u8, 0);
         }
         const op = try decodeOp(entry.command.?);
-        // Raft's own reserved keys are never valid user data: a replicated
-        // write targeting them would corrupt hard state, log or snapshots.
+        // Raft 自身的保留键永远不是合法用户数据：复制的写入
+        // 针对它们会破坏硬状态、日志或快照。
         if (std.mem.startsWith(u8, op.key, persist.prefix)) return error.Corruption;
-        // Atomic with the op: crash replay re-applies idempotently.
+        // 与 op 原子：崩溃重放幂等地重新应用。
         const ak = try appliedKey(self.allocator);
         defer self.allocator.free(ak);
         var ab: [8]u8 = undefined;
@@ -266,7 +266,7 @@ pub const FurnaceStateMachine = struct {
         switch (op.kind) {
             .set => try self.store.apply(&.{ .{ .key = op.key, .value = op.value }, .{ .key = ak, .value = &ab } }),
             .del => try self.store.apply(&.{ .{ .key = op.key, .value = null }, .{ .key = ak, .value = &ab } }),
-            .get => return error.Corruption, // reads must never replicate
+            .get => return error.Corruption, // 读取绝不能复制
             _ => return error.Corruption,
         }
         self.applied_index = entry.index;
@@ -287,7 +287,7 @@ pub const FurnaceStateMachine = struct {
     fn readCommand(self: *FurnaceStateMachine, command: []const u8) ![]u8 {
         const op = try decodeOp(command);
         if (op.kind != .get) return error.Corruption;
-        // Reserved keys are invisible to client reads (see applyEntry).
+        // 保留键对客户端读不可见（见 applyEntry）。
         if (std.mem.startsWith(u8, op.key, persist.prefix)) {
             var out: [1]u8 = .{0};
             return try self.allocator.dupe(u8, &out);
@@ -306,8 +306,8 @@ pub const FurnaceStateMachine = struct {
         return out.toOwnedSlice(self.allocator);
     }
 
-    /// Snapshot image: applied u64LE + count u32LE + klen/key/vlen/value records.
-    /// Only non-raft-prefixed user keys are included.
+    /// 快照镜像：applied u64LE + count u32LE + klen/key/vlen/value 记录。
+    /// 仅包含非 raft 前缀的用户键。
     fn takeSnapshot(self: *FurnaceStateMachine, gpa: std.mem.Allocator) ![]u8 {
         const kvs = try self.store.scan(gpa, "");
         defer kv_mod.freeKVs(gpa, kvs);
@@ -315,7 +315,7 @@ pub const FurnaceStateMachine = struct {
         errdefer out.deinit(gpa);
         var hb: [12]u8 = undefined;
         std.mem.writeInt(u64, hb[0..8], self.applied_index, .little);
-        // Count first: reserved keys are filtered out of the image.
+        // 先计数：保留键被过滤出镜像。
         var n: u32 = 0;
         for (kvs) |*kv| {
             if (!std.mem.startsWith(u8, kv.key, persist.prefix)) n += 1;
@@ -336,9 +336,8 @@ pub const FurnaceStateMachine = struct {
         if (data.len < 12) return error.Corruption;
         const applied = std.mem.readInt(u64, data[0..8], .little);
         const n = std.mem.readInt(u32, data[8..12], .little);
-        // Validate the image BEFORE touching storage: corrupt input must fail
-        // before any scan/apply work starts, not midway (same atomicity the
-        // old batch path had, but with errors surfacing in parse order).
+        // 在触碰存储之前校验镜像：损坏输入必须在任何 scan/apply 工作开始前失败，
+        // 而不是中途失败（与旧 batch 路径相同的原子性，但错误按 parse 顺序 surfaced）。
         var pos: usize = 12;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
@@ -352,8 +351,8 @@ pub const FurnaceStateMachine = struct {
             pos += vl.value;
         }
         if (pos != data.len) return error.Corruption;
-        // Delete all current user keys first, then install the image,
-        // atomically with the applied index.
+        // 先删除所有当前用户键，然后安装镜像，
+        // 与 applied index 原子。
         const gpa = self.allocator;
         const cur = try self.store.scan(gpa, "");
         defer kv_mod.freeKVs(gpa, cur);
@@ -388,8 +387,8 @@ pub const FurnaceStateMachine = struct {
 };
 
 test "store apply/read roundtrip" {
-    // Memory fake: state-machine logic needs no disk (adapter parity is
-    // covered in kv.zig; cluster tests cover the integrated stack).
+    // 内存 fake：状态机逻辑不需要磁盘（adapter 对等性
+    // 在 kv.zig 覆盖；集群测试覆盖集成栈）。
     const gpa = std.testing.allocator;
     var mem = kv_mod.MemStore.init(gpa);
     defer mem.deinit();
@@ -407,7 +406,7 @@ test "store apply/read roundtrip" {
     const got = try sm.read(sm.ctx, q);
     defer gpa.free(got);
     try std.testing.expect(got[0] == 1);
-    // Noop advances without touching data.
+    // Noop 推进但不触碰数据。
     const noop = try sm.apply(sm.ctx, &.{ .index = 2, .term = 1, .command = null });
     defer gpa.free(noop);
     try std.testing.expectEqual(@as(Index, 2), sm.getAppliedIndex(sm.ctx));
@@ -428,7 +427,7 @@ test "store snapshot install roundtrip" {
     _ = gpa.free(try sm.apply(sm.ctx, &.{ .index = 2, .term = 1, .command = op2 }));
     const snap = try sm.takeSnapshot(sm.ctx, gpa);
     defer gpa.free(snap);
-    // Diverge, then restore.
+    // 发散，然后恢复。
     const op3 = try encodeSet(gpa, "c", "3");
     defer gpa.free(op3);
     _ = gpa.free(try sm.apply(sm.ctx, &.{ .index = 3, .term = 1, .command = op3 }));
@@ -438,7 +437,7 @@ test "store snapshot install roundtrip" {
     defer gpa.free(q);
     const got = try sm.read(sm.ctx, q);
     defer gpa.free(got);
-    try std.testing.expect(got[0] == 0); // "c" gone after restore
+    try std.testing.expect(got[0] == 0); // 恢复后 "c" 消失
 }
 
 test "store rejects reserved prefix writes" {
@@ -453,9 +452,9 @@ test "store rejects reserved prefix writes" {
     defer gpa.free(evil);
     try std.testing.expectError(error.Corruption, sm.apply(sm.ctx, &.{ .index = 1, .term = 1, .command = evil }));
     try std.testing.expectEqual(@as(Index, 0), sm.getAppliedIndex(sm.ctx));
-    // Hard state untouched.
+    // Hard state 未动。
     try std.testing.expectEqualDeep(persist.HardState{}, try persist.loadHardState(kvstore, gpa));
-    // Reserved keys are invisible to client reads.
+    // 保留键对客户端读不可见。
     const q = try encodeGet(gpa, "\x00__raft__/hs");
     defer gpa.free(q);
     const got = try sm.read(sm.ctx, q);
@@ -473,7 +472,7 @@ test "store rejects corrupt snapshot images without mutating data" {
     const op1 = try encodeSet(gpa, "a", "1");
     defer gpa.free(op1);
     _ = gpa.free(try sm.apply(sm.ctx, &.{ .index = 1, .term = 1, .command = op1 }));
-    // Truncated image (header claims 1 record, body empty) fails...
+    // 截断的镜像（header 声称 1 条记录，body 为空）失败...
     var bad: std.ArrayList(u8) = .empty;
     defer bad.deinit(gpa);
     var hb: [12]u8 = undefined;
@@ -481,7 +480,7 @@ test "store rejects corrupt snapshot images without mutating data" {
     std.mem.writeInt(u32, hb[8..12], 1, .little);
     try bad.appendSlice(gpa, &hb);
     try std.testing.expectError(error.Truncated, sm.installSnapshot(sm.ctx, bad.items));
-    // ...trailing garbage fails too...
+    // ...尾部垃圾也失败...
     const snap = try sm.takeSnapshot(sm.ctx, gpa);
     defer gpa.free(snap);
     var evil: std.ArrayList(u8) = .empty;
@@ -489,7 +488,7 @@ test "store rejects corrupt snapshot images without mutating data" {
     try evil.appendSlice(gpa, snap);
     try evil.append(gpa, 0xFF);
     try std.testing.expectError(error.Corruption, sm.installSnapshot(sm.ctx, evil.items));
-    // ...and the good data is still there in both cases.
+    // ...两种情况下好数据仍在那里。
     const q = try encodeGet(gpa, "a");
     defer gpa.free(q);
     const got = try sm.read(sm.ctx, q);

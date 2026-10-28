@@ -1,12 +1,11 @@
-//! Memtable index backend selector (leaf module, no imports).
+//! Memtable 索引 backend 选择器（leaf 模块，无 import）。
 //!
-//! Why this file exists: `memtable.zig` only needs one enum to pick its
-//! ordered index, but it used to import `options.zig` for it — dragging the
-//! whole option chain (`manifest`, `comparer`, `compression`, `events`,
-//! `merger`) into every memtable consumer transitively. Depending on a
-//! 2-variant leaf instead keeps the storage layer independent of the
-//! configuration layer. `options.zig` re-exports this type, so
-//! `Options.memtable_backend` keeps working unchanged.
+//! 本文件存在的原因：`memtable.zig` 仅需一个枚举来选择其有序索引，
+//! 但此前为此 import 了 `options.zig`——把整条选项链（`manifest`、
+//! `comparer`、`compression`、`events`、`merger`）传递性地拖入每个
+//! memtable 消费者。改为依赖一个 2 变体 leaf，可保持存储层与配置层
+//! 独立。`options.zig` re-export 此类型，因此 `Options.memtable_backend`
+//! 继续可用且不变。
 //!
 //! # 为什么把枚举单独拎成 leaf 模块
 //!
@@ -49,14 +48,14 @@
 
 const std = @import("std");
 
-/// Which ordered index backs MemTables. Both backends share the exact same
-/// contract (encoded internal-key order, owned copies, snapshot reads);
-/// skiplist is the default, rbtree is the stricter-space alternative
-/// (no per-node tower-pointer array, no PRNG state).
+/// 哪种有序索引支撑 MemTable。两种 backend 共享完全相同的契约
+/// （编码后的 internal-key 顺序、拥有所有权的拷贝、快照读）；
+/// skiplist 为默认，rbtree 是更节省空间的替代
+/// （无每节点 tower 指针数组、无 PRNG 状态）。
 pub const MemtableBackend = enum {
-    /// Skip-list index (default).
+    /// 跳表索引（默认）。
     skiplist,
-    /// Red-black tree index (lower per-node overhead).
+    /// 红黑树索引（更低的每节点开销）。
     rbtree,
 };
 

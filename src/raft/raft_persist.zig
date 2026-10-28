@@ -1,4 +1,4 @@
-//! Raft durable state on top of furnacedb (toydb `raft/log.rs` storage half).
+//! Raft 基于 furnace DB 的持久化状态（toydb `raft/log.rs` 存储半边）。
 //! 比喻：persist 是 Raft 的“保险柜”——所有必须在崩溃后幸存的状态
 //! (term/vote/log/commit/snapshot/成员表) 都锁在这里;保险柜的钥匙
 //! (key 前缀) 与用户数据的抽屉物理隔离,谁也碰不到谁。
@@ -35,40 +35,40 @@
 //! # 物理布局总览 (偏移/字节宽)
 //!
 //!    键空间 (前缀 `\x00__raft__/`):
-//!      hs                       -> HardState (17 B)
-//!      commit                   -> Commit (16 B)
-//!      log/00000000000000000001 -> LogEntry (>= 8 B)
+//! HS -> HardState (17 B)
+//! commit -> Commit (16 B)
+//! log/00000000000000000001 -> LogEntry (>= 8 B)
 //!      ...
-//!      snap                     -> Snapshot (>= 24 B + voter section)
-//!      voters                   -> VotersState (>= 8 B)
+//! 快照 -> Snapshot (>= 24 B + voter 部分)
+//! 选民 -> VotersState (>= 8 B)
 //!      applied                  -> u64 (由 store.zig 管理,非本模块)
 //!
 //! # `hs` 物理布局 (17 字节)
 //!
 //!    +--------+--------+----------+
-//!    | term   | voted  | voted_for|
-//!    | 8 B LE | 1 B    | 8 B LE   |
+//! | term |投票 | voted_for|
+//! | 8 B LE | 1 乙 | 8 B LE |
 //!    +--------+--------+----------+
-//!    0        8        9          17 (EOF)
+//! 0 8 9 17 (EOF)
 //!
 //!    voted==0 时 voted_for 仍写 0 (固定宽度,便于原地覆盖)。
 //!
 //! # `commit` 物理布局 (16 字节)
 //!
 //!    +----------+----------+
-//!    | index    | term     |
-//!    | 8 B LE   | 8 B LE   |
+//! | index | term |
+//! | 8 B LE | 8 B LE |
 //!    +----------+----------+
-//!    0          8          16 (EOF)
+//! 0 8 16 (EOF)
 //!
 //! # `log/<20-digit index>` 物理布局
 //!
 //!    +----------+-----------------------------+
-//!    | term     | payload                     |
-//!    | 8 B LE   | 0 B (noop) / raw cmd /     |
-//!    |          | 0xFF + conf payload         |
+//! | term |有效载荷|
+//! | 8 B LE | 0 B (noop) / 原始 cmd / |
+//! |          | 0xFF + conf 有效负载 |
 //!    +----------+-----------------------------+
-//!    0          8                             EOF
+//! 0 8 EOF
 //!
 //!    payload 首字节 == 0xFF (conf_magic) 时,后续为 ConfChange 编码
 //!    (op u8 + node u64 LE + addrlen uvarint + addr);否则整段 payload
@@ -78,10 +78,10 @@
 //! # `snap` 物理布局
 //!
 //!    +----------+----------+----------+----------+-------------+----------+
-//!    | last_idx | last_trm | datalen  | data     | voters enc  | voters_i |
-//!    | 8 B LE   | 8 B LE   | 8 B LE   | datalen  | uvarint...  | 8 B LE   |
+//! | last_idx | last_trm |数据连接 |数据|选民 enc | voters_i |
+//! | 8 B LE | 8 B LE | 8 B LE |数据连接 |乌瓦林特... | 8 B LE |
 //!    +----------+----------+----------+----------+-------------+----------+
-//!    0          8          16         24         24+datalen   ...   EOF
+//! 0 8 16 24 24+datalen ... EOF
 //!
 //!    voter section 在 data 之后可选 (旧镜像没有):count uvarint +
 //!    per voter {id u64 LE, addrlen uvarint, addr};末尾 voters_index u64 LE。
@@ -90,20 +90,19 @@
 //! # `voters` 物理布局
 //!
 //!    +-------------+----------------+
-//!    | voters_idx  | voter section  |
-//!    | 8 B LE      | count + {id,addr}|
+//! | voters_idx | voter 部分 |
+//! | 8 B LE |计数 + {id,addr}|
 //!    +-------------+----------------+
-//!    0             8                EOF
+//! 0 8 EOF
 //!
-//! The state machine's applied index and user data live alongside it but are
-//! managed by `store.zig`, not here.
+//! 状态机的 applied index 与用户数据同处,但
+//! 由 `store.zig` 管理,而非本模块。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
 const kv_mod = @import("../kv/kv.zig");
 
-/// Local uvarint helpers (this file stays dependency-free apart from the
-/// KvStore seam and std).
+/// 本地 uvarint 辅助（除 KvStore 接口与 std 外，本文件保持无依赖）。
 fn encodeUvarint(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: usize) !void {
     var x = v;
     while (x >= 0x80) {
@@ -140,28 +139,27 @@ pub const Term = types.Term;
 pub const Index = types.Index;
 pub const Entry = types.Entry;
 
-/// Reserved key prefix isolating Raft internals from user data.
+/// 隔离 Raft 内部与用户数据的保留键前缀。
 pub const prefix = "\x00__raft__/";
 
-/// Snapshot metadata + opaque state bytes + membership as of last_index
-/// (all owned). The voters ride along because a follower installing this
-/// snapshot may have compacted away the conf entries that produced them —
-/// without this it would keep a stale config forever (see Node install).
+/// 快照元数据 + 不透明状态字节 + 截至 last_index 的成员表
+/// （全部 owned）。voters 随行,因为安装此快照的 follower
+/// 可能已压缩掉产生它们的 conf 条目——没有它就会永远保留
+/// 陈旧配置（见 Node 安装路径）。
 pub const Snapshot = struct {
-    /// Last log index folded into this snapshot (compaction point).
+    /// 折叠进此快照的最后日志 index（压缩点）。
     last_index: Index,
-    /// Term of `last_index` (needed for AppendEntries prefix matching after
-    /// the entries themselves are gone).
+    /// `last_index` 的任期（条目本身消失后，AppendEntries 前缀匹配仍需要）。
     last_term: Term,
-    /// Opaque serialized state-machine image (owned).
+    /// 不透明的序列化状态机镜像（owned）。
     data: []u8,
-    /// Voter set as of `last_index` (owned). Rides along because a follower
-    /// installing this snapshot may have compacted away the conf entries.
+    /// 截至 `last_index` 的 voter 集（owned）。随行,因为安装此
+    /// 快照的 follower 可能已压缩掉 conf 条目。
     voters: []types.Voter = &.{},
-    /// Log index that produced `voters` (0 = initial/static config).
+    /// 产生 `voters` 的日志 index（0 = 初始/静态配置）。
     voters_index: Index = 0,
 
-    /// Free owned data/voters and poison self.
+    /// 释放 owned data/voters 并 poison self。
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.data);
         for (self.voters) |*v| v.deinit(allocator);
@@ -170,11 +168,11 @@ pub const Snapshot = struct {
     }
 };
 
-/// Hard state: current term plus this term's vote.
+/// 硬状态：当前任期加上本轮投票。
 pub const HardState = struct {
-    /// Current term (monotonic; persisted before any reply).
+    /// 当前任期（单调；回复前必须持久化）。
     term: Term = 0,
-    /// Node voted for in `term` (null if none / term advanced).
+    /// `term` 中投票给的节点（null 表示无/任期推进）。
     voted_for: ?types.NodeID = null,
 };
 
@@ -206,7 +204,7 @@ fn parseLogIndex(key: []const u8) ?Index {
     return std.fmt.parseInt(Index, digits, 10) catch null;
 }
 
-/// Persist term + vote (always synced, mirroring toydb's unconditional flush).
+/// 持久化任期 + 投票（总是同步，镜像 toydb 的无条件 flush）。
 pub fn saveHardState(store: KvStore, gpa: std.mem.Allocator, term: Term, voted_for: ?types.NodeID) !void {
     const k = try metaKey(gpa, "hs");
     defer gpa.free(k);
@@ -222,7 +220,7 @@ pub fn saveHardState(store: KvStore, gpa: std.mem.Allocator, term: Term, voted_f
     try store.put(k, &v);
 }
 
-/// Load hard state; absent keys read as a fresh `{0, null}`.
+/// 加载硬状态；缺失键读作全新的 `{0, null}`。
 pub fn loadHardState(store: KvStore, gpa: std.mem.Allocator) !HardState {
     const k = try metaKey(gpa, "hs");
     defer gpa.free(k);
@@ -236,14 +234,13 @@ pub fn loadHardState(store: KvStore, gpa: std.mem.Allocator) !HardState {
     };
 }
 
-/// First payload byte marking a membership-change log row. Valid op
-/// commands never start with it (KV codecs emit leading kinds 0/1/2, and
-/// raw client commands with this prefix are rejected at admission), so old
-/// rows decode byte-identically and only conf rows take this path.
+/// 成员变更日志行的首 payload 字节魔数。合法 op 命令永远不以它开头
+/// （KV codecs 发出的 leading kinds 为 0/1/2，且 raw 客户端命令在准入时
+/// 被拒绝此前缀），因此旧行按字节原样解码，只有 conf 行走此路径。
 pub const conf_magic: u8 = 0xFF;
 
-/// Encode one log value: term ++ payload, where payload is empty (noop),
-/// raw command bytes (op, legacy layout), or magic ++ conf payload.
+/// 编码一条日志值：term ++ payload，payload 为 空（noop）、
+/// 原始 command 字节（op，旧布局）或 magic ++ conf payload。
 fn encodeLogValue(gpa: std.mem.Allocator, entry: *const Entry) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(gpa);
@@ -262,7 +259,7 @@ fn encodeLogValue(gpa: std.mem.Allocator, entry: *const Entry) ![]u8 {
     return buf.toOwnedSlice(gpa);
 }
 
-/// Decode one log value into an owned entry (index supplied by the key).
+/// 把一条日志值解码为 owned 条目（index 由 key 提供）。
 fn decodeLogValue(gpa: std.mem.Allocator, index: Index, raw: []const u8) !Entry {
     if (raw.len < 8) return error.Corruption;
     const term = std.mem.readInt(u64, raw[0..8], .little);
@@ -278,7 +275,7 @@ fn decodeLogValue(gpa: std.mem.Allocator, index: Index, raw: []const u8) !Entry 
     return .{ .index = index, .term = term, .command = try gpa.dupe(u8, raw[8..]) };
 }
 
-/// Persist one log entry (term + command; empty command = noop).
+/// 持久化一条日志条目（term + command；空 command = noop）。
 pub fn writeLogEntry(store: KvStore, gpa: std.mem.Allocator, entry: *const Entry) !void {
     const k = try logKey(gpa, entry.index);
     defer gpa.free(k);
@@ -287,10 +284,10 @@ pub fn writeLogEntry(store: KvStore, gpa: std.mem.Allocator, entry: *const Entry
     try store.put(k, buf);
 }
 
-/// Atomically persist a contiguous entry range.
+/// 原子地持久化一段连续条目范围。
 pub fn writeLogEntries(store: KvStore, gpa: std.mem.Allocator, entries: []const Entry) !void {
     if (entries.len == 0) return;
-    // Borrowed slices: keys/bufs are owned temps freed after the atomic apply.
+    // 借用的 slices：keys/bufs 是 apply 后释放的 owned 临时值。
     var writes: std.ArrayList(kv_mod.Write) = .empty;
     defer writes.deinit(gpa);
     var keys: std.ArrayList([]u8) = .empty;
@@ -315,7 +312,7 @@ pub fn writeLogEntries(store: KvStore, gpa: std.mem.Allocator, entries: []const 
     try store.apply(writes.items);
 }
 
-/// Delete persisted log entries in [from_incl, to_incl] (no-op if empty).
+/// 删除持久化的日志条目 [from_incl, to_incl]（空范围 no-op）。
 pub fn deleteLogRange(store: KvStore, gpa: std.mem.Allocator, from_incl: Index, to_incl: Index) !void {
     if (to_incl < from_incl) return;
     const log_prefix = try metaKey(gpa, "log/");
@@ -325,9 +322,8 @@ pub fn deleteLogRange(store: KvStore, gpa: std.mem.Allocator, from_incl: Index, 
     var writes: std.ArrayList(kv_mod.Write) = .empty;
     defer writes.deinit(gpa);
     for (kvs) |*kv| {
-        // Strict: this prefix is our own namespace, so an unparseable key
-        // can only mean corruption — skipping it would silently diverge the
-        // log (delete the wrong range, load a shifted suffix).
+        // 严格：此前缀是我们的命名空间，不可解析的 key 只能意味着 corruption ——
+        // 跳过它会静默地让日志 diverge（删错范围、加载错位的后缀）。
         const idx = parseLogIndex(kv.key) orelse return error.Corruption;
         if (idx >= from_incl and idx <= to_incl) {
             try writes.append(gpa, .{ .key = kv.key, .value = null });
@@ -336,8 +332,7 @@ pub fn deleteLogRange(store: KvStore, gpa: std.mem.Allocator, from_incl: Index, 
     if (writes.items.len > 0) try store.apply(writes.items);
 }
 
-/// Load persisted entries with index >= `from`, in ascending order
-/// (`scan` already returns ascending order).
+/// 加载 index >= `from` 的持久化条目，升序（`scan` 已返回升序）。
 pub fn loadLogEntries(store: KvStore, allocator: std.mem.Allocator, from: Index) !std.ArrayList(Entry) {
     var out: std.ArrayList(Entry) = .empty;
     errdefer {
@@ -358,11 +353,11 @@ pub fn loadLogEntries(store: KvStore, allocator: std.mem.Allocator, from: Index)
     return out;
 }
 
-/// Highest persisted log index (0 when the log is empty).
-/// Linear scan over the log prefix: Raft metadata is small (bounded log +
-/// snapshots truncate it), so this stays cheap; the DB adapter could
-/// seekToLast in O(log n), but the interface keeps one ascending-scan
-/// primitive so fakes stay trivially correct.
+/// 最高持久化日志 index（日志空时为 0）。
+/// 对日志前缀线性扫描：Raft 元数据很小（bounded log +
+/// 快照截断），因此保持便宜；DB adapter 可以
+/// O(log n) seekToLast，但接口只保留一个升序扫描
+/// 原语，以便 fake 也平凡正确。
 pub fn loadLastIndex(store: KvStore, gpa: std.mem.Allocator) !Index {
     const log_prefix = try metaKey(gpa, "log/");
     defer gpa.free(log_prefix);
@@ -372,7 +367,7 @@ pub fn loadLastIndex(store: KvStore, gpa: std.mem.Allocator) !Index {
     return parseLogIndex(kvs[kvs.len - 1].key) orelse return error.Corruption;
 }
 
-/// Persist the commit index + term (best-effort durable; recoverable via quorum).
+/// 持久化 commit index + term（尽力 durable；可通过 quorum 恢复）。
 pub fn saveCommit(store: KvStore, gpa: std.mem.Allocator, index: Index, term: Term) !void {
     const k = try metaKey(gpa, "commit");
     defer gpa.free(k);
@@ -382,7 +377,7 @@ pub fn saveCommit(store: KvStore, gpa: std.mem.Allocator, index: Index, term: Te
     try store.put(k, &v);
 }
 
-/// Load the commit point; absent reads as zero.
+/// 加载 commit 点；缺失读作 0。
 pub fn loadCommit(store: KvStore, gpa: std.mem.Allocator) !struct { index: Index, term: Term } {
     const k = try metaKey(gpa, "commit");
     defer gpa.free(k);
@@ -395,9 +390,9 @@ pub fn loadCommit(store: KvStore, gpa: std.mem.Allocator) !struct { index: Index
     };
 }
 
-/// Persist a snapshot (overwrites any previous one).
-/// Encode a voter list (owned): count uvarint ++ per voter {id u64 LE,
-/// addrlen uvarint, addr}. Shared by the voters key and snapshot images.
+/// 持久化快照（覆盖任意先前快照）。
+/// 编码 voter 列表（owned）：count uvarint ++ per voter {id u64 LE,
+/// addrlen uvarint, addr}。snapshot 镜像与 voters 键共享。
 pub fn encodeVoters(gpa: std.mem.Allocator, voters: []const types.Voter) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -414,8 +409,8 @@ pub fn encodeVoters(gpa: std.mem.Allocator, voters: []const types.Voter) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// Decode a voter list (owned) with full validation. `max_voters` bounds
-/// allocation (membership sanity, not a protocol limit on honest peers).
+/// 解码 voter 列表（owned）并完整校验。`max_voters` 限制分配
+/// （成员健全性，而非对诚实 peer 的协议限制）。
 pub fn decodeVoters(gpa: std.mem.Allocator, buf: []const u8, pos: *usize, max_voters: usize) ![]types.Voter {
     const n = try decodeUvarintAt(buf, pos);
     if (n > max_voters) return error.Corruption;
@@ -440,27 +435,27 @@ pub fn decodeVoters(gpa: std.mem.Allocator, buf: []const u8, pos: *usize, max_vo
     return out.toOwnedSlice(gpa);
 }
 
-/// Free a voter slice produced by `decodeVoters`/`loadVoters`.
-/// Why: decoded voters own their address bytes; centralizing release avoids
-/// mismatched frees between persist and node helpers.
-/// Contract: `voters` must be a persist-owned slice; after call invalid.
-/// Never fails. Interaction: counterpart to `encodeVoters`/`decodeVoters`.
+/// 释放 `decodeVoters`/`loadVoters` 产生的 voter slice。
+/// 原因：解码出的 voters 拥有其地址字节；集中释放避免 persist
+/// 与 node 辅助之间不匹配的 free。
+/// 契约：`voters` 必须是 persist 拥有的 slice；调用后失效。
+/// 永不失败。交互：`encodeVoters`/`decodeVoters` 的对应物。
 pub fn freeVoters(gpa: std.mem.Allocator, voters: []types.Voter) void {
     for (voters) |*v| v.deinit(gpa);
     gpa.free(voters);
 }
 
-/// Current voter set + the log index that produced it, persisted on every
-/// conf apply (cheap: changes are rare). Absent = pre-membership cluster:
-/// the opener falls back to its static peer argument.
+/// 当前 voter 集 + 产生它的日志 index，每次 conf apply 时持久化
+/// （便宜：变更稀少）。缺失 = pre-membership 集群：
+/// opener 回退到其静态 peer 参数。
 pub const VotersState = struct {
-    /// Log index that produced this voter set (0 = initial/static).
+    /// 产生此 voter 集的日志 index（0 = 初始/静态）。
     voters_index: Index,
-    /// Owned voter list including self.
+    /// owned voter 列表，含 self。
     voters: []types.Voter,
 };
 
-/// Persist the voter set (overwrites). Atomic single-key write.
+/// 持久化 voter 集（覆盖）。原子单键写。
 pub fn saveVoters(store: KvStore, gpa: std.mem.Allocator, voters_index: Index, voters: []const types.Voter) !void {
     const k = try metaKey(gpa, "voters");
     defer gpa.free(k);
@@ -475,7 +470,7 @@ pub fn saveVoters(store: KvStore, gpa: std.mem.Allocator, voters_index: Index, v
     try store.put(k, buf.items);
 }
 
-/// Load the voter set, or null when never persisted.
+/// 加载 voter 集，从未持久化时为 null。
 pub fn loadVoters(store: KvStore, gpa: std.mem.Allocator) !?VotersState {
     const k = try metaKey(gpa, "voters");
     defer gpa.free(k);
@@ -490,14 +485,14 @@ pub fn loadVoters(store: KvStore, gpa: std.mem.Allocator) !?VotersState {
     return .{ .voters_index = voters_index, .voters = voters };
 }
 
-/// Persist a snapshot (last_index/term, data, voters, voters_index) under
-/// the `snap` key, overwriting any prior snapshot.
-/// Why: snapshots let a lagging follower catch up in one shot and bound log
-/// growth; persisting atomically (single key) keeps crash recovery simple.
-/// Contract: overwrites existing snapshot; returns error on store failure.
-/// The data slice and voters are borrowed (not freed).
-/// Interaction: counterpart to `loadSnapshot`; consumed by Node snapshot
-/// install/serve paths and cluster restart recovery.
+/// 持久化快照（last_index/term、data、voters、voters_index）到
+/// `snap` 键，覆盖任意先前快照。
+/// 原因：快照让落后 follower 一次追上并限制日志增长；
+/// 原子持久化（单键）让崩溃恢复保持简单。
+/// 契约：覆盖已有快照；store 失败时返回错误。
+/// data slice 与 voters 为借用（不释放）。
+/// 交互：`loadSnapshot` 的对应物；被 Node 快照
+/// 安装/服务路径与集群重启恢复消费。
 pub fn saveSnapshot(store: KvStore, gpa: std.mem.Allocator, snap: *const Snapshot) !void {
     const k = try metaKey(gpa, "snap");
     defer gpa.free(k);
@@ -509,9 +504,9 @@ pub fn saveSnapshot(store: KvStore, gpa: std.mem.Allocator, snap: *const Snapsho
     std.mem.writeInt(u64, hb[16..24], @as(u64, snap.data.len), .little);
     try buf.appendSlice(gpa, &hb);
     try buf.appendSlice(gpa, snap.data);
-    // Voter section rides last (absent in pre-membership images, which
-    // decode with empty voters — backward compatible by construction,
-    // same discipline as the old index-section rule).
+    // Voter section 排最后（pre-membership 镜像中不存在，
+    // 解码为空 voters —— 构造上向后兼容，
+    // 与旧 index-section 规则相同的纪律）。
     const venc = try encodeVoters(gpa, snap.voters);
     defer gpa.free(venc);
     try buf.appendSlice(gpa, venc);
@@ -521,7 +516,7 @@ pub fn saveSnapshot(store: KvStore, gpa: std.mem.Allocator, snap: *const Snapsho
     try store.put(k, buf.items);
 }
 
-/// Load the snapshot, or null when none was taken.
+/// 加载快照，未取过则 null。
 pub fn loadSnapshot(store: KvStore, allocator: std.mem.Allocator) !?Snapshot {
     const gpa = allocator;
     const k = try metaKey(gpa, "snap");
@@ -552,8 +547,8 @@ pub fn loadSnapshot(store: KvStore, allocator: std.mem.Allocator) !?Snapshot {
 }
 
 test "hard state roundtrip" {
-    // Memory fake: persistence logic needs no disk (the DB adapter path is
-    // covered in kv.zig; cluster tests cover the integrated stack).
+    // 内存 fake：持久化逻辑不需要磁盘（DB adapter 路径
+    // 在 kv.zig 覆盖；集群测试覆盖集成栈）。
     const gpa = std.testing.allocator;
     var mem = kv_mod.MemStore.init(gpa);
     defer mem.deinit();
@@ -619,8 +614,7 @@ test "voters state roundtrips and snapshots carry membership" {
     try std.testing.expectEqualStrings("10.0.0.2:9001", loaded.voters[0].addr);
     try std.testing.expectEqual(@as(types.NodeID, 5), loaded.voters[1].id);
     try std.testing.expectEqualStrings("", loaded.voters[1].addr);
-    // Snapshot images: voters ride after the state; legacy images without
-    // the section still decode (empty list, index 0).
+    // 快照镜像：voters 排在 state 之后；旧镜像无此 section 仍可解码（空列表，index 0）。
     var snap = Snapshot{ .last_index = 9, .last_term = 3, .data = try gpa.dupe(u8, "img") };
     defer snap.deinit(gpa);
     snap.voters = blk: {
@@ -644,7 +638,7 @@ test "voters state roundtrips and snapshots carry membership" {
     try std.testing.expectEqual(@as(Index, 7), back.voters_index);
     try std.testing.expectEqual(@as(usize, 2), back.voters.len);
     try std.testing.expectEqualStrings("10.0.0.2:9001", back.voters[0].addr);
-    // Legacy image (no voter section) decodes as empty.
+    // 旧镜像（无 voter section）解码为空。
     try store.put("\x00__raft__/snap", "\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00x");
     var legacy = (try loadSnapshot(store, gpa)).?;
     defer legacy.deinit(gpa);
@@ -657,8 +651,8 @@ test "malformed log keys fail loudly, never silently skipped" {
     var mem = kv_mod.MemStore.init(gpa);
     defer mem.deinit();
     const store = mem.store();
-    // A key under our own log prefix that doesn't parse: only corruption
-    // (or version skew) can put it there.
+    // 我们自己 log 前缀下的 key 无法解析：只有 corruption
+    // （或版本偏差）才会把它放进去。
     try store.put("\x00__raft__/log/not-an-index", "junk");
     try std.testing.expectError(error.Corruption, loadLogEntries(store, gpa, 0));
     try std.testing.expectError(error.Corruption, loadLastIndex(store, gpa));

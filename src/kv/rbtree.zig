@@ -1,8 +1,8 @@
-//! Deterministic red-black tree backing the MemTable (skiplist alternative).
-//! Same contract as SkipList: keys are encoded internal keys (user ++ trailer),
-//! ordered by Pebble internal order (user asc, seq desc). Values are opaque bytes.
-//! Classic CLRS insertion (null leaves count as black); deinit recurses down a
-//! height-bounded tree (O(log n) depth, no risk of stack overflow in practice).
+//! 作为 MemTable 后端的确定性红黑树（skiplist 替代）。
+//! 与 SkipList 同契约：键为编码后的 internal key（user ++ trailer），
+//! 按 Pebble internal 顺序排序（user 升序，seq 降序）。值为不透明字节。
+//! 经典 CLRS 插入（null 叶子计为黑）；deinit 递归遍历高度有界的树
+//! （O(log n) 深度，实践中无栈溢出风险）。
 
 const std = @import("std");
 const keys = @import("keys.zig");
@@ -14,24 +14,24 @@ fn orderEncoded(a: []const u8, b: []const u8) std.math.Order {
 
 pub const Color = enum { red, black };
 
-/// One tree node holding an owned encoded key and value.
+/// 持有拥有所有权的编码键与值的树节点。
 pub const Node = struct {
-    key: []u8, // encoded internal key, owned
-    value: []u8, // owned (may be empty for tombstones)
+    key: []u8, // 编码后的 internal key，拥有所有权
+    value: []u8, // 拥有所有权（tombstone 可为空）
     color: Color,
     left: ?*Node,
     right: ?*Node,
     parent: ?*Node,
 };
 
-/// Deterministic red-black tree keyed by encoded internal keys.
+/// 以编码后的 internal key 为键的确定性红黑树。
 pub const RBTree = struct {
     allocator: std.mem.Allocator,
     root: ?*Node,
     len: usize,
     approx_size: usize,
 
-    /// Empty tree.
+    /// 空树。
     pub fn init(allocator: std.mem.Allocator) !RBTree {
         return .{ .allocator = allocator, .root = null, .len = 0, .approx_size = 0 };
     }
@@ -45,7 +45,7 @@ pub const RBTree = struct {
         self.allocator.destroy(x);
     }
 
-    /// Free every node/key/value and invalidate self.
+    /// 释放每个节点/键/值并使 self 失效。
     pub fn deinit(self: *RBTree) void {
         self.freeSubtree(self.root);
         self.root = null;
@@ -60,7 +60,7 @@ pub const RBTree = struct {
     }
 
     fn rotateLeft(self: *RBTree, x: *Node) void {
-        const y = x.right.?; // must exist when called from fixup
+        const y = x.right.?; // 调用 fixup 时必然存在
         x.right = y.left;
         if (y.left) |l| l.parent = x;
         y.parent = x.parent;
@@ -74,7 +74,7 @@ pub const RBTree = struct {
     }
 
     fn rotateRight(self: *RBTree, x: *Node) void {
-        const y = x.left.?; // must exist when called from fixup
+        const y = x.left.?; // 调用 fixup 时必然存在
         x.left = y.right;
         if (y.right) |r| r.parent = x;
         y.parent = x.parent;
@@ -91,7 +91,7 @@ pub const RBTree = struct {
         var z = z0;
         while (z.parent) |p| {
             if (p.color == .black) break;
-            const g = p.parent.?; // red parent (non-root) always has a grandparent
+            const g = p.parent.?; // 红色父节点（非根）必有祖父节点
             if (p == g.left) {
                 const u = g.right;
                 if (isRed(u)) {
@@ -104,8 +104,8 @@ pub const RBTree = struct {
                         z = p;
                         self.rotateLeft(z);
                     }
-                    // Re-read: rotations above may have changed roles; use z's
-                    // current parent/grandparent for the final recolor+rotate.
+                    // 重读：上方旋转可能改变角色；使用 z 的
+                    // 当前 parent/grandparent 进行最终 recolor+rotate。
                     const pp = z.parent.?;
                     const gg = pp.parent.?;
                     pp.color = .black;
@@ -135,14 +135,14 @@ pub const RBTree = struct {
         self.root.?.color = .black;
     }
 
-    /// Insert or replace one encoded entry (inputs are duped).
+    /// 插入或替换一个编码条目（输入会被拷贝）。
     pub fn put(self: *RBTree, enc_key: []const u8, value: []const u8) !void {
         var parent: ?*Node = null;
         var cur = self.root;
         while (cur) |n| {
             switch (orderEncoded(enc_key, n.key)) {
                 .eq => {
-                    // replace value
+                    // 替换值
                     self.approx_size -= n.value.len;
                     const nv = try self.allocator.dupe(u8, value);
                     self.allocator.free(n.value);
@@ -176,14 +176,14 @@ pub const RBTree = struct {
         self.approx_size += nk.len + nv.len + @sizeOf(Node);
     }
 
-    /// Least node at or above `sub` (null subtree => null).
+    /// `sub` 中最小节点（null 子树 => null）。
     pub fn minimum(sub: ?*Node) ?*Node {
         var cur = sub orelse return null;
         while (cur.left) |l| cur = l;
         return cur;
     }
 
-    /// In-order successor (null when `n` holds the maximum).
+    /// 中序 successor（`n` 为最大值时为 null）。
     pub fn successor(n: *Node) ?*Node {
         if (n.right) |r| return minimum(r);
         var cur = n;
@@ -196,7 +196,7 @@ pub const RBTree = struct {
         return null;
     }
 
-    /// Lower bound: least node with key >= `enc_key`.
+    /// 下界：key >= `enc_key` 的最小节点。
     pub fn findGreaterOrEqual(self: *RBTree, enc_key: []const u8) ?*Node {
         var cur = self.root;
         var cand: ?*Node = null;
@@ -220,7 +220,7 @@ pub const RBTree = struct {
         }
     };
 
-    /// Seek encoding for (user_key, maxSeq): sorts before all versions of user_key.
+    /// (user_key, maxSeq) 的 seek 编码：排序在 user_key 的所有版本之前。
     fn userSeekKey(self: *RBTree, user_key: []const u8, stack_buf: []u8) !UserSeek {
         if (user_key.len + 8 <= stack_buf.len) {
             @memcpy(stack_buf[0..user_key.len], user_key);
@@ -233,11 +233,11 @@ pub const RBTree = struct {
         return .{ .enc = b, .owned = b };
     }
 
-    /// Find newest entry for user_key with seq <= snapshot.
-    /// Returns borrowed key/value (do not free).
-    /// Find newest entry for user_key with seq <= snapshot.
-    /// Returns borrowed key/value (do not free). Long-key heap fallback
-    /// propagates OOM loudly instead of answering "not found".
+    /// 查找 user_key 中 seq <= snapshot 的最新条目。
+    /// 返回借用的 key/value（不要 free）。
+    /// 查找 user_key 中 seq <= snapshot 的最新条目。
+    /// 返回借用的 key/value（不要 free）。长 key 堆回退
+    /// 大声传播 OOM 而非回答 "not found"。
     pub fn get(self: *RBTree, user_key: []const u8, snapshot: keys.SequenceNum) !?keys.VersionHit {
         var buf: [1024]u8 = undefined;
         var seek = try self.userSeekKey(user_key, &buf);
@@ -254,8 +254,8 @@ pub const RBTree = struct {
         return null;
     }
 
-    /// Chain-aware tombstone shadowing: walks visible versions newest-first,
-    /// through merge operands, until a SET (false) or DEL/SINGLEDEL (true).
+    /// 链感知的 tombstone 遮蔽：从最新可见版本开始遍历，
+    /// 经过 merge operands，直到 SET（false）或 DEL/SINGLEDEL（true）。
     pub fn isShadowed(self: *RBTree, user_key: []const u8, snapshot: keys.SequenceNum) !bool {
         var buf: [1024]u8 = undefined;
         var seek = try self.userSeekKey(user_key, &buf);
@@ -284,49 +284,49 @@ pub const RBTree = struct {
         return false;
     }
 
-    /// Forward cursor over internal-key order.
+    /// internal-key 顺序的前向游标。
     pub const Iterator = struct {
         tree: *RBTree,
         cur: ?*Node,
 
-        /// Position at the first entry.
+        /// 定位到第一项。
         pub fn seekToFirst(self: *Iterator) void {
             self.cur = minimum(self.tree.root);
         }
 
-        /// Position at the first entry >= `enc_key`.
+        /// 定位到第一项 >= `enc_key`。
         pub fn seek(self: *Iterator, enc_key: []const u8) void {
             self.cur = self.tree.findGreaterOrEqual(enc_key);
         }
 
-        /// False once the cursor steps past the last entry.
+        /// 游标越过最后一项后为 false。
         pub fn valid(self: *const Iterator) bool {
             return self.cur != null;
         }
 
-        /// Advance one entry.
+        /// 前进一步。
         pub fn next(self: *Iterator) void {
             if (self.cur) |n| self.cur = successor(n);
         }
 
-        /// Borrowed encoded key at the cursor.
+        /// 游标处借用的编码键。
         pub fn key(self: *const Iterator) []const u8 {
             return self.cur.?.key;
         }
 
-        /// Borrowed value at the cursor.
+        /// 游标处借用的值。
         pub fn value(self: *const Iterator) []const u8 {
             return self.cur.?.value;
         }
     };
 
-    /// Cursor positioned at the first entry.
+    /// 游标定位到第一项。
     pub fn iterator(self: *RBTree) Iterator {
         return .{ .tree = self, .cur = minimum(self.root) };
     }
 
-    /// Verify red-black + BST + accounting invariants. Test/support use:
-    /// call after batches of mutations in differential tests.
+    /// 校验红黑 + BST + 计数不变量。测试/支持用途：
+    /// 在差分测试的批量变更后调用。
     pub fn checkInvariants(self: *const RBTree) !void {
         if (self.root) |r| {
             if (r.color != .black) return error.RBInvariant;
@@ -349,13 +349,13 @@ pub const RBTree = struct {
     }
 
     fn checkNode(n: ?*Node, parent: ?*Node, ctx: anytype) !usize {
-        const x = n orelse return 1; // null leaves contribute one black
+        const x = n orelse return 1; // null 叶子贡献一个黑
         if (x.parent != parent) return error.RBInvariant;
         if (x.color == .red) {
             if (isRed(x.left) or isRed(x.right)) return error.RBInvariant;
         }
         const left_bh = try checkNode(x.left, x, ctx);
-        // in-order position: everything left is strictly smaller
+        // 中序位置：左侧全部严格更小
         if (ctx.prev) |p| {
             if (orderEncoded(p, x.key) != .lt) return error.RBInvariant;
         }
@@ -399,7 +399,7 @@ test "rbtree put/get ordering" {
     try std.testing.expect((try tr.get("foo", 0)) == null);
     try std.testing.expectEqualStrings("bar-v", (try tr.get("bar", 99)).?.value);
 
-    // iterator is globally sorted
+    // iterator 全局有序
     var it = tr.iterator();
     var count: usize = 0;
     var prev: ?[]const u8 = null;
@@ -451,7 +451,7 @@ test "rbtree seek positions at lower bound" {
     try std.testing.expect(!it.valid());
 }
 
-/// Deterministic PRNG for tests (splitmix64; fixed default, FURNACE_SEED override).
+/// 测试用确定性 PRNG（splitmix64；固定默认，FURNACE_SEED 覆盖）。
 const TestRng = struct {
     s: u64,
     fn next(self: *TestRng) u64 {
@@ -492,7 +492,7 @@ fn modelFree(gpa: std.mem.Allocator, model: *std.ArrayList(ModelEnt)) void {
     model.deinit(gpa);
 }
 
-/// Model point lookup: newest version of user_key with seq <= snapshot.
+/// 模型点查：user_key 中 seq <= snapshot 的最新版本。
 const ModelHit = struct { value: []const u8, seq: keys.SequenceNum, kind: keys.Kind };
 
 fn modelGet(model: *const std.ArrayList(ModelEnt), user_key: []const u8, snapshot: keys.SequenceNum) ?ModelHit {
@@ -540,7 +540,7 @@ test "rbtree fuzz vs sorted model with invariant checks" {
         try modelInsert(gpa, &model, ekey, vlen);
         if (i % 32 == 0) try tr.checkInvariants();
         if (i % 256 == 0 or i + 1 == n_ops) {
-            // full in-order dump must equal the model exactly
+            // 完整中序 dump 必须与模型完全一致
             try std.testing.expectEqual(model.items.len, tr.len);
             var it = tr.iterator();
             var idx: usize = 0;
@@ -553,7 +553,7 @@ test "rbtree fuzz vs sorted model with invariant checks" {
                 try std.testing.expectEqualStrings(model.items[idx].value, it.value());
             }
             try std.testing.expectEqual(model.items.len, idx);
-            // spot-check point lookups at random snapshots
+            // 随机 snapshot 下 spot-check 点查
             var s: usize = 0;
             while (s < 8) : (s += 1) {
                 var qbuf: [8]u8 = undefined;

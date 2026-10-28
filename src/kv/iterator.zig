@@ -1,7 +1,7 @@
-//! Merging iterator: collect-sort-dedupe over memtable + SST entries.
+//! 合并迭代器：对 memtable + SST 条目 collect-sort-dedupe。
 //! 比喻：迭代器是合并后的花名册——多源条目先排序去重,再翻页。
-//! Correct snapshot + tombstone + merge handling. Forward/backward scan,
-//! SeekGE, lower/upper bounds. zig-modern unmanaged lists.
+//! 正确的 snapshot + tombstone + merge 处理。前向/后向扫描、
+//! SeekGE、lower/upper 边界。zig-modern unmanaged 列表。
 //!
 //! # 为什么把“迭代”抽象成一等接口/结构
 //!
@@ -48,22 +48,22 @@ const std = @import("std");
 const keys = @import("keys.zig");
 const merger_mod = @import("merger.zig");
 
-/// Per-key predicate for table-filtered iteration.
+/// 表过滤迭代的每键谓词。
 pub const TableFilterFn = *const fn (user_key: []const u8) bool;
 
-/// Iteration bounds, prefix, filters and read timestamp.
+/// 迭代边界、前缀、过滤器与读时间戳。
 pub const IterOptions = struct {
-    lower: ?[]const u8 = null, // inclusive
-    upper: ?[]const u8 = null, // exclusive
-    prefix: ?[]const u8 = null, // if set, only keys with this prefix
-    table_filter: ?TableFilterFn = null, // per-key filter hook (table-filter analogue)
+    lower: ?[]const u8 = null, // 包含
+    upper: ?[]const u8 = null, // 排他
+    prefix: ?[]const u8 = null, // 若设置，仅此前缀的 key
+    table_filter: ?TableFilterFn = null, // 每键过滤钩子（table-filter 对应物）
     snapshot: keys.SequenceNum = keys.kMaxSequenceNum,
-    /// Merge operator applied when resolving chains. DB iterators override
-    /// this with the configured operator; batch iterators use the default.
+    /// 解析 chain 时应用的 merge operator。DB 迭代器用配置的 operator 覆盖；
+    /// batch 迭代器使用默认。
     merger: *const merger_mod.Merger = &merger_mod.default_merger,
 };
 
-/// One internal key/value pair borrowed from a level for iterator construction.
+/// 迭代器构造时借用自某 level 的一个 internal key/value 对。
 pub const BorrowedEntry = struct {
     enc_key: []const u8,
     value: []const u8,
@@ -92,10 +92,10 @@ fn qs(a: []OwnedEntry, lo: usize, hi: usize) void {
     if (lo >= hi) return;
     var i = lo;
     var j = hi;
-    // median-of-three-ish pivot
+    // 类似三中值的 pivot
     const pivot_idx = (lo + hi) / 2;
     const pivot_enc = a[pivot_idx].enc_key;
-    // copy pivot for stable compare (pivot may move)
+    // 拷贝 pivot 以稳定比较（pivot 可能移动）
     while (i <= j) {
         while (keys.InternalKey.compareEncoded(a[i].enc_key, pivot_enc) == .lt) : (i += 1) {
             if (i >= a.len - 1) break;
@@ -107,8 +107,8 @@ fn qs(a: []OwnedEntry, lo: usize, hi: usize) void {
             const t = a[i];
             a[i] = a[j];
             a[j] = t;
-            // pivot may have moved; re-fetch? keep original pivot value comparison
-            // (correct albeit slightly less balanced after swaps)
+            // pivot 可能移动；重取？保持原始 pivot 值比较
+            // （正确，尽管 swap 后略失衡）
             i += 1;
             if (j == 0) break;
             j -= 1;
@@ -120,16 +120,16 @@ fn qs(a: []OwnedEntry, lo: usize, hi: usize) void {
     if (i < hi) qs(a, i, hi);
 }
 
-/// Detached snapshot iterator over resolved visible key/values.
+/// 已解析可见 key/value 上的 detached snapshot 迭代器。
 pub const DBIterator = struct {
     allocator: std.mem.Allocator,
-    items: std.ArrayList(Visible), // sorted by user_key asc, visible only
+    items: std.ArrayList(Visible), // 按 user_key 升序排序，仅可见
     pos: usize,
     valid_flag: bool,
     opts: IterOptions,
 
-    /// Resolve `borrowed` entries (all levels, internal order irrelevant)
-    /// into the sorted visible keyspace. Takes no ownership of inputs.
+    /// 将 `borrowed` 条目（所有 level，internal 顺序无关）
+    /// 解析为排序后的可见 key 空间。不接管输入所有权。
     pub fn init(
         allocator: std.mem.Allocator,
         borrowed: []const BorrowedEntry,
@@ -137,8 +137,8 @@ pub const DBIterator = struct {
     ) !DBIterator {
         var owned: std.ArrayList(OwnedEntry) = .empty;
         defer {
-            // owned entries' buffers moved or freed below; on error free all.
-            // On success we free owned buffers after building visible list.
+            // owned 条目的缓冲区下方移动或释放；出错时释放全部。
+            // 成功时在构建可见列表后释放 owned 缓冲区。
         }
         errdefer {
             for (owned.items) |*e| {
@@ -164,12 +164,12 @@ pub const DBIterator = struct {
             }
             vis.deinit(allocator);
         }
-        // Scan grouped by user key. Within group seq desc.
+        // 按 user key 分组扫描。组内 seq 降序。
         var i: usize = 0;
         while (i < owned.items.len) {
             const d0 = try keys.InternalKey.decodeBorrowed(owned.items[i].enc_key);
             const uk = d0.user_key;
-            // bounds / prefix / table-filter check on user key
+            // 对 user key 的 bounds / prefix / table-filter 检查
             var in_bounds = true;
             if (opts.lower) |lo| {
                 if (keys.compareUser(uk, lo) == .lt) in_bounds = false;
@@ -183,7 +183,7 @@ pub const DBIterator = struct {
             if (opts.table_filter) |flt| {
                 if (!flt(uk)) in_bounds = false;
             }
-            // find group end
+            // 找到组尾
             var j = i;
             while (j < owned.items.len) {
                 const dj = try keys.InternalKey.decodeBorrowed(owned.items[j].enc_key);
@@ -191,7 +191,7 @@ pub const DBIterator = struct {
                 j += 1;
             }
             if (in_bounds) {
-                // resolve group: newest visible wins, merges accumulate
+                // 解析组：最新可见获胜，merge 累积
                 var merge_parts: std.ArrayList([]const u8) = .empty;
                 defer merge_parts.deinit(allocator);
                 var resolved_is_del = false;
@@ -205,8 +205,8 @@ pub const DBIterator = struct {
                     }
                     switch (d.kind) {
                         .set => {
-                            // The merger owns assembly (base + operands);
-                            // fall back to a plain copy if it yields nothing.
+                            // merger 拥有 assemble（base + operands）；
+                            // 若 produce nothing 则回退为普通拷贝。
                             const out = try opts.merger.assemble(allocator, e.value, merge_parts.items);
                             const owned_out = out orelse try allocator.dupe(u8, e.value);
                             errdefer allocator.free(owned_out);
@@ -233,8 +233,8 @@ pub const DBIterator = struct {
                     break;
                 }
                 if (merge_parts.items.len > 0 and !resolved_is_del) {
-                    // check if group had any SET/DEL terminator; if only merges, emit them
-                    // Determine if we broke due to SET (handled above) or exhausted group
+                    // 检查组是否含 SET/DEL 终止符；仅 merge 时发射它们
+                    // 判断是因 SET（上方已处理）还是耗尽组而中断
                     var has_terminator = false;
                     var k2 = i;
                     while (k2 < j) {
@@ -250,7 +250,7 @@ pub const DBIterator = struct {
                         k2 += 1;
                     }
                     if (!has_terminator) {
-                        // Merge-only chain: the merger may also drop it (null).
+                        // 仅 merge 的链：merger 也可能丢弃（null）。
                         if (try opts.merger.assemble(allocator, null, merge_parts.items)) |owned_out| {
                             errdefer allocator.free(owned_out);
                             const ukd = try allocator.dupe(u8, uk);
@@ -270,7 +270,7 @@ pub const DBIterator = struct {
         return .{ .allocator = allocator, .items = vis, .pos = 0, .valid_flag = vis.items.len > 0, .opts = opts };
     }
 
-    /// Free all resolved keys/values.
+    /// 释放所有解析出的 key/value。
     pub fn deinit(self: *DBIterator) void {
         for (self.items.items) |*v| {
             self.allocator.free(v.user_key);
@@ -280,13 +280,13 @@ pub const DBIterator = struct {
         self.* = undefined;
     }
 
-    /// Position at the first visible key.
+    /// 定位到第一个可见 key。
     pub fn seekToFirst(self: *DBIterator) void {
         self.pos = 0;
         self.valid_flag = self.items.items.len > 0;
     }
 
-    /// Position at the last visible key.
+    /// 定位到最后一个可见 key。
     pub fn seekToLast(self: *DBIterator) void {
         if (self.items.items.len == 0) {
             self.valid_flag = false;
@@ -296,7 +296,7 @@ pub const DBIterator = struct {
         self.valid_flag = true;
     }
 
-    /// Position at the first key >= `target`.
+    /// 定位到第一个 key >= `target`。
     pub fn seekGE(self: *DBIterator, target: []const u8) void {
         var lo: usize = 0;
         var hi: usize = self.items.items.len;
@@ -308,7 +308,7 @@ pub const DBIterator = struct {
         self.valid_flag = lo < self.items.items.len;
     }
 
-    /// Position at the greatest key strictly below `target`.
+    /// 定位到严格小于 `target` 的最大 key。
     pub fn seekLT(self: *DBIterator, target: []const u8) void {
         var lo: usize = 0;
         var hi: usize = self.items.items.len;
@@ -324,24 +324,24 @@ pub const DBIterator = struct {
         self.valid_flag = true;
     }
 
-    /// Position at the first entry; returns validity (Pebble First() style).
+    /// 定位到第一项；返回有效性（Pebble First() 风格）。
     pub fn first(self: *DBIterator) bool {
         self.seekToFirst();
         return self.valid_flag;
     }
 
-    /// Position at the last entry; returns validity (Pebble Last() style).
+    /// 定位到最后一项；返回有效性（Pebble Last() 风格）。
     pub fn last(self: *DBIterator) bool {
         self.seekToLast();
         return self.valid_flag;
     }
 
-    /// Always null: this in-memory iterator cannot hit I/O errors.
+    /// 始终为 null：此内存迭代器不会遇到 I/O 错误。
     pub fn err(_: *const DBIterator) ?anyerror {
         return null;
     }
 
-    /// Deep copy of the iterator (independent position and buffers).
+    /// 迭代器的深拷贝（独立位置与缓冲区）。
     pub fn clone(self: *const DBIterator) !DBIterator {
         var items: std.ArrayList(Visible) = .empty;
         errdefer {
@@ -366,9 +366,9 @@ pub const DBIterator = struct {
         };
     }
 
-    /// Replace the lower/upper bounds, filtering the current list in place.
-    /// Only tightening is supported: keys excluded at construction time cannot
-    /// come back. Invalidates the current position (seek again afterwards).
+    /// 替换 lower/upper 边界，原地过滤当前列表。
+    /// 仅支持收紧：构造时被排除的 key 无法回来。使当前位置失效
+    /// （之后需重新 seek）。
     pub fn setBounds(self: *DBIterator, lower: ?[]const u8, upper: ?[]const u8) void {
         self.opts.lower = lower;
         self.opts.upper = upper;
@@ -394,19 +394,19 @@ pub const DBIterator = struct {
         self.valid_flag = false;
     }
 
-    /// False before the first seek or past either end.
+    /// 首次 seek 前或越界后为 false。
     pub fn valid(self: *const DBIterator) bool {
         return self.valid_flag;
     }
 
-    /// Step toward larger keys.
+    /// 向更大的 key 前进。
     pub fn next(self: *DBIterator) void {
         if (!self.valid_flag) return;
         self.pos += 1;
         if (self.pos >= self.items.items.len) self.valid_flag = false;
     }
 
-    /// Step toward smaller keys.
+    /// 向更小的 key 后退。
     pub fn prev(self: *DBIterator) void {
         if (!self.valid_flag) return;
         if (self.pos == 0) {
@@ -416,12 +416,12 @@ pub const DBIterator = struct {
         self.pos -= 1;
     }
 
-    /// User key at the cursor (valid only while `valid()`).
+    /// 游标处的 user key（仅 `valid()` 时有效）。
     pub fn key(self: *const DBIterator) []const u8 {
         return self.items.items[self.pos].user_key;
     }
 
-    /// Resolved value at the cursor (valid only while `valid()`).
+    /// 游标处的解析值（仅 `valid()` 时有效）。
     pub fn value(self: *const DBIterator) []const u8 {
         return self.items.items[self.pos].value;
     }
@@ -458,7 +458,7 @@ test "iterator basic dedupe + snapshot" {
     try std.testing.expectEqualStrings("new", it.value());
     it.next();
     try std.testing.expectEqualStrings("b", it.key());
-    // snapshot=1 sees old
+    // snapshot=1 看到旧值
     var it2 = try DBIterator.init(gpa, &borrowed, .{ .snapshot = 1 });
     defer it2.deinit();
     it2.seekToFirst();
@@ -540,7 +540,7 @@ test "iterator setBounds tightens" {
     var it = try DBIterator.init(gpa, brr.items, .{});
     defer it.deinit();
     it.setBounds("b", "d");
-    try std.testing.expect(!it.valid()); // position invalidated
+    try std.testing.expect(!it.valid()); // 位置已失效
     try std.testing.expect(it.first());
     try std.testing.expectEqualStrings("b", it.key());
     it.next();

@@ -1,82 +1,82 @@
-//! Snapshot-isolated transactions over the public DB API (zero changes to
-//! `db.zig` except a read-only merger accessor).
+//! Snapshot-通过公共DBAPI隔离交易（对
+//! `db.zig` 只读合并访问器除外）。
 //!
-//! # 为什么快照隔离 (snapshot isolation)
+//! #为什么快照隔离(snapshot隔离)
 //!
-//! BEGIN 锁住一个 seq (repeatable read),写只缓冲在 mirror + Batch 里,
-//! COMMIT 一次性 apply。这样读永远看到一致的过去,写不阻塞读;冲突只在
-//! 提交时判定 (first-committer-wins),而不是每次写都加锁。代价是写冲突
-//! 要 abort 重试——但 abort 比死锁便宜,也比阻塞吞吐高。
+//! BEGIN锁住一个seq（可重复读），只写缓冲在mirror + Batch里，
+//! COMMIT 一次性看到apply。这样读永远一致的过去，写不阻塞读；冲突只在
+//! 提交时判定（第一个提交者获胜），而不是每次写都加锁。代价是写冲突
+//! 要中止重试——但中止比死锁便宜，也比阻止吞吐高。
 //!
 //! # 比喻:草稿纸
 //!
-//! 事务是一张草稿纸:读看已提交的底稿 (snapshot),写只记在草稿 (mirror)
-//! 上;提交就是把草稿盖章归档 (apply),回滚就是撕掉草稿。别人永远看不到
+//! 事务是一张草稿纸：读看已提交的底稿（snapshot），只记在草稿（镜子）
+//! 上;提交就是把草稿盖章归档(apply),回滚就是撕掉草稿。别人永远看不到
 //! 你的草稿,直到盖章。
 //!
-//! Model: BEGIN pins a snapshot (repeatable reads); writes buffer in an
-//! indexed mirror + a Batch; COMMIT applies the batch atomically;
-//! ROLLBACK (or dropping an active `Txn` without commit — RAII rollback)
-//! discards everything and releases the snapshot.
+//! 型号：BEGIN 引脚snapshot（可重复读取）；将缓冲区写入
+//! 索引镜像+Batch； COMMIT 以原子方式应用批处理；
+//! ROLLBACK（或删除活动`Txn`而不commit - RAII回滚）
+//! 丢弃所有内容并释放snapshot。
 //!
 //! # 物理布局:Txn 内部状态
 //!
-//!    Txn {
-//!      snap.seq        : BEGIN 时的 DB 序号 (repeatable-read 基线)
-//!      batch.ops       : 缓冲的点写 (set/del/merge), COMMIT 时 apply
-//!      mirror: key -> MirrorOp { base?, deleted, merges[] }
-//!      savepoints      : 命名回滚点 (batch_len + mirror 深拷贝)
-//!      schema_seen     : 表 -> 首次看到的 catalog 值 (DDL 冲突检测)
-//!      rows_written    : 写过行的表集合
+//! 发送{
+//! snap.seq : BEGIN时的DB序号（可重复读取基线）
+//! batch.ops : 缓冲的点写 (set/del/merge), COMMIT 时 apply
+//! 镜像： key -> MirrorOp { 基础？, 删除, 合并[] }
+//! savepoints : 命名回滚点 (batch_len + 镜像深拷贝)
+//! schema_seen : 表 -> 第一次看到的目录值 (DDL 冲突检测)
+//! rows_written : 写过行的表集合
 //!    }
 //!
-//!    MirrorOp 折叠 (materialize):
-//!      deleted=true        → null (tombstone 隐藏 snapshot 行)
-//!      base + merges[]     → base 再 fold merges (oldest-first)
-//!      merges[] 无 base    → merges 独立 assemble
+//! MirrorOp 折叠（具体化）：
+//! 已删除=true → null (墓碑隐藏snapshot行)
+//! 基 + 合并[] → 基再折叠合并（最旧的在前）
+//! merges[] 无基础 → 合并 独立 assemble
 //!
-//! Read-your-writes: point reads check the mirror first (merge operands
-//! fold over the snapshot base with the DB's own merger); prefix scans
-//! overlay the mirror onto snapshot rows. Uncommitted data is invisible
-//! to everyone else.
+//! Read-your-writes：点读首先检查镜像（合并操作数
+//! 将 snapshot 基与 DB 自己的合并折叠起来）；前缀扫描
+//! 将镜子覆盖到snapshot 行上。未提交的数据是不可见的
+//! 给其他人。
 //!
-//! First-committer-wins: commit checks the txn's write-set against
-//! everything committed after its begin seq (point-precise via the DB
-//! conflict index, plus a conservative range fence). On conflict the txn
-//! auto-rolls-back and commit returns `error.WriteConflict` (Postgres
-//! aborts the same way). Read-only transactions never conflict.
+//! 第一个提交者获胜：commit 检查 txn 的写入集
+//! 在开始 seq 之后提交的所有内容（通过 DB 进行点精确）
+//! 冲突index，加上保守的范围围栏）。冲突时 txn
+//! 自动回滚和commit返回`error.WriteConflict`（Postgres
+//! 以同样的方式中止）。只读事务永远不会发生冲突。
 //!
-//! Range deletions/merges inside a txn are unsupported (the mirror folds
-//! point ops only; range APIs are absent, so misuse is a compile error,
-//! not a runtime surprise). Nested transactions are unsupported.
-//! Read-only-DB writes buffer fine but COMMIT fails with the DB's own
-//! `error.ReadOnly`.
+//! 不支持 txn 内的范围删除/合并（镜像折叠
+//! 仅点操作； range APIs 不存在，因此误用会出现编译错误，
+//! 不是运行时的惊喜）。不支持嵌套事务。
+//! 只读 -DB 写入缓冲区正常，但 COMMIT 因 DB 自己的缓冲区而失败
+//! `error.ReadOnly`。
 //!
 //! 明确不做
 //!   - 不做嵌套事务;
-//!   - 不做 txn 内 range 删除/merge (mirror 只折 point ops);
-//!   - 不做自动重试 (冲突就是 abort, 调用方重跑);
-//!   - 不做分布式事务 / 2PC;
-//!   - 不做 txn 间锁升级 (lock 是 NOWAIT fail-fast).
+//! - 不做txn范围内删除/合并（镜像只折点操作）；
+//! - 不做自动重试（冲突就是中止，调用方重跑）；
+//! - 不做多元化事务 / 2PC；
+//! - 不做txn间锁升级（锁是NOWAIT快速失败）。
 //!
 //! 不变量
-//!   - snap.seq 固定, repeatable read 永不漂移;
-//!   - COMMIT 要么全 apply、要么 auto-rollback;
-//!   - pinned_snapshots 每条出口路径归零 (commit/rollback/abort/deinit);
-//!   - read-only txn (空 write-set) 永不冲突;
-//!   - mirror 内 key 有序? 无——scanPrefix 末尾按键排序.
+//! - snap.seq 固定，可重复读取永不；
+//! - COMMIT 或全部apply、或自动回滚；
+//! - pinned_snapshots 每条出口路径归零 (commit/rollback/abort/deinit);
+//! - 只读 txn (空写集) 永不冲突；
+//! - 镜内钥匙园？ 无——scanPrefix 索引索引。
 
 const std = @import("std");
 const db_mod = @import("../kv/db.zig");
 const merger_mod = @import("../kv/merger.zig");
 
-/// Folded per-key write state (operations applied in call order).
+/// 折叠每键写入状态（按调用顺序应用的操作）。
 const MirrorOp = struct {
-    base: ?[]u8, // owned SET value (null = none)
-    deleted: bool, // terminal tombstone (set by delete, cleared by set)
-    merges: std.ArrayList([]u8), // owned operands in call order
+    base: ?[]u8, // 拥有SET值（空=无）
+    deleted: bool, // 终端墓碑（通过删除设置，通过设置清除）
+    merges: std.ArrayList([]u8), // 按调用顺序拥有的操作数
 
-    /// Release owned base/merges.
+    /// 释放拥有的基础/合并。
     pub fn deinit(self: *MirrorOp, gpa: std.mem.Allocator) void {
         if (self.base) |b| gpa.free(b);
         for (self.merges.items) |m| gpa.free(m);
@@ -84,19 +84,19 @@ const MirrorOp = struct {
     }
 };
 
-/// Owned key/value pair (scan results).
+/// 拥有的键/值对（扫描结果）。
 pub const KV = struct {
-    key: []u8, // owned
-    value: []u8, // owned
+    key: []u8, // 拥有的
+    value: []u8, // 拥有的
 
-    /// Release owned key/value.
+    /// 释放拥有的键/值。
     pub fn deinit(self: *KV, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.value);
     }
 };
 
-/// Release a slice of KV pairs.
+/// 释放 KV 对的切片。
 pub fn freeKVs(gpa: std.mem.Allocator, kvs: []KV) void {
     for (kvs) |*kv| kv.deinit(gpa);
     gpa.free(kvs);
@@ -108,15 +108,15 @@ const State = enum {
     rolledback,
 };
 
-/// Named partial-rollback point: batch length + deep mirror clone.
-/// Locks and schema notes are NOT rolled back (kept superset fails safe:
-/// over-locking aborts loudly, schema re-checks stay valid).
+/// 命名部分回滚点：批量长度+深度镜像克隆。
+/// 锁和模式注释NOT回滚（保持超集失败安全：
+/// 过度锁定会大声中止，模式重新检查仍然有效）。
 const Savepoint = struct {
-    name: []u8, // owned
+    name: []u8, // 拥有的
     batch_len: usize,
     mirror: std.StringHashMapUnmanaged(MirrorOp),
 
-    /// Release name and mirror.
+    /// 发布名称和镜像。
     pub fn deinit(self: *Savepoint, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         var it = self.mirror.iterator();
@@ -128,7 +128,7 @@ const Savepoint = struct {
     }
 };
 
-/// Deep-clone a mirror map (for savepoints).
+/// 深度克隆镜像映射（用于保存点）。
 fn cloneMirror(gpa: std.mem.Allocator, src: *const std.StringHashMapUnmanaged(MirrorOp)) !std.StringHashMapUnmanaged(MirrorOp) {
     var out: std.StringHashMapUnmanaged(MirrorOp) = .empty;
     errdefer {
@@ -158,45 +158,45 @@ fn cloneMirror(gpa: std.mem.Allocator, src: *const std.StringHashMapUnmanaged(Mi
     return out;
 }
 
-/// Catalog observation for schema-conflict detection (all owned).
+/// 用于模式冲突检测的目录观察（全部拥有）。
 const SeenSchema = struct {
-    catkey: []u8, // catalog key bytes (layout owned by the caller layer)
-    bytes: ?[]u8, // committed catalog value at first sight (null = absent)
+    catkey: []u8, // 目录键字节（调用者层拥有的布局）
+    bytes: ?[]u8, // 一见钟情的承诺目录值（空 = 不存在）
 
-    /// Release catalog key/bytes.
+    /// 释放目录密钥/字节。
     pub fn deinit(self: *SeenSchema, gpa: std.mem.Allocator) void {
         gpa.free(self.catkey);
         if (self.bytes) |b| gpa.free(b);
     }
 };
 
-/// Snapshot-isolated transaction (single-shot: begin -> commit/rollback).
+/// Snapshot-隔离事务（单次：开始 -> commit/回滚）。
 ///
-/// Dependency note: this type takes the concrete `*db.DB`, not the `KvStore`
-/// interface, deliberately. A transaction needs snapshot reads, the
-/// first-committer-wins conflict index, row locks and the live-txn registry
-/// — MVCC primitives the narrow `KvStore` (get/apply/scan) intentionally
-/// does not offer. Widening that interface far enough would mean
-/// re-implementing MVCC in every fake backend: a second database to keep
-/// correct, i.e. a bug farm. Migrate only when a second real backend exists.
+/// 依赖项说明：此类型采用具体的`*db.DB`，而不是`KvStore`
+/// 界面，故意的。一笔交易需要snapshot读取，
+/// 第一个提交者获胜冲突index、行锁和 live-txn 注册表
+/// —MVCC 有意将狭义的 `KvStore` (get/apply/scan) 基元化
+/// 不提供。将该接口扩展得足够远意味着
+/// 在每个假后端中重新实现MVCC：要保留的第二个数据库
+/// 正确，i.e。一个昆虫农场。仅当存在第二个真实后端时才迁移。
 pub const Txn = struct {
     db: *db_mod.DB,
     gpa: std.mem.Allocator,
-    /// Unique id for row-lock ownership (see `lock`).
+    /// 行锁所有权的唯一 ID（请参阅`lock`）。
     id: u64,
     snap: db_mod.Snapshot,
     batch: db_mod.Batch,
     mirror: std.StringHashMapUnmanaged(MirrorOp),
     savepoints: std.ArrayList(Savepoint),
-    /// First-committed-schema sighting per table (SQL records via
-    /// `noteSchema`; first wins — later statements may observe more).
+    /// 每个表的首次提交模式目击（SQL 记录通过
+    /// `noteSchema`；先胜——后来的陈述可能会观察到更多）。
     schema_seen: std.StringHashMapUnmanaged(SeenSchema),
-    /// Tables that received row writes this txn (SQL records).
+    /// 接收行的表写入此 txn（SQL 记录）。
     rows_written: std.StringHashMapUnmanaged(void),
     state: State,
 
-    /// Begin: pin the current sequence number and register for
-    /// first-committer-wins tracking. Fails only on OOM/closed DB.
+    /// 开始：固定当前序列号并注册
+    /// 第一个提交者获胜跟踪。仅在OOM/已关闭DB 上失败。
     pub fn begin(db: *db_mod.DB, gpa: std.mem.Allocator) !Txn {
         const snap = try db.newSnapshot();
         errdefer {
@@ -219,8 +219,8 @@ pub const Txn = struct {
         };
     }
 
-    /// Drop the transaction: an active txn rolls back automatically (never
-    /// leak a pinned snapshot because someone forgot `rollback`).
+    /// 删除交易：活动的 txn 会自动回滚（永远不会）
+    /// 泄漏固定的snapshot，因为有人忘记了`rollback`）。
     pub fn deinit(self: *Txn) void {
         if (self.state == .active) self.abortActive();
         self.batch.deinit();
@@ -257,24 +257,24 @@ pub const Txn = struct {
         return gop.value_ptr;
     }
 
-    /// Buffer a point write (visible to this txn immediately, to others
-    /// only after commit).
-    /// Take the row lock (fail-fast NOWAIT): locked by another live txn
-    /// -> `error.LockConflict`. Own locks re-enter; released at commit /
-    /// rollback along with everything else (strict holding, no leasing).
+    /// 缓冲一个点写入（此交易立即可见，对其他人可见
+    /// 仅在commit之后）。
+    /// 获取行锁（快速失败NOWAIT）：被另一个实时交易锁定
+    /// ->`error.LockConflict`。自己的锁重新进入；发布于commit /
+    /// 与其他一切一起回滚（严格持有，不租赁）。
     pub fn lock(self: *Txn, key: []const u8) !void {
         try self.checkActive();
         try self.db.tryLock(key, self.id);
     }
 
-    /// Point-write lock gate: a live foreign lock fails the write
-    /// immediately (earlier and louder than commit-time FCW). Own locks
-    /// and unlocked keys pass.
+    /// 点写锁门：活的外部锁使写入失败
+    /// 立即（比commit-时间FCW更早且更响亮）。自己的锁
+    /// 并解锁钥匙通过。
     fn checkWriteLock(self: *Txn, key: []const u8) !void {
         if (self.db.lockedByOther(key, self.id)) return error.LockConflict;
     }
 
-    /// Buffer a point write (visible to this txn immediately; others only after commit).
+    /// 缓冲一个点写入（对此 txn 立即可见；其他仅在 commit 之后）。
     pub fn set(self: *Txn, key: []const u8, value: []const u8) !void {
         try self.checkActive();
         try self.checkWriteLock(key);
@@ -287,7 +287,7 @@ pub const Txn = struct {
         m.merges.clearRetainingCapacity();
     }
 
-    /// Buffer a point tombstone.
+    /// 缓冲一个点墓碑。
     pub fn delete(self: *Txn, key: []const u8) !void {
         try self.checkActive();
         try self.checkWriteLock(key);
@@ -300,7 +300,7 @@ pub const Txn = struct {
         m.merges.clearRetainingCapacity();
     }
 
-    /// Buffer a merge operand (folds over set-base or snapshot base).
+    /// 缓冲合并操作数（折叠 set-base 或 snapshot base）。
     pub fn merge(self: *Txn, key: []const u8, value: []const u8) !void {
         try self.checkActive();
         try self.checkWriteLock(key);
@@ -309,11 +309,11 @@ pub const Txn = struct {
         try m.merges.append(self.gpa, try self.gpa.dupe(u8, value));
     }
 
-    /// Materialize one mirror entry over an optional snapshot base:
-    /// tombstone -> null; set-base or snapshot base + merges folded
-    /// oldest-first with the DB's own merger (merges stored in call order,
-    /// reversed for the newest-first `assemble` contract). Merge-only
-    /// entries without any base assemble standing alone.
+    /// 在可选的 snapshot 基础上实现一个镜像条目：
+    /// 墓碑 -> null; set-base 或 snapshot base + 合并折叠
+    /// 最旧优先与 DB 自己的合并（按调用顺序存储的合并，
+    /// 对于最新的第一个 `assemble` 合约则相反）。仅合并
+    /// 没有任何底座的条目单独组装。
     fn materialize(self: *Txn, snap_base: ?[]const u8, m: *const MirrorOp) !?[]u8 {
         if (m.deleted) return null;
         if (m.merges.items.len == 0) {
@@ -334,11 +334,11 @@ pub const Txn = struct {
         return null;
     }
 
-    /// Point read with read-your-writes (owned value or null).
+    /// 使用 read-your-writes 点读取（拥有值或 null）。
     pub fn get(self: *Txn, key: []const u8) !?[]u8 {
         try self.checkActive();
         if (self.mirror.getPtr(key)) |m| {
-            // Merge-only entries need the snapshot base for folding.
+            // 仅合并条目需要 snapshot 基进行折叠。
             if (m.base == null and !m.deleted and m.merges.items.len > 0) {
                 const base = try self.db.getAt(key, self.snap.seq);
                 defer if (base) |b| self.gpa.free(b);
@@ -349,9 +349,9 @@ pub const Txn = struct {
         return self.db.getAt(key, self.snap.seq);
     }
 
-    /// Prefix scan with read-your-writes overlay, key-sorted (owned).
-    /// Mirror sets replace, mirror tombstones hide, mirror merges fold
-    /// over the snapshot base; brand-new mirror keys appear in order.
+    /// 使用“读你所写”覆盖进行前缀扫描，按键排序（拥有）。
+    /// 镜子套装替换、镜子墓碑隐藏、镜子合并折叠
+    /// 在snapshot基地之上；全新的镜像按键按顺序出现。
     pub fn scanPrefix(self: *Txn, prefix: []const u8) ![]KV {
         try self.checkActive();
         var list: std.ArrayList(KV) = .empty;
@@ -361,7 +361,7 @@ pub const Txn = struct {
         }
         var index = std.StringHashMapUnmanaged(usize){};
         defer index.deinit(self.gpa);
-        // Snapshot rows first.
+        // 首先Snapshot 行。
         var it = try self.db.newIter(.{ .prefix = prefix, .snapshot = self.snap.seq });
         defer it.deinit();
         it.seekToFirst();
@@ -371,11 +371,11 @@ pub const Txn = struct {
             const v = try self.gpa.dupe(u8, it.value());
             errdefer self.gpa.free(v);
             try index.put(self.gpa, k, list.items.len);
-            // NOTE: `k` aliases the map key (map borrows our copy).
+            // NOTE：`k` 为地图键起别名（地图借用了我们的副本）。
             try list.append(self.gpa, .{ .key = k, .value = v });
         }
-        // Overlay mirror entries under the prefix (snapshot rows double
-        // as merge bases where present).
+        // 前缀下的覆盖镜像条目 (snapshot rows double
+        // 作为合并基地（如果存在）。
         var mit = self.mirror.iterator();
         while (mit.next()) |kv| {
             if (!std.mem.startsWith(u8, kv.key_ptr.*, prefix)) continue;
@@ -387,8 +387,8 @@ pub const Txn = struct {
                     self.gpa.free(list.items[pos].value);
                     list.items[pos].value = b;
                 } else {
-                    // Tombstone hides the snapshot row: swap-remove, then
-                    // repoint the index entry of the moved tail (if any).
+                    // 墓碑隐藏snapshot行：交换删除，然后
+                    // 重新指向已移动尾部的index 条目（如果有）。
                     const dead = list.swapRemove(pos);
                     self.gpa.free(dead.key);
                     self.gpa.free(dead.value);
@@ -405,9 +405,9 @@ pub const Txn = struct {
                 });
                 try index.put(self.gpa, list.items[list.items.len - 1].key, list.items.len - 1);
             }
-            // Tombstone over absent row: nothing to do.
+            // 缺席行上的墓碑：无事可做。
         }
-        // Sort by key (DB order + mirror inserts interleave arbitrarily).
+        // 按键排序（DB顺序+镜像任意插入交错）。
         std.mem.sort(KV, list.items, {}, struct {
             fn lt(_: void, a: KV, b: KV) bool {
                 return std.mem.order(u8, a.key, b.key) == .lt;
@@ -416,11 +416,11 @@ pub const Txn = struct {
         return list.toOwnedSlice(self.gpa);
     }
 
-    /// Commit: apply the buffered batch atomically, then release the
-    /// snapshot. Last-writer-wins against concurrent committers.
-    /// Abort an active txn: unregister, release the snapshot, mark dead.
-    /// Used by rollback paths (explicit, failed-commit, and deinit all
-    /// funnel here so the three cleanup steps cannot drift apart).
+    /// Commit：apply 原子地缓冲批次，然后释放
+    /// snapshot。最后编写者战胜并发提交者。
+    /// 中止一个活动的交易：取消注册，释放snapshot，标记为死亡。
+    /// 由回滚路径使用（显式、failed-commit 和 deinit all）
+    /// 漏斗在这里，这样三个清理步骤就不会分开）。
     fn abortActive(self: *Txn) void {
         std.debug.assert(self.state == .active);
         self.db.unregisterTxn(self.id);
@@ -428,10 +428,10 @@ pub const Txn = struct {
         self.state = .rolledback;
     }
 
-    /// Record a first-committed-schema sighting (first wins: later
-    /// statements may observe newer schemas, but the earliest observation
-    /// is what earlier statements ran against). `committed` is the direct
-    /// committed-state read (never mirror-aware), null when absent.
+    /// 记录第一个提交的模式目击事件（首先获胜：稍后
+    /// 语句可能会观察到较新的模式，但最早的观察
+    /// 是早期声明所反对的）。 `committed` 是直接的
+    /// 提交状态读取（从不镜像感知），缺席时为 null。
     pub fn noteSchema(self: *Txn, table: []const u8, catkey: []const u8, committed: ?[]const u8) !void {
         try self.checkActive();
         if (self.schema_seen.contains(table)) return;
@@ -444,22 +444,22 @@ pub const Txn = struct {
         try self.schema_seen.put(self.gpa, tk, .{ .catkey = ck, .bytes = cb });
     }
 
-    /// Record that row writes targeted `table` (for schema check at commit).
+    /// 记录该行写入目标`table`（用于commit处的架构检查）。
     pub fn noteRowWrite(self: *Txn, table: []const u8) !void {
         try self.checkActive();
         if (self.rows_written.contains(table)) return;
         try self.rows_written.put(self.gpa, try self.gpa.dupe(u8, table), {});
     }
 
-    /// Commit with first-committer-wins: every key in the write-set must be
-    /// untouched by concurrent committers (committed after our begin seq),
-    /// no range op may have committed concurrently (conservative fence),
-    /// and every row-written table's committed catalog must still equal its
-    /// first sighting (catches concurrent DDL that key checks cannot see:
-    /// same-name drops, recreates, column changes). On conflict — or on
-    /// apply failure — the txn auto-rolls-back (like Postgres aborting the
-    /// txn) and the original error is returned. Read-only transactions
-    /// (empty write-set) always commit cleanly.
+    /// Commit 与第一个提交者获胜：写入集中的每个键都必须是
+    /// 不受并发提交者的影响（在我们的 begin seq 之后提交），
+    /// 没有范围操作可以同时提交（保守的栅栏），
+    /// 并且每个行写入表的提交目录必须仍然等于其
+    /// 第一次发现（捕获关键检查看不到的并发DDL：
+    /// 同名删除、重新创建、列更改）。关于冲突——或者关于
+    /// apply failure — txn 自动回滚（就像 Postgres 中止
+    /// txn) 并返回原始错误。只读交易
+    /// （空写集）始终干净地commit。
     pub fn commit(self: *Txn) !void {
         try self.checkActive();
         errdefer self.abortActive();
@@ -493,7 +493,7 @@ pub const Txn = struct {
         self.state = .committed;
     }
 
-    /// Roll back: discard the batch, release the snapshot.
+    /// 回滚：丢弃该批次，释放snapshot。
     pub fn rollback(self: *Txn) void {
         if (self.state != .active) return;
         self.abortActive();
@@ -506,9 +506,9 @@ pub const Txn = struct {
         return null;
     }
 
-    /// Mark a partial-rollback point (deep mirror clone + batch length).
-    /// Duplicate names are rejected (loud, instead of Postgres-style
-    /// shadowing games).
+    /// 标记部分回滚点（深度镜像克隆+批处理长度）。
+    /// 重复的名称被拒绝（大声，而不是 Postgres 风格
+    /// 影子游戏）。
     pub fn savepoint(self: *Txn, name: []const u8) !void {
         try self.checkActive();
         if (self.findSavepoint(name) != null) return error.DuplicateSavepoint;
@@ -531,25 +531,25 @@ pub const Txn = struct {
         });
     }
 
-    /// Claim a UNIQUE prefix this txn is about to write (fail-fast when
-    /// another live txn pends the same values; first-wins on re-claim).
-    /// Cursor is the current batch length, so savepoint rollback retracts
-    /// exactly what came after.
+    /// 声明此 txn 将要写入的 UNIQUE 前缀（当
+    /// 另一个实时交易挂起相同的值；重新声称的首胜）。
+    /// 光标是当前批长度，因此保存点回滚缩回
+    /// 正是之后发生的事情。
     pub fn registerUnique(self: *Txn, prefix: []const u8) !void {
         try self.checkActive();
         try self.db.claimUnique(prefix, self.id, self.batch.ops.items.len);
     }
 
-    /// Roll back to a savepoint: truncate the batch tail (dropping its ops)
-    /// and restore the mirror clone. The savepoint survives (re-rollable);
-    /// locks and schema notes are kept (fail-safe superset), but pending
-    /// unique prefixes retract to the savepoint cursor (else rolled-back
-    /// values would ghost-block others).
+    /// 回滚到保存点：截断批尾（删除其操作）
+    /// 并恢复镜像克隆。保存点存活（可重新滚动）；
+    /// 保留锁和模式注释（故障安全超集），但待处理
+    /// 唯一前缀缩回到保存点光标（否则回滚
+    /// 价值观会幽灵阻止其他人）。
     pub fn rollbackTo(self: *Txn, name: []const u8) !void {
         try self.checkActive();
         const idx = self.findSavepoint(name) orelse return error.NoSuchSavepoint;
-        // Txn batches only ever hold point ops (no range/log APIs exist on
-        // Txn); anything else here is an internal invariant violation.
+        // Txn 批次仅持有点操作（不存在范围/log APIs
+        // TXn）；这里的任何其他内容都是内部不变性违规。
         if (self.batch.range_dels.items.len + self.batch.range_keys.items.len + self.batch.log_data.items.len > 0) {
             return error.InternalError;
         }
@@ -559,8 +559,8 @@ pub const Txn = struct {
             op.deinit(self.batch.allocator);
         }
         self.db.truncateUniquePending(self.id, sp.batch_len);
-        // Swap live mirror out, clone the savepoint back in (keeping the
-        // savepoint itself intact for repeated rollbacks).
+        // 交换实时镜像，将保存点克隆回来（保持
+        // 保存点本身完好无损，可以重复回滚）。
         var live = self.mirror;
         self.mirror = try cloneMirror(self.gpa, &sp.mirror);
         var it = live.iterator();
@@ -571,7 +571,7 @@ pub const Txn = struct {
         live.deinit(self.gpa);
     }
 
-    /// Destroy a savepoint (unknown name is an error, like Postgres).
+    /// 销毁保存点（未知名称是错误，例如 Postgres）。
     pub fn releaseSavepoint(self: *Txn, name: []const u8) !void {
         try self.checkActive();
         const idx = self.findSavepoint(name) orelse return error.NoSuchSavepoint;
@@ -594,7 +594,7 @@ test "txn read-your-writes, invisible until commit" {
 
     var tx = try Txn.begin(db, gpa);
     defer tx.deinit();
-    // Snapshot sees v0; uncommitted write visible only inside.
+    // Snapshot 看到 v0；未提交的写入仅在内部可见。
     {
         const v = (try tx.get("k")).?;
         defer gpa.free(v);
@@ -607,7 +607,7 @@ test "txn read-your-writes, invisible until commit" {
         defer gpa.free(v);
         try std.testing.expectEqualStrings("v1", v);
     }
-    // Outside still sees the old world.
+    // 外面仍然看到旧世界。
     {
         const v = (try db.get("k")).?;
         defer gpa.free(v);
@@ -620,7 +620,7 @@ test "txn read-your-writes, invisible until commit" {
         defer gpa.free(v);
         try std.testing.expectEqualStrings("v1", v);
     }
-    // Closed txn refuses further work.
+    // 关闭的 txn 拒绝进一步的工作。
     try std.testing.expectError(error.TxnClosed, tx.set("k", "v2"));
     try std.testing.expectError(error.TxnClosed, tx.get("k"));
 }
@@ -641,16 +641,16 @@ test "txn rollback discards, repeatable read holds" {
     defer tx.deinit();
     try tx.set("k", "v1");
     try tx.delete("gone");
-    // Outside write lands after BEGIN: invisible inside (snapshot).
+    // 外部写入位于 BEGIN 之后：内部不可见 (snapshot)。
     try db.set("k", "v2");
     try db.set("other", "o");
     {
         const v = (try tx.get("k")).?;
         defer gpa.free(v);
-        try std.testing.expectEqualStrings("v1", v); // own write wins
+        try std.testing.expectEqualStrings("v1", v); // 自己写的胜出
     }
     tx.rollback();
-    // Rolled back: outside world untouched by txn, keeps its own writes.
+    // 回滚：外部世界未受 txn 影响，保留其自己的写入。
     {
         const v = (try db.get("k")).?;
         defer gpa.free(v);
@@ -675,9 +675,9 @@ test "txn scan merges snapshot rows with buffered writes" {
 
     var tx = try Txn.begin(db, gpa);
     defer tx.deinit();
-    try tx.set("b", "20"); // override
-    try tx.delete("c"); // hide
-    try tx.set("d", "4"); // add
+    try tx.set("b", "20"); // 覆盖
+    try tx.delete("c"); // 隐藏
+    try tx.set("d", "4"); // 添加
     const rows = try tx.scanPrefix("");
     defer freeKVs(gpa, rows);
     try std.testing.expectEqual(@as(usize, 3), rows.len);
@@ -711,7 +711,7 @@ test "txn merge folds over snapshot base" {
         defer gpa.free(v);
         try std.testing.expectEqualStrings("base,m1,m2", v);
     }
-    // Outside sees only the base until commit.
+    // 外面只能看到底座，直到commit。
     {
         const v = (try db.get("k")).?;
         defer gpa.free(v);
@@ -743,9 +743,9 @@ test "txn write-write conflict aborts the loser" {
     try t1.set("k", "from-t1");
     try t2.set("k", "from-t2");
     try t1.commit();
-    // t2 overlapped t1 on "k": first committer wins, loser aborts.
+    // t2 在“k”上与 t1 重叠：第一个提交者获胜，失败者中止。
     try std.testing.expectError(error.WriteConflict, t2.commit());
-    // Aborted txn is closed (its buffered work is gone).
+    // 中止的 txn 已关闭（其缓冲工作消失）。
     try std.testing.expectError(error.TxnClosed, t2.set("k", "late"));
     const v = (try db.get("k")).?;
     defer gpa.free(v);
@@ -773,8 +773,8 @@ test "txn disjoint writes both commit, readers never conflict" {
     try t1.set("a", "1");
     try t2.set("b", "2");
     try t1.commit();
-    try t2.commit(); // disjoint keys: no conflict
-    try ro.commit(); // read-only: never conflicts, even with concurrent writes
+    try t2.commit(); // 不相交的键：无冲突
+    try ro.commit(); // 只读：即使并发写入也不会发生冲突
     try std.testing.expectEqual(@as(u64, 0), db.getMetrics().write_conflicts);
     const va = (try db.get("a")).?;
     defer gpa.free(va);
@@ -796,14 +796,14 @@ test "txn concurrent range write conflicts conservatively" {
     var tx = try Txn.begin(db, gpa);
     defer tx.deinit();
     try tx.set("k", "v1");
-    // A range op commits concurrently over a DISJOINT span (outside any
-    // txn): the conservative fence still aborts the point txn.
+    // 范围操作在 DISJOINT 范围内同时提交（在任何范围之外）
+    // txn)：保守围栏仍然中止点 txn。
     var rb = db.newBatch();
     defer rb.deinit();
     try rb.deleteRange("m", "z");
     try db.apply(&rb);
     try std.testing.expectError(error.WriteConflict, tx.commit());
-    // Loser aborted: the point write never landed, the base survives.
+    // 失败者中止：写入点从未落地，基地幸存。
     const v = (try db.get("k")).?;
     defer gpa.free(v);
     try std.testing.expectEqualStrings("v0", v);
@@ -823,7 +823,7 @@ test "txn concurrent schema change aborts row writer" {
 
     var tx = try Txn.begin(db, gpa);
     defer tx.deinit();
-    // Simulate loadSchema: record committed bytes, then write a row.
+    // 模拟loadSchema：记录提交的字节，然后写入一行。
     {
         const c = try db.get("cat/T");
         defer if (c) |x| gpa.free(x);
@@ -831,7 +831,7 @@ test "txn concurrent schema change aborts row writer" {
     }
     try tx.set("row/1", "v");
     try tx.noteRowWrite("T");
-    // Concurrent DDL lands before our commit.
+    // 并发DDL 位于我们的commit 之前。
     try db.set("cat/T", "schema-v2");
     try std.testing.expectError(error.WriteConflict, tx.commit());
     try std.testing.expect(try db.get("row/1") == null);
@@ -852,13 +852,13 @@ test "txn own ddl does not self-conflict, concurrent create does" {
     defer t1.deinit();
     var t2 = try Txn.begin(db, gpa);
     defer t2.deinit();
-    // Both create the same table concurrently (nothing committed yet).
+    // 两者同时创建同一个表（尚未提交任何内容）。
     try t1.set("cat/T", "schema-v1");
     try t1.noteSchema("T", "cat/T", null);
     try t2.set("cat/T", "schema-v1");
     try t2.noteSchema("T", "cat/T", null);
     try t1.commit();
-    // t2's catalog write collides with t1's committed one.
+    // t2 的目录写入与 t1 的已提交目录发生冲突。
     try std.testing.expectError(error.WriteConflict, t2.commit());
 }
 
@@ -879,18 +879,18 @@ test "txn row lock fail-fast, released on commit" {
     var t2 = try Txn.begin(db, gpa);
     defer t2.deinit();
     try t1.lock("k");
-    // Foreign lock fails writes immediately (not just at commit).
+    // 外部锁会立即失败写入（不仅仅是在 commit 处）。
     try std.testing.expectError(error.LockConflict, t2.set("k", "vX"));
     try std.testing.expectError(error.LockConflict, t2.delete("k"));
     try std.testing.expectError(error.LockConflict, t2.merge("k", "m"));
     try std.testing.expectError(error.LockConflict, t2.lock("k"));
-    // Own writes pass under own lock; unrelated keys unaffected.
+    // 自己的写操作在自己的锁下传递；不相关的键不受影响。
     try t1.set("k", "v1");
     try t2.set("other", "o");
     try t1.commit();
-    // Disjoint write-set: t2 still commits (locks only guard "k").
+    // 不相交的写入集：t2 仍然提交（仅锁定保护“k”）。
     try t2.commit();
-    // Released at commit: a fresh txn locks and writes the key cleanly.
+    // 发布于 commit：新的 txn 锁定并干净地写入密钥。
     var t3 = try Txn.begin(db, gpa);
     defer t3.deinit();
     try t3.lock("k");
@@ -918,7 +918,7 @@ test "txn row lock released on rollback" {
     t1.rollback();
     var t2 = try Txn.begin(db, gpa);
     defer t2.deinit();
-    // No stale lock survives the rollback.
+    // 没有过时的锁能够在回滚后幸存下来。
     try t2.lock("k");
     try t2.set("k", "v");
     try t2.commit();
@@ -941,7 +941,7 @@ test "txn savepoint partial rollback" {
     try tx.savepoint("sp1");
     try tx.set("b", "2");
     try tx.delete("a");
-    // Roll back to sp1: "b" vanishes, "a" returns.
+    // 回滚到 sp1：“b”消失，“a”返回。
     try tx.rollbackTo("sp1");
     {
         const v = (try tx.get("a")).?;
@@ -949,12 +949,12 @@ test "txn savepoint partial rollback" {
         try std.testing.expectEqualStrings("1", v);
     }
     try std.testing.expect(try tx.get("b") == null);
-    // Savepoint survives: roll back to it again after more writes.
+    // 保存点仍然存在：在更多写入后再次回滚到它。
     try tx.set("c", "3");
     try tx.rollbackTo("sp1");
     try std.testing.expect(try tx.get("c") == null);
     try tx.commit();
-    // Committed state has exactly "a".
+    // 承诺状态正好有“a”。
     {
         const v = (try db.get("a")).?;
         defer gpa.free(v);
@@ -988,9 +988,9 @@ test "txn savepoint errors" {
 }
 
 test "txn snapshot pin released on every exit path" {
-    // A leaked pin stalls version GC forever (oldestSnapshot never
-    // advances), so every exit — commit, rollback, conflict-abort,
-    // deinit-drop — must return pinned_snapshots to zero.
+    // 泄露的 pin 会永远停止版本 GC（oldestSnapshot 永远不会
+    // 前进），所以每次退出 — commit、回滚、冲突中止、
+    // deinit-drop — 必须将 pinned_snapshots 返回零。
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const dir = std.Io.Dir.cwd();
@@ -1016,7 +1016,7 @@ test "txn snapshot pin released on every exit path" {
     try std.testing.expectEqual(@as(u64, 0), db.getMetrics().pinned_snapshots);
     t2.deinit();
 
-    // Conflict abort path.
+    // 冲突中止路径。
     var t3 = try Txn.begin(db, gpa);
     var t4 = try Txn.begin(db, gpa);
     try t3.set("k", "w3");
@@ -1027,7 +1027,7 @@ test "txn snapshot pin released on every exit path" {
     t3.deinit();
     t4.deinit();
 
-    // Forgotten rollback: deinit must auto-abort.
+    // 忘记回滚：deinit 必须自动中止。
     {
         var t5 = try Txn.begin(db, gpa);
         defer t5.deinit();

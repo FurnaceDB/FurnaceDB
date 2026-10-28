@@ -1,4 +1,4 @@
-//! Raft wire protocol (toydb `raft/message.rs` analogue).
+//! Raft wire 协议（toydb `raft/message.rs` 对应物）。
 //! 比喻：Message 是节点之间递送的“信封”——Envelope 是信封,Message 是信纸,
 //! 节点只认信封上的 from/to/term,信纸内容由各 handler 解读。
 //!
@@ -40,7 +40,7 @@
 //!
 //! # Envelope 物理布局 (内存)
 //!
-//!    Envelope { from: u64, to: u64, term: u64, message: Message }
+//! Envelope { 从：u64，到：u64，term：u64，message：Message }
 //!    Message 是带 tag 的联合体 (tag 1..12 对应变体声明顺序);
 //!    具体字节布局见 `raft_codec.zig` (wire v2)。
 
@@ -54,32 +54,32 @@ pub const ReadSequence = types.ReadSequence;
 pub const RequestID = types.RequestID;
 pub const Entry = types.Entry;
 
-/// Envelope routing a message between nodes. The sender moves ownership to
-/// the transport; the receiver owns and must `deinit` it after handling.
+/// 在节点间路由消息的 Envelope。发送方把所有权转移给
+/// 传输层；接收方拥有并在处理后必须 `deinit`。
 pub const Envelope = struct {
-    /// Sender node id.
+    /// 发送方节点 id。
     from: NodeID,
-    /// Recipient node id.
+    /// 接收方节点 id。
     to: NodeID,
-    /// Sender's current term (for stale-reply detection).
+    /// 发送方的当前任期（用于 stale-reply 检测）。
     term: Term,
-    /// Owned payload; receiver must `deinit` after handling.
+    /// owned 载荷；接收方处理后必须 `deinit`。
     message: Message,
 
-    /// Free the owned message payload and poison self.
+    /// 释放 owned 消息载荷并 poison self。
     pub fn deinit(self: *Envelope, allocator: std.mem.Allocator) void {
         self.message.deinit(allocator);
         self.* = undefined;
     }
 };
 
-/// Client request kinds (toydb `Request`).
+/// 客户端请求类型（toydb `Request`）。
 pub const Request = union(enum) {
-    read: []u8, // owned read command, leader-only, never replicated
-    write: []u8, // owned write command, replicated then applied everywhere
+    read: []u8, // 拥有的读取命令，仅leader，从不复制
+    write: []u8, // 拥有的写入命令，复制然后应用到任何地方
     status: void,
 
-    /// Free owned command bytes and poison self.
+    /// 释放 owned command 字节并 poison self。
     pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .read => |c| allocator.free(c),
@@ -89,7 +89,7 @@ pub const Request = union(enum) {
         self.* = undefined;
     }
 
-    /// Deep copy (owned command bytes).
+    /// 深拷贝（owned command 字节）。
     pub fn clone(self: *const Request, allocator: std.mem.Allocator) !Request {
         return switch (self.*) {
             .read => |c| .{ .read = try allocator.dupe(u8, c) },
@@ -99,34 +99,34 @@ pub const Request = union(enum) {
     }
 };
 
-/// Leader status snapshot served for `Request.status`.
+/// 为 `Request.status` 提供的 leader 状态快照。
 pub const Status = struct {
-    /// Current leader id (0 if none).
+    /// 当前 leader id（无则为 0）。
     leader: NodeID,
-    /// Leader's term.
+    /// leader 的任期。
     term: Term,
-    /// Highest committed index.
+    /// 最高已提交 index。
     commit_index: Index,
-    /// Highest applied index (state machine progress).
+    /// 最高已应用 index（状态机进度）。
     applied_index: Index,
 };
 
-/// Client-visible failures (toydb surfaces these via `Err(Abort)` etc.).
+/// 客户端可见的失败（toydb 通过 `Err(Abort)` 等暴露）。
 pub const ClientError = enum {
-    /// Leadership/term changed mid-flight; the client must retry.
+    /// 飞行途中 leadership/term 变更；客户端必须重试。
     abort,
-    /// Submitted to a non-leader with no known leader to forward to.
+    /// 提交到非 leader 且没有已知 leader 可转发。
     not_leader,
 };
 
-/// Client response kinds (toydb `Response`, plus errors).
+/// 客户端响应类型（toydb `Response`，加上错误）。
 pub const Response = union(enum) {
-    read: []u8, // owned read result
-    write: []u8, // owned apply result
+    read: []u8, // 拥有的读取结果
+    write: []u8, // 拥有apply 结果
     status: Status,
     err: ClientError,
 
-    /// Free owned read/write bytes and poison self.
+    /// 释放 owned read/write 字节并 poison self。
     pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .read => |c| allocator.free(c),
@@ -136,8 +136,8 @@ pub const Response = union(enum) {
         self.* = undefined;
     }
 
-    /// Deep copy (for dedup caches that own their own response copy).
-    /// Deep copy (owned read/write bytes).
+    /// 深拷贝（用于 dedup 缓存，拥有自己的响应拷贝）。
+    /// 深拷贝（owned read/write 字节）。
     pub fn clone(self: *const Response, allocator: std.mem.Allocator) !Response {
         return switch (self.*) {
             .read => |c| .{ .read = try allocator.dupe(u8, c) },
@@ -148,101 +148,100 @@ pub const Response = union(enum) {
     }
 };
 
-/// Completed client request routed back to `reply_to`.
+/// 完成的客户端请求路由回 `reply_to`。
 pub const ClientResponse = struct {
     id: RequestID,
     response: Response,
 
-    /// Free the owned response and poison self.
+    /// 释放 owned response 并 poison self。
     pub fn deinit(self: *ClientResponse, allocator: std.mem.Allocator) void {
         self.response.deinit(allocator);
         self.* = undefined;
     }
 };
 
-/// Messages exchanged between Raft nodes. Payloads are owned; see `deinit`.
+/// Raft 节点间交换的消息。载荷 owned；见 `deinit`。
 pub const Message = union(enum) {
-    /// Candidate solicits votes; granted only if its log is at least as
-    /// up-to-date as the voter's (toydb `Campaign`).
+    /// candidate 征求投票；仅当其日志至少与 voter 一样新时才授予（toydb `Campaign`）。
     campaign: struct {
         last_index: Index,
         last_term: Term,
     },
-    /// Vote grant (followers only; candidates/leaders always deny).
+    /// 投票授予（仅 follower；candidate/leader 总是拒绝）。
     campaign_response: struct {
         vote: bool,
     },
-    /// Leader heartbeat: liveness + commit advancement + read quorum.
-    /// `last_index` implies the leader's term (noop entry on election win).
+    /// leader 心跳：存活 + commit 推进 + 读 quorum。
+    /// `last_index` 暗示 leader 的任期（选举获胜时的 noop 条目）。
     heartbeat: struct {
         last_index: Index,
         commit_index: Index,
         read_seq: ReadSequence,
     },
-    /// Follower heartbeat reply; nonzero `match_index` proves log match.
+    /// follower 心跳回复；非零 `match_index` 证明日志匹配。
     heartbeat_response: struct {
         match_index: Index,
         read_seq: ReadSequence,
     },
-    /// Log replication after `base_index`/`base_term` (empty = probe).
+    /// `base_index`/`base_term` 之后的日志复制（空 = 探测）。
     append: struct {
         base_index: Index,
         base_term: Term,
-        entries: []Entry, // owned
+        entries: []Entry, // 拥有的
     },
-    /// Append outcome: nonzero `match_index` accepts, nonzero
-    /// `reject_index` asks the leader to retry earlier.
+    /// Append 结果：非零 `match_index` 表示接受，非零
+    /// `reject_index` 要求 leader 更早重试。
     append_response: struct {
         match_index: Index,
         reject_index: Index,
     },
-    /// Read-index probe for linearizable reads.
+    /// 线性化读取的 read-index 探测。
     read: struct {
         seq: ReadSequence,
     },
-    /// Read-index confirmation.
+    /// read-index 确认。
     read_response: struct {
         seq: ReadSequence,
     },
-    /// Snapshot install for followers missing compacted prefix. `voters`
-    /// + `voters_index` carry the membership as of `last_index`: a follower
-    /// installing this snapshot adopts them iff newer than its own (see
-    /// Node install path) — otherwise a rejoining node would keep a stale
-    /// config forever (its conf entries compacted away) and campaign/vote
-    /// its way into permanent churn.
+    /// 为缺失压缩前缀的 follower 安装快照。`voters`
+    /// + `voters_index` 携带 `last_index` 时的成员表：follower
+    /// 安装此快照时，仅当比自身更新才采用它们（见
+    /// Node 安装路径）——否则重加入节点会永远保留陈旧配置
+    /// （其 conf 条目已被压缩掉）并 campaign/vote
+    /// 导致永久 churn。
     snapshot: struct {
         last_index: Index,
         last_term: Term,
-        data: []u8, // owned opaque state bytes
-        voters: []types.Voter, // owned voter list (addrs owned)
-        voters_index: Index, // log index that produced `voters` (0 = initial)
+        data: []u8, // 拥有不透明状态字节
+        voters: []types.Voter, // 拥有voter列表（地址拥有）
+        voters_index: Index, // log index 产生 `voters`（0 = 初始值）
     },
-    /// Snapshot install outcome.
+    /// 快照安装结果。
     snapshot_response: struct {
         ok: bool,
     },
-    /// Client request (from harness with `reply_to == 0`, or forwarded).
+    /// 客户端请求（harness 以 `reply_to == 0` 发出，或转发）。
     client_request: struct {
         reply_to: NodeID,
         id: RequestID,
         request: Request,
     },
-    /// Client response routed toward `reply_to`.
+    /// 客户端响应路由向 `reply_to`。
     client_response: struct {
         reply_to: NodeID,
         id: RequestID,
         response: Response,
     },
 
-    /// Free every owned payload of the current message variant and poison
-    /// self.
-    /// Why: `Envelope` payloads are owned by the receiver; deinit is the
-    /// only release path and must dispatch per variant (append entries,
-    /// snapshot data/voters, client request/response) to avoid leaking
-    /// owned slices. Idempotent variants carry nothing.
-    /// Contract: after call `self` is undefined; must not be called twice.
-    /// Interaction: invoked by `Envelope.deinit` and by transport drop
-    /// paths in `raft_net`; never touches the node state machine.
+    /// 释放当前消息变体的所有 owned 载荷并 poison
+    /// 自己。
+    /// 原因：`Envelope` 载荷由接收方拥有；deinit 是
+    /// 唯一的释放路径，必须按变体分发（append 条目、
+    /// 快照 data/voters、客户端 request/response）以避免泄漏
+    /// owned slices。无载荷的变体 harmless。
+    /// 契约：调用后 `self` 为 undefined；不得调用两次。
+    /// 交互：由 `Envelope.deinit` 与 `raft_net` 中的传输丢弃
+    /// 路径调用；绝不触碰节点状态机。
     pub fn deinit(self: *Message, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .append => |*a| {
@@ -261,7 +260,7 @@ pub const Message = union(enum) {
         self.* = undefined;
     }
 
-    /// Message variant name for logs/debugging.
+    /// 消息变体名称，用于日志/调试。
     pub fn name(self: *const Message) []const u8 {
         return switch (self.*) {
             .campaign => "campaign",

@@ -1,4 +1,4 @@
-//! SSTable: Pebble/LevelDB-inspired sorted string table.
+//! SSTable：Pebble/LevelDB 风格的 sorted string table。
 //! 比喻：SSTable 是带目录的档案柜——先翻目录,再开一个抽屉。
 //!
 //! # 为什么 SSTable 要分块 + 索引 + 过滤器
@@ -94,20 +94,20 @@ const util = @import("util.zig");
 const merger_mod = @import("merger.zig");
 const compression_mod = @import("compression.zig");
 
-/// Default data-block target size.
+/// 默认 data block 目标大小。
 pub const default_block_size: usize = 4096;
-/// Entries between restart points in a block.
+/// block 内 restart 点之间的条目数。
 pub const restart_interval: usize = 16;
-/// Encoded footer length in bytes.
+/// 编码后的 footer 长度（字节）。
 pub const footer_len: usize = 8 + 8 + 8 + 8 + 8;
-/// File magic (custom format, not Pebble/RocksDB compatible).
+/// 文件 magic（自定义格式，不兼容 Pebble/RocksDB）。
 pub const magic: u64 = 0x5a47454c42424550; // "PPEBLEGZ"-ish
-/// Block trailer codec tags.
+/// block trailer 编解码器 tag。
 pub const compression_none: u8 = 0;
 pub const compression_snappy: u8 = 1;
 pub const compression_zstd: u8 = 2;
 pub const compression_lz4: u8 = 3;
-/// Bloom filter size in bytes and probe count.
+/// Bloom filter 大小（字节）与 probe 数。
 pub const filter_bytes: usize = 1024;
 pub const filter_probes: u8 = 7;
 
@@ -118,18 +118,18 @@ fn sharedPrefix(a: []const u8, b: []const u8) usize {
     return i;
 }
 
-/// (offset, size) pointer to a block within the file.
+/// 文件内 block 的 (offset, size) 指针。
 pub const BlockHandle = struct {
     offset: u64,
     size: u64, // block data len WITHOUT trailer
 
-    /// Append the uvarint pair (offset, size).
+    /// 追加 uvarint 对 (offset, size)。
     pub fn encode(self: *const BlockHandle, list: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         try util.encodeUvarint(list, gpa, self.offset);
         try util.encodeUvarint(list, gpa, self.size);
     }
 
-    /// Split one handle off the front, reporting consumed bytes.
+    /// 从前面切出一个 handle，报告消费的字节数。
     pub fn decode(buf: []const u8) !struct { h: BlockHandle, len: usize } {
         const a = try util.decodeUvarint(buf);
         const b = try util.decodeUvarint(buf[a.len..]);
@@ -163,7 +163,7 @@ fn writeBlockWithTrailerCompressed(
 }
 
 fn verifyBlock(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
-    // data includes trailer (last 5 bytes). Returns OWNED decompressed block.
+    // data 含 trailer（最后 5 字节）。返回 OWNED 解压 block。
     if (data.len < 5) return error.Corruption;
     const stored = data[0 .. data.len - 5];
     const ctype = data[data.len - 5];
@@ -172,21 +172,21 @@ fn verifyBlock(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
     c = util.crc32c(&[_]u8{ctype}, c);
     if (util.maskCrc(c) != want) return error.Corruption;
     const comp = compression_mod.Compression.fromU8(ctype);
-    // Unknown trailing-enum values map to .none via fromU8; guard raw byte.
-    // zstd tables decode only where the runtime library exists; elsewhere
-    // decompress() reports UnsupportedCompression (never silent garbage).
+    // 未知尾部枚举值经 fromU8 映射为 .none；校验原始字节。
+    // zstd 表仅在运行时库存在处解码；其它地方
+    // decompress() 报告 UnsupportedCompression（绝不静默垃圾）。
     if (ctype != compression_none and ctype != compression_snappy and
         ctype != compression_zstd and ctype != compression_lz4) return error.UnsupportedCompression;
     return compression_mod.decompress(gpa, comp, stored);
 }
 
-// Decode a data/index block (with restarts) into lists. Caller owns copies.
-/// Owned key/value lists decoded from one block.
+// 解码带 restarts 的 data/index block 为列表。调用方拥有拷贝。
+/// 从一个 block 解码出的 owned key/value 列表。
 pub const DecodedBlock = struct {
     keys: std.ArrayList([]u8),
     values: std.ArrayList([]u8),
 
-    /// Free decoded key/value copies.
+    /// 释放解码出的 key/value 拷贝。
     pub fn deinit(self: *DecodedBlock, gpa: std.mem.Allocator) void {
         for (self.keys.items) |k| gpa.free(k);
         for (self.values.items) |v| gpa.free(v);
@@ -195,7 +195,7 @@ pub const DecodedBlock = struct {
     }
 };
 
-/// Decode one prefix-compressed block with restart points (caller owns).
+/// 解码带 restart 点的前缀压缩 block（调用方拥有）。
 pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock {
     var out_keys: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -209,8 +209,8 @@ pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock
     }
     if (block_data.len < 4) return error.Corruption;
     const num_restarts = std.mem.readInt(u32, block_data[block_data.len - 4 ..][0..4], .little);
-    // Overflow-checked bounds first: crafted counts must yield Corruption,
-    // never an underflowing subtraction.
+    // 先做溢出检查的边界：构造的 count 必须产生 Corruption，
+    // 而非下溢减法。
     const restarts_bytes = std.math.mul(u64, num_restarts, 4) catch return error.Corruption;
     if (restarts_bytes + 4 > block_data.len) return error.Corruption;
     const restarts_off: usize = block_data.len - 4 - @as(usize, @intCast(restarts_bytes));
@@ -230,7 +230,7 @@ pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock
         if (shared > last_key.items.len) return error.Corruption;
         const need = std.math.add(usize, non_shared, vlen) catch return error.Corruption;
         if (need > restarts_off - pos) return error.Corruption;
-        // reconstruct key
+        // 重建 key
         var full: std.ArrayList(u8) = .empty;
         errdefer full.deinit(gpa);
         try full.appendSlice(gpa, last_key.items[0..shared]);
@@ -248,15 +248,15 @@ pub fn decodeBlock(gpa: std.mem.Allocator, block_data: []const u8) !DecodedBlock
 }
 
 // ---------------------------------------------------------------------------
-// Builder
+// 构建器
 // ---------------------------------------------------------------------------
 
-/// Builds a complete table file from entries added in internal-key order.
+/// 从按 internal-key 顺序添加的条目构建完整表文件。
 pub const TableBuilder = struct {
     allocator: std.mem.Allocator,
     block_size: usize,
     compression: compression_mod.Compression = .none,
-    /// zstd level for block compression (clamped to [1, 22] at encode).
+    /// block 压缩的 zstd level（编码时钳制到 [1, 22]）。
     zstd_level: i32 = 3,
     file: std.ArrayList(u8),
     block_buf: std.ArrayList(u8),
@@ -274,17 +274,17 @@ pub const TableBuilder = struct {
     last_added: ?[]u8,
     finished: bool,
 
-    /// Builder with uncompressed blocks.
+    /// 使用未压缩 block 的 Builder。
     pub fn init(allocator: std.mem.Allocator, block_size: usize) !TableBuilder {
         return initWithCompression(allocator, block_size, .none);
     }
 
-    /// Builder compressing every block with `comp` (zstd level 3).
+    /// 用 `comp` 压缩每个 block 的 Builder（zstd level 3）。
     pub fn initWithCompression(allocator: std.mem.Allocator, block_size: usize, comp: compression_mod.Compression) !TableBuilder {
         return initWithCompressionLevel(allocator, block_size, comp, 3);
     }
 
-    /// Builder with explicit zstd level (other codecs ignore it).
+    /// 显式 zstd level 的 Builder（其它 codec 忽略）。
     pub fn initWithCompressionLevel(allocator: std.mem.Allocator, block_size: usize, comp: compression_mod.Compression, zstd_level: i32) !TableBuilder {
         const fb = try allocator.alloc(u8, filter_bytes);
         @memset(fb, 0);
@@ -311,7 +311,7 @@ pub const TableBuilder = struct {
         };
     }
 
-    /// Release unfinished build state (do not call after `finish`).
+    /// 释放未完成的构建状态（`finish` 后勿调用）。
     pub fn deinit(self: *TableBuilder) void {
         const gpa = self.allocator;
         self.file.deinit(gpa);
@@ -334,7 +334,7 @@ pub const TableBuilder = struct {
     fn filterAdd(self: *TableBuilder, user_key: []const u8) void {
         const nbits: u32 = filter_bytes * 8;
         var h: u32 = @truncate(std.hash.Wyhash.hash(0, user_key) & 0xffffffff);
-        // fold
+        // 折叠
         const h64 = std.hash.Wyhash.hash(0, user_key);
         h = @truncate(h64 ^ (h64 >> 32));
         const delta = (h >> 17) | (h << 15);
@@ -364,13 +364,13 @@ pub const TableBuilder = struct {
         self.block_entries += 1;
     }
 
-    /// Append one entry; keys must arrive in internal-key order.
+    /// 追加一条条目；key 必须按 internal-key 顺序到达。
     pub fn add(self: *TableBuilder, enc_key: []const u8, value: []const u8) !void {
         std.debug.assert(!self.finished);
         if (self.last_added) |prev| {
             std.debug.assert(keys.InternalKey.compareEncoded(prev, enc_key) != .gt);
         }
-        // track smallest/largest
+        // 跟踪 smallest/largest
         if (self.smallest == null) {
             self.smallest = try self.allocator.dupe(u8, enc_key);
         }
@@ -389,7 +389,7 @@ pub const TableBuilder = struct {
         self.block_last_key = try self.allocator.dupe(u8, enc_key);
 
         try self.encodeEntry(enc_key, value);
-        // user key for filter
+        // filter 用的 user key
         const d = try keys.InternalKey.decodeBorrowed(enc_key);
         self.filterAdd(d.user_key);
         self.num_entries += 1;
@@ -401,7 +401,7 @@ pub const TableBuilder = struct {
 
     fn flushBlock(self: *TableBuilder) !void {
         if (self.block_entries == 0) return;
-        // append restarts
+        // 追加 restarts
         for (self.restarts.items) |r| {
             var b: [4]u8 = undefined;
             std.mem.writeInt(u32, &b, r, .little);
@@ -418,7 +418,7 @@ pub const TableBuilder = struct {
         try h.encode(&hb, self.allocator);
         try self.index_keys.append(self.allocator, try self.allocator.dupe(u8, lk));
         try self.index_vals.append(self.allocator, try hb.toOwnedSlice(self.allocator));
-        // reset block
+        // 重置 block
         self.block_buf.clearRetainingCapacity();
         self.restarts.clearRetainingCapacity();
         self.block_entries = 0;
@@ -429,7 +429,7 @@ pub const TableBuilder = struct {
         self.block_last_key = null;
     }
 
-    /// Seal filter/index/footer and return the owned file image.
+    /// 封印 filter/index/footer 并返回 owned 文件镜像。
     pub fn finish(self: *TableBuilder) ![]u8 {
         std.debug.assert(!self.finished);
         try self.flushBlock();
@@ -443,12 +443,12 @@ pub const TableBuilder = struct {
         try fbuf.appendSlice(gpa, self.filter_bits);
         try fbuf.append(gpa, filter_probes);
         const fhandle = try writeBlockWithTrailerCompressed(&self.file, gpa, fbuf.items, self.compression, self.zstd_level);
-        // index block
+        // 索引块
         var ibuf: std.ArrayList(u8) = .empty;
         defer ibuf.deinit(gpa);
         var irestarts: std.ArrayList(u32) = .empty;
         defer irestarts.deinit(gpa);
-        // Encode index entries with prefix compression:
+        // 用前缀压缩编码 index 条目：
         {
             var count: usize = 0;
             var last: std.ArrayList(u8) = .empty;
@@ -480,7 +480,7 @@ pub const TableBuilder = struct {
         std.mem.writeInt(u32, &nib, @intCast(irestarts.items.len), .little);
         try ibuf.appendSlice(gpa, &nib);
         const ihandle = try writeBlockWithTrailerCompressed(&self.file, gpa, ibuf.items, self.compression, self.zstd_level);
-        // footer
+        // 页脚
         var footer: [footer_len]u8 = undefined;
         std.mem.writeInt(u64, footer[0..8], ihandle.offset, .little);
         std.mem.writeInt(u64, footer[8..16], ihandle.size, .little);
@@ -494,18 +494,18 @@ pub const TableBuilder = struct {
 };
 
 // ---------------------------------------------------------------------------
-// Reader (eager decode)
+// 读取器（eager decode）
 // ---------------------------------------------------------------------------
 
-/// One decoded table entry with owned buffers.
+/// 带 owned 缓冲区的已解码表条目。
 pub const Entry = struct {
     enc_key: []u8,
     value: []u8,
 };
 
-/// Eager table reader: parses the whole file at `open` time.
+/// Eager 表 reader：在 `open` 时解析整个文件。
 /// True iff [off, off+size+trailer) lies inside a buffer of `total` bytes.
-/// Overflow-safe: crafted offsets/sizes fail closed, never wrap or panic.
+/// 溢出安全：构造的 offset/size fail closed，绝不回绕或 panic。
 fn rangeIn(total: usize, off: usize, size: usize, trailer: usize) bool {
     if (off > total) return false;
     const rem = total - off;
@@ -513,25 +513,25 @@ fn rangeIn(total: usize, off: usize, size: usize, trailer: usize) bool {
     return trailer <= rem - size;
 }
 
-/// One decoded index entry: block separator (owned last internal key of
-/// the block) plus the data-block location.
+/// 一个已解码的 index 条目：block 分隔符（block 的 owned 最后 internal key）
+/// 加上 data-block 位置。
 pub const IndexEntry = struct {
     last_key: []u8,
     handle: BlockHandle,
 
-    /// Free owned `last_key` of an index entry.
+    /// 释放 index 条目的 owned `last_key`。
     pub fn deinit(self: *IndexEntry, gpa: std.mem.Allocator) void {
         gpa.free(self.last_key);
         self.* = undefined;
     }
 };
 
-/// One decoded data block held for point lookups (owned copies).
+/// 为点查持有的已解码 data block（owned 拷贝）。
 const ScratchSlot = struct {
     block_idx: usize,
     blk: DecodedBlock,
 
-    /// Free the decoded block held by a scratch slot.
+    /// 释放 scratch slot 持有的已解码 block。
     pub fn deinit(self: *ScratchSlot, gpa: std.mem.Allocator) void {
         self.blk.deinit(gpa);
         self.* = undefined;
@@ -541,39 +541,36 @@ const ScratchSlot = struct {
 pub const TableReader = struct {
     allocator: std.mem.Allocator,
     data: []u8, // owned file bytes
-    /// Full entry list, decoded ONCE on first full access (`ensureEntries`).
-    /// Renamed from `entries` so every direct user fails to compile and is
-    /// routed through the gate deliberately — silent reads of an empty list
-    /// would corrupt queries, not just slow them.
+    /// 完整条目列表，首次完整访问时解码一次（`ensureEntries`）。
+    /// 从 `entries` 改名，使每个直接使用者编译失败并有意地
+    /// 经由 gate——静默读空列表会破坏查询，而不仅是变慢。
     all_entries: std.ArrayList(Entry),
     entries_loaded: bool,
     filter_bits: []u8,
     filter_probes_n: u8,
-    num_entries: usize, // valid after ensureEntries (0 before)
-    // O(1) stats rollup accumulated during ensureEntries(); bounds borrow
-    // all_entries.
+    num_entries: usize, // ensureEntries 后有效（之前为 0）
+    // ensureEntries() 期间累积的 O(1) stats rollup；bounds 借用
+    // all_entries。
     cached_data_bytes: usize = 0,
     cached_smallest: ?[]const u8 = null,
     cached_largest: ?[]const u8 = null,
     /// Decoded index (separators + handles), parsed at open: tiny next to
-    /// data, and required for both point seeks and stats-free filtering.
+    /// data，且 point seek 与无 stats 过滤都需要。
     index: std.ArrayList(IndexEntry),
-    /// Two-slot ring of decoded data blocks for point lookups (forward-only
-    /// version walks touch at most two consecutive blocks).
+    /// 为点查服务的两槽 decoded data block 环（仅前向的版本 walk
+    /// 最多触碰两个连续 block）。
     scratch: [2]?ScratchSlot,
     scratch_cursor: usize,
 
-    /// Take ownership of `file_data`; parse footer/filter/index only.
-    /// Data blocks decode on demand: point lookups (`getChain`) decode at
-    /// most two blocks into the scratch ring, full scans go through
-    /// `ensureEntries`. A table that only ever fails the bloom filter costs
-    /// ~index bytes, not a full decode.
-    /// Ownership split (established contract, see `DB` callers): on success
-    /// the reader owns everything (freed by `deinit`); on failure the caller
-    /// still owns `file_data` (must free it) while all partial decode state
-    /// is released here.
+    /// 接管 `file_data` 的所有权；仅解析 footer/filter/index。
+    /// Data block 按需解码：点查（`getChain`）最多解码两个 block 进
+    /// scratch 环，全扫描经 `ensureEntries`。仅永远过不了 bloom filter
+    /// 的表只需 ~index 字节，而非完整解码。
+    /// 所有权划分（既定契约，见 `DB` 调用方）：成功时 reader 拥有
+    /// 一切（`deinit` 释放）；失败时调用方仍拥有 `file_data`（必须释放），
+    /// 而所有部分解码状态在此释放。
     pub fn open(allocator: std.mem.Allocator, file_data: []u8) !TableReader {
-        // file_data owned; reader takes ownership (frees on deinit).
+        // file_data owned；reader 接管所有权（deinit 释放）。
         var self = TableReader{
             .allocator = allocator,
             .data = file_data,
@@ -601,7 +598,7 @@ pub const TableReader = struct {
         return self;
     }
 
-    /// Free decoded entries, index, scratch, filter and file image.
+    /// 释放解码 entries、index、scratch、filter 与文件镜像。
     pub fn deinit(self: *TableReader) void {
         for (self.all_entries.items) |*e| {
             self.allocator.free(e.enc_key);
@@ -624,8 +621,8 @@ pub const TableReader = struct {
     }
 
     /// Parse footer + filter + index at open (small, always needed).
-    /// Data blocks stay on disk-bytes until `ensureEntries` (full scans) or
-    /// `getBlockData` (point lookups) decodes them.
+    /// Data block 保持磁盘字节，直到 `ensureEntries`（全扫描）或
+    /// `getBlockData`（点查）解码它们。
     fn parseHeader(self: *TableReader) !void {
         const gpa = self.allocator;
         if (self.data.len < footer_len) return error.Corruption;
@@ -636,7 +633,7 @@ pub const TableReader = struct {
         const flen: usize = std.math.cast(usize, std.mem.readInt(u64, self.data[foff + 24 ..][0..8], .little)) orelse return error.Corruption;
         const mg = std.mem.readInt(u64, self.data[foff + 32 ..][0..8], .little);
         if (mg != magic) return error.Corruption;
-        // filter block (with 5B trailer)
+        // filter block（带 5B trailer）
         if (!rangeIn(self.data.len, foff2, flen, 5)) return error.Corruption;
         const fraw = self.data[foff2 .. foff2 + flen + 5];
         const fdata = try verifyBlock(gpa, fraw);
@@ -661,7 +658,7 @@ pub const TableReader = struct {
         }
     }
 
-    /// Decode one data block by index position (range-checked, CRC-verified).
+    /// 按索引位置解码一个 data block（range 检查、CRC 校验）。
     fn decodeDataBlock(self: *TableReader, block_idx: usize) !DecodedBlock {
         const gpa = self.allocator;
         if (block_idx >= self.index.items.len) return error.Corruption;
@@ -675,15 +672,14 @@ pub const TableReader = struct {
         return decodeBlock(gpa, bdata);
     }
 
-    /// Full decode, once, for scans/verification/stats. Later calls are free.
-    /// Partial failure leaves prior state untouched (entries only grow on
-    /// success... see the length guard below).
+    /// 全解码，一次，用于扫描/校验/stats。后续调用免费。
+    /// 部分失败保留先前状态（entries 仅在成功时增长……见下方长度守卫）。
     pub fn ensureEntries(self: *TableReader) !void {
         if (self.entries_loaded) return;
         const gpa = self.allocator;
         const start = self.all_entries.items.len;
         errdefer {
-            // Roll back partial appends so a retry never duplicates.
+            // 回滚部分追加，使重试绝不重复。
             while (self.all_entries.items.len > start) {
                 const e = self.all_entries.pop() orelse break;
                 gpa.free(e.enc_key);
@@ -705,7 +701,7 @@ pub const TableReader = struct {
         }
         self.num_entries = self.all_entries.items.len;
         if (self.all_entries.items.len > 0) {
-            // Entries arrive in internal-key order: first/last bound the span.
+            // 条目按 internal-key 顺序到达：first/last 界定跨度。
             const first = keys.InternalKey.decodeBorrowed(self.all_entries.items[0].enc_key) catch return error.Corruption;
             const last = keys.InternalKey.decodeBorrowed(self.all_entries.items[self.all_entries.items.len - 1].enc_key) catch return error.Corruption;
             self.cached_smallest = first.user_key;
@@ -714,19 +710,18 @@ pub const TableReader = struct {
         self.entries_loaded = true;
     }
 
-    /// Fetch a decoded data block for point lookups (two-slot ring: the
-    /// version walk below touches at most two consecutive blocks, so the
-    /// current one is never evicted mid-walk). Borrows stay valid until the
-    /// ring turns over — callers consume them synchronously (same contract
-    /// `sstGetChain` documents for eager entries).
+    /// 为点查取已解码 data block（两槽环：下方版本 walk 最多触碰
+    /// 两个连续 block，因此当前 block 在 walk 中间绝不被淘汰）。
+    /// 借用保持有效直到环轮转——调用方同步消费（与 `sstGetChain`
+    /// 为 eager entries 记录的契约相同）。
     fn getBlockData(self: *TableReader, block_idx: usize) !*DecodedBlock {
         for (&self.scratch) |*slot| {
             if (slot.*) |*s| {
                 if (s.block_idx == block_idx) return &s.blk;
             }
         }
-        // Evict first (slot nulled before the fallible decode, so failure
-        // paths never see a dangling slot and never double-free).
+        // 先淘汰（在可能失败的解码前把 slot 置 null，因此失败路径
+        // 绝不看到悬空 slot 且绝不 double-free）。
         const victim = &self.scratch[self.scratch_cursor];
         if (victim.*) |*s| {
             s.deinit(self.allocator);
@@ -738,9 +733,9 @@ pub const TableReader = struct {
         return &victim.*.?.blk;
     }
 
-    /// First block whose last user-key >= `user_key`, if any. Separators
-    /// come from the CRC-verified index, so decode failure is corruption,
-    /// not absence (absence would silently miss data).
+    /// last user-key >= `user_key` 的第一个 block（若有）。分隔符来自
+    /// CRC 校验过的 index，因此解码失败是损坏，而非缺失
+    /// （缺失会静默漏数据）。
     fn findStartBlock(self: *const TableReader, user_key: []const u8) !?usize {
         var lo: usize = 0;
         var hi: usize = self.index.items.len;
@@ -755,7 +750,7 @@ pub const TableReader = struct {
         return lo;
     }
 
-    /// Bloom pre-check (no false negatives; empty filter allows all).
+    /// Bloom 预检查（无 false negative；空 filter 允许全部）。
     pub fn mayContain(self: *const TableReader, user_key: []const u8) bool {
         if (self.filter_bits.len == 0) return true;
         const nbits: u32 = @intCast(self.filter_bits.len * 8);
@@ -771,12 +766,10 @@ pub const TableReader = struct {
         return true;
     }
 
-    /// Visible version chain for `user_key` within this table (borrowed
-    /// from the scratch ring: consume synchronously, same contract as the
-    /// old eager entries). Returns null when no version is visible at
-    /// `snapshot`. A merge-only chain is unterminated: cross-level reads
-    /// must continue descending. Decodes at most the blocks the key's
-    /// versions span (usually one); the full table is never touched.
+    /// 表内 `user_key` 的可见版本链（借用 scratch 环：同步消费，
+    /// 与旧 eager entries 相同契约）。在 `snapshot` 下无可见版本时
+    /// 返回 null。仅 merge 的链未终止：跨 level 读必须继续下降。
+    /// 最多解码 key 版本跨越的 block（通常一个）；绝不触碰整表。
     pub fn getChain(self: *TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?keys.Chain {
         if (!self.mayContain(user_key)) return null;
         var bi = try self.findStartBlock(user_key) orelse return null;
@@ -785,7 +778,7 @@ pub const TableReader = struct {
         var cur_seq = snapshot;
         while (bi < self.index.items.len) : (bi += 1) {
             const blk = try self.getBlockData(bi);
-            // First entry with user >= key inside this block.
+            // 此 block 内 user >= key 的第一项。
             var lo: usize = 0;
             var hi: usize = blk.keys.items.len;
             while (lo < hi) {
@@ -803,8 +796,8 @@ pub const TableReader = struct {
                 if (idx == blk.keys.items.len - 1) spill = true;
                 if (d.seq > cur_seq) continue;
                 switch (d.kind) {
-                    // Any terminator ends the walk: deeper blocks (and the
-                    // rest of this one) hold only shadowed versions.
+                    // 任何终止符结束 walk：更深 block（以及此 block
+                    // 的其余部分）只含被遮蔽的版本。
                     .set => {
                         chain.base = blk.values.items[idx];
                         chain.terminated = true;
@@ -832,8 +825,8 @@ pub const TableReader = struct {
                     },
                 }
             }
-            // Versions continue into the next block only when this one ends
-            // mid-key (versions are contiguous across the split).
+            // 版本仅当此 block 以
+            // mid-key 结尾时才继续到下一块（版本在切分间连续）。
             if (!spill) break;
         }
         if (!chain.terminated and chain.merges.items.len == 0) {
@@ -844,9 +837,8 @@ pub const TableReader = struct {
     }
 
     /// Point lookup with snapshot visibility + merge assembly.
-    /// Returns owned copy or null. Convenience helper using the default
-    /// merger; cross-level production reads go through `getChain` plus the
-    /// configured operator instead.
+    /// 返回 owned 拷贝或 null。使用默认 merger 的便捷助手；
+    /// 生产级跨 level 读通过 `getChain` 加配置 operator 进行。
     pub fn get(self: *TableReader, user_key: []const u8, snapshot: keys.SequenceNum, gpa: std.mem.Allocator) !?[]u8 {
         var chain = try self.getChain(user_key, snapshot, gpa) orelse return null;
         defer chain.deinit(gpa);
@@ -854,9 +846,9 @@ pub const TableReader = struct {
         return try merger_mod.assembleDefault(gpa, chain.base, chain.merges.items);
     }
 
-    /// Chain-aware tombstone shadowing: walks visible versions newest-first,
-    /// through merge operands, until a SET (false) or DEL/SINGLEDEL (true).
-    /// Block-walking twin of `getChain`; decode errors propagate.
+    /// 链感知的 tombstone 遮蔽：从最新可见版本开始遍历 merge operands，
+    /// 直到 SET（false）或 DEL/SINGLEDEL（true）。`getChain` 的 block-walk
+    /// 双生；解码错误传播。
     pub fn isShadowed(self: *TableReader, user_key: []const u8, snapshot: keys.SequenceNum) !bool {
         if (!self.mayContain(user_key)) return false;
         var bi = try self.findStartBlock(user_key) orelse return false;
@@ -890,19 +882,19 @@ pub const TableReader = struct {
         return false;
     }
 
-    /// Raw internal-order cursor over decoded entries.
+    /// 已解码条目上的 raw internal-order 游标。
     pub const Iterator = struct {
         reader: *const TableReader,
         pos: usize,
         valid_flag: bool,
 
-        /// Reset cursor to first entry (internal order).
+        /// 重置游标到第一项（internal 顺序）。
         pub fn seekToFirst(self: *Iterator) void {
             self.pos = 0;
             self.valid_flag = self.reader.all_entries.items.len > 0;
         }
 
-        /// Reset cursor to last entry.
+        /// 重置游标到最后一项。
         pub fn seekToLast(self: *Iterator) void {
             if (self.reader.all_entries.items.len == 0) {
                 self.valid_flag = false;
@@ -912,7 +904,7 @@ pub const TableReader = struct {
             self.valid_flag = true;
         }
 
-        /// Position cursor at first entry >= `enc_key` (lower bound).
+        /// 将游标定位到第一项 >= `enc_key`（lower bound）。
         pub fn seekGE(self: *Iterator, enc_key: []const u8) void {
             var lo: usize = 0;
             var hi: usize = self.reader.all_entries.items.len;
@@ -926,19 +918,19 @@ pub const TableReader = struct {
             self.valid_flag = lo < self.reader.all_entries.items.len;
         }
 
-        /// True when cursor points at a valid entry.
+        /// 游标指向有效条目时为 true。
         pub fn valid(self: *const Iterator) bool {
             return self.valid_flag;
         }
 
-        /// Advance cursor one step.
+        /// 前进一步。
         pub fn next(self: *Iterator) void {
             if (!self.valid_flag) return;
             self.pos += 1;
             if (self.pos >= self.reader.all_entries.items.len) self.valid_flag = false;
         }
 
-        /// Move cursor one step backward.
+        /// 后退一步。
         pub fn prev(self: *Iterator) void {
             if (!self.valid_flag) return;
             if (self.pos == 0) {
@@ -948,26 +940,26 @@ pub const TableReader = struct {
             self.pos -= 1;
         }
 
-        /// Borrowed encoded key at cursor (valid only while reader lives).
+        /// 游标处借用的编码键（仅 reader 存活时有效）。
         pub fn key(self: *const Iterator) []const u8 {
             return self.reader.all_entries.items[self.pos].enc_key;
         }
 
-        /// Borrowed value at cursor.
+        /// 游标处借用的值。
         pub fn value(self: *const Iterator) []const u8 {
             return self.reader.all_entries.items[self.pos].value;
         }
     };
 
-    /// Raw internal-order cursor over all entries. Ensures the full
-    /// decode first (fallible: an unensured reader would iterate nothing
-    /// and silently drop results — that failure mode is a deleted branch).
+    /// 覆盖所有条目的 raw internal-order 游标。先确保完整解码
+    /// （可能失败：未确保的 reader 会迭代无物并静默丢结果——该
+    /// 失败模式为已删除分支）。
     pub fn iterator(self: *TableReader) !Iterator {
         try self.ensureEntries();
         return .{ .reader = self, .pos = 0, .valid_flag = self.all_entries.items.len > 0 };
     }
 
-    /// Borrowed rollup over decoded entries (see `stats`).
+    /// 已解码条目上的借用 rollup（见 `stats`）。
     pub const Stats = struct {
         num_entries: usize,
         data_bytes: usize,
@@ -976,9 +968,8 @@ pub const TableReader = struct {
         largest_user: ?[]const u8 = null,
     };
 
-    /// Aggregate table stats (borrowed smallest/largest; do not free).
-    /// Ensures the full decode first (cached after); point lookups never
-    /// pay for stats they don't read.
+    /// 聚合表 stats（借用 smallest/largest；不要 free）。
+    /// 先确保完整解码（之后缓存）；点查绝不为不读的 stats 付费。
     pub fn stats(self: *TableReader) !Stats {
         try self.ensureEntries();
         return .{
@@ -990,11 +981,11 @@ pub const TableReader = struct {
         };
     }
 
-    /// Prefix-aware filter check: exact bloom first, then prefix fallback.
-    /// If `prefix_extractor` is null, behaves like mayContain.
+    /// 前缀感知的 filter 检查：先精确 bloom，再前缀回退。
+    /// 若 `prefix_extractor` 为 null，则行为同 mayContain。
     pub fn mayContainPrefix(self: *TableReader, user_key: []const u8, prefix_extractor: ?*const fn ([]const u8) []const u8) !bool {
         if (self.mayContain(user_key)) return true;
-        // Prefix bloom analogue: if any stored key shares the prefix, allow.
+        // 前缀 bloom 类比：若任一存储键共享前缀，则允许。
         const pfx = if (prefix_extractor) |f| f(user_key) else return false;
         try self.ensureEntries();
         for (self.all_entries.items) |*e| {
@@ -1010,7 +1001,7 @@ test "sstable build/read roundtrip" {
     const gpa = std.testing.allocator;
     var b = try TableBuilder.init(gpa, 256);
     defer b.deinit();
-    // must add in internal order: user asc, seq desc
+    // 必须按 internal 顺序添加：user 升序，seq 降序
     const entries = [_]struct { k: []const u8, seq: u64, v: []const u8 }{
         .{ .k = "a", .seq = 3, .v = "va3" },
         .{ .k = "b", .seq = 2, .v = "vb2" },
@@ -1027,7 +1018,7 @@ test "sstable build/read roundtrip" {
         try b.add(ek.items, e.v);
     }
     const file_bytes = try b.finish();
-    // reader takes ownership; open parses header/index only (lazy data)
+    // reader 接管所有权；open 仅解析 header/index（惰性 data）
     var r = try TableReader.open(gpa, file_bytes);
     defer r.deinit();
     try std.testing.expectEqual(@as(usize, 0), r.num_entries);
@@ -1038,10 +1029,10 @@ test "sstable build/read roundtrip" {
     const v = try r.get("b", keys.kMaxSequenceNum, gpa);
     defer if (v) |x| gpa.free(x);
     try std.testing.expectEqualStrings("vb2", v.?);
-    // snapshot visibility
+    // snapshot 可见性
     try std.testing.expect((try r.get("d", 4, gpa)) == null);
     if (try r.get("d", 4, gpa)) |x| gpa.free(x);
-    // cached stats match the decoded contents
+    // 缓存 stats 与解码内容匹配
     const st = (try r.stats());
     try std.testing.expectEqual(@as(usize, 4), st.num_entries);
     try std.testing.expectEqualStrings("a", st.smallest_user.?);
@@ -1192,8 +1183,8 @@ test "sstable snappy roundtrip" {
     try std.testing.expectEqualStrings("value-beta-repetitive-value-beta", v.?);
 }
 
-/// Reference linear walk over fully-decoded entries (the old eager
-/// algorithm, kept as the oracle for lazy-path parity tests below).
+/// 全解码条目上的参考线性 walk（旧 eager 算法，保留作下方
+/// lazy 路径对等测试的 oracle）。
 fn refChain(gpa: std.mem.Allocator, entries: []Entry, user_key: []const u8, snapshot: keys.SequenceNum) !?keys.Chain {
     var chain = keys.Chain{};
     errdefer chain.deinit(gpa);
@@ -1253,8 +1244,8 @@ test "sstable lazy point path matches eager walk" {
     // Tiny blocks force many block splits + boundary spills.
     var b = try TableBuilder.initWithCompression(gpa, 128, .none);
     defer b.deinit();
-    // key "hot": 40 versions (sets, merges, dels) spanning many blocks,
-    // added newest-first (internal order: same user, seq desc).
+    // key "hot"：40 个版本（set、merge、del）跨越多 block，
+    // 按 newest-first 添加（internal 顺序：同一 user，seq 降序）。
     var seq: u64 = 40;
     var i: usize = 0;
     while (i < 40) : (i += 1) {
@@ -1276,7 +1267,7 @@ test "sstable lazy point path matches eager walk" {
         try b.add(ek.items, vv);
     }
     seq = 41;
-    // cold keys: few versions each.
+    // cold keys：每个少量版本。
     var c: usize = 0;
     while (c < 20) : (c += 1) {
         var ek: std.ArrayList(u8) = .empty;
@@ -1291,26 +1282,26 @@ test "sstable lazy point path matches eager walk" {
         try b.add(ek.items, "cv");
     }
     const file_bytes = try b.finish();
-    // Twin readers over independent copies: one forced eager (oracle),
-    // one lazy (device under test).
+    // 独立拷贝上的双 reader：一个强制 eager（oracle），
+    // 一个 lazy（被测设备）。
     var re = try TableReader.open(gpa, try gpa.dupe(u8, file_bytes));
     defer re.deinit();
     try re.ensureEntries();
     var r = try TableReader.open(gpa, file_bytes);
     defer r.deinit();
-    // Laziness: nothing decoded yet despite a parsed index.
+    // 惰性：尽管已解析 index，尚未解码任何内容。
     try std.testing.expect(!r.entries_loaded);
-    try std.testing.expect(r.index.items.len > 3); // several blocks, really
+    try std.testing.expect(r.index.items.len > 3); // 真的有多个 block
     try std.testing.expect(r.scratch[0] == null and r.scratch[1] == null);
-    // Bloom-negative lookups decode nothing at all (guarded by the
-    // actual filter answer: a false positive may legitimately decode).
+    // Bloom 负向查找完全不解码（受实际 filter 答案保护：
+    // false positive 可能合法解码）。
     if (!r.mayContain("zzz-no-such-key")) {
         try std.testing.expect(try r.getChain("zzz-no-such-key", keys.kMaxSequenceNum, gpa) == null);
         try std.testing.expect(r.scratch[0] == null and r.scratch[1] == null);
     }
     try std.testing.expect(!r.entries_loaded);
-    // Parity across keys x snapshots, including boundary spills, merge
-    // chains crossing blocks, tombstones and future-only versions.
+    // 跨 key x snapshot 的对等，包括边界溢出、merge
+    // 跨 block 的 chain、tombstone 与仅未来版本。
     const snapshots = [_]keys.SequenceNum{ 0, 1, 7, 20, 39, 40, 41, 100, keys.kMaxSequenceNum };
     const probe = [_][]const u8{ "hot", "k00", "k07", "k19", "aaa", "zzz", "hot!", "k", "k2", "h", "ho", "hotx" };
     for (snapshots) |snap| {
@@ -1323,6 +1314,6 @@ test "sstable lazy point path matches eager walk" {
             try std.testing.expectEqual(try re.isShadowed(k, snap), try r.isShadowed(k, snap));
         }
     }
-    // Point lookups never populated the full list.
+    // 点查绝不填充完整列表。
     try std.testing.expect(!r.entries_loaded);
 }

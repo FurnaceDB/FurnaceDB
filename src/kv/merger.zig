@@ -1,13 +1,12 @@
-//! Pluggable merge operators (Pebble Merger analogue).
+//! 可插拔的 merge operator（Pebble Merger 对应物）。
 //!
-//! A merge chain is one SET base (possibly absent) plus operands collected
-//! newest-first, matching how `getChain` accumulates them. `assemble` folds
-//! them oldest-first into the visible value and must be deterministic:
-//! every replica runs it over identical inputs.
+//! 一条 merge chain 是一个 SET base（可能缺失）加上按 newest-first 收集的
+//! operands，与 `getChain` 的累积方式一致。`assemble` 将它们按 oldest-first
+//! 折叠成可见值，且必须确定性：每个副本在相同输入上运行结果相同。
 //!
-//! The default operator comma-appends (`base,m1,m2`); custom operators plug
-//! in through `Options.merger_name`. Compaction never assembles — it keeps
-//! operands verbatim — so operator changes apply retroactively on read.
+//! 默认 operator 用逗号追加（`base,m1,m2`）；自定义 operator 通过
+//! `Options.merger_name` 接入。Compaction 从不 assemble——operand 原样保留——
+//! 因此 operator 变更在读时 retroactively 生效。
 //!
 //! # 为什么 merge 要与 compaction 解耦
 //!
@@ -61,12 +60,12 @@
 
 const std = @import("std");
 
-/// Merge operator: folds one chain into the visible value (owned, or null
-/// when both base and operands are empty).
+/// Merge operator：将一条 chain 折叠为可见值（owned，或当 base 与 operands
+/// 都为空时为 null）。
 pub const Merger = struct {
-    /// Stable identity name; persisted via options/manifest.
+    /// 稳定的身份名称；经 options/manifest 持久化。
     name: []const u8,
-    /// Fold one chain into an owned value (or null when empty).
+    /// 将一条 chain 折叠为 owned value（空时为 null）。
     assemble: *const fn (
         gpa: std.mem.Allocator,
         base: ?[]const u8,
@@ -117,7 +116,7 @@ fn appendComma(
     return out;
 }
 
-/// Default comma-append operator (`base,m1,m2`, operands oldest-first).
+/// 默认逗号追加 operator（`base,m1,m2`，operands oldest-first）。
 pub const default_merger: Merger = .{
     .name = "furnace.DefaultAppend",
     .assemble = appendComma,
@@ -137,34 +136,32 @@ fn appendSemicolon(
     return try gpa.dupe(u8, buf);
 }
 
-/// Example/test operator: same as default but `;`-separated.
+/// 示例/测试 operator：与默认相同但用 `;` 分隔。
 pub const semicolon_merger: Merger = .{
     .name = "test.SemicolonAppend",
     .assemble = appendSemicolon,
 };
 
-/// Resolve an operator by name. Unknown names fail open to the default
-/// operator (keeps old data readable even with a typo'd config); use
-/// `tryResolve` + `Options.validate` when you want typos to fail loudly.
-/// Single source of truth: `Options.merger()` delegates here, so adding an
-/// operator only touches this file.
+/// 按名称解析 operator。未知名称 fail-open 到默认 operator
+/// （即使配置拼写错误也能读旧数据）；希望拼写错误大声失败时使用
+/// `tryResolve` + `Options.validate`。单一事实来源：`Options.merger()`
+/// 委托到这里，因此新增 operator 只动此文件。
 pub fn resolve(name: []const u8) *const Merger {
     return tryResolve(name) orelse &default_merger;
 }
 
-/// Strict lookup: null when `name` matches no known operator.
+/// 严格查找：`name` 不匹配任何已知 operator 时返回 null。
 pub fn tryResolve(name: []const u8) ?*const Merger {
     if (std.mem.eql(u8, name, semicolon_merger.name)) return &semicolon_merger;
     if (std.mem.eql(u8, name, default_merger.name)) return &default_merger;
     return null;
 }
 
-/// Assemble one merge-operator value with the default operator.
-/// `merges_newest_first` is ordered newest-first. Returns an owned buffer,
-/// or null when there is neither base nor operands. Canonical home of the
-/// default-chain fold (storage layers call this directly; it used to live
-/// as `util.assembleMergeChain`, which forced the low-level util module to
-/// depend on merge policy).
+/// 用默认 operator 组装一个 merge-operator 值。
+/// `merges_newest_first` 按 newest-first 排序。返回 owned buffer，
+/// 或当既无 base 也无 operands 时返回 null。默认 chain fold 的
+/// 规范归属地（存储层直接调用；此前位于 `util.assembleMergeChain`，
+/// 迫使底层 util 模块依赖 merge 策略）。
 pub fn assembleDefault(
     gpa: std.mem.Allocator,
     base: ?[]const u8,
@@ -197,7 +194,7 @@ test "semicolon merger differs observably" {
 test "resolve is the single source of truth" {
     try std.testing.expectEqualStrings("furnace.DefaultAppend", resolve("furnace.DefaultAppend").name);
     try std.testing.expectEqualStrings("test.SemicolonAppend", resolve("test.SemicolonAppend").name);
-    // Fail-open for old-data readability; validate() is the loud path.
+    // 为旧数据可读性 fail-open；validate() 是大声失败路径。
     try std.testing.expectEqualStrings("furnace.DefaultAppend", resolve("bogus.Unknown").name);
     try std.testing.expect(tryResolve("bogus.Unknown") == null);
     try std.testing.expect(tryResolve("test.SemicolonAppend") == &semicolon_merger);

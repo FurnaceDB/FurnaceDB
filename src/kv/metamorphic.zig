@@ -1,7 +1,6 @@
-//! Metamorphic conformance runner: deterministic seeded workloads checked
-//! against an in-memory reference model. Exercises writes, batches, merges,
-//! range dels/keys, snapshots, flush, compaction, iterators and reopen
-//! recovery. zig-modern: explicit allocators, no globals, xorshift PRNG.
+//! Metamorphic 一致性运行器：确定性 seeded workload 对照内存参考模型校验。
+//! 覆盖写入、batch、merge、range del/key、snapshot、flush、compaction、
+//! iterator 与 reopen 恢复。zig-modern：显式 allocator、无全局、xorshift PRNG。
 
 const std = @import("std");
 const keys = @import("keys.zig");
@@ -10,12 +9,12 @@ const db_mod = @import("db.zig");
 const ModelVer = struct {
     seq: keys.SequenceNum,
     kind: keys.Kind,
-    value: []u8, // owned; empty for tombstones
+    value: []u8, // owned；tombstone 为空
 };
 
 const Model = struct {
     allocator: std.mem.Allocator,
-    // user key -> versions newest-first (we prepend).
+    // user key -> 版本 newest-first（我们前置）。
     table: std.StringHashMapUnmanaged(std.ArrayList(ModelVer)),
     range_keys: std.ArrayList(RangeKeyVer),
     next_seq: keys.SequenceNum,
@@ -63,8 +62,8 @@ const Model = struct {
         try list.insert(self.allocator, 0, .{ .seq = seq, .kind = kind, .value = try self.allocator.dupe(u8, value) });
     }
 
-    /// Mirror DB.apply seq assignment: points, then range dels (with eager
-    /// point-DEL materialization using the tombstone's own seq), then keys.
+    /// 镜像 DB.apply 的 seq 分配：先 points，再 range dels（用 tombstone 自身
+    /// seq 做 eager point-DEL 物化），再 keys。
     fn applyBatch(self: *Model, b: *db_mod.Batch, base: keys.SequenceNum) !void {
         for (b.ops.items, 0..) |*op, idx| {
             const s = base + @as(u64, @intCast(idx));
@@ -72,7 +71,7 @@ const Model = struct {
         }
         var rseq = base + @as(u64, @intCast(b.pointLen()));
         for (b.range_dels.items) |*rd| {
-            // Eager materialization over keys present in the model.
+            // 对 model 中存在的 key 做 eager 物化。
             var kit = self.table.iterator();
             while (kit.next()) |kv| {
                 const uk = kv.key_ptr.*;
@@ -95,7 +94,7 @@ const Model = struct {
         }
     }
 
-    /// Point read with merge accumulation + tombstones at snapshot.
+    /// snapshot 下带 merge 累积 + tombstone 的点查。
     fn read(self: *Model, gpa: std.mem.Allocator, key: []const u8, snapshot: keys.SequenceNum) !?[]u8 {
         const list = self.table.get(key) orelse return null;
         var parts: std.ArrayList([]const u8) = .empty;
@@ -146,7 +145,7 @@ const Model = struct {
         return out;
     }
 
-    /// All visible (user,value) pairs sorted, for iterator comparison.
+    /// 所有可见 (user,value) 对排序，用于 iterator 比较。
     fn visibleAll(self: *Model, gpa: std.mem.Allocator, snapshot: keys.SequenceNum) !std.ArrayList([2][]u8) {
         var out: std.ArrayList([2][]u8) = .empty;
         errdefer {
@@ -163,7 +162,7 @@ const Model = struct {
                 try out.append(gpa, .{ try gpa.dupe(u8, kv.key_ptr.*), v });
             }
         }
-        // insertion sort by user key (tiny keyspace).
+        // 按 user key 插入排序（tiny keyspace）。
         var i: usize = 1;
         while (i < out.items.len) : (i += 1) {
             var j = i;
@@ -203,7 +202,7 @@ const HeldSnap = struct {
     seq: keys.SequenceNum,
 };
 
-/// Compare one key between the model and the DB at `snapshot`.
+/// 在 `snapshot` 下比较 model 与 DB 的一个 key。
 fn checkKey(
     gpa: std.mem.Allocator,
     db: *db_mod.DB,
@@ -223,7 +222,7 @@ fn checkKey(
     }
 }
 
-/// Compare the full visible keyspace between the model and the DB.
+/// 比较 model 与 DB 的完整可见 key 空间。
 fn checkAll(
     gpa: std.mem.Allocator,
     db: *db_mod.DB,
@@ -263,8 +262,8 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
     const nkeys = 16;
 
     var db = try db_mod.DB.open(gpa, io, dirname, opts);
-    errdefer db.close(); // error paths only; success path closes explicitly
-    // Snapshots held open (seqs), max 2.
+    errdefer db.close(); // 仅错误路径；成功路径显式关闭
+    // 保持打开的 snapshot（seqs），最多 2 个。
     var snaps: std.ArrayList(HeldSnap) = .empty;
     defer snaps.deinit(gpa);
 
@@ -272,7 +271,7 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
         const r = prng.below(100);
         switch (r) {
             0...31 => {
-                // set (sometimes big value for blob path)
+                // set（有时大值走 blob 路径）
                 const k = try keyAt(gpa, nkeys, &prng);
                 defer gpa.free(k);
                 if (prng.below(10) == 0 and opts.blob_threshold_bytes > 0) {
@@ -296,7 +295,7 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
                     try model.applyBatch(&b, base);
                     model.next_seq += @as(u64, @intCast(b.len()));
                 }
-                // verify the written key
+                // 校验写入的 key
                 try checkKey(gpa, db, &model, k, model.next_seq - 1);
             },
             32...41 => {
@@ -335,7 +334,7 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
                 model.next_seq += @as(u64, @intCast(b.len()));
             },
             55...59 => {
-                // deleteRange over random span
+                // 在随机 span 上 deleteRange
                 const a = prng.below(nkeys);
                 const b2 = a + 1 + prng.below(nkeys - a);
                 var ab: [8]u8 = undefined;
@@ -351,7 +350,7 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
                 model.next_seq += @as(u64, @intCast(b.len()));
             },
             60...65 => {
-                // small mixed batch
+                // 小型混合 batch
                 var b = db.newBatch();
                 defer b.deinit();
                 const cnt = 2 + prng.below(3);
@@ -388,7 +387,7 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
                 if (snaps.items.len == 0) continue;
                 const idx = prng.below(snaps.items.len);
                 var holder = snaps.orderedRemove(idx);
-                // verify snapshot reads before release
+                // 释放前校验 snapshot 读
                 const k = try keyAt(gpa, nkeys, &prng);
                 defer gpa.free(k);
                 try checkKey(gpa, db, &model, k, holder.seq);
@@ -416,7 +415,7 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
                 model.next_seq += @as(u64, @intCast(b.len()));
             },
             else => {
-                // random point read verify
+                // 随机点查校验
                 const k = try keyAt(gpa, nkeys, &prng);
                 defer gpa.free(k);
                 try checkKey(gpa, db, &model, k, model.next_seq - 1);
@@ -424,12 +423,12 @@ fn runSeed(gpa: std.mem.Allocator, io: std.Io, dirname: []const u8, seed: u64, o
         }
 
         if (op % 200 == 199) {
-            // Full iterator comparison.
+            // 完整 iterator 比较。
             try checkAll(gpa, db, &model, model.next_seq - 1);
         }
     }
 
-    // Final full compare + reopen recovery compare.
+    // 最终完整比较 + reopen 恢复比较。
     try checkAll(gpa, db, &model, model.next_seq - 1);
     for (snaps.items) |*s| db.releaseSnapshot(&s.snap);
     snaps.clearRetainingCapacity();

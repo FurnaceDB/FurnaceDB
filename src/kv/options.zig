@@ -1,7 +1,7 @@
-//! Database configuration and observability types (Pebble options.go analogue).
+//! 数据库配置与可观测性类型（Pebble options.go 对应物）。
 //! 比喻：Options 是装修图纸——开工前定好,施工中别改。
-//! Leaf types only: nothing here imports the DB, so `db.zig` and consumers
-//! can share them without cycles. Extend by adding fields with defaults.
+//! 仅 leaf 类型：这里不 import DB，因此 `db.zig` 与消费者可共享且无循环。
+//! 通过添加带默认值的字段扩展。
 //!
 //! # 为什么把全部可调参数收成纯数据结构
 //!
@@ -58,34 +58,32 @@ const events_mod = @import("events.zig");
 const merger_mod = @import("merger.zig");
 const backend_mod = @import("backend.zig");
 
-/// Re-exported from the leaf `backend.zig` so existing
-/// `Options.memtable_backend` / `MemtableBackend` uses keep compiling while
-/// storage code (`memtable.zig`) depends only on the leaf.
+/// 从 leaf `backend.zig` re-export，以便现有
+/// `Options.memtable_backend` / `MemtableBackend` 用法继续编译，同时
+/// 存储代码（`memtable.zig`）只依赖 leaf。
 pub const MemtableBackend = backend_mod.MemtableBackend;
 
-/// Per-write durability options (Pebble WriteOptions analogue).
+/// 每写 durable 选项（Pebble WriteOptions 对应物）。
 pub const WriteOptions = struct {
     sync: bool = true,
 };
 
-/// Half-open key span [start, end) for excise operations.
+/// excise 操作的半开键区间 [start, end)。
 pub const ExciseSpan = struct {
     start: []const u8,
     end: []const u8,
 };
 
-/// Compaction strategy selector.
+/// Compaction 策略选择器。
 pub const CompactionStyle = enum {
     leveled,
     universal,
     fifo,
 };
 
-/// Narrow configuration views. `Options` stays the single construction
-/// site (all existing field accesses keep working), but subsystem code
-/// should accept only the view it needs — a compaction change then cannot
-/// accidentally depend on WAL settings, and unit tests build tiny views
-/// instead of a whole `Options`.
+/// 窄配置视图。`Options` 仍为唯一构造点（所有现有字段访问继续可用），
+/// 但子系统代码应只接受它需要的视图——compaction 变更就无法意外依赖
+/// WAL 设置，单元测试也能构造小视图而非整个 `Options`。
 pub const MemtableOptions = struct {
     backend: MemtableBackend = .skiplist,
     size_bytes: usize = 4 * 1024 * 1024,
@@ -102,7 +100,7 @@ pub const CompactionOptions = struct {
 };
 
 pub const BlobOptions = struct {
-    threshold_bytes: usize = 0, // 0 = disabled
+    threshold_bytes: usize = 0, // 0 = 禁用
     compression: compression_mod.Compression = .none,
 };
 
@@ -116,8 +114,8 @@ pub const CacheOptions = struct {
     file_cache_capacity: usize = 32,
 };
 
-/// Database configuration. `default()` suits production-ish use,
-/// `forTests()` shrinks thresholds for fast deterministic tests.
+/// 数据库配置。`default()` 适合偏生产使用，
+/// `forTests()` 缩小阈值以做快速确定性测试。
 pub const Options = struct {
     memtable_size_bytes: usize = 4 * 1024 * 1024,
     block_size: usize = 4096,
@@ -135,33 +133,33 @@ pub const Options = struct {
     compression: compression_mod.Compression = .none,
     listener: events_mod.EventListener = .noop,
     compaction_style: CompactionStyle = .leveled,
-    /// Which ordered index backs MemTables (see MemtableBackend).
+    /// 哪种有序索引支撑 MemTable（见 MemtableBackend）。
     memtable_backend: MemtableBackend = .skiplist,
     fifo_max_files: usize = 8,
     fifo_max_bytes: u64 = 64 * 1024 * 1024,
-    /// Skip WAL writes entirely (memtable still updated). Crash recovery of
-    /// unflushed data is lost; flushed SSTs are unaffected.
+    /// 完全跳过 WAL 写入（memtable 仍更新）。崩溃恢复时未 flush 数据丢失；
+    /// 已 flush 的 SST 不受影响。
     disable_wal: bool = false,
-    /// Optional separate directory for WAL files (created if missing).
-    /// Manifest/SSTs stay in the main directory.
+    /// WAL 文件的可选独立目录（缺失则创建）。
+    /// Manifest/SST 留在主目录。
     wal_dir: ?[]const u8 = null,
-    /// Open without creating and reject all mutations with error.ReadOnly.
-    /// WAL replay still runs so reads see a consistent view.
+    /// 打开时不创建并拒绝所有写入（error.ReadOnly）。
+    /// WAL replay 仍运行，读看到一致视图。
     read_only: bool = false,
-    /// >1 partitions compaction output by key range and builds chunks
-    /// concurrently on Io workers (deterministic: publish stays ordered).
+    /// >1 时按键范围分区 compaction 输出，并在 Io worker 上并发构建 chunk
+    /// （确定性：publish 仍有序）。
     subcompaction_concurrency: usize = 1,
-    blob_threshold_bytes: usize = 0, // 0 = disabled; else values >= threshold go to blob files
+    blob_threshold_bytes: usize = 0, // 0 = 禁用；否则 >= threshold 的值进入 blob 文件
     blob_compression: compression_mod.Compression = .none,
-    /// zstd level for SST blocks + blob values (clamped to [1, 22] at encode).
+    /// SST block + blob value 的 zstd level（编码时钳制到 [1, 22]）。
     zstd_level: i32 = 3,
 
-    /// Production-ish defaults.
+    /// 偏生产默认值。
     pub fn default() Options {
         return .{};
     }
 
-    /// Small thresholds for fast deterministic tests.
+    /// 小阈值以做快速确定性测试。
     pub fn forTests() Options {
         return .{
             .memtable_size_bytes = 32 * 1024,
@@ -171,22 +169,22 @@ pub const Options = struct {
         };
     }
 
-    /// Active comparer selected by `comparer_name` (see `comparer.resolve`).
+    /// 由 `comparer_name` 选择的活跃比较器（见 `comparer.resolve`）。
     pub fn comparer(self: *const Options) *const comparer_mod.Comparer {
         return comparer_mod.resolve(self.comparer_name);
     }
 
-    /// Active merge operator selected by `merger_name` (see `merger.resolve`).
+    /// 由 `merger_name` 选择的活跃 merge operator（见 `merger.resolve`）。
     pub fn merger(self: *const Options) *const merger_mod.Merger {
         return merger_mod.resolve(self.merger_name);
     }
 
-    /// Project the memtable view of this config.
+    /// 投影此配置的 memtable 视图。
     pub fn memtableOptions(self: *const Options) MemtableOptions {
         return .{ .backend = self.memtable_backend, .size_bytes = self.memtable_size_bytes };
     }
 
-    /// Project the compaction view of this config.
+    /// 投影此配置的 compaction 视图。
     pub fn compactionOptions(self: *const Options) CompactionOptions {
         return .{
             .style = self.compaction_style,
@@ -199,25 +197,25 @@ pub const Options = struct {
         };
     }
 
-    /// Project the blob-value view of this config.
+    /// 投影此配置的 blob-value 视图。
     pub fn blobOptions(self: *const Options) BlobOptions {
         return .{ .threshold_bytes = self.blob_threshold_bytes, .compression = self.blob_compression };
     }
 
-    /// Project the WAL view of this config.
+    /// 投影此配置的 WAL 视图。
     pub fn walOptions(self: *const Options) WalOptions {
         return .{ .disabled = self.disable_wal, .dir = self.wal_dir };
     }
 
-    /// Project the cache view of this config.
+    /// 投影此配置的 cache 视图。
     pub fn cacheOptions(self: *const Options) CacheOptions {
         return .{ .block_cache_capacity = self.block_cache_capacity, .file_cache_capacity = self.file_cache_capacity };
     }
 
-    /// Fail-loud config check. `resolve()` helpers fail open to defaults by
-    /// design (old data stays readable), so a typo'd `merger_name` would
-    /// otherwise boot fine and silently change merge semantics. `DB.open`
-    /// runs this first; flag it in tests for hand-built configs too.
+    /// Fail-loud 配置检查。`resolve()` 助手按设计 fail-open 到默认
+    /// （旧数据仍可读），因此拼写错误的 `merger_name` 否则会正常启动
+    /// 并静默改变 merge 语义。`DB.open` 先运行此检查；手建配置的测试
+    /// 也应启用它。
     pub fn validate(self: *const Options) !void {
         if (merger_mod.tryResolve(self.merger_name) == null) return error.UnknownMerger;
         if (comparer_mod.tryResolve(self.comparer_name) == null) return error.UnknownComparer;
@@ -230,7 +228,7 @@ pub const Options = struct {
     }
 };
 
-/// Cumulative counters; `getMetrics` fills in the live gauges.
+/// 累计计数器；`getMetrics` 填充实时 gauge。
 pub const Metrics = struct {
     memtable_hits: u64 = 0,
     memtable_misses: u64 = 0,
@@ -253,20 +251,20 @@ pub const Metrics = struct {
     log_data_bytes: u64 = 0,
     write_conflicts: u64 = 0,
     pinned_snapshots: u64 = 0,
-    /// Accelerated IVF scans (planner took the vector path).
+    /// 加速的 IVF 扫描（planner 走了向量路径）。
     vec_index_scans: u64 = 0,
-    /// Candidate rows fetched from posting lists (recall/cost profiling:
-    /// compare against result size and against exact-scan row counts).
+    /// 从 posting list 取出的候选行（recall/cost 剖析：
+    /// 与结果大小及精确扫描行数比较）。
     vec_candidates: u64 = 0,
 };
 
-/// Pinned read timestamp; release with `DB.releaseSnapshot`.
+/// 钉住的读时间戳；用 `DB.releaseSnapshot` 释放。
 pub const Snapshot = struct {
     seq: keys.SequenceNum,
     closed: bool = false,
 };
 
-/// Owned per-table summary returned by `DB.sstables` (free with `deinit`).
+/// `DB.sstables` 返回的拥有所有权的每表摘要（用 `deinit` 释放）。
 pub const SstableInfo = struct {
     file_num: u64,
     level: usize,
@@ -275,21 +273,21 @@ pub const SstableInfo = struct {
     smallest_user: []u8,
     largest_user: []u8,
 
-    /// Free owned bound copies.
+    /// 释放 owned 边界拷贝。
     pub fn deinit(self: *SstableInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.smallest_user);
         gpa.free(self.largest_user);
     }
 };
 
-/// `DB.checkLevels` result counts.
+/// `DB.checkLevels` 的结果计数。
 pub const CheckLevelsStats = struct {
     levels_checked: usize = 0,
     files_checked: usize = 0,
     entries_checked: usize = 0,
 };
 
-/// `DB.ingestWithStats` result counts.
+/// `DB.ingestWithStats` 的结果计数。
 pub const IngestStats = struct {
     files: usize = 0,
     bytes: u64 = 0,
