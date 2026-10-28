@@ -8,13 +8,65 @@
 //! The default operator comma-appends (`base,m1,m2`); custom operators plug
 //! in through `Options.merger_name`. Compaction never assembles — it keeps
 //! operands verbatim — so operator changes apply retroactively on read.
+//!
+//! # 为什么 merge 要与 compaction 解耦
+//!
+//! merge 是“读时语义”：把 base + 一组 MERGE operand 折叠成可见值。
+//! 如果 compaction 在写 SST 时就折叠，那么换 operator 或修 bug 后，
+//! 旧数据永远按旧语义固化，无法回溯。保持 operand 原样落盘，读时再
+//! assemble，让 operator 升级/修正 retroactively 生效；compaction 只做
+//! 物理整理，不改变逻辑。
+//!
+//! # 比喻
+//!
+//! 像草稿纸：每次追加都只记“在 base 上再加一条”，真正“合并成
+//! 最终稿”只在有人读时进行。整理档案（compaction）只把草稿按顺序
+//! 重新装订，不替你做算术，所以公式变了也能重算。
+//!
+//! # 明确不做
+//!
+//! - 不在 compaction 中 assemble：operand 原样保留。
+//! - 不保证并发 operator 注册：resolve 表是编译期固定的，运行时不可
+//!   注册新 operator。
+//! - 不做增量/流式 assemble：每次读整链重算；链长受 memtable/SST 限制。
+//! - 不处理 tombstone 语义：shadowing 由 skiplist/iterator 层决定。
+//!
+//! # 不变量
+//!
+//! - operand 输入顺序 newest-first；assemble 输出 oldest-first 折叠。
+//! - assemble 必须确定性：相同输入在任何副本上产生相同输出。
+//! - 无 base 且无 operand => null；无 operand 但有 base => base 副本。
+//! - `resolve` 对未知名 fail-open 到 default，保证旧数据可读；
+//!   `tryResolve` 用于严格校验。
+//! - operator 名写入 manifest/选项，打开时校验。
+//!
+//! # Merge chain 布局 (ASCII)
+//!
+//!    MemTable/SST 中按 internal-key 顺序 (seq desc) 存储:
+//!    +--------+--------+--------+--------+
+//!    | MERGE  | MERGE  | SET    | (older)|
+//!    | seq=3  | seq=2  | seq=1  |        |
+//!    +--------+--------+--------+--------+
+//!    getChain 收集: operands newest-first = [m(seq3), m(seq2)],
+//!                  base = SET(seq1) value
+//!
+//!    assemble(base, [m2, m1])  (m2 newest)
+//!      => "base,m1,m2"  (operands oldest-first)
+//!
+//!    Merger 结构
+//!    +------+----------------------------------+
+//!    | name | []const u8 (身份, 持久化)        |
+//!    | assemble | *const fn(gpa, base, ops) !?[]u8 |
+//!    +------+----------------------------------+
 
 const std = @import("std");
 
 /// Merge operator: folds one chain into the visible value (owned, or null
 /// when both base and operands are empty).
 pub const Merger = struct {
+    /// Stable identity name; persisted via options/manifest.
     name: []const u8,
+    /// Fold one chain into an owned value (or null when empty).
     assemble: *const fn (
         gpa: std.mem.Allocator,
         base: ?[]const u8,

@@ -1,6 +1,20 @@
 //! Durable hinted-handoff stash for furnace replication (riak_core's
 //! "fallback + handback", without the background threads).
 //!
+//! # 为什么需要 hinted handoff
+//!
+//! 协调者把 key 路由到 preference list,但主拥有者宕机。写仍然要成功——
+//! 落到一个存活的 fallback 副本上——并把 *hint* (key, value-or-tombstone,
+//! 目的地, 代数) 持久化 stash。目的地恢复后,`handbackHints` 把它的
+//! hints 重放到它身上,再删掉已应用的。这样"短暂宕机不丢写",又不必
+//! 让每次写等全副本。
+//!
+//! # 比喻:邮局的暂存架
+//!
+//! 主邮局关门时,信件先放在邻近邮局的暂存架上,贴上"转交 X 局"标签;
+//! X 局开门后,把架上的信取回。标签 (hint) 记录代数,老标签 (stale)
+//! 不动——怕把旧信当新信送。
+//!
 //! The situation: a coordinator routes a key to its preference list, but
 //! the primary owner is down. The write still goes through — to a live
 //! fallback replica — and a *hint* (key, value-or-tombstone, destination,
@@ -12,6 +26,24 @@
 //! (which skips `0x00` keys) and never visible to user reads. One hint per
 //! (destination, key): stashing twice overwrites (last write wins inside
 //! the stash, exactly like the fallback replica it shadows).
+//!
+//! # 物理布局:hint 键与 hint 值
+//!
+//!    hint key (store key):
+//!    +----------------+------------------+------------------+
+//!    | hint_prefix    | dest (u64 LE)     | user key         |
+//!    | 15 字节        | 8 字节           | len(key) 字节    |
+//!    | "\x00__ring__/hint/"            |                  |
+//!    +----------------+------------------+------------------+
+//!    0                15                 23                 23+len
+//!
+//!    hint value (stash value):
+//!    +----------------+------------------+------------------+
+//!    | epoch          | tombstone flag   | value (可选)     |
+//!    | u64 LE 8B      | u8 (0=set,1=del) | len 字节         |
+//!    +----------------+------------------+------------------+
+//!    0                8                  9                  9+len
+//!    epoch==0 或 flag 非 0/1 → Corruption; delete 时 value 必须为空.
 //!
 //! Generation scoping (the honest part): a hint carries the generation it
 //! was written under. Handback only applies hints matching the
@@ -27,10 +59,23 @@
 //! "down" means unreachable, the same fail-stop contract as the rest of
 //! this tree). A partitioned-but-serving destination is out of model;
 //! epoch fencing (`StaleEpoch`) remains the backstop against merges.
+//!
+//! 明确不做
+//!   - 不做后台 handback 线程 (调用方显式 handbackHints);
+//!   - 不做 hint 自动丢弃 (stale 留在原地, operator 显式 discardHints);
+//!   - 不做 hint 迁移 (控制键 \x00 前缀, ring handoff 跳过);
+//!   - 不做目的地代数自动推进 (expected_epoch 由调用方提供).
+//!
+//! 不变量
+//!   - 一 (dest, key) 一 hint, restash 覆盖不重复;
+//!   - handback 只应用 epoch == expected_epoch 的 hint;
+//!   - applied 的 hint 才删除, 崩溃后重试收敛;
+//!   - stash 满时 loud fail (HintsFull), 绝不静默丢.
 
 const std = @import("std");
 const kv_mod = @import("../kv/kv.zig");
 
+/// Node identifier (opaque u64; 0 is never a valid destination).
 pub const NodeID = u64;
 
 /// Reserved hint prefix: `\x00` keeps hints in control space (never user
@@ -141,6 +186,7 @@ pub fn hintCount(stash: kv_mod.KvStore, gpa: std.mem.Allocator, dest: NodeID) !u
     return existing.len;
 }
 
+/// Counts for one handback pass.
 pub const HandbackStats = struct {
     applied: usize = 0,
     stale: usize = 0,

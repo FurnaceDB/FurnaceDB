@@ -1,10 +1,57 @@
 //! In-memory replicated Raft log (toydb `raft/log.rs` analogue, minus storage).
+//! 比喻：RaftLog 是“带书签的笔记本”——前面被剪掉的页 (快照前缀)
+//! 用 base_index/base_term 记下“书签”,后面追加的页按顺序编号;
+//! 不能撕掉已读 (committed) 的页,也不能给旧页改编号。
 //!
-//! Entries are 1-based and contiguous from `base_index + 1`; `base_*` tracks
-//! the compacted snapshot prefix. Invariants (mirroring toydb): contiguous,
-//! non-decreasing terms, terms never exceed the current term, and committed
-//! entries are never truncated or replaced. Persistence lives in
-//! `persist.zig`; this type only owns the in-memory image.
+//! # 为什么日志必须连续且从 base_index+1 开始
+//!
+//! Raft 的匹配规则 (AppendEntries) 依赖“给定 base_index/base_term,
+//! 后续条目严格连续”。一旦有空洞,leader 就无法用一次 RPC 做出
+//! “前缀匹配+后缀追加”的判定,复制会退化成逐条探测。把已压缩
+//! 前缀折叠成 base_* (单点书签) 而不是保留空洞,让内存/持久化
+//! image 永远是“一个书签 + 一段连续数组”。
+//!
+//! # 为什么 committed 条目永远不被截断/替换
+//!
+//! 已提交 = 已被多数派持久化并应用。允许覆盖它们会破坏安全性
+//! (不同 leader 可能对同一 index 提交不同命令)。`splice` 在跳过
+//! 相同前缀时,对 committed 条目额外校验“字节完全相同”,并在
+//! 切除点 `cut_at` 断言 `cut_at > commit_index`——这就是 Raft
+//! “committed entries are never replaced” 的代码化。
+//!
+//! # 明确不做
+//!
+//! * 不持久化:落盘在 `raft_persist.zig`;本类型只持有内存 image。
+//! * 不做并发控制:单线程 reactor 模型,所有访问串行。
+//! * 不做快照生成:只响应 `compact` 调用,快照内容由状态机负责。
+//!
+//! # 不变量
+//!
+//! * `entries[0].index == base_index + 1` (空时 trivially)。
+//! * 索引严格递增、连续,无空洞。
+//! * 任期非递减,且任何任期 <= 当前 term (由调用方保证 current term)。
+//! * `commit_index` 单调不减,且 `commit_index <= lastIndex()`。
+//! * committed 条目 (index <= commit_index) 的 term/command/conf 永不
+//!   被 splice 覆盖。
+//!
+//! # 内存布局 (偏移/字节宽)
+//!
+//!    RaftLog {
+//!      allocator   : *Allocator            (指针)
+//!      entries     : ArrayList<Entry>      (ptr + len + cap)
+//!      base_index  : u64                   (最后被压缩掉的 index; 0 = 无)
+//!      base_term   : u64                   (base_index 的任期; 0 = 无)
+//!      commit_index: u64                   (已提交的最高 index)
+//!    }
+//!
+//!    entries 数组 (内存):
+//!      [0]      [1]      ...   [n-1]
+//!      index=base_index+1  ...  index=base_index+n
+//!      每个 Entry: { index:u64, term:u64, command:?[]u8, conf:?ConfChange }
+//!
+//!    映射: 逻辑 index i -> 物理下标 i - base_index - 1 (当 i > base_index)。
+//!    base_index 本身也是一条“隐式条目”,用于 AppendEntries 的前缀匹配
+//!    (index 0 永远匹配,见 `has`)。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -21,10 +68,15 @@ pub const RaftLog = struct {
     base_term: Term, // term of base_index (0 = none)
     commit_index: Index,
 
+    /// Create an empty log with no snapshot prefix (base 0) and no commits.
+    /// Why: a fresh node starts with an empty history; base_index=0 means
+    /// "nothing compacted", matching Index 0 = null index.
     pub fn init(allocator: std.mem.Allocator) RaftLog {
         return .{ .allocator = allocator, .entries = .empty, .base_index = 0, .base_term = 0, .commit_index = 0 };
     }
 
+    /// Release every owned entry payload and the backing array, then poison
+    /// `self` so use-after-free trips in debug.
     pub fn deinit(self: *RaftLog) void {
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.deinit(self.allocator);

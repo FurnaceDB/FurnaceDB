@@ -17,6 +17,74 @@
 //! Ownership: envelopes in flight belong to whoever holds them; handlers
 //! borrow and must dupe anything retained. Responses accumulate in
 //! `responses` until the harness drains them.
+//!
+//! # 为什么把 Raft 核心抽成与传输无关的 Node
+//!
+//! Raft 的安全性完全依赖"单个节点按规章推进 term/vote/log/commit"。
+//! 如果把网络、时钟、持久化揉进 Node，同一份逻辑就要写两遍：一遍
+//! 给确定性模拟器、一遍给真实 socket，两轨 inevitably 漂移，"测试绿
+//! 了生产挂"。Node 只通过 `inbox`/`outbox` 交换 `Envelope`，时钟只
+//! 读外部传入的 `now_ms`，持久化只经 `store` 句柄，因此同一份代码
+//! 同时跑在 `raft_cluster`（确定性）与 `raft_net`（真实 TCP）上，崩溃
+//! 恢复、成员变更、快照都能在内存里单步调试。传输只是"搬运字节"，
+//! 永远不能替 Node 做决定。
+//!
+//! # 比喻
+//!
+//! 像一个自治的"选民登记处 + 抄书员"：Node 是单个公务员，不直接
+//! 打电话，所有公文进 inbox/outbox；时钟由外部发号施令；它只按规章
+//! 更新登记簿（term/vote/log）与档案（store）。网络、磁盘、线程都是
+//! 它的"外部办事员"，不参与决策。
+//!
+//! # 明确不做
+//!
+//! - 不拥有网络/线程/时钟：不 listen、不 dial、不 sleep；pump/tick
+//!   由外层驱动，Node 只响应。
+//! - 不直接理解 SQL/KV 语义：状态机通过 `StateMachine` vtable 注入，
+//!   Node 只推进 `commit_index`/`applied_index`。
+//! - 不做多 Raft group / 动态分片：一个 Node = 一个复制组。
+//! - 不保证客户端 exactly-once 跨领导切换：dedup 缓存是 leader-local
+//!   内存，failover 后重试可能重复 apply（已文档化，非隐藏）。
+//! - 不在 Node 内做认证/TLS/加密。
+//!
+//! # 不变量
+//!
+//! - `term` 单调不减；`voted_for` 仅对当前 term 有效；同一 term 至多
+//!   投一票。
+//! - log entries 从 `base_index + 1` 起连续；committed 前缀永不截断/
+//!   覆盖；term 非递减。
+//! - `commit_index <= lastIndex()`；`applied_index <= commit_index`
+//!   （snapshot 安装瞬间除外，随后立刻对齐）。
+//! - 任一时刻 `role` 只能是 follower/candidate/leader 之一；leader 只
+//!   在当前 voter 集合内。
+//! - majority 基于 `voter_addrs`，removed 节点不计入；removed 节点
+//!   永不 campaign、永不投票。
+//! - `now_ms` 单调由调用方保证；所有 deadline 比较仅用 `now_ms`。
+//! - `inbox`/`outbox`/`responses` 的所有权：Envelope 在飞行中属于持有
+//!   者；handler 借用，保留必须 dupe。
+//!
+//! # 布局 (ASCII)
+//!
+//!    Node (内存态)
+//!    +------------------+----------------------------------+
+//!    | 身份/配置        | id, peers[], voter_addrs,        |
+//!    |                  | voters_index, config              |
+//!    | 角色 (tagged)    | follower | candidate | leader     |
+//!    | term / vote      | term, voted_for                  |
+//!    | 日志             | base_index, base_term,           |
+//!    |                  | entries[], commit_index          |
+//!    | applied_index    |                                  |
+//!    | 时钟             | now_ms, rng                      |
+//!    | 传输胶水         | inbox[], outbox[], responses[]   |
+//!    | 状态机/持久化    | sm (vtable), store (borrowed)    |
+//!    | metrics          | RaftMetrics                      |
+//!    +------------------+----------------------------------+
+//!
+//!    Durable (经 store): term, voted_for, log entries, commit_index,
+//!    snapshot (last_index/last_term/data/voters), voters table.
+//!
+//!    Role = union(enum) { follower, candidate, leader } —— 类型层就
+//!    排除"同时是 candidate 和 leader"的非法组合。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -231,12 +299,15 @@ pub const RaftMetrics = struct {
 
 pub const RoleTag = enum { follower, candidate, leader };
 
+/// Tagged role: at most one of follower/candidate/leader at any time.
 pub const Role = union(enum) {
     follower: Follower,
     candidate: Candidate,
     leader: Leader,
 };
 
+/// One Raft node: term/vote/log/role state machine plus borrowed
+/// persistence and state-machine handles. Transport-agnostic.
 pub const Node = struct {
     allocator: std.mem.Allocator,
     id: NodeID,

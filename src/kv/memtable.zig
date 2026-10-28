@@ -1,8 +1,47 @@
 //! MemTable: mutable in-memory sorted store (pluggable backend).
+//! 比喻：MemTable 是前台暂存盘——新写先落这,查也先翻这。
 //! Analogue of Pebble's memtable + skiplist + arena. The ordered index is
 //! selected by `Options.memtable_backend`: skiplist (default) or red-black
 //! tree. Both backends share one contract (see rbtree.RBTree docs), so every
 //! method below dispatches on the union and behaves identically.
+//!
+//! # 为什么 MemTable 是 LSM 的“第一层”
+//!
+//! 写入先落这里,查询也先查这里。三个不变量支撑全部语义:
+//!   1. 条目按**内部键**有序 (用户键升序、版本降序);
+//!   2. 同一用户键的多个版本共存,读时取第一个可见版本;
+//!   3. 一旦冻结 (immutable), 内容不再变化, 可安全地被 flush 读取。
+//!
+//! # MemTable 条目编码
+//!
+//! 本端口的有序索引键本身就是编码后的内部键:
+//!
+//!    +----------------+-------------+
+//!    | user key       | trailer     |
+//!    | N 字节         | 8 字节 LE   |
+//!    +----------------+-------------+
+//!    0                N             N+8
+//!
+//! 索引 (skiplist/rbtree) 按内部键比较器排序,因此 Seek 一次就能定位
+//! 到“第一个 >= 查询键”的条目,而因为版本降序,这个条目就是最新
+//! 可见版本。值 (value) 与键分离存放, tombstone 存空值。
+//!
+//! # 为什么用 Arena + 索引结点只存切片
+//!
+//! 条目内存来自 Arena,索引结点只是指向 Arena 的切片;因此 MemTable
+//! 的“数据”与“索引”生命周期一致,不需要逐个释放。先算 encodedLen
+//! 再分配,避免 append 扩容导致“索引指向旧地址”。
+//!
+//! # 为什么序号由 DB 统一分配
+//!
+//! MemTable 不知道全局可见性边界,自行发号会破坏快照隔离。批次内的
+//! 每条记录占一个序号,批次整体是原子的 (快照看不到“半个批次”)。
+//!
+//! # 为什么提供两种后端
+//!
+//! skiplist 与 rbtree 行为完全一致,只差时间/空间常数;允许按场景
+//! 选择,且单元测试可对两者做差分验证。索引是“可插拔的有序容器”,
+//! MemTable 不关心底层是跳表还是红黑树。
 
 const std = @import("std");
 const keys = @import("keys.zig");

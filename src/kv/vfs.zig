@@ -2,6 +2,60 @@
 //! Mirrors Pebble's vfs package (FS interface, DiskFS + MemFS).
 //! DiskVFS delegates to std.Io.Dir.cwd(); MemFS is an in-memory map
 //! for hermetic tests. Both share the same interface via tagged union.
+//!
+//! # 为什么需要 VFS 抽象
+//!
+//! 存储引擎的正确性测试需要可控、可重复的文件系统：崩溃注入、目录
+//! 遍历、并发写入都要可模拟。把所有文件操作收口到一个 VFS 接口，
+//! 生产用 DiskVFS 走真实 std.Io，测试用 MemFS 走内存 map，上层代码
+//! 不分支。这样测试不触碰磁盘，生产不背测试分支。
+//!
+//! # 比喻
+//!
+//! 像电源插座的“统一接口”：电器只认插座，不关心电来自电网还是电池。
+//! VFS 就是那个插座，DiskFS/MemFS 是两种供电方式。
+//!
+//! # 明确不做
+//!
+//! - 不做权限/ACL/符号链接语义：只支持 mkdirAll/write/read/delete。
+//! - 不做并发一致性保证 beyond 底层：MemFS 非线程安全，测试串行使用。
+//! - 不做文件锁/fsync 细粒度：DiskVFS 委托 std.Io，同步由调用方决定。
+//! - 不做路径规范化：路径按字节比较（MemFS），调用方保证规范形式。
+//!
+//! # 不变量
+//!
+//! - `VFS` 是 tagged union 风格：`kind` 决定 `io`/`mem_fs` 哪个有效。
+//! - Disk 操作需要 `io` 已初始化；Mem 操作不依赖 io。
+//! - `readFile` 总是返回 owned buffer，调用方统一 free，即使 Mem 后端
+//!   内部有 owned 数据也先 dupe 再释放原值。
+//! - `deleteTree` 对 Mem 后端只删精确路径与 `path/` 前缀，避免误删
+//!   `db2/...`。
+//! - `MemFS.deinit` 释放所有 key/value。
+//!
+//! # 布局 (ASCII)
+//!
+//!    VfsKind
+//!    +------+-----+
+//!    | disk | mem |
+//!    +------+-----+
+//!
+//!    VFS (tagged)
+//!    +--------+------------------+------------------+
+//!    | kind   | io: std.Io       | mem_fs: *MemFS   |
+//!    |        | (disk 有效)      | (mem 有效)       |
+//!    +--------+------------------+------------------+
+//!
+//!    MemFS
+//!    +------------------+---------------------------+
+//!    | allocator        | files: StringHashMap([]u8)|
+//!    |                  | dirs:  StringHashMap(void)|
+//!    +------------------+---------------------------+
+//!    key = path (owned), value = file bytes (owned)
+//!
+//!    操作分发
+//!    mkdirAll/writeFile/readFile/deleteFile/deleteTree:
+//!      disk -> std.Io.Dir.cwd()...
+//!      mem  -> mem_fs...
 
 const std = @import("std");
 
@@ -9,8 +63,11 @@ pub const VfsKind = enum { disk, mem };
 
 /// In-memory filesystem for hermetic tests.
 pub const MemFS = struct {
+    /// Allocator for owned keys/values.
     allocator: std.mem.Allocator,
+    /// path -> file bytes (both owned).
     files: std.StringHashMapUnmanaged([]u8),
+    /// Recorded directories.
     dirs: std.StringHashMapUnmanaged(void),
 
     /// Empty in-memory filesystem.
@@ -73,8 +130,11 @@ pub const MemFS = struct {
 
 /// Unified VFS handle. Disk operations need an Io; mem operations don't.
 pub const VFS = struct {
+    /// Backend selector.
     kind: VfsKind,
+    /// Valid when kind == .disk.
     io: std.Io = undefined,
+    /// Valid when kind == .mem.
     mem_fs: *MemFS = undefined,
 
     /// VFS backed by the real filesystem via `io`.

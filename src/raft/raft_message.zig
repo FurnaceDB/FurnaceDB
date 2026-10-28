@@ -1,14 +1,48 @@
 //! Raft wire protocol (toydb `raft/message.rs` analogue).
+//! 比喻：Message 是节点之间递送的“信封”——Envelope 是信封,Message 是信纸,
+//! 节点只认信封上的 from/to/term,信纸内容由各 handler 解读。
 //!
-//! Differences from toydb, all driven by in-process deterministic simulation:
-//! * Messages are moved between nodes (never serialized); there is no TCP.
-//! * `RequestID` is a harness counter, not a UUID.
-//! * `ClientRequest` carries `reply_to` (`0` = local client). Forwarders
-//!   rewrite it to their own id and track the request, so answers come
-//!   straight back and complete exactly once; untracked arrivals are
-//!   dropped (the originator always has an abort/retry path).
-//! * Extra `snapshot` / `snapshot_response` messages: toydb has no log
-//!   compaction; we add snapshots so long-lived clusters stay bounded.
+//! # 为什么消息是内存移动而非 TCP 序列化
+//!
+//! 本端口面向确定性仿真:所有节点在同一进程,消息以所有权转移方式
+//! 递送,从不走网络。这样 crash/replay 可以按消息顺序回放,故障注入
+//! 也只需丢弃消息而非模拟丢包。真正的 TCP 序列化在 `raft_codec.zig`
+//! 单独实现,与内存消息同构 (Envelope <-> bytes 双向无损),仿真通过
+//! 后再切到网络层。
+//!
+//! # 为什么 reply_to 要被转发者改写
+//!
+//! 客户端请求可能被非 leader 转发:转发者把 reply_to 改成自己并记录
+//! 请求,保证响应“直线返回、恰好完成一次”;未跟踪的响应被丢弃
+//! (发起者永远有 abort/retry 路径)。这避免了“响应绕回原始客户端”
+//! 时的多跳路由与重复完成。
+//!
+//! # 为什么额外加 snapshot/snapshot_response
+//!
+//! toydb 无日志压缩;本端口为长寿命集群加入快照,避免日志无限增长。
+//! 快照消息把“缺失的压缩前缀”一次性推给落后 follower,并顺带携带
+//! 成员表 (voters + voters_index),否则重加入节点会永远保留旧配置。
+//!
+//! # 明确不做
+//!
+//! * 不做消息加密/鉴权:仿真环境可信;生产层 (TLS) 在传输层处理。
+//! * 不做消息去重:Raft 用 term+index 幂等,重复消息 harmless。
+//! * Envelope 不携带 CRC:内存移动无损坏;TCP 路径由 `raft_codec` +
+//!   传输层 framing 负责完整性。
+//!
+//! # 不变量
+//!
+//! * Envelope 的 payloads 全部 owned:接收方处理后必须 `deinit`,否则泄漏
+//!   (testing allocator 会报)。
+//! * `reply_to == 0` 表示本地测试客户端,永不是真实节点。
+//! * 快照消息的 voters/voters_index 只在“比接收方更新”时被采用
+//!   (见 Node 安装路径),避免 adopted 旧配置。
+//!
+//! # Envelope 物理布局 (内存)
+//!
+//!    Envelope { from: u64, to: u64, term: u64, message: Message }
+//!    Message 是带 tag 的联合体 (tag 1..12 对应变体声明顺序);
+//!    具体字节布局见 `raft_codec.zig` (wire v2)。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -23,11 +57,16 @@ pub const Entry = types.Entry;
 /// Envelope routing a message between nodes. The sender moves ownership to
 /// the transport; the receiver owns and must `deinit` it after handling.
 pub const Envelope = struct {
+    /// Sender node id.
     from: NodeID,
+    /// Recipient node id.
     to: NodeID,
+    /// Sender's current term (for stale-reply detection).
     term: Term,
+    /// Owned payload; receiver must `deinit` after handling.
     message: Message,
 
+    /// Free the owned message payload and poison self.
     pub fn deinit(self: *Envelope, allocator: std.mem.Allocator) void {
         self.message.deinit(allocator);
         self.* = undefined;
@@ -40,6 +79,7 @@ pub const Request = union(enum) {
     write: []u8, // owned write command, replicated then applied everywhere
     status: void,
 
+    /// Free owned command bytes and poison self.
     pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .read => |c| allocator.free(c),
@@ -49,6 +89,7 @@ pub const Request = union(enum) {
         self.* = undefined;
     }
 
+    /// Deep copy (owned command bytes).
     pub fn clone(self: *const Request, allocator: std.mem.Allocator) !Request {
         return switch (self.*) {
             .read => |c| .{ .read = try allocator.dupe(u8, c) },
@@ -60,9 +101,13 @@ pub const Request = union(enum) {
 
 /// Leader status snapshot served for `Request.status`.
 pub const Status = struct {
+    /// Current leader id (0 if none).
     leader: NodeID,
+    /// Leader's term.
     term: Term,
+    /// Highest committed index.
     commit_index: Index,
+    /// Highest applied index (state machine progress).
     applied_index: Index,
 };
 
@@ -81,6 +126,7 @@ pub const Response = union(enum) {
     status: Status,
     err: ClientError,
 
+    /// Free owned read/write bytes and poison self.
     pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .read => |c| allocator.free(c),
@@ -91,6 +137,7 @@ pub const Response = union(enum) {
     }
 
     /// Deep copy (for dedup caches that own their own response copy).
+    /// Deep copy (owned read/write bytes).
     pub fn clone(self: *const Response, allocator: std.mem.Allocator) !Response {
         return switch (self.*) {
             .read => |c| .{ .read = try allocator.dupe(u8, c) },
@@ -106,6 +153,7 @@ pub const ClientResponse = struct {
     id: RequestID,
     response: Response,
 
+    /// Free the owned response and poison self.
     pub fn deinit(self: *ClientResponse, allocator: std.mem.Allocator) void {
         self.response.deinit(allocator);
         self.* = undefined;

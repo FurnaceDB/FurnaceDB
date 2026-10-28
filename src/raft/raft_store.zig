@@ -1,5 +1,89 @@
 //! Furnace-backed Raft state machine (toydb `raft/state.rs` KV test machine,
 //! production-grade here): applies replicated KV ops to a furnace DB.
+//! 比喻：FurnaceStateMachine 是 Raft 与 furnace DB 之间的“翻译官”——
+//! 把复制来的命令翻译成 KV 操作落盘,再把读请求翻译成查询; applied_index
+//! 是它的“书签”,崩溃后按书签续读,永远不重复、不跳过。
+//!
+//! # 为什么状态机只认 KV op 而不是任意命令
+//!
+//! Raft 本身不关心命令语义,但本端口的生产状态机就是 furnace KV。
+//! 把命令编码成极小的 KV op (set/del/get),让“复制什么”与“如何应用”
+//! 解耦:同一套 Raft 可以承载别的状态机,只需换 apply/read 实现。
+//! 空命令字节 = leader 选举 noop,因为 op 编码总是 >=1 字节,所以
+//! “空”在 Raft 层有唯一含义,避免了“空命令是 delete 空键”这类歧义。
+//!
+//! # 为什么 applied_index 与 op 原子写
+//!
+//! 崩溃恢复时按 applied_index 重放;如果 applied_index 与数据写入
+//! 不原子,恢复后可能出现“数据已写但书签未更新”(重复应用,幂等尚可)
+//! 或“书签已更新但数据未写”(数据丢失)。把 applied_index 作为同一
+//! apply 批的额外写,借助 DB 的原子批,保证两者同时落盘或同时不在。
+//!
+//! # 明确不做
+//!
+//! * 不做事务/多语句原子:每条命令是一次 apply;复杂事务由上层 (sql)
+//!   拆成多条 Raft 命令或走 MVCC。
+//! * 不做读快照隔离:读走 readCommand 直读当前存储,线性化由 Raft
+//!   read-index 保证。
+//! * 不做 raft 内部键的用户访问:以 persist.prefix 开头的键对客户端
+//!   不可见/不可写 (apply 拒绝, read 返回 not-found)。
+//!
+//! # 不变量
+//!
+//! * applied_index 单调不减,且 <= commit_index (由 Node 保证)。
+//! * 同一 index 的命令只应用一次 (幂等,崩溃重放安全)。
+//! * raft 前缀键永远不出现在快照镜像 (takeSnapshot 过滤)。
+//! * installSnapshot 校验通过才动存储 (先 parse,再 delete+install 原子批)。
+//!
+//! # Op 编码物理布局 (偏移/字节宽)
+//!
+//!    set:  +------+----------+-----+----------+-----+
+//!          | kind | keylen   | key | vallen   | val |
+//!          | 1 B  | uvarint  | ... | uvarint  | ... |
+//!          +------+----------+-----+----------+-----+
+//!          kind = 1
+//!
+//!    del:  +------+----------+-----+
+//!          | kind | keylen   | key |
+//!          | 1 B  | uvarint  | ... |
+//!          +------+----------+-----+
+//!          kind = 2
+//!
+//!    get:  +------+----------+-----+
+//!          | kind | keylen   | key |
+//!          | 1 B  | uvarint  | ... |
+//!          +------+----------+-----+
+//!          kind = 0 (仅客户端读,从不复制)
+//!
+//! # Write result 物理布局 (8 字节)
+//!
+//!    applied index u64 LE
+//!
+//! # Read result 物理布局
+//!
+//!    +--------+----------------+
+//!    | found  | [vallen+value] |
+//!    | 1 B    | uvarint + ...  |
+//!    +--------+----------------+
+//!    found==0 时无后续字节。
+//!
+//! # Snapshot 镜像物理布局
+//!
+//!    +-----------+---------+----------+---------------------------+
+//!    | applied   | count   | records  | (EOF)                     |
+//!    | 8 B LE    | 4 B LE  | count *  |
+//!    +-----------+---------+----------+---------------------------+
+//!    record = keylen uvarint + key + vallen uvarint + value
+//!    仅包含非 raft 前缀的用户键;raft 内部键 (hs/commit/log/...) 由
+//!    persist 模块单独恢复,不入快照。
+//!
+//! # applied 键物理布局 (raft 前缀下, 8 字节)
+//!
+//!    +----------+
+//!    | applied  |
+//!    | 8 B LE   |
+//!    +----------+
+//!    0          8 (EOF)
 //!
 //! Op encoding (always >= 1 byte, so empty command bytes unambiguously mean
 //! the leader-election noop):
@@ -98,8 +182,11 @@ fn appliedKey(gpa: std.mem.Allocator) ![]u8 {
 /// `kv.fromDb(db)`, unit tests pass a `MemStore`.
 /// All handles borrow; the cluster owns the backend and the store.
 pub const FurnaceStateMachine = struct {
+    /// Owns snapshot buffers returned to callers.
     allocator: std.mem.Allocator,
+    /// Borrowed KV backend (production: kv.fromDb; tests: MemStore).
     store: kv_mod.KvStore,
+    /// Highest applied log index (recovered on open).
     applied_index: Index,
 
     /// Open against an existing store, recovering the applied index.
@@ -117,12 +204,14 @@ pub const FurnaceStateMachine = struct {
         return self;
     }
 
+    /// Destroy self (does not close the borrowed store).
     pub fn close(self: *FurnaceStateMachine) void {
         const alloc = self.allocator;
         self.* = undefined;
         alloc.destroy(self);
     }
 
+    /// Adapt to the generic StateMachine vtable used by Node.
     pub fn stateMachine(self: *FurnaceStateMachine) node_mod.StateMachine {
         return .{
             .ctx = self,

@@ -2,11 +2,18 @@
 //! synchronous primary-backup): an in-memory op journal, a per-node applied
 //! index persisted atomically with each op, and the protocol registry.
 //!
-//! Why shared: both protocols need (a) totally-ordered ops, (b) per-node
-//! in-order replay for catch-up, (c) crash-safe applied positions. One
-//! implementation, two users — the same "second implementation" discipline
-//! as the merger applies: the journal is the single source of truth, the
-//! DBs are derived state.
+//! # 为什么要有这一层"共用基座"
+//!
+//! 两条非 Raft 协议都要三样东西:(a) 全序 op,(b) 每节点按序回放做追
+//! 赶,(c) 崩溃安全的 applied 位置。两份实现、一份代码——与 merger 的
+//! "第二份实现"纪律一致:journal 是真相之源,DB 是派生状态。把 applied
+//! 索引与 epoch 落盘逻辑写两次,迟早有一处漂移,于是抽到一处。
+//!
+//! # 比喻:复制协议的"总账本"
+//!
+//! Journal 是总账本,每条 op 一个序号;每个副本 DB 是账本的影子,applied
+//! 索引就是"影子抄到第几页"的书签。bookkeeping 只在账本上发生,影子
+//! 只追账,绝不反向改账。
 //!
 //! Failure model: fail-stop only (kill = process gone, disk intact).
 //! Network partitions need fencing (epochs/terms); Raft (`raft_*`) owns
@@ -29,11 +36,46 @@
 //! own stale reads/writes locally (only killing it, or leases, can do
 //! that). They stop it from POISONING others. Partitions remain out of
 //! model — use Raft there.
+//!
+//! # applied / epoch 落盘布局 (每节点 store 中的保留键)
+//!
+//!    +----------------------------+----------------------------+
+//!    | key "\x00__repl__/applied" | key "\x00__repl__/epoch"   |
+//!    | 8 字节 little-endian u64   | 8 字节 little-endian u64   |
+//!    | 0 = 从未应用               | 0 = 从未 fenced (fresh DB) |
+//!    +----------------------------+----------------------------+
+//!    0                            8                            16
+//!
+//! 两者都写在与数据 op 同一批 `apply` 里 (applyOp), 所以"applied N"与
+//! "adopted generation G"永远同时落盘——崩溃恢复看不到半更新。
+//!
+//! # Op 的内存布局 (Op struct, 无磁盘字节序——journal 只在内存)
+//!
+//!    +------+--------+-----+--------+-------+
+//!    | seq  | kind   | key | value  | epoch |
+//!    | u64  | u8     | []u8| []u8   | u64   |
+//!    +------+--------+-----+--------+-------+
+//!    1 起序号; delete 的 value 为空切片; epoch 在 append 时 stamped,
+//!    之后绝不改动 (in-flight 不变代)。
+//!
+//! 明确不做
+//!   - 不做网络分区 fencing (Raft 的事);
+//!   - 不做后台 catch-up 线程 (调用方显式 replay/rejoin);
+//!   - 不做 journal 截断的自动 GC (truncate 是显式 API, 断言前缀已 durable);
+//!   - 不做多进程协调。
+//!
+//! 不变量
+//!   - ops[i].seq == i + 1, 永不出现空洞;
+//!   - applied 索引只单调递增, applyOp 强制严格 in-order (seq == cur+1);
+//!   - epoch 只单调递增, 跨代采用在同一批中原子发生;
+//!   - reserved 前缀 `\x00__repl__/` 永不作为用户数据.
 
 const std = @import("std");
 const kv_mod = @import("../kv/kv.zig");
 
+/// Node identifier (opaque u64; 0 is never a valid member).
 pub const NodeID = u64;
+/// Monotonic op sequence number (1-based in the journal; 0 = none).
 pub const Seq = u64;
 
 /// Replicated operation kind.
@@ -53,6 +95,7 @@ pub const Op = struct {
     value: []u8, // empty for del
     epoch: u64, // fencing generation (no default: must be stamped)
 
+    /// Release owned key/value slices (Op owns them).
     pub fn deinit(self: *Op, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.value);
@@ -73,10 +116,12 @@ pub const Journal = struct {
     ops: std.ArrayList(Op), // ops[i].seq == i + 1
     epoch: u64 = 1, // starts fenced at 1; 0 is only "never initialized"
 
+    /// Fresh journal at generation 1 (0 means "never initialized").
     pub fn init(allocator: std.mem.Allocator) Journal {
         return .{ .allocator = allocator, .ops = .empty };
     }
 
+    /// Release every op and the backing list.
     pub fn deinit(self: *Journal) void {
         for (self.ops.items) |*o| o.deinit(self.allocator);
         self.ops.deinit(self.allocator);
@@ -272,6 +317,7 @@ pub const Protocol = enum {
     chain,
     primary_backup,
 
+    /// Stable wire name (matches the stringly-typed config keys).
     pub fn name(self: Protocol) []const u8 {
         return switch (self) {
             .raft => "repl.Raft",
@@ -280,6 +326,7 @@ pub const Protocol = enum {
         };
     }
 
+    /// Lenient parse: unknown names fall open to `.raft` (compat).
     pub fn parse(s: []const u8) Protocol {
         return tryParse(s) orelse .raft;
     }

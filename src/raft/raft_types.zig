@@ -1,6 +1,50 @@
 //! Raft core scalar types (toydb `raft` module analogue).
-//! Node IDs are small integers (`0` is reserved for "local client" in
-//! `reply_to` fields and never addresses a real node).
+//! 比喻：这些类型是 Raft 的“字母表”——整套协议只认这几个编号,
+//! 就像国际象棋只认王后/车/象,规则复杂但棋子种类极少。
+//!
+//! # 为什么把类型抽成一个叶子模块
+//!
+//! `raft_types` 不依赖任何其他 Raft 模块 (只依赖 std),所以消息、日志、
+//! 持久化、状态机四者都能引用它而不会形成循环。把“编号/枚举/布局”
+//! 集中在一处,是为了让 wire 编解码、持久化编解码、内存结构三处
+//! 对“ConfChange 长什么样”有唯一真相来源;分散的话,任一处改动都会
+//! 悄悄让另一处解码出垃圾。
+//!
+//! # 明确不做
+//!
+//! * 不包含任何运行时状态或 I/O——纯数据定义,可被任意层复用。
+//! * 不做版本协商:版本断点 (v1->v2) 在 `raft_codec` 与持久化层处理,
+//!   这里只定义当前版本的形状。
+//! * 不校验“业务语义” (例如地址是否可拨号):只校验 consensus 必需的
+//!   不变量 (非零 node、add 必须带地址、remove 必须不带地址)。
+//!
+//! # 不变量
+//!
+//! * NodeID 0 永远不是真实节点,只作 `reply_to` 的本地客户端哨兵。
+//! * Term 0 表示“选举前”(pre-vote),真实任期从 1 开始。
+//! * Index 0 表示“无条目 / null index”,真实日志位置从 1 开始。
+//! * Entry 的三种载荷 (noop / command / conf) 互斥,由 `validate` 在
+//!   append/decode 边界强制;运行时绝不允许 both-arms-set。
+//! * ConfChange 单步 (etcd 风格):一次只改一个 voter,并发多数派
+//!   才不会选出两个 leader。
+//!
+//! # ConfChange 物理布局 (偏移/字节宽, wire 与 persist 共用)
+//!
+//!    +--------+----------+-----------------+-----------------+
+//!    | op     | node     | addrlen (varint)| addr (addrlen)  |
+//!    | 1 B    | 8 B LE   | 1~10 B          | addrlen B       |
+//!    +--------+----------+-----------------+-----------------+
+//!    0        1          9                 9+varint  ... EOF
+//!
+//!    op: 1 = add, 2 = remove. add 要求 addr 非空且 <= 256 字节;
+//!    remove 要求 addr 为空。node == 0 永远非法。
+//!
+//! # Entry 物理布局 (内存; wire/persist 各有 framing,见对应模块)
+//!
+//!    Entry { index: u64, term: u64, command: ?[]u8, conf: ?ConfChange }
+//!    载荷三选一: command==null && conf==null => noop (leader 选举标记);
+//!                command!=null            => 已复制的客户端 op;
+//!                conf!=null               => 成员变更 (command 必为 null)。
 
 const std = @import("std");
 
@@ -46,11 +90,13 @@ pub const ConfChange = struct {
     node: NodeID,
     addr: []u8, // owned; meaningful (non-empty) only for add
 
+    /// Free owned addr and poison self.
     pub fn deinit(self: *ConfChange, allocator: std.mem.Allocator) void {
         allocator.free(self.addr);
         self.* = undefined;
     }
 
+    /// Deep copy (owned addr).
     pub fn clone(self: *const ConfChange, allocator: std.mem.Allocator) !ConfChange {
         return .{ .op = self.op, .node = self.node, .addr = try allocator.dupe(u8, self.addr) };
     }
@@ -109,6 +155,7 @@ pub const Voter = struct {
     id: NodeID,
     addr: []u8, // owned; empty in the simulator (in-process delivery)
 
+    /// Free owned addr and poison self.
     pub fn deinit(self: *Voter, allocator: std.mem.Allocator) void {
         allocator.free(self.addr);
         self.* = undefined;
@@ -150,6 +197,7 @@ pub const Entry = struct {
         };
     }
 
+    /// Free owned command/conf and poison self.
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         if (self.command) |c| allocator.free(c);
         if (self.conf) |*cf| cf.deinit(allocator);

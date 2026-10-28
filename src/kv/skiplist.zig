@@ -2,6 +2,66 @@
 //! Keys are encoded internal keys (user ++ trailer), ordered by
 //! Pebble internal order (user asc, seq desc). Values are opaque bytes.
 //! zig-modern: unmanaged ArrayLists, explicit allocator, xorshift height.
+//!
+//! # 为什么 memtable 用跳表
+//!
+//! memtable 需要“按键有序插入 + 按键查找 + 顺序扫描”，且写入频繁、
+//! 需要可预测的延迟。跳表用随机高度的多层链表实现 O(log n) 的查找/
+//! 插入，且插入只改局部指针，无旋转/重平衡；内存布局对缓存友好，
+//! 迭代天然有序。确定性 PRNG 让高度生成可复现，便于测试与调试。
+//!
+//! # 比喻
+//!
+//! 像多层地铁线路图：底层是所有站的慢车，上层是跳站的快车；找站时
+//! 先坐快车跳到附近，再下到慢车精确定位。插入新站只在局部加节点，
+//! 不用重建整条线路。
+//!
+//! # 明确不做
+//!
+//! - 不做并发安全：单写者/多读者由 MemTable 层的锁或 snapshot 保证。
+//! - 不做磁盘/持久化：纯内存结构；落盘由 WAL + SST。
+//! - 不做自平衡树的严格高度保证：高度随机，最坏 O(n)，但概率极低。
+//! - 不拥有比较器：顺序由 `keys.InternalKey.compareEncoded` 固定。
+//!
+//! # 不变量
+//!
+//! - 节点按 encoded internal key 升序链接；同 key 的不同 seq 版本相邻。
+//! - `head` 是哨兵节点，key 为空，高度 max_height；所有 level 的头指针
+//!   从 head 出发。
+//! - `height` 是当前最大已用层数 (1..max_height)；空表 height=1。
+//! - `len` 是节点数；`approx_size` 是内存占用估算，用于 flush 触发。
+//! - `get(user_key, snapshot)` 返回 seq <= snapshot 的最新版本。
+//! - `isShadowed` 在 newest-first 扫描中遇到 tombstone 即返回 true；
+//!   MERGE 不打断 tombstone 传播。
+//!
+//! # 节点与塔布局 (ASCII)
+//!
+//!    Node
+//!    +------------------+-----------------------------+
+//!    | key: []u8        | owned encoded internal key  |
+//!    | value: []u8      | owned value (tombstone 可空)|
+//!    | height: usize    | tower 层数 (1..max_height)  |
+//!    | next: [max_height]?*Node | 每层后继指针        |
+//!    +------------------+-----------------------------+
+//!    max_height = 12
+//!
+//!    SkipList (空表)
+//!    head (sentinel, height=12)
+//!      next[11] -> null
+//!      ...
+//!      next[0]  -> null
+//!    height=1, len=0, prng=0x9e37..., approx_size=0
+//!
+//!    多节点塔示意图 (level 2 与 level 0 链接)
+//!    level2: head ------> A -----------------> D
+//!    level1: head -> A -> B -------------> D
+//!    level0: head -> A -> B -> C -> D -> E
+//!
+//! # 查找流程
+//!
+//!    findGreaterOrEqual(key):
+//!      从最高层向右、向下扫描，记录每层前驱到 prev_out；
+//!      返回 key 的第一个 >= 候选。prev_out 用于插入时拼接塔。
 
 const std = @import("std");
 const keys = @import("keys.zig");
@@ -15,19 +75,29 @@ fn orderEncoded(a: []const u8, b: []const u8) std.math.Order {
 
 /// One skiplist tower holding an owned encoded key and value.
 pub const Node = struct {
+    /// Owned encoded internal key.
     key: []u8, // encoded internal key, owned
+    /// Owned value (may be empty for tombstones).
     value: []u8, // owned (may be empty for tombstones)
+    /// Tower height (1..max_height).
     height: usize,
+    /// Per-level forward links.
     next: [max_height]?*Node,
 };
 
 /// Deterministic skiplist keyed by encoded internal keys.
 pub const SkipList = struct {
+    /// Allocator for nodes and owned buffers.
     allocator: std.mem.Allocator,
+    /// Sentinel head node (height=max_height).
     head: *Node,
+    /// Current maximum used height.
     height: usize,
+    /// Number of data nodes.
     len: usize,
+    /// xorshift PRNG state for deterministic heights.
     prng: u64,
+    /// Approximate memory footprint (flush trigger).
     approx_size: usize,
 
     /// Empty list with deterministic xorshift heights.
@@ -214,7 +284,9 @@ pub const SkipList = struct {
 
     /// Forward cursor over internal-key order.
     pub const Iterator = struct {
+        /// Owning list.
         list: *SkipList,
+        /// Current node (null => exhausted).
         cur: ?*Node,
 
         /// Position at the first entry.

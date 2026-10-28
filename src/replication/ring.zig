@@ -2,6 +2,20 @@
 //! ring, vnode ownership, preference lists, quorum arithmetic, coverage
 //! order, and ownership-handoff migration helpers.
 //!
+//! # 为什么需要"环" (consistent-hash ring)
+//!
+//! "哪个节点拥有哪个 key"必须是确定性函数,不能靠 gossip/查表——否则
+//! 节点视图稍有不同就会把同一 key 写到两处。环把 key 哈希到 partition,
+//! partition 固定拥有者;成员变更时只移动受影响的 partition,不是全量
+//! 重分。Raft 拥有成员 (谁是 voter);环只消费已提交的 voter 集,派生
+//! 放置——共识与放置分离,各管各的。
+//!
+//! # 比喻:图书馆的分区目录
+//!
+//! 每个 partition 是书架分区,每个 owner 是管理员。目录 (环) 决定"书
+//! 应该放哪个分区、由谁管";书 (数据) 本身不动,搬书是显式 handoff。
+//! 管理员 (voter) 变更时只重排目录,不搬书——搬书另走流程。
+//!
 //! What this is: the *control plane* for "which node owns which key".
 //! Raft owns membership (who is a voter); the ring consumes a confirmed
 //! voter set — via `buildFromVoters`/`syncMembership` — and derives
@@ -9,6 +23,18 @@
 //! (`partitionForKey`); each partition has exactly one owner vnode; the
 //! first N distinct owners walking forward from that partition form the
 //! preference list (the `preflist` riak_core coordinators use).
+//!
+//! # 物理布局:环与 handoff
+//!
+//!    partition 0..P-1, owners[p] = owner vnode for partition p
+//!    partitionForKey(key) = Wyhash(key) % P
+//!    preferenceList(key) = 前 N 个 distinct owner, 从 partitionForKey 起顺时针
+//!
+//!    Move { partition, from, to }: 单位 handoff, from != to
+//!    HandoffBatch { keys: []KV, stats }   keys 为 new_owner 应收的 key 集
+//!    PagedBatch { batch, next:?[]u8 }     next = 最后 TAKEN key (cursor 只前进)
+//!
+//!    reserved 控制键 (\x00 前缀) 永不迁移, 计入 skipped_reserved
 //!
 //! Data movement is explicit two-phase copy/verify/delete over a
 //! caller-chosen key namespace (`collectHandoffKeys`, `applyHandoffKeys`,
@@ -32,19 +58,44 @@
 //! itself (who is down) is the caller's job — same split as the rest of
 //! this tree, where Raft owns partitions and these protocols assume a
 //! stable, explicitly-updated membership view.
+//!
+//! # Quorum 算术 (riak_core N/R/W)
+//!
+//!    Quorum { n, r, w }   r + w > n  (构造时强制, 否则 WeakQuorum)
+//!    acksMet(acks, need) = acks >= need (need==0 视为未满足)
+//!
+//! 明确不做
+//!   - 不做 gossip / 后台 anti-entropy 线程 / 向量时钟;
+//!   - 不做新存储引擎 (只做放置控制面);
+//!   - 不做跨 store 原子移动 (API 强制 copy→verify→delete 顺序);
+//!   - 不做 liveness 推断 (down 标记显式, unknown 节点 loud fail);
+//!   - 不做 ring 扩缩容的自动数据重平衡 beyond claimOwners.
+//!
+//! 不变量
+//!   - owners.len == partitions, 每个 partition 恰好一个 owner;
+//!   - Move 只列 from != to 的 partition;
+//!   - preferenceList 返回 distinct owners, 顺时针;
+//!   - syncMembership/commitPlan 只在 stage 通过后才改 live ring;
+//!   - down 标记只保留仍为 owner 的成员 (commitPlan 修剪);
+//!   - cursor 只前进, 分页必终止.
 
 const std = @import("std");
 const kv_mod = @import("../kv/kv.zig");
 const raft_types = @import("../raft/raft_types.zig");
 
+/// Node identifier (opaque u64; 0 is never a valid member).
 pub const NodeID = u64;
+/// Ring partition index (0..partitions-1).
 pub const Partition = u32;
 
 /// Upper bound on ring partitions: keeps `owners` (one id per partition)
 /// and handoff plans bounded. riak_core defaults to 64; 4096 leaves ample
 /// headroom without letting a typo allocate gigabytes.
+/// Hard cap on ring partitions (bounds owners/handoff plans).
 pub const max_partitions: u32 = 4096;
+/// Default partition count (riak_core-ish).
 pub const default_partitions: u32 = 64;
+/// Default replica count N.
 pub const default_replicas: u8 = 3;
 /// Quorum arithmetic is parameter-only; cap N where preflist buffers stay
 /// small and quorum math stays meaningful.
@@ -111,6 +162,7 @@ pub const StagedPlan = struct {
     owners: []NodeID, // len == partitions once staged (empty after commit)
     moves: []Move, // ascending partitions (empty after commit)
 
+    /// Free staged owners/moves (no-op after commit).
     pub fn deinit(self: *StagedPlan, gpa: std.mem.Allocator) void {
         // Length guards: a committed plan holds `&.{} static empties,
         // which must never be freed.
@@ -171,6 +223,7 @@ pub const Ring = struct {
         return Ring.build(gpa, partitions, ids);
     }
 
+    /// Free owners and down map.
     pub fn deinit(self: *Ring) void {
         self.allocator.free(self.owners);
         self.down.deinit(self.allocator);
@@ -246,6 +299,7 @@ pub const Ring = struct {
         return moves;
     }
 
+    /// True iff `id` owns at least one partition.
     pub fn containsOwner(self: *const Ring, id: NodeID) bool {
         for (self.owners) |o| {
             if (o == id) return true;
@@ -253,11 +307,13 @@ pub const Ring = struct {
         return false;
     }
 
+    /// Owner of partition `p` (Bounds-checked).
     pub fn owner(self: *const Ring, p: Partition) !NodeID {
         if (p >= self.partitions) return error.BadPartition;
         return self.owners[p];
     }
 
+    /// Owner vnode for `key` (no allocation).
     pub fn ownerForKey(self: *const Ring, key: []const u8) NodeID {
         return self.owners[partitionForKey(key, self.partitions)];
     }
@@ -372,6 +428,7 @@ pub const Ring = struct {
         _ = self.down.remove(id);
     }
 
+    /// True iff `id` is an owner and not marked down.
     pub fn isUp(self: *const Ring, id: NodeID) bool {
         return self.containsOwner(id) and !self.down.contains(id);
     }
@@ -384,12 +441,14 @@ pub const Ring = struct {
         cursor: u32,
         remaining: u32,
 
+        /// Start a full-ring scan at `start`.
         pub fn init(partitions: u32, start: u32) Coverage {
             std.debug.assert(partitions > 0);
             std.debug.assert(start < partitions);
             return .{ .partitions = partitions, .cursor = start, .remaining = partitions };
         }
 
+        /// Next partition in coverage order (null when done).
         pub fn next(self: *Coverage) ?Partition {
             if (self.remaining == 0) return null;
             const p = self.cursor;
@@ -506,6 +565,7 @@ pub const Quorum = struct {
     r: u8,
     w: u8,
 
+    /// Validate N/R/W (r+w>n required).
     pub fn init(n: u8, r: u8, w: u8) !Quorum {
         if (n == 0 or n > max_replicas) return error.BadQuorum;
         if (r == 0 or r > n or w == 0 or w > n) return error.BadQuorum;
@@ -530,15 +590,18 @@ pub const QuorumPolicy = struct {
     default: Quorum,
     overrides: std.ArrayList(QuorumOverride),
 
+    /// One prefix override (prefix owned).
     pub const QuorumOverride = struct {
         prefix: []u8, // owned
         quorum: Quorum,
     };
 
+    /// Empty policy with `default`.
     pub fn init(allocator: std.mem.Allocator, default: Quorum) QuorumPolicy {
         return .{ .allocator = allocator, .default = default, .overrides = .empty };
     }
 
+    /// Free owned prefixes.
     pub fn deinit(self: *QuorumPolicy) void {
         for (self.overrides.items) |*o| self.allocator.free(o.prefix);
         self.overrides.deinit(self.allocator);
@@ -622,6 +685,7 @@ fn isReserved(key: []const u8) bool {
     return key.len > 0 and key[0] == 0;
 }
 
+/// Counts for one handoff pass.
 pub const HandoffStats = struct {
     scanned: usize = 0,
     collected: usize = 0,
@@ -635,6 +699,7 @@ pub const HandoffBatch = struct {
     keys: []kv_mod.KV,
     stats: HandoffStats,
 
+    /// Free owned keys.
     pub fn deinit(self: *HandoffBatch, gpa: std.mem.Allocator) void {
         kv_mod.freeKVs(gpa, self.keys);
         self.* = undefined;
@@ -822,6 +887,7 @@ pub const PageLimit = struct {
     max_keys: usize,
     max_bytes: usize = 0, // 0 = no byte cap
 
+    /// Reject max_keys==0.
     pub fn validate(self: PageLimit) !void {
         if (self.max_keys == 0) return error.BadLimit;
     }
@@ -836,6 +902,7 @@ pub const PagedBatch = struct {
     batch: HandoffBatch,
     next: ?[]u8,
 
+    /// Free batch and cursor.
     pub fn deinit(self: *PagedBatch, gpa: std.mem.Allocator) void {
         self.batch.deinit(gpa);
         if (self.next) |n| gpa.free(n);

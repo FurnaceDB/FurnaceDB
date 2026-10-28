@@ -1,10 +1,39 @@
 //! Snapshot-isolated transactions over the public DB API (zero changes to
 //! `db.zig` except a read-only merger accessor).
 //!
+//! # 为什么快照隔离 (snapshot isolation)
+//!
+//! BEGIN 锁住一个 seq (repeatable read),写只缓冲在 mirror + Batch 里,
+//! COMMIT 一次性 apply。这样读永远看到一致的过去,写不阻塞读;冲突只在
+//! 提交时判定 (first-committer-wins),而不是每次写都加锁。代价是写冲突
+//! 要 abort 重试——但 abort 比死锁便宜,也比阻塞吞吐高。
+//!
+//! # 比喻:草稿纸
+//!
+//! 事务是一张草稿纸:读看已提交的底稿 (snapshot),写只记在草稿 (mirror)
+//! 上;提交就是把草稿盖章归档 (apply),回滚就是撕掉草稿。别人永远看不到
+//! 你的草稿,直到盖章。
+//!
 //! Model: BEGIN pins a snapshot (repeatable reads); writes buffer in an
 //! indexed mirror + a Batch; COMMIT applies the batch atomically;
 //! ROLLBACK (or dropping an active `Txn` without commit — RAII rollback)
 //! discards everything and releases the snapshot.
+//!
+//! # 物理布局:Txn 内部状态
+//!
+//!    Txn {
+//!      snap.seq        : BEGIN 时的 DB 序号 (repeatable-read 基线)
+//!      batch.ops       : 缓冲的点写 (set/del/merge), COMMIT 时 apply
+//!      mirror: key -> MirrorOp { base?, deleted, merges[] }
+//!      savepoints      : 命名回滚点 (batch_len + mirror 深拷贝)
+//!      schema_seen     : 表 -> 首次看到的 catalog 值 (DDL 冲突检测)
+//!      rows_written    : 写过行的表集合
+//!    }
+//!
+//!    MirrorOp 折叠 (materialize):
+//!      deleted=true        → null (tombstone 隐藏 snapshot 行)
+//!      base + merges[]     → base 再 fold merges (oldest-first)
+//!      merges[] 无 base    → merges 独立 assemble
 //!
 //! Read-your-writes: point reads check the mirror first (merge operands
 //! fold over the snapshot base with the DB's own merger); prefix scans
@@ -22,6 +51,20 @@
 //! not a runtime surprise). Nested transactions are unsupported.
 //! Read-only-DB writes buffer fine but COMMIT fails with the DB's own
 //! `error.ReadOnly`.
+//!
+//! 明确不做
+//!   - 不做嵌套事务;
+//!   - 不做 txn 内 range 删除/merge (mirror 只折 point ops);
+//!   - 不做自动重试 (冲突就是 abort, 调用方重跑);
+//!   - 不做分布式事务 / 2PC;
+//!   - 不做 txn 间锁升级 (lock 是 NOWAIT fail-fast).
+//!
+//! 不变量
+//!   - snap.seq 固定, repeatable read 永不漂移;
+//!   - COMMIT 要么全 apply、要么 auto-rollback;
+//!   - pinned_snapshots 每条出口路径归零 (commit/rollback/abort/deinit);
+//!   - read-only txn (空 write-set) 永不冲突;
+//!   - mirror 内 key 有序? 无——scanPrefix 末尾按键排序.
 
 const std = @import("std");
 const db_mod = @import("../kv/db.zig");
@@ -33,6 +76,7 @@ const MirrorOp = struct {
     deleted: bool, // terminal tombstone (set by delete, cleared by set)
     merges: std.ArrayList([]u8), // owned operands in call order
 
+    /// Release owned base/merges.
     pub fn deinit(self: *MirrorOp, gpa: std.mem.Allocator) void {
         if (self.base) |b| gpa.free(b);
         for (self.merges.items) |m| gpa.free(m);
@@ -40,16 +84,19 @@ const MirrorOp = struct {
     }
 };
 
+/// Owned key/value pair (scan results).
 pub const KV = struct {
     key: []u8, // owned
     value: []u8, // owned
 
+    /// Release owned key/value.
     pub fn deinit(self: *KV, gpa: std.mem.Allocator) void {
         gpa.free(self.key);
         gpa.free(self.value);
     }
 };
 
+/// Release a slice of KV pairs.
 pub fn freeKVs(gpa: std.mem.Allocator, kvs: []KV) void {
     for (kvs) |*kv| kv.deinit(gpa);
     gpa.free(kvs);
@@ -69,6 +116,7 @@ const Savepoint = struct {
     batch_len: usize,
     mirror: std.StringHashMapUnmanaged(MirrorOp),
 
+    /// Release name and mirror.
     pub fn deinit(self: *Savepoint, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         var it = self.mirror.iterator();
@@ -115,6 +163,7 @@ const SeenSchema = struct {
     catkey: []u8, // catalog key bytes (layout owned by the caller layer)
     bytes: ?[]u8, // committed catalog value at first sight (null = absent)
 
+    /// Release catalog key/bytes.
     pub fn deinit(self: *SeenSchema, gpa: std.mem.Allocator) void {
         gpa.free(self.catkey);
         if (self.bytes) |b| gpa.free(b);
@@ -225,6 +274,7 @@ pub const Txn = struct {
         if (self.db.lockedByOther(key, self.id)) return error.LockConflict;
     }
 
+    /// Buffer a point write (visible to this txn immediately; others only after commit).
     pub fn set(self: *Txn, key: []const u8, value: []const u8) !void {
         try self.checkActive();
         try self.checkWriteLock(key);

@@ -1,4 +1,90 @@
 //! Raft wire codec: `Envelope` <-> bytes for TCP transport (`raft_net.zig`).
+//! 比喻：codec 是“电报员”——把内存里的 Envelope 翻译成可过线的字节流,
+//! 并在接收端按原样还原;任何笔误 (多余字节/未知编号) 都被当成
+//! 电报事故 (Corruption) 而不是被猜过去。
+//!
+//! # 为什么 framing 与 codec 分离
+//!
+//! TCP 是字节流,没有消息边界;codec 只负责“一个 Envelope <-> 一串字节”,
+//! 边界由传输层的长度前缀 (或 chunk 帧) 提供。这样 codec 可以在
+//! 内存里单独测试 (无 socket),传输层也可独立替换 (内存/真实 TCP)。
+//! 多余字节被视为 Corruption,因为 codec 层不该出现半截消息——那是
+//! framing 层的 bug,尽早暴露优于静默吞掉。
+//!
+//! # 为什么版本断点是“整体拒绝”而非“字段兼容”
+//!
+//! v1->v2 因成员变更新增了 entry has=2 与 snapshot voters。允许混版
+//! 会导致“旧节点看不懂 conf 条目”而把成员变更当成 noop,最终选出
+//! 两个 leader。因此旧二进制整体拒绝 v2 信封;升级路径是整集群停机
+//! 切换新二进制 (持久化格式也同此纪律)。
+//!
+//! # 明确不做
+//!
+//! * 不做流式/增量解码:一次调用解码一个完整 Envelope。
+//! * 不做压缩:Envelope 通常很小;大快照走 chunk 分帧,不走 codec 压缩。
+//! * 不做向后兼容的字段默认值:未知 tag/kind/version 一律 Corruption。
+//!
+//! # 不变量
+//!
+//! * 所有整数 little-endian;长度 uvarint;枚举单字节。
+//! * Tags 1..12 与 `Message` 变体声明顺序一一对应 (wire 稳定性依赖
+//!   此顺序,重排即破坏兼容)。
+//! * 解码后 `r.pos == buf.len`,否则 Corruption (无 trailing bytes)。
+//! * chunk 帧以 0xFF 开头,而正常 Envelope 以 version(=2) 开头,因此
+//!   接收端只需 peek 首字节路由,无需版本号 bump。
+//!
+//! # Envelope 物理布局 (偏移/字节宽)
+//!
+//!    +---------+----------+----------+----------+---------+
+//!    | version | from     | to       | term     | message |
+//!    | 1 B     | 8 B LE   | 8 B LE   | 8 B LE   | ...     |
+//!    +---------+----------+----------+----------+---------+
+//!    0         1          9          17         25        EOF
+//!
+//!    version = 2 (当前)。from/to/term 均 u64 LE。
+//!
+//! # message 物理布局
+//!
+//!    message := tag:u8 (1..12) ++ body(tag-specific)
+//!    tag 1  campaign            : last_index u64, last_term u64
+//!    tag 2  campaign_response   : vote u8
+//!    tag 3  heartbeat           : last_index u64, commit_index u64, read_seq u64
+//!    tag 4  heartbeat_response  : match_index u64, read_seq u64
+//!    tag 5  append              : base_index u64, base_term u64,
+//!                                 count uvarint, entries[count]
+//!    tag 6  append_response     : match_index u64, reject_index u64
+//!    tag 7  read                : seq u64
+//!    tag 8  read_response       : seq u64
+//!    tag 9  snapshot            : last_index u64, last_term u64,
+//!                                 data (uvarint-len+bytes),
+//!                                 voters (count uvarint + {id u64, addr uvarint+len}),
+//!                                 voters_index u64
+//!    tag 10 snapshot_response   : ok u8
+//!    tag 11 client_request      : reply_to u64, id u64, request
+//!    tag 12 client_response     : reply_to u64, id u64, response
+//!
+//! # Entry 物理布局 (tag 5 内)
+//!
+//!    entry := index u64, term u64, has u8,
+//!             has==0 : (noop)
+//!             has==1 : command (uvarint-len + bytes)
+//!             has==2 : conf payload (uvarint-len + ConfChange bytes)
+//!
+//! # ConfChange bytes (has==2 payload)
+//!
+//!    op u8 (1/2) ++ node u64 LE ++ addrlen uvarint ++ addr
+//!
+//! # Chunk 帧物理布局 (17 字节头 + payload)
+//!
+//!    +--------+----------+----------+----------------+
+//!    | tag    | total    | offset   | payload        |
+//!    | 1 B    | 8 B LE   | 8 B LE   | chunk_bytes    |
+//!    +--------+----------+----------+----------------+
+//!    0        1          9          17             EOF
+//!
+//!    tag == 0xFF (chunk_tag)。total = 整个 Envelope 字节长 (u64),
+//!    offset = 本帧在整包中的偏移 (u64),payload <= chunk_bytes (1 MiB)。
+//!    接收端按 offset 严格递增、无 gap/overlap 重组;任一违规中止传输。
 //!
 //! Format v1 (all integers little-endian; lengths are uvarints):
 //! ```text
@@ -29,6 +115,7 @@ pub const Request = message.Request;
 pub const Response = message.Response;
 pub const Entry = types.Entry;
 
+/// Current wire format version (v2). Bump = whole-cluster restart.
 pub const version: u8 = 2;
 
 /// Frame payload cap enforced by the transport (64MB); documented here so

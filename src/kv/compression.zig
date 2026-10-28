@@ -4,6 +4,59 @@
 //! in-repo raw-block codec (framing is ours: varint len + raw LZ4 block);
 //! `zstd` loads the system library at runtime (see `zstd.zig`) and fails
 //! loudly with `error.UnsupportedCompression` where it is absent.
+//!
+//! # 为什么要有统一压缩抽象
+//!
+//! SSTable 的 data/filter/index 块都可能压缩，但调用方不应关心具体编
+//! 码器的初始化、缓冲与错误语义。统一的 `Compression` 枚举 + `compress`/
+//! `decompress` 入口，把“选哪个算法”与“怎么编解码”解耦：上层按配置
+//! 传入枚举，下层按 tag 分发。这样新增算法只改这一处，block trailer
+//! 的 1 字节 tag 也能稳定映射。
+//!
+//! # 比喻
+//!
+//! 像快递的“打包方式”标签：包裹上只写“Snappy/LZ4/Zstd/无”，打包
+//! 与拆包工人按标签取对应工具；寄件人不必知道工具内部怎么工作。
+//!
+//! # 明确不做
+//!
+//! - 不做自动选型：不根据数据特征挑算法，配置决定一切。
+//! - 不做流式压缩：只处理完整 block（输入/输出 owned slice）。
+//! - 不保证 zstd 可用：它依赖运行时 dlopen；不可用时 `isSupported`
+//!   为 false、编解码返回 `UnsupportedCompression`，而不是静默回退。
+//! - 不在本模块实现算法细节：snappy/lz4/zstd 各自有文件。
+//!
+//! # 不变量
+//!
+//! - tag 字节与枚举整数值一致：`toU8`/`fromU8` 可逆（未知 tag -> none）。
+//! - `none` 是恒等变换，但仍然分配 owned 输出，调用方统一 free。
+//! - `compress` 默认 zstd level 3；`compressLevel` 仅对 zstd 生效，其它
+//!   算法忽略 level。
+//! - zstd level 钳制到 [1,22]，越界输入不报错而是钳制。
+//! - 所有输出为 owned buffer，调用方负责 free；输入借用。
+//!
+//! # 布局 (ASCII)
+//!
+//!    Compression (enum u8, 即 block trailer 的 codec tag)
+//!    +------+--------+------+-----+--------+
+//!    | none | snappy | zstd | lz4 | (其它) |
+//!    |  0   |   1    |  2   |  3  |  -> none|
+//!    +------+--------+------+-----+--------+
+//!
+//!    Block trailer (与 sstable 共享)
+//!    +-------------+----------------+
+//!    | comp type   | masked CRC32c  |
+//!    | 1 B (tag)   | 4 B LE         |
+//!    +-------------+----------------+
+//!    tag 即 Compression.toU8()；CRC 覆盖“内容 + tag”。
+//!
+//!    Facade 调用链
+//!    compress(c,...) -> switch c:
+//!      none    -> dupe(input)
+//!      snappy  -> snappy.encode
+//!      lz4     -> lz4.encode
+//!      zstd    -> zstd.encodeLevel(input, level)
+//!      _       -> error.UnsupportedCompression
 
 const std = @import("std");
 const snappy = @import("snappy.zig");
@@ -13,10 +66,15 @@ const zstd = @import("zstd.zig");
 /// Block codec selector. `zstd` availability is runtime-dependent
 /// (`zstd.available()`); the rest are always implemented.
 pub const Compression = enum(u8) {
+    /// No compression; identity transform.
     none = 0,
+    /// Snappy block format (golang/snappy compatible).
     snappy = 1,
+    /// Zstd via runtime-loaded system library.
     zstd = 2,
+    /// Raw LZ4 block with our own framing.
     lz4 = 3,
+    /// Reserved/unknown tag; treated as unsupported.
     _,
 
     /// Human-readable codec name.

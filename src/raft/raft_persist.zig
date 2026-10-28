@@ -1,14 +1,100 @@
 //! Raft durable state on top of furnacedb (toydb `raft/log.rs` storage half).
+//! 比喻：persist 是 Raft 的“保险柜”——所有必须在崩溃后幸存的状态
+//! (term/vote/log/commit/snapshot/成员表) 都锁在这里;保险柜的钥匙
+//! (key 前缀) 与用户数据的抽屉物理隔离,谁也碰不到谁。
 //!
-//! Layout under the reserved `\x00__raft__/` prefix (never collides with
-//! printable user keys):
-//! * `hs`           term u64LE + voted flag u8 + voted_for u64LE
-//! * `commit`       index u64LE + term u64LE
-//! * `log/<20-digit index>`  term u64LE + command bytes (empty = noop),
-//!                  or term u64LE + 0xFF + conf payload (membership change)
-//! * `snap`         last_index u64LE + last_term u64LE + len u64LE + data
-//!                  [+ voter section: count + {id, addr} + voters_index]
-//! * `voters`       voters_index u64LE + voter section (current set)
+//! # 为什么所有 Raft 内部键都挂在 `\x00__raft__/` 前缀下
+//!
+//! 用户键都是可打印字符串,而前缀以 NUL 开头,排序上排在所有用户键
+//! 之前且永远不会被用户命令命中 (store 层也会拒绝写入该前缀)。
+//! 这样 scan("") 能一次拿到全部内部键,而用户 scan 永远看不到它们;
+//! 也避免了“用户写了一个叫 hs 的键就覆盖了任期”这类灾难。
+//!
+//! # 为什么每次写都直接 put/apply 而不是攒批
+//!
+//! Raft 的安全要求是“投票/任期一旦决定必须落盘才回复”。攒批会
+//! 让崩溃窗口里出现“已回复但未落盘”的任期,破坏选举安全。
+//! 因此 saveHardState 无条件 flush;log 条目用 apply 做原子批写,
+//! commit/snapshot/voters 各自单键写 (各自已是原子单位)。
+//!
+//! # 明确不做
+//!
+//! * 不做 WAL 重放/恢复编排:恢复由 Node.open 读取这些键自行重建
+//!   in-memory image;本模块只提供 load/save 原语。
+//! * 不做并发控制:调用方 (Node reactor) 串行。
+//! * 不做压缩/加密:原始字节直接落盘,与 DB 的压缩层无关 (Raft 状态
+//!   很小,且必须字节稳定以便校验)。
+//!
+//! # 不变量
+//!
+//! * 键名固定 (`hs`/`commit`/`snap`/`voters`/`log/<20 位>`),不随版本变。
+//! * 所有整数 little-endian;长度用 uvarint;魔数 0xFF 区分 conf 行。
+//! * 任一损坏/截断/多余字节 => `error.Corruption`,绝不静默跳过。
+//! * `log/<index>` 索引固定 20 位零填充,保证 scan 升序 = 数值升序。
+//!
+//! # 物理布局总览 (偏移/字节宽)
+//!
+//!    键空间 (前缀 `\x00__raft__/`):
+//!      hs                       -> HardState (17 B)
+//!      commit                   -> Commit (16 B)
+//!      log/00000000000000000001 -> LogEntry (>= 8 B)
+//!      ...
+//!      snap                     -> Snapshot (>= 24 B + voter section)
+//!      voters                   -> VotersState (>= 8 B)
+//!      applied                  -> u64 (由 store.zig 管理,非本模块)
+//!
+//! # `hs` 物理布局 (17 字节)
+//!
+//!    +--------+--------+----------+
+//!    | term   | voted  | voted_for|
+//!    | 8 B LE | 1 B    | 8 B LE   |
+//!    +--------+--------+----------+
+//!    0        8        9          17 (EOF)
+//!
+//!    voted==0 时 voted_for 仍写 0 (固定宽度,便于原地覆盖)。
+//!
+//! # `commit` 物理布局 (16 字节)
+//!
+//!    +----------+----------+
+//!    | index    | term     |
+//!    | 8 B LE   | 8 B LE   |
+//!    +----------+----------+
+//!    0          8          16 (EOF)
+//!
+//! # `log/<20-digit index>` 物理布局
+//!
+//!    +----------+-----------------------------+
+//!    | term     | payload                     |
+//!    | 8 B LE   | 0 B (noop) / raw cmd /     |
+//!    |          | 0xFF + conf payload         |
+//!    +----------+-----------------------------+
+//!    0          8                             EOF
+//!
+//!    payload 首字节 == 0xFF (conf_magic) 时,后续为 ConfChange 编码
+//!    (op u8 + node u64 LE + addrlen uvarint + addr);否则整段 payload
+//!    就是客户端命令字节 (可能为空 => noop)。
+//!    key 中的 20 位 index 是该条目的逻辑 index。
+//!
+//! # `snap` 物理布局
+//!
+//!    +----------+----------+----------+----------+-------------+----------+
+//!    | last_idx | last_trm | datalen  | data     | voters enc  | voters_i |
+//!    | 8 B LE   | 8 B LE   | 8 B LE   | datalen  | uvarint...  | 8 B LE   |
+//!    +----------+----------+----------+----------+-------------+----------+
+//!    0          8          16         24         24+datalen   ...   EOF
+//!
+//!    voter section 在 data 之后可选 (旧镜像没有):count uvarint +
+//!    per voter {id u64 LE, addrlen uvarint, addr};末尾 voters_index u64 LE。
+//!    缺失时解码为 空 voters + voters_index=0 (向后兼容)。
+//!
+//! # `voters` 物理布局
+//!
+//!    +-------------+----------------+
+//!    | voters_idx  | voter section  |
+//!    | 8 B LE      | count + {id,addr}|
+//!    +-------------+----------------+
+//!    0             8                EOF
+//!
 //! The state machine's applied index and user data live alongside it but are
 //! managed by `store.zig`, not here.
 
@@ -62,12 +148,20 @@ pub const prefix = "\x00__raft__/";
 /// snapshot may have compacted away the conf entries that produced them —
 /// without this it would keep a stale config forever (see Node install).
 pub const Snapshot = struct {
+    /// Last log index folded into this snapshot (compaction point).
     last_index: Index,
+    /// Term of `last_index` (needed for AppendEntries prefix matching after
+    /// the entries themselves are gone).
     last_term: Term,
+    /// Opaque serialized state-machine image (owned).
     data: []u8,
+    /// Voter set as of `last_index` (owned). Rides along because a follower
+    /// installing this snapshot may have compacted away the conf entries.
     voters: []types.Voter = &.{},
-    voters_index: Index = 0, // log index that produced `voters` (0 = initial)
+    /// Log index that produced `voters` (0 = initial/static config).
+    voters_index: Index = 0,
 
+    /// Free owned data/voters and poison self.
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.data);
         for (self.voters) |*v| v.deinit(allocator);
@@ -78,7 +172,9 @@ pub const Snapshot = struct {
 
 /// Hard state: current term plus this term's vote.
 pub const HardState = struct {
+    /// Current term (monotonic; persisted before any reply).
     term: Term = 0,
+    /// Node voted for in `term` (null if none / term advanced).
     voted_for: ?types.NodeID = null,
 };
 
@@ -353,8 +449,10 @@ pub fn freeVoters(gpa: std.mem.Allocator, voters: []types.Voter) void {
 /// conf apply (cheap: changes are rare). Absent = pre-membership cluster:
 /// the opener falls back to its static peer argument.
 pub const VotersState = struct {
+    /// Log index that produced this voter set (0 = initial/static).
     voters_index: Index,
-    voters: []types.Voter, // owned, includes self
+    /// Owned voter list including self.
+    voters: []types.Voter,
 };
 
 /// Persist the voter set (overwrites). Atomic single-key write.

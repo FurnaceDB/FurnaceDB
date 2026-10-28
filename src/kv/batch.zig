@@ -1,6 +1,56 @@
 //! WriteBatch: atomic group of mutations, Pebble Batch analogue.
-//! Encoding (for WAL): count u32 LE ++ ops...
-//! op: kind u8 ++ key_len uvarint ++ key ++ (val_len uvarint ++ val if SET/MERGE).
+//! 比喻：Batch 是一个快递包裹——要么整包送达,要么整包没到。
+//!
+//! # 为什么批次就是一条 WAL 记录
+//!
+//! 把整个批次序列化成一段字节,有两个直接好处:
+//!   1. WAL 只需要一次 AddRecord,崩溃恢复时“要么全有、要么全无”;
+//!   2. 序号区间连续,快照看不到“半个批次”。
+//!
+//! # 批次物理布局 (整条 rep, 作为 WAL 载荷; Batch 本身无 CRC,
+//! # CRC 由 WAL 层包住整条记录)
+//!
+//!    +------------------+------------------+---------------------------+
+//!    | count            | seq              | ops...                    |
+//!    | u32 LE           | u64 LE           | 变长                      |
+//!    +------------------+------------------+---------------------------+
+//!    0                  4                  12                        len
+//!
+//! 注意:本端口的编码顺序是 count(4B) → seq(8B) → ops,与 goleveldb 的
+//! "seq(8B)+count(4B)" 字节序不同,但语义等价 (都是头部固定 12 字节,
+//! O(1) 读写 count/sequence)。解码时先读 count 再读 seq,不可混用。
+//!
+//! 单条 op 布局:
+//!
+//!    +------+----------+-----+-----------+-------+-----------+
+//!    | kind | key len  | key | value len | value | (extra)   |
+//!    | 1B   | uvarint  | ... | uvarint   | ...   | uvarint   |
+//!    +------+----------+-----+-----------+-------+-----------+
+//!    0      1          1+k   ...       ...     end
+//!
+//! kind 取值 (keys.Kind): set=1, merge=2, del=4, singledel=5,
+//! deletesized=7。tombstone 不写 value,但 deletesized 额外写一个
+//! uvarint (被删值的大小提示, 供 GC 核算)。
+//!
+//! # 扩展段 (forward-compatible)
+//!
+//! ops 之后追加三段,旧解码器可停在 ops 边界而忽略尾部:
+//!   - log_data: count + (len+bytes)...
+//!   - range_dels: count + (start len+bytes, end len+bytes)...
+//!   - range_keys: count + (kind 1B + start + end + suffix [+value])...
+//!
+//! # 为什么头部固定 12 字节
+//!
+//! Count/Sequence 都是 O(1) 读写; 记录本身用 varint 长度,便于追加
+//! 与顺序回放。头部先分配好,后续 Put/Delete 直接 append,避免每次
+//! 修改都检查“头部是否存在”。
+//!
+//! # 为什么恢复可以放心截到批边
+//!
+//! WAL 的记录边界就是批次边界,Reader 丢弃半条物理记录,因此恢复要么
+//! 整批、要么整批没有;这里的 count 校验再兜底“记录区被截断但头部
+//! count 没变”的静默损坏——单看循环会“正常结束”,实际少回放了
+//! 记录, found != Count 把它变成显式错误。
 
 const std = @import("std");
 const keys = @import("keys.zig");

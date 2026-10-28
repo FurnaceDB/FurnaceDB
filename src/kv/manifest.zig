@@ -1,7 +1,75 @@
 //! Manifest / Version: LSM levels, file metadata, persistence.
+//! 比喻：MANIFEST 是楼层平面图——CURRENT 是指向当前那张图的便利贴。
 //! 7 levels (0..6). L0 may overlap; L1+ non-overlapping sorted runs.
 //! Persistence: single MANIFEST file with full snapshot encoding +
 //! CURRENT file pointing at it. Simple + crash-safe for this port.
+//!
+//! # 为什么把“文件集合”做成不可变快照 (Version)
+//!
+//! 读路径 (Get/迭代器) 可能跑很久;如果压缩就地改文件列表,读者会
+//! 看到“一半旧、一半新”的混合世界。Version 一旦安装就只读,压缩
+//! 只产生新 Version,旧的由 GC 在最后一个读者离开后回收——读线程
+//! 因此完全无锁,快照也能被安全共享。每次 compaction 完成就是一次
+//! “拍照”。
+//!
+//! # L0 重叠、L1+ 不重叠: LSM 的关节
+//!
+//! L0 文件之间可能重叠——memtable 每次刷盘就是一份独立文件,新旧
+//! 版本可以散落在不同 L0 文件里。读 L0 必须逐文件、新→旧,命中即
+//! 停。L1+ 经过 compaction,同层文件键区间互不重叠且有序,读时一次
+//! 二分就能定位。这是“写入便宜、读取分层、压缩整理”的 LSM 取舍
+//! 落点: L0 容忍重叠换写入速度, L1+ 用非重叠换读取速度。
+//!
+//! # MANIFEST 为什么是 WAL 的另一种
+//!
+//! MANIFEST 是 Version 的追加日志/快照载体,格式与 WAL 同源 (append +
+//! CRC + 32KB 记录切块):同样是“崩溃随时打断,靠记录边界恢复”的
+//! 问题,复用同一 writer/reader 只是不重复发明轮子。崩溃后从 CURRENT
+//! 指向的 MANIFEST 重放,就能恢复“文件队伍”。
+//!
+//! # MANIFEST 快照物理布局 (本端口, 字节偏移)
+//!
+//!    +--------+--------+--------+--------+--------+--------+-----+--------+
+//!    | next_file u64 | last_seq u64 | fmt u64 | magic u64 | lvl0 cnt u32 | ... | crc32 u32 |
+//!    +--------+--------+--------+--------+--------+--------+-----+--------+
+//!    0        8        16       24       32       36...                           end-4  end
+//!
+//! 更完整:
+//!
+//!    next_file (8B LE)
+//!    last_seq  (8B LE)
+//!    format    (8B LE, FormatMajorVersion)
+//!    magic     (8B LE, 0x4d414e4946455354 = "MANIFEST")
+//!    for each level 0..6:
+//!        count (4B LE)
+//!        for each file:
+//!            file_num   (8B LE)
+//!            size       (8B LE)
+//!            smallest_seq (8B LE)
+//!            largest_seq  (8B LE)
+//!            smallest_enc (uvarint len + bytes)
+//!            largest_enc  (uvarint len + bytes)
+//!    crc32c masked (4B LE, 覆盖前面全部字节)
+//!
+//! # 为什么自描述 (tag/字段 + magic + CRC)
+//!
+//! 每条记录/文件元数据都带“这是什么”的上下文 (文件号、键边界、序号),
+//! 恢复时不必猜就能重建 Version。magic 让“不是 MANIFEST 的文件”被
+//! 立刻拒绝; CRC 让损坏被检出而不是静默读错。自描述的代价是字节
+//! 多几字节,换来的是恢复的确定性。
+//!
+//! # 为什么 CURRENT 是指针文件
+//!
+//! `persist` 写 MANIFEST 成功后再写 CURRENT ("MANIFEST\n");崩溃永远停
+//! 在“旧 CURRENT 指向旧 MANIFEST”或“新 CURRENT 指向新 MANIFEST”,
+//! 不会出现“MANIFEST 写了一半”的中间态。CURRENT 极小,覆盖写入
+//! 几乎原子。
+//!
+//! # 文件号只增不减
+//!
+//! 文件号永不复用,避免“新文件号撞上旧文件号导致读错”的灾难。
+//! L1+ 同层文件内部键区间不重叠且有序;所有 Edit/快照重放后的状态
+//! 与当前 Version 一致。
 
 const std = @import("std");
 const keys = @import("keys.zig");

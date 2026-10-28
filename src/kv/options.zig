@@ -1,6 +1,53 @@
 //! Database configuration and observability types (Pebble options.go analogue).
+//! 比喻：Options 是装修图纸——开工前定好,施工中别改。
 //! Leaf types only: nothing here imports the DB, so `db.zig` and consumers
 //! can share them without cycles. Extend by adding fields with defaults.
+//!
+//! # 为什么把全部可调参数收成纯数据结构
+//!
+//! 配置是“纯数据”,与 DB 解耦:DB 与消费者共享同一份类型,避免循环
+//! 依赖;单测可以构造最小 Options 而不必拉起整个 DB。默认值与 Pebble
+//! 对齐,这些数字是折中,不是拍脑袋:
+//!   - 4 MiB memtable: 写放大与刷盘频率的平衡;
+//!   - 1000 open files: 常见 ulimit 之下留出余量;
+//!   - 8 MiB block cache: 嵌入式默认, 能覆盖热数据;
+//!   - 4 KiB block / 16 restart: 块内压缩率与随机读的经典平衡;
+//!   - 2 MiB SSTable: 压缩输出不会太大, 便于并行/分层。
+//!
+//! # 拧错后果 (字段契约)
+//!
+//!   - comparator_name 必须与建库时一致: 一旦建库不可更换, Open 时会
+//!     用 MANIFEST 记录的名字校验。运行中更换会导致 SSTable 与 memtable
+//!     排序不一致,读到乱序/丢键,旧库也无法打开。
+//!   - create_if_missing / error_if_exists 同为 true 时 Open 失败; 在已
+//!     有库上打开不会覆盖数据。
+//!   - paranoid_checks: 生产关掉时,磁盘比特翻转可能读到脏数据;打开则
+//!     每次读多一次 CRC,吞吐下降。
+//!   - memtable_size_bytes 是“近似值”: MemTable 只统计 Arena,不含跳表
+//!     结点开销。拧太小 compaction 频繁、写放大上升;拧太大刷盘前崩溃
+//!     丢失更多、内存峰值更高。
+//!   - max open files: 表缓存会预留 10 个名额给日志/MANIFEST 等,实际
+//!     缓存上限是它减 10。拧太小频繁 open/close,吞吐下降;拧太大可能
+//!     撞 ulimit,打开失败。
+//!   - block_size: 拧小索引膨胀、随机读次数上升;拧大一次读入过多,
+//!     内存与 IO 浪费。
+//!   - block_restart_interval: 拧大前缀压缩率上升但 Seek 二分更慢;拧小
+//!     Seek 快但块体积膨胀。
+//!   - target_file_size: 拧大 compaction 峰值与单文件恢复时间上升;拧小
+//!     文件数爆炸,先耗尽打开文件数。
+//!   - compression: 默认 None;拧成 Snappy 降 IO 但升 CPU,在 CPU 受限
+//!     场景反而变慢。
+//!   - disable_wal: 跳过 WAL 写入 (memtable 仍更新)。崩溃恢复丢失未
+//!     flush 数据;已 flush 的 SST 不受影响。
+//!   - read_only: 打开后拒绝所有写入 (error.ReadOnly); WAL replay 仍运行,
+//!     读看到一致视图。
+//!   - snapshot 不 Release 会导致版本与内存无法回收,库膨胀。
+//!
+//! # 为什么提供 default() / forTests()
+//!
+//! Go 用显式函数表达 C++ 构造器的默认值,因此零值不可直接用。
+//! forTests() 缩小阈值,让测试快速且确定性。validate() 在 Open 前运行,
+//! 把“拼错名字/非法尺寸”变成显式错误,而不是静默退化到默认。
 
 const std = @import("std");
 const keys = @import("keys.zig");

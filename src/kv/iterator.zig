@@ -1,6 +1,48 @@
 //! Merging iterator: collect-sort-dedupe over memtable + SST entries.
+//! 比喻：迭代器是合并后的花名册——多源条目先排序去重,再翻页。
 //! Correct snapshot + tombstone + merge handling. Forward/backward scan,
 //! SeekGE, lower/upper bounds. zig-modern unmanaged lists.
+//!
+//! # 为什么把“迭代”抽象成一等接口/结构
+//!
+//! 上层需要把 memtable/imm/每张 SSTable 的迭代器拼起来才能形成一致
+//! 视界;接口就是组合子世界的最小约定——Empty/Error/Concatenating/
+//! Merging 都只依赖这个接口,不关心底层数据来源。如果接口里多一个
+//! 方法,所有组合子和底层实现都要跟着改,所以只保留“位置 + 前进/
+//! 后退 + 状态 + 释放”这最小集合。
+//!
+//! # 方向约定
+//!
+//! Next 向“比较器升序”移动, Prev 反之。DB 层的内部迭代器按内部键
+//! 排序;用户迭代器按用户键排序。内部键排序 = 用户键升序, 同键版本
+//! 降序, 因此同一用户键的多个版本在迭代器中连续出现, 最新版本在前。
+//!
+//! # 为什么无效位置要 panic
+//!
+//! 迭代器是“位置 + 数据”的组合;对无效位置取 Key/Value 没有合理
+//! 返回值 (空切片会掩盖 bug)。与其返回一个看似正常的空值,不如
+//! 立刻 panic,把“忘记检查 Valid”暴露在最早的位置。Close 的约定则
+//! 相反:必须可以安全地重复调用,因为上层大量使用 `defer it.Close()`,
+//! 如果 Close 不是幂等的,一次重复关闭就会把正常流程变成崩溃。
+//!
+//! # 为什么 DBIterator 先 collect-sort-dedupe 再暴露
+//!
+//! 多层 (memtable + 多张 SST) 的条目各自有序但整体无序;把它们收
+//! 集后按内部键排序,再按 user key 分组、取最新可见版本,就能把
+//! “多源合并”变成“单数组游标”,Seek/Next/Prev 都是 O(log n) 或 O(1)。
+//! 代价是一次性物化可见集,适合扫描;点查走 getChain 不走这条路径。
+//!
+//! # 为什么 merge-only 链要继续向下层
+//!
+//! 一个只含 MERGE operand 的组没有终止符,必须把 operand 带到下一层
+//! 寻找 SET/DEL 基值; assemble 时 base 可能来自更深的 SST。tombstone
+//! (DEL/SINGLEDEL) 终止整条链, merge operands 不能复活被删的键。
+//!
+//! # 边界 (lower/upper/prefix)
+//!
+//! lower 含、upper 不含,与区间查询的习惯一致; prefix 是 lower 的
+//! 便捷形式。setBounds 只支持收紧:构造时排除的键无法复活,位置
+//! 失效后需重新 seek。
 
 const std = @import("std");
 const keys = @import("keys.zig");

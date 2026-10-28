@@ -1,10 +1,92 @@
 //! SSTable: Pebble/LevelDB-inspired sorted string table.
-//! File layout: data blocks [+trailer] ... filter block [+trailer]
-//!              index block [+trailer] footer(40B).
-//! Block = entries with prefix compression + restarts + trailer.
-//! Trailer = compression(1B=0) ++ masked_crc32c(block_data + compression)(4B).
-//! Footer = index_off u64 ++ index_len u64 ++ filter_off u64 ++ filter_len u64 ++ magic u64.
-//! Reader eagerly decodes (simple + correct for tests); format stays compatible.
+//! 比喻：SSTable 是带目录的档案柜——先翻目录,再开一个抽屉。
+//!
+//! # 为什么 SSTable 要分块 + 索引 + 过滤器
+//!
+//! 把所有键值对塞进一个排序数组就能查找,但每次读都要 O(log n) 磁盘
+//! 定位且无法跳过不相关的数据。分块让“一个块是一次 I/O 单位”,
+//! 索引块记录每个数据块的分隔键与位置,先二分索引再读一个块;
+//! 过滤器 (Bloom) 让“键肯定不在本表”时完全跳过 I/O。三者合起来
+//! 把随机读从“整表扫描”降到“1~2 次块读”。
+//!
+//! # 文件物理布局 (偏移/字节宽)
+//!
+//!    +--------+-----+--------+-------------+-------------+-------------+----------+
+//!    | data   | ... | data   | filter      | metaindex   | index       | footer   |
+//!    +--------+-----+--------+-------------+-------------+-------------+----------+
+//!    读取顺序: footer -> metaindex -> filter -> index
+//!
+//! 更精确的本端口布局 (每个块后紧跟 5 字节 trailer):
+//!
+//!    [data block 0][5B trailer]
+//!    [data block 1][5B trailer]
+//!    ...
+//!    [filter block][5B trailer]   (bits_len u32 + bits + probes u8)
+//!    [index block][5B trailer]     (prefix-compressed separators + handles)
+//!    [footer 40B]                  (index_off u64, index_len u64,
+//!                                   filter_off u64, filter_len u64, magic u64)
+//!
+//! Footer 在文件末尾,所以只需要一次定位读;元索引/索引是“结构块”,
+//! 打开即校验 CRC。数据块留到 Get/迭代时再读,避免打开大表时
+//! 把所有块都加载一遍。
+//!
+//! 打开读取顺序 (物理):
+//!   1. ReadAt(size-40, 40) -> footer
+//!   2. footer.filter_off/len -> filter block (可选, 校验 CRC)
+//!   3. footer.index_off/len -> index block (常驻, 校验 CRC)
+//!   4. index 二分 -> data block (按需, 校验 CRC + 解压)
+//!
+//! # Footer 物理布局 (共 40 字节, 本端口)
+//!
+//!    +----------+----------+----------+----------+----------+
+//!    | index_off| index_len|filter_off|filter_len|  magic   |
+//!    |  u64 LE  |  u64 LE  |  u64 LE  |  u64 LE  |  u64 LE|
+//!    +----------+----------+----------+----------+----------+
+//!    0          8          16         24         32         40 (EOF)
+//!
+//! 定长的唯一目的:打开文件时只需读末尾 40 字节,就能拿到索引位置,
+//! 不必扫描全文件。魔数放在最后 8 字节,作用是“快速否定”:打开任意
+//! 文件时先读末尾,魔数不对就不是本端口的 SSTable。
+//!
+//! # Block 物理布局 (块数据, 不含 5B trailer)
+//!
+//!    +--------+--------+-----+--------+----------+----------+-----+----------+
+//!    | entry0 | entry1 | ... | entryN | restart0 | restart1 | ... | numRest  |
+//!    +--------+--------+-----+--------+----------+----------+-----+----------+
+//!    entry = shared_len(varint)+non_shared_len(varint)+value_len(varint)
+//!            + key_delta(non_shared bytes)+value(value_len bytes)
+//!    restart_i = uint32 块内偏移 (4B); numRest = uint32 个数 (4B, 块末尾)
+//!    文件层再追加 trailer: compression(1B)+CRC(4B)
+//!
+//! # Block trailer (5 字节)
+//!
+//!    +-------------+----------------+
+//!    | comp type   | masked CRC32c  |
+//!    | 1 B         | 4 B LE         |
+//!    +-------------+----------------+
+//!    CRC 覆盖“块内容 + 类型字节”,而不是只覆盖内容:如果类型字节被
+//!    篡改 (例如把 Snappy 改成 None),校验会失败,而不是让解压器去
+//!    猜一段错误数据。
+//!
+//! # BlockHandle (块指针)
+//!
+//!    句柄 = 块偏移 (uvarint) + 块大小 (uvarint, 不含 trailer), 共 <= 20 字节。
+//!    用 varint 而不是固定 8 字节:偏移/大小通常不大,能省下几字节;
+//!    句柄本身很小,但索引块里有成千上万个,累积起来很可观。
+//!
+//! # 为什么用前缀压缩 + 重启点
+//!
+//! 相邻键通常共享长前缀 (例如 "user:1001:...", "user:1002:...")。
+//! 前缀压缩把共同部分只存一次,块体积能缩小数倍;但完全压缩会让
+//! Seek 变成 O(块大小) 的线性扫描。重启点每 16 条重置一次共享长度,
+//! Seek 只需要先二分重启点,再线性扫 ≤16 条,是“体积 vs 速度”的
+//! 经典平衡 (restart_interval=16)。
+//!
+//! # 为什么 reader 懒解码
+//!
+//! 打开表时只解析 footer/filter/index (小, 常驻);数据块留到 Get/迭代
+//! 时再读,避免打开大表时把所有块都加载一遍。Bloom 负查询甚至可以
+//! 完全不碰数据块。
 
 const std = @import("std");
 const keys = @import("keys.zig");

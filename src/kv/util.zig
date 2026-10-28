@@ -1,6 +1,60 @@
 //! Shared utilities: varint, fixed-width ints, CRC32C, Bloom filter,
 //! simple LRU block cache and sorting helpers. zig-modern style:
 //! unmanaged ArrayLists, explicit allocators, no global state.
+//!
+//! # 为什么要有这个共享工具模块
+//!
+//! varint/CRC/Bloom/缓存/路径拼接这些原语被 sstable、wal、blob、
+//! manifest 等多处需要。集中在一个 leaf 模块，避免每层重复实现与
+//! 行为分叉；同时保持“无全局状态、显式 allocator”，便于测试与
+//! 复用。排序助手只服务内部，不承诺 std.sort 的 API 稳定性。
+//!
+//! # 比喻
+//!
+//! 像五金店的“标准件货架”：螺丝、垫片、游标卡尺 everyone 用同一
+//! 套规格，不必每间车间自己车螺丝；规格统一才能互相替换。
+//!
+//! # 明确不做
+//!
+//! - 不做全局缓存/单例：BlockCache 实例由调用方创建与销毁。
+//! - 不做加密/安全哈希：CRC32C 是校验非防篡改；Wyhash 仅用于 Bloom。
+//! - 不做跨平台 env 读取：testSeed 仅 Linux，其它平台返回 0。
+//! - 不承诺 std.sort API：sortU64 是内部确定性快排。
+//!
+//! # 不变量
+//!
+//! - varint 为 LEB128 无符号，与 LevelDB/Pebble 兼容。
+//! - decodeUvarint 对越界/溢出 fail-closed（Overflow/Truncated）。
+//! - checkedSlice 溢出安全：先 cast 再减法比较。
+//! - CRC32C 多项式 Castagnoli，mask/unmask 互逆。
+//! - Bloom 无假阴性：mayContain 对已 add 的键恒 true。
+//! - BlockCache 的 owned key/value 由 cache 拥有；lookup 借用。
+//!
+//! # 物理布局 (ASCII)
+//!
+//! Varint (LEB128 unsigned):
+//!    value < 128:  [v]
+//!    value >= 128: [byte0 | 0x80][byte1 | 0x80]...[last < 0x80]
+//!    每字节 7 位数据 + 1 位 continuation。
+//!
+//! CRC32C:
+//!    输入 -> ~prev -> table 折叠 -> ~out (u32)
+//!    存储时 mask: rot15 + 0xa282ead8 (LevelDB 风格)
+//!
+//! Bloom filter:
+//!    bits: [byte0][byte1]...[byteN-1], num_probes=k
+//!    add(key): h = hash(key); delta = rotate(h,15);
+//!              for i in 0..k: set bit (h % nbits); h += delta
+//!    mayContain: 全部 k 位都置位才返回 true
+//!
+//! BlockCache (FIFO-ish):
+//!    +------------------+---------------------------+
+//!    | capacity_bytes   | used_bytes                |
+//!    | map: StringHashMap<usize> (key -> index)      |
+//!    | entries: ArrayList(Entry{key,value})           |
+//!    | clock_hand: usize | hits/misses: u64          |
+//!    +------------------+---------------------------+
+//!    淘汰：used 超限时从 clock_hand 起 orderedRemove 并修索引。
 
 const std = @import("std");
 
@@ -112,8 +166,11 @@ pub fn unmaskCrc(m: u32) u32 {
 
 /// Double-hashing Bloom filter over user keys.
 pub const BloomFilter = struct {
+    /// Bit array backing store.
     bits: []u8,
+    /// Number of hash probes per key.
     num_probes: u8,
+    /// Allocator for `bits`.
     allocator: std.mem.Allocator,
 
     pub fn bitsPerKeyToProbes(bits_per_key: u32) u8 {
@@ -192,18 +249,27 @@ pub const BloomFilter = struct {
 
 /// Tiny FIFO byte cache keyed by caller-chosen strings.
 pub const BlockCache = struct {
+    /// Cache entry: owned key + owned value.
     const Entry = struct {
         key: []u8,
         value: []u8,
     };
 
+    /// Allocator for entries and map.
     allocator: std.mem.Allocator,
+    /// Byte budget for keys+values.
     capacity_bytes: usize,
+    /// Currently used bytes.
     used_bytes: usize,
+    /// key -> index into entries.
     map: std.StringHashMapUnmanaged(usize),
+    /// Backing entry list.
     entries: std.ArrayList(Entry),
+    /// Eviction cursor.
     clock_hand: usize,
+    /// Cumulative hits.
     hits: u64,
+    /// Cumulative misses.
     misses: u64,
 
     /// Cache bounded by `capacity_bytes` of keys+values.

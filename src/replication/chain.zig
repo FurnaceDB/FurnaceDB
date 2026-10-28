@@ -1,9 +1,30 @@
 //! Chain Replication (van Renesse & Schneider, OSDI '04) over furnace DBs.
 //!
+//! # 为什么选链式复制
+//!
+//! 把"写入顺序"与"读取位置"拆开:写只走一条链 (head→...→tail),读去
+//! 尾 (linearizable,因为尾拥有所有已 ack 的写);便宜节点本地读 stale。
+//! 链的代价是写延迟随节点数线性增长,换来的是读强一致与简单的故障
+//! 语义——链上任一节点掉线,写就阻塞,而不是偷偷分叉。
+//!
+//! # 比喻:工厂流水线
+//!
+//! 每个节点是一道工序;产品 (写) 从头道开始,一道一道往下传,只有尾
+//! 道产出才算"完成"。任一工序停机,整条线停机 (宁可停,不可半成品)。
+//!
 //! Topology: an ordered chain head -> ... -> tail. Writes enter at the head
 //! and propagate in order; a write is acked only after the TAIL applied it.
 //! Reads go to the tail (linearizable: the tail has every acked write).
 //! Cheaper nodes serve stale reads locally.
+//!
+//! # 物理布局:链与 applied 索引
+//!
+//!    head (node 1) ──apply──► node 2 ──apply──► ... ──apply──► tail (node N)
+//!    applied[1] >= applied[2] >= ... >= applied[N]        (prefix 不变量)
+//!    applied[N] == journal tail  (全员存活时)
+//!
+//! 每个节点 store 中的 `\x00__repl__/applied` 是它"抄到第几页"的书签;
+//! journal 是所有节点共用的总账本 (内存, DB 只是影子)。
 //!
 //! Core invariant (asserted in tests): node states are prefixes of their
 //! predecessor's — `applied[i] <= applied[i-1]` along the chain, and the
@@ -15,6 +36,18 @@
 //! failure can never leave a half-walked chain (head applied, tail not).
 //! Rejoin requires quiescence (no concurrent writes): single-threaded
 //! harness gives that by construction; production would tail the journal.
+//!
+//! 明确不做
+//!   - 不做网络分区 fencing (Raft 的事);
+//!   - 不做后台 catch-up 线程 (rejoin 显式回放);
+//!   - 不做自动成员变更 (reconfigure/failover 是 operator 显式调用);
+//!   - 不做部分链写 (全链 liveness 预检, 要么全走、要么不走).
+//!
+//! 不变量
+//!   - applied[i] <= applied[i-1] 沿链非增;
+//!   - 全员存活时 tail.applied == journal tail;
+//!   - 写入只在 journal 先 append、再全链 apply 成功后 ack;
+//!   - reconfigure 的 new_epoch 必须严格大于当前代 (EpochRegression).
 
 const std = @import("std");
 const core = @import("repl_core.zig");
@@ -22,7 +55,9 @@ const kv_mod = @import("../kv/kv.zig");
 const db_mod = @import("../kv/db.zig");
 const util = @import("../kv/util.zig");
 
+/// Node identifier (alias of core.NodeID).
 pub const NodeID = core.NodeID;
+/// Op sequence (alias of core.Seq).
 pub const Seq = core.Seq;
 
 /// Write receipt: applied end-to-end through the tail.
@@ -109,6 +144,7 @@ pub const ChainCluster = struct {
         self.journal.deinit();
     }
 
+    /// Close all DBs and free owned memory (call once).
     pub fn close(self: *ChainCluster) void {
         const alloc = self.allocator;
         self.closeParts();
@@ -116,10 +152,12 @@ pub const ChainCluster = struct {
         alloc.destroy(self);
     }
 
+    /// Current head (first live member), or null if empty.
     pub fn head(self: *ChainCluster) ?NodeID {
         return if (self.order.items.len > 0) self.order.items[0] else null;
     }
 
+    /// Current tail (last live member), or null if empty.
     pub fn tail(self: *ChainCluster) ?NodeID {
         if (self.order.items.len == 0) return null;
         return self.order.items[self.order.items.len - 1];

@@ -1,5 +1,16 @@
 //! Synchronous primary-backup replication over furnace DBs.
 //!
+//! # 为什么主备 (primary-backup)
+//!
+//! 一个主节点执行写并按序转发给备;写按 ack 策略确认,读走主 (稳定主
+//! 下 linearizable) 或任意节点 (stale)。比链式复制更少跳数:主直接扇
+//! 出到备,延迟 O(1) 而非 O(N),代价是主是单点——主挂了要 failover。
+//!
+//! # 比喻:主管与副主管
+//!
+//! 主管 (primary) 决定一切并抄送副主管 (backup);副主管只记录,不决策。
+//! 主管出事,副主管里"抄得最全"的接任——这就是 promote-max。
+//!
 //! One primary executes writes and forwards them in order to backups.
 //! A write is acked per the ack policy; reads go to the primary
 //! (linearizable under a stable primary) or to any node (stale).
@@ -12,6 +23,14 @@
 //!   one failure without blocking, but failover MUST promote the live
 //!   backup with the highest applied seq (`failover` does exactly that).
 //!
+//! # 物理布局:ack 计数与 applied 索引
+//!
+//!    primary applied seq S  ──fan-out──►  backup1 applied (<=S)
+//!                                      └►  backup2 applied (<=S)
+//!    acked 当且仅当 live backups 数 + 1 >= need
+//!      .all:      need = 3 (全员)
+//!      .majority: need = 2 (主 + 1 备)
+//!
 //! Why promote-max is safe (single failure, in-order delivery): an acked
 //! write sits on the primary plus some backup B. If the primary dies, B is
 //! live; the promoted node has applied >= B's seq, and in-order delivery
@@ -22,6 +41,18 @@
 //! Failure model: fail-stop (same as `chain.zig`). A partitioned ex-primary
 //! plus a new primary would split-brain; these protocols have no fencing
 //! tokens — Raft (`raft_*`) owns partitions.
+//!
+//! 明确不做
+//!   - 不做网络分区 fencing (Raft 的事);
+//!   - 不做自动 failover (failover 是 operator 显式调用);
+//!   - 不做部分 ack 后继续 (NoQuorum 就是 loudly 拒绝);
+//!   - 不做多主 (primary 唯一, kill 后 null 直到 failover).
+//!
+//! 不变量
+//!   - primary 唯一或 null, 永不出现两个 primary;
+//!   - acked 写在单故障下 survivor 必然持有 (promote-max);
+//!   - applied 索引只单调递增, 与 journal 前缀一致;
+//!   - epoch 只单调递增 (EpochRegression).
 
 const std = @import("std");
 const core = @import("repl_core.zig");
@@ -29,7 +60,9 @@ const kv_mod = @import("../kv/kv.zig");
 const db_mod = @import("../kv/db.zig");
 const util = @import("../kv/util.zig");
 
+/// Node identifier (alias of core.NodeID).
 pub const NodeID = core.NodeID;
+/// Op sequence (alias of core.Seq).
 pub const Seq = core.Seq;
 
 /// Ack policy, fixed at `open`.
@@ -126,6 +159,7 @@ pub const PBCluster = struct {
         self.journal.deinit();
     }
 
+    /// Close all DBs and free owned memory (call once).
     pub fn close(self: *PBCluster) void {
         const alloc = self.allocator;
         self.closeParts();

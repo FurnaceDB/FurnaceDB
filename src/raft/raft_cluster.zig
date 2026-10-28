@@ -5,6 +5,66 @@
 //! links can drop or isolate nodes, and nodes can be killed/restarted from
 //! their on-disk state. No threads, no sockets, no wall clock: every
 //! scenario test below is fully deterministic.
+//!
+//! # 为什么需要一个确定性模拟器
+//!
+//! Raft 的难点不在单节点逻辑，而在多节点交互 + 崩溃 + 网络分区的
+//! 组合爆炸。直接用真实 socket 测试，时序非确定，bug 无法复现、无法
+//! 缩小。Cluster 把 N 个 Node 放进同一进程，用显式 `tick` 推进逻辑
+//! 时钟，所有消息经 `deliver()` 受 `down`/`isolated` 控制，同一 seed
+//! 下场景可无限重放、逐步调试。它既是测试 oracle，也是生产时序的镜像：
+//! `tick_ms` 与 Node.now_ms 走同一条代码路径，生产 pump 只需保证间隔
+//! `<= tick_ms`，liveness 才不会退化（safety 永不受 pump 速度影响）。
+//!
+//! # 比喻
+//!
+//! 像一个"沙盘推演室"：所有节点是棋子，时钟是发令枪，链路开关是闸门。
+//! 想复现某次脑裂，只需记下 seed 与操作序列重新跑一遍，就能把现场
+//! 从头到尾重演。真实网络只是同一套规则的"慢速版"。
+//!
+//! # 明确不做
+//!
+//! - 不做并发/多线程：所有节点串行 tick，无数据竞争；线程安全问题
+//!   由 `raft_net` 单独承担。
+//! - 不模拟网络延迟/乱序：消息在同一 tick 内尽力投递；延迟由超时
+//!   自然覆盖，乱序不模拟（Raft 只要求 at-most-once + 丢失容忍）。
+//! - 不做成员变更的网络引导：`joinNode` 要求调用方先 `saveVoters`，
+//!   Cluster 只编排节点的打开/关闭。
+//! - 不拥有 `base_dir` 之外的清理：测试自己 `deleteTree`。
+//! - 不在 Cluster 内写业务 oracle 之外的逻辑：它只提供推进与观测。
+//!
+//! # 不变量
+//!
+//! - ids 固定为 `1..size`；成员关系静态全连接（`down` 不移除 slot，
+//!   `restart` 复用原目录）。
+//! - `now_ms` 单调递增，每次 `tick()` 恰好 `+tick_ms`。
+//! - 消息只在 `tick()` 的投递阶段跨节点；Node 本身从不直接互调。
+//! - `down` 节点的 outbox 被丢弃；`isolated` 双向丢弃。
+//! - `leader()` 只有在恰有一个活节点自认为 leader 时返回 Some，避免
+//!   把 split-brain 误报为单 leader。
+//! - `waitApplied` 以 leader 的当前 voter 集合为准，removed/joining 节点
+//!   不参与 quorum 计数。
+//!
+//! # 布局 (ASCII)
+//!
+//!    Cluster
+//!    +------------------+----------------------------------+
+//!    | allocator / io   | base_dir (owned)                 |
+//!    | config / seed    | size (1..size)                   |
+//!    | now_ms           | logical clock (ms)               |
+//!    | nodes            | HashMap<NodeID, *Node>           |
+//!    | stores / dbs     | HashMap<NodeID, *...>            |
+//!    | dirs             | HashMap<NodeID, []u8>            |
+//!    | down / isolated  | HashMap<NodeID, void>            |
+//!    | next_req_id      | client request id counter        |
+//!    +------------------+----------------------------------+
+//!
+//!    tick() 一轮:
+//!      now_ms += tick_ms
+//!      for live nodes: node.tick(now_ms)        // drain inbox + timers
+//!      for each node: takeOutbox -> deliver()  // drop if down/isolated
+//!
+//!    kill/restart: 关闭句柄但保留目录；restart 从磁盘恢复。
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -21,6 +81,8 @@ pub const Index = types.Index;
 pub const Node = node_mod.Node;
 pub const Config = node_mod.Config;
 
+/// Deterministic in-process Raft cluster: N nodes on one logical clock,
+/// with kill/restart/isolate/heal controls. Test oracle + timing mirror.
 pub const Cluster = struct {
     allocator: std.mem.Allocator,
     io: std.Io,

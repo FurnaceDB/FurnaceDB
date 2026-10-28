@@ -15,6 +15,71 @@
 //! Send backpressure IS handled: pump encodes + enqueues (bounded per-peer
 //! queue, drop-oldest + counters), a per-peer sender thread drains to the
 //! socket — a slow peer stalls only itself, never pump or other peers.
+//!
+//! # 为什么需要真实 TCP 传输层
+//!
+//! 模拟器再确定也不能覆盖真实 socket 的半开连接、线程调度、帧边界与
+//! 丢包时序；NetNode 把 Node 接到 loopback TCP，同时严格遵守"Node
+//! 只在 driver 线程被碰"的纪律，让真实网络下的 liveness/safety 可测。
+//! 传输层只搬运字节：它从不替 Node 做决定，帧损坏只断连、不崩进程，
+//! 因为 Raft 已把网络视为不可靠并自带超时重试。
+//!
+//! # 比喻
+//!
+//! 像一个"外交邮局"：每个节点有自己的邮差线程收发信，但真正读信并
+//! 决定回信的只有馆长 (pump)；邮差永远不替馆长做决定，只把信放进
+//! 收件箱。这样线程安全靠构造保证，而不是靠事后审计。
+//!
+//! # 明确不做
+//!
+//! - 不做 TLS/认证/加密（v1 out of scope，文档化而非隐藏）。
+//! - 不做动态成员变更的网络引导：地址来自 conf entry，NetNode 需
+//!   外部 `addPeer`/`syncMembership`。
+//! - 不保证消息顺序或不丢：Raft 自愈；帧损坏直接断连。
+//! - 不在 socket 线程里调用 Node 方法（inbox 是唯一线程安全入口）。
+//! - 不做 0-copy/零分配优化：正确性与可读性优先。
+//!
+//! # 不变量
+//!
+//! - Node 只在 `pump()` 上下文被访问；`Inbox.push` 是线程安全的唯一
+//!   入口。
+//! - 每个 Peer 最多一个 dialed socket + 一个 sender thread；accepted
+//!   socket 无状态、不入 peers 表（最多两 TCP/节点对）。
+//! - 帧长度 u32 LE，范围 `1..max_frame_bytes`；0 或超限 => Corruption
+//!   => 断连。
+//! - `running` 原子标志是所有线程的退出条件；`stop()` 先停 senders 再
+//!   关 socket，避免 writer 竞争 sweep。
+//! - client port 协议与 peer 帧共用长度前缀，同样受
+//!   `max_frame_bytes` 约束。
+//! - `peers_mu` 只保护 peers 映射结构；peer 内容各有自己的 mutex。
+//!
+//! # 布局 (ASCII)
+//!
+//!    Peer frame (TCP stream 上):
+//!    +-------------+---------------------------+
+//!    | len u32 LE  | payload (codec Envelope)  |
+//!    +-------------+---------------------------+
+//!    1 <= len <= max_frame_bytes；payload 由 raft_codec 编解码。
+//!
+//!    Client request frame (经 peer framing 包装):
+//!    tag(1)=0xC1 | id u64LE | kind(1) | len u32LE | body
+//!    kind: 0=read, 1=write, 2=status
+//!
+//!    Client response frame:
+//!    tag(1)=0xC2 | id u64LE | result(1) | len u32LE | body
+//!    result: 0=ok, 1=err (body = 1-byte ClientError)
+//!
+//!    NetNode (内存态)
+//!    +------------------+----------------------------------+
+//!    | id/allocator/io  | port, client_port                |
+//!    | node/store/db    | dirname (owned)                  |
+//!    | config           | peers: HashMap<NodeID, *Peer>     |
+//!    | peers_mu         | synced_voters (version)          |
+//!    | inbox            | thread-safe arrival queue        |
+//!    | running          | listeners / dialer / threads     |
+//!    | client_inbox     | client_waiters / client_mu       |
+//!    | conns/readers     | accepted-socket lifecycle        |
+//!    +------------------+----------------------------------+
 
 const std = @import("std");
 const types = @import("raft_types.zig");
@@ -333,6 +398,8 @@ const PendingClient = struct {
     body: []u8, // owned until the pump moves it into a Request
 };
 
+/// One Raft node wired to real TCP: listener/dialer/sender threads,
+/// client port, and a thread-safe inbox. Node touched only on pump().
 pub const NetNode = struct {
     id: NodeID,
     allocator: std.mem.Allocator,
@@ -1249,6 +1316,8 @@ fn parseClientResponse(frame: []const u8) ?ClientResponseFrame {
 /// forward through Raft. On transport failure or an `abort` answer the
 /// caller retries (see `request`), always with the SAME request id — the
 /// leader dedup cache makes retries at-most-once. Value type: `deinit`.
+/// TCP client helper: connects to a node's client port and exchanges
+/// request/response frames with timeout + retry.
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -1367,6 +1436,8 @@ pub fn writeResponseIndex(response: *const message.Response) ?Index {
 /// deterministic simulator, with real sockets, threads and timeouts.
 /// Flakiness budget: generous deadlines (tens of seconds), sequential
 /// tests, distinct ports/dirs per test, SO_REUSEADDR everywhere.
+/// Multi-node TCP mesh harness: ports, lifecycle, and pump scheduling
+/// over real sockets (production-shaped counterpart of Cluster).
 pub const NetCluster = struct {
     allocator: std.mem.Allocator,
     io: Io,

@@ -1,9 +1,29 @@
 //! Primary-backup replication over the deterministic Raft cluster.
 //!
+//! # 为什么在 Raft 之上再包一层
+//!
+//! Raft 已经把日志从 leader 复制到 follower;本模块是面向用户的 主从复制
+//! (primary-backup) 抽象,把 Raft 的"共识"翻译成"角色、写路由、分层读
+//! (linearizable vs stale)、复制延迟可观测、带硬保证的 failover"。共识
+//! 的细节 (term/election/commit) 留给 Raft,这里只回答"谁是主、写到哪
+//! 了、读该去哪"。
+//!
+//! # 比喻:Raft 是邮局,本模块是前台
+//!
+//! Raft 负责把信 (日志条目) 可靠送达;本模块是前台接待——登记、查件、
+//! 告诉客户"您的写入已送达全部节点"。前台绝不自己送信,只查邮局状态。
+//!
 //! The Raft layer already replicates log entries leader -> followers; this
 //! module is the user-facing 主从复制 (primary-backup) abstraction on top:
 //! roles, write routing, tiered reads (linearizable vs stale), replication
 //! lag observability, and failover with a hard guarantee.
+//!
+//! # 物理布局:Receipt 与读结果编码
+//!
+//!    Receipt { index: Index, primary: NodeID }   (Index/NodeID 均 u64)
+//!    读结果编码 (raft_store, 见 decodeRead):
+//!       0                          → absent (null)
+//!       1 ++ uvarint len ++ value   → present
 //!
 //! Design rules (every one is a past bug class in primary-backup systems):
 //! * Roles are NEVER cached: `role()`/`primary()` query the live leader
@@ -18,6 +38,25 @@
 //!
 //! Ownership: `key`/`value` slices are borrowed; returned values are owned
 //! (caller frees with the same allocator); `Receipt` is a plain value.
+//!
+//! # lag 计算 (饱和, 永不下溢)
+//!
+//!    lag(id) = commitIndex -| appliedIndex(id)   (饱和减)
+//!    commitIndex = max over live nodes of log.commit_index
+//!    appliedIndex(id) = node.applied_index (0 if unknown/down)
+//!    null when node unknown/down (死节点是"消失",不是"落后")
+//!
+//! 明确不做
+//!   - 不缓存角色 (每次查 leader);
+//!   - 不做无限等待 (全部 bounded, 超时 error.Timeout);
+//!   - 不做未提交写入的保证 (无 receipt 的 proposal 可丢失);
+//!   - 不拥有 cluster (借用, 调用方保活).
+//!
+//! 不变量
+//!   - at most one primary (零个也合法, 选举中);
+//!   - commitIndex 单调不减;
+//!   - 已 receipt 的写在 failover 后仍可读 (Raft commit rule);
+//!   - lag 饱和, 永不 underflow.
 
 const std = @import("std");
 const types = @import("../raft/raft_types.zig");
@@ -25,8 +64,11 @@ const cluster_mod = @import("../raft/raft_cluster.zig");
 const store_mod = @import("../raft/raft_store.zig");
 const util = @import("../kv/util.zig");
 
+/// Node identifier (alias of raft NodeID).
 pub const NodeID = types.NodeID;
+/// Log index (alias of raft Index).
 pub const Index = types.Index;
+/// Borrowed Raft cluster handle.
 pub const Cluster = cluster_mod.Cluster;
 
 /// Primary-backup role of one node, resolved live. `null` (see `role`)

@@ -6,6 +6,62 @@
 //! NOTE: magic `"\x00__furnace_blob1"` is a FurnaceDB fork identifier.
 //! Databases written by pebble-zig (`__pebble_blob_v1` handles) are NOT
 //! readable after this rename (thorough-rename policy).
+//!
+//! # 为什么要把大值分离到 blob 文件
+//!
+//! SSTable 的读/写/compaction 都以“块”为单位；一个巨大的 value 会
+//! 把整个 data block 撑大，导致每次读都要解压/传输大块，compaction
+//! 反复拷贝大值，写放大严重。把大值移到独立的 blob 文件，SST 只留
+//! 44 字节句柄，热路径的块保持小而密；blob 文件 append-only，GC 在
+//! compaction 时回收无引用的旧 blob。
+//!
+//! # 比喻
+//!
+//! 像图书馆把超大附录单独装订成册，正书里只放一张“附录册号+页码”
+//! 的卡片。查书时先看卡片，必要时再去附录室取；整理书架时不必搬动
+//! 附录册。
+//!
+//! # 明确不做
+//!
+//! - 不做随机更新：blob 文件只 append，修改靠写新 record + 新 handle。
+//! - 不做跨文件引用校验 beyond CRC：handle 的 file_num/offset 由写入方
+//!   保证；读失败按 Corruption 处理。
+//! - 不做压缩选择 beyond 传入 codec：appendRecord 接受 comp 参数。
+//! - 不做 GC 本身：GC 由 compaction/DB 层决定何时删旧 blob 文件。
+//!
+//! # 不变量
+//!
+//! - handle 固定 44 字节，magic 前 16 字节；CRC 覆盖前 40 字节。
+//! - record 的 CRC 覆盖 `key_len..stored` 末尾（不含 CRC 字段本身）。
+//! - append 返回 record 起始偏移，handle 存该偏移；读时按 offset 定位。
+//! - codec 字节只允许 0/1/3（none/snappy/lz4）；其它值视为 Corruption。
+//! - `decode` 对长度/CRC/magic 任一不匹配返回 null，调用方 fail-open
+//!   到 inline value。
+//!
+//! # BlobHandle 物理布局 (44 字节, little-endian)
+//!
+//!    +--------+----------+----------+----------+----------+
+//!    | magic  | file_num | offset   | len      | crc32c   |
+//!    | 16 B   | u64      | u64      | u64      | u32 (masked)
+//!    +--------+----------+----------+----------+----------+
+//!    0        16         24         32         40         44
+//!    CRC 覆盖偏移 0..40（magic+三字段），防止句柄被篡改后指向错误位置。
+//!
+//! # Blob record 物理布局 (append-only, 一个 record 紧跟一个)
+//!
+//!    +---------+------+-----+--------+--------+---------+---------+--------+
+//!    | key_len | key  | seq | codec  | val_len| stored  | crc32c  |
+//!    | varint  | key_len B | u64 | u8     | varint | val_len B | u32 masked
+//!    +---------+------+-----+--------+--------+---------+---------+--------+
+//!    record_start                                    pos (CRC end)  +4
+//!    CRC 覆盖从 record_start 到 stored 末尾（不含 CRC 字段）。
+//!    `stored` 是 value 按 codec 压缩后的字节；handle.len 存原始长度。
+//!
+//! # BLOB 文件命名
+//!
+//!    <dirname>/BLOB-<file_num>.blob
+//!    文件内是 record 的顺序拼接，无全局 header/footer；定位完全靠
+//!    handle.offset + record 自描述长度。
 
 const std = @import("std");
 const util = @import("util.zig");
@@ -17,8 +73,11 @@ pub const handle_len: usize = 16 + 8 + 8 + 8 + 4;
 /// Reference to an externalized value: magic + file/offset/len + CRC.
 /// Stored inline in SSTs in place of large values.
 pub const BlobHandle = struct {
+    /// Blob file number.
     file_num: u64,
+    /// Byte offset of the record within the file.
     offset: u64,
+    /// Uncompressed value length.
     len: u64,
 
     /// Serialize into a fixed-size inline handle.
@@ -105,7 +164,14 @@ fn encodeRecord(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8
 }
 
 /// One validated blob record with owned buffers.
-pub const Record = struct { key: []u8, seq: u64, value: []u8 };
+pub const Record = struct {
+    /// Owned user key.
+    key: []u8,
+    /// Sequence number of the originating write.
+    seq: u64,
+    /// Owned decompressed value.
+    value: []u8,
+};
 
 /// Read, CRC-verify and decompress one record (owned key/value).
 pub fn readRecord(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dirname: []const u8, file_num: u64, offset: u64) !Record {
