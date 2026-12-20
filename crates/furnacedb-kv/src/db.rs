@@ -3362,6 +3362,61 @@ mod tests {
         out
     }
 
+    type IterKv = (Vec<u8>, Vec<u8>);
+
+    fn iter_expected(
+        db: &DB,
+        snapshot: SequenceNum,
+        candidates: &[&str],
+        lower: Option<&str>,
+        upper: Option<&str>,
+        prefix: Option<&str>,
+    ) -> Vec<IterKv> {
+        let mut out = Vec::new();
+        for &k in candidates {
+            let kb = k.as_bytes();
+            if lower.is_some_and(|lo| compare_user(kb, lo.as_bytes()) == Ordering::Less) {
+                continue;
+            }
+            if upper.is_some_and(|hi| compare_user(kb, hi.as_bytes()) != Ordering::Less) {
+                continue;
+            }
+            if prefix.is_some_and(|pfx| !kb.starts_with(pfx.as_bytes())) {
+                continue;
+            }
+            match db.get_at(kb, snapshot) {
+                Ok(v) => out.push((kb.to_vec(), v)),
+                Err(Error::NotFound) => {}
+                Err(e) => panic!("get_at({k}): {e}"),
+            }
+        }
+        out.sort_by(|a, b| compare_user(&a.0, &b.0));
+        out
+    }
+
+    fn iter_collect_forward(it: &mut DbIterator) -> Vec<IterKv> {
+        let mut out = Vec::new();
+        it.seek_to_first().unwrap();
+        while it.valid() {
+            out.push((it.key().to_vec(), it.value().to_vec()));
+            it.next().unwrap();
+        }
+        assert!(it.err().is_none(), "iterator err: {:?}", it.err());
+        out
+    }
+
+    fn iter_collect_backward(it: &mut DbIterator) -> Vec<IterKv> {
+        let mut out = Vec::new();
+        it.seek_to_last().unwrap();
+        while it.valid() {
+            out.push((it.key().to_vec(), it.value().to_vec()));
+            it.prev().unwrap();
+        }
+        assert!(it.err().is_none(), "iterator err: {:?}", it.err());
+        out.reverse();
+        out
+    }
+
     fn copy_tree(src: &Path, dst: &Path) {
         fs::create_dir_all(dst).unwrap();
         for ent in fs::read_dir(src).unwrap() {
@@ -4458,6 +4513,245 @@ mod tests {
         assert!(seen > 0, "expected earlier good blocks to emit rows");
         assert_eq!(it.err(), Some(&Error::Corruption));
         let _ = db.close();
+    }
+
+    #[test]
+    fn lazy_iterator_forward_backward_seek_clone_parity() {
+        let dir = TempDir::new("lazyparity");
+        let mut opts = Options::for_tests();
+        opts.blob_threshold_bytes = 16;
+        opts.l0_compaction_threshold = 100;
+        opts.target_file_size = 512;
+        opts.block_size = 96;
+        let db = open_in(&dir, opts);
+
+        // Phase 1: overwritten/deleted/merged/prefix/blob rows, flushed.
+        db.set(b"a", b"1").unwrap();
+        db.set(b"b", b"2").unwrap();
+        db.merge(b"b", b"m1").unwrap();
+        db.set(b"c", b"3").unwrap();
+        db.set(b"d", b"4").unwrap();
+        db.set(b"e", b"e0").unwrap();
+        db.merge(b"e", b"e1").unwrap();
+        db.set(b"p/1", b"p1").unwrap();
+        db.set(b"p/2", b"p2-long-value-for-blob").unwrap();
+        db.set(b"p/3", b"p3").unwrap();
+        db.set(b"q/1", b"q1").unwrap();
+        db.set(b"long", b"abcdefghijklmnopqrstuvwxyz").unwrap();
+        db.flush().unwrap();
+
+        // Phase 2 + pinned snapshot.
+        db.set(b"a", b"newa").unwrap();
+        db.merge(b"b", b"m2").unwrap();
+        db.delete(b"c").unwrap();
+        db.set(b"f", b"6").unwrap();
+        db.set(b"g", b"7").unwrap();
+        db.set(b"p/1", b"p1b").unwrap();
+        db.delete(b"p/3").unwrap();
+        db.flush().unwrap();
+        let snap = db.new_snapshot().unwrap();
+        db.compact(None, None).unwrap();
+
+        // Phase 3: another flushed table + active memtable rows.
+        db.set(b"b", b"breset").unwrap();
+        db.delete(b"d").unwrap();
+        db.merge(b"e", b"e2").unwrap();
+        db.set(b"h", b"8").unwrap();
+        db.set(b"p/2", b"p2-short").unwrap();
+        db.flush().unwrap();
+        db.set(b"a", b"latest").unwrap();
+        db.set(b"i", b"9").unwrap();
+        db.merge(b"long", b"tail").unwrap();
+        let latest = db.new_snapshot().unwrap();
+
+        let candidates = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "long", "p/1", "p/2", "p/3", "q/1",
+        ];
+
+        for sn in [snap.seq(), latest.seq()] {
+            let want = iter_expected(&db, sn, &candidates, None, None, None);
+
+            // Forward + backward full walks.
+            let mut it = db
+                .new_iter(IterOptions {
+                    snapshot: Some(sn),
+                    ..IterOptions::default()
+                })
+                .unwrap();
+            assert_eq!(iter_collect_forward(&mut it), want);
+            assert!(it.err().is_none());
+            assert_eq!(iter_collect_backward(&mut it), want);
+
+            // seekGE from several targets + forward continuation.
+            for target in ["a", "c", "e", "long", "p/2", "zzz"] {
+                let mut it = db
+                    .new_iter(IterOptions {
+                        snapshot: Some(sn),
+                        ..IterOptions::default()
+                    })
+                    .unwrap();
+                it.seek_ge(target.as_bytes()).unwrap();
+                assert!(it.err().is_none());
+                let mut idx = want
+                    .iter()
+                    .position(|(k, _)| compare_user(k, target.as_bytes()) != Ordering::Less)
+                    .unwrap_or(want.len());
+                while it.valid() {
+                    assert!(idx < want.len());
+                    assert_eq!(it.key(), want[idx].0.as_slice());
+                    assert_eq!(it.value(), want[idx].1.as_slice());
+                    idx += 1;
+                    it.next().unwrap();
+                }
+                assert_eq!(idx, want.len());
+            }
+
+            // seekLT lands strictly below target; prev/next cross user groups.
+            for target in ["a", "c", "e", "long", "p/2", "zzz"] {
+                let mut it = db
+                    .new_iter(IterOptions {
+                        snapshot: Some(sn),
+                        ..IterOptions::default()
+                    })
+                    .unwrap();
+                it.seek_lt(target.as_bytes()).unwrap();
+                let idx = want
+                    .iter()
+                    .position(|(k, _)| compare_user(k, target.as_bytes()) != Ordering::Less)
+                    .unwrap_or(want.len());
+                if idx == 0 {
+                    assert!(!it.valid());
+                    continue;
+                }
+                assert!(it.valid());
+                assert_eq!(it.key(), want[idx - 1].0.as_slice());
+                assert_eq!(it.value(), want[idx - 1].1.as_slice());
+                it.prev().unwrap();
+                if idx >= 2 {
+                    assert!(it.valid());
+                    assert_eq!(it.key(), want[idx - 2].0.as_slice());
+                    it.next().unwrap();
+                    assert!(it.valid());
+                    assert_eq!(it.key(), want[idx - 1].0.as_slice());
+                } else {
+                    assert!(!it.valid());
+                }
+            }
+
+            // Clone at a positioned key; both copies walk identically.
+            let mut it = db
+                .new_iter(IterOptions {
+                    snapshot: Some(sn),
+                    ..IterOptions::default()
+                })
+                .unwrap();
+            it.seek_ge(b"c").unwrap();
+            let mut cloned = it.clone_iter().unwrap();
+            assert_eq!(it.valid(), cloned.valid());
+            while it.valid() {
+                assert!(cloned.valid());
+                assert_eq!(cloned.key(), it.key());
+                assert_eq!(cloned.value(), it.value());
+                it.next().unwrap();
+                cloned.next().unwrap();
+            }
+            assert!(!cloned.valid());
+        }
+
+        // Bounds.
+        {
+            let want = iter_expected(&db, latest.seq(), &candidates, Some("c"), Some("p/2"), None);
+            let mut it = db
+                .new_iter(IterOptions {
+                    lower: Some(b"c".to_vec()),
+                    upper: Some(b"p/2".to_vec()),
+                    ..IterOptions::default()
+                })
+                .unwrap();
+            assert_eq!(iter_collect_forward(&mut it), want);
+            assert_eq!(iter_collect_backward(&mut it), want);
+        }
+
+        // Prefix filter + seeking inside prefix.
+        {
+            let want = iter_expected(&db, latest.seq(), &candidates, None, None, Some("p/"));
+            let mut it = db
+                .new_iter(IterOptions {
+                    prefix: Some(b"p/".to_vec()),
+                    ..IterOptions::default()
+                })
+                .unwrap();
+            assert_eq!(iter_collect_forward(&mut it), want);
+            assert_eq!(iter_collect_backward(&mut it), want);
+            it.seek_ge(b"p/2").unwrap();
+            assert!(it.valid());
+            assert_eq!(it.key(), b"p/2");
+        }
+
+        // Table filter + clone a reversed-positioned iterator.
+        {
+            use crate::iterator::TableFilterFn;
+            let want = iter_expected(&db, latest.seq(), &candidates, Some("c"), Some("p/2"), None);
+            let flt: TableFilterFn = Arc::new(|k: &[u8]| {
+                compare_user(k, b"c") != Ordering::Less && compare_user(k, b"p/2") == Ordering::Less
+            });
+            let mut it = db
+                .new_iter(IterOptions {
+                    table_filter: Some(flt),
+                    ..IterOptions::default()
+                })
+                .unwrap();
+            assert_eq!(iter_collect_forward(&mut it), want);
+            assert_eq!(iter_collect_backward(&mut it), want);
+            it.seek_to_last().unwrap();
+            let mut cl = it.clone_iter().unwrap();
+            assert_eq!(it.valid(), cl.valid());
+            while cl.valid() {
+                assert!(it.valid());
+                assert_eq!(it.key(), cl.key());
+                assert_eq!(it.value(), cl.value());
+                cl.prev().unwrap();
+                it.prev().unwrap();
+            }
+            assert!(!it.valid());
+        }
+
+        // setBounds tightens only; attempted widening is ignored.
+        {
+            let want = iter_expected(&db, latest.seq(), &candidates, Some("d"), Some("p/2"), None);
+            let mut it = db
+                .new_iter(IterOptions {
+                    lower: Some(b"a".to_vec()),
+                    upper: Some(b"z".to_vec()),
+                    ..IterOptions::default()
+                })
+                .unwrap();
+            it.set_bounds(Some(b"d"), Some(b"p/2"));
+            assert!(!it.valid());
+            it.set_bounds(Some(b"a"), Some(b"zzz"));
+            assert_eq!(iter_collect_forward(&mut it), want);
+            assert_eq!(iter_collect_backward(&mut it), want);
+        }
+
+        // Detached snapshot: iterator created before more writes/flush/compact
+        // still sees its construction-time world; clones survive unlinked SSTs.
+        {
+            let want = iter_expected(&db, latest.seq(), &candidates, None, None, None);
+            let mut it = db.new_iter(IterOptions::default()).unwrap();
+            db.set(b"newkey", b"newval").unwrap();
+            db.delete(b"a").unwrap();
+            db.flush().unwrap();
+            db.compact(None, None).unwrap();
+            assert_eq!(iter_collect_forward(&mut it), want);
+            assert!(it.err().is_none());
+            let mut cloned = it.clone_iter().unwrap();
+            assert_eq!(iter_collect_forward(&mut cloned), want);
+            assert_eq!(iter_collect_backward(&mut cloned), want);
+        }
+
+        drop(snap);
+        drop(latest);
+        db.close().unwrap();
     }
 
     #[test]
