@@ -1,0 +1,10 @@
+[package]
+name = "furnacedb-raft"
+description = "FurnaceDB Raft consensus, simulator and TCP transport (Rust port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+furnacedb-kv = { path = "../furnacedb-kv" }

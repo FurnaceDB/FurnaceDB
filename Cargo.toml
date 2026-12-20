@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/furnacedb-kv", "crates/furnacedb-vec", "crates/furnacedb-txn", "crates/furnacedb-sql", "crates/furnacedb-raft", "crates/furnacedb-replication", "crates/furnacedb-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[profile.release]
+opt-level = 3

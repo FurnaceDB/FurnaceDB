@@ -1,0 +1,12 @@
+[package]
+name = "furnacedb-sql"
+description = "FurnaceDB SQL frontend and executor (Rust port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+furnacedb-kv = { path = "../furnacedb-kv" }
+furnacedb-txn = { path = "../furnacedb-txn" }
+furnacedb-vec = { path = "../furnacedb-vec" }
