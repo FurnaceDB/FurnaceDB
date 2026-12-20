@@ -1,10 +1,14 @@
-# Zig build artifacts
+# Go build artifacts
+/furnacedb
+/bin/
+*.test
+coverage.out
+*.prof
+
+# Test scratch databases
+test-*/
 .zig-cache/
 zig-out/
-zig-pkg/
-
-# Test scratch databases (created by `zig test` in repo root)
-test-*/
 
 # Editor / OS noise
 .vscode/

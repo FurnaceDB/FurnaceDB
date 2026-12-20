@@ -1,234 +1,179 @@
-# FurnaceDB (`furnacedb`)
+# FurnaceDB (`furnacedb`) — Go 版
 
-A Zig LSM key-value store with SQL, snapshot-isolated transactions, Raft
-consensus, and three replication protocols on top of the KV core — forked
-from `pebble-zig` (a Zig port of [cockroachdb/pebble](https://github.com/cockroachdb/pebble)),
-a LevelDB/RocksDB-inspired design. Written in zig-modern style (explicit
-allocators, unmanaged collections, `std.Io`).
+FurnaceDB 是一个用 **Go** 编写的 LSM-tree 键值存储，带 SQL、快照隔离事务、
+Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检索。
 
-> Rename note (thorough-rename policy): the project, module (`furnace`),
-> CLI (`furnacedb`), env seed (`FURNACE_SEED`), default merger
-> (`furnace.DefaultAppend`) and blob magic (`__furnace_blob1`) were all
-> renamed from their `pebble-*` predecessors. Databases written by
-> pebble-zig are **not** forward-compatible (blob handles and merger names
-> changed); SST numeric magic is unchanged.
+> 本仓库是原 Zig 版 FurnaceDB（原生 `std.Io`、手工 allocator、`src/kv/*.zig` 等）
+> 的 Go 完整移植。文件格式与协议格式保持兼容：WAL / SSTable / MANIFEST /
+> blob 记录 / SQL 行编码与向量键编码均可与原 Zig 实现双向读写（见「互操作验证」）。
+> `docs/`、`.algorithms/`、`.data-structures/` 与 `.commit/` 保留了原始设计手记
+> 与中文课程手册（历史内容中引用的 Zig 路径对应原参考实现）。
 
-Requires **Zig 0.16.0** (pinned; `minimum_zig_version = "0.16.0"`,
-CI uses the same stable release — nightlies get purged, don't track them).
+## 特性地图
 
-## Feature map
+- **KV 内核**：内部键（`user ++ trailer(seq+kind)`）、MemTable（默认跳表，
+  `Options.MemtableBackend` 可切红黑树）、32KB 块 CRC 帧 WAL、SSTable
+  （前缀压缩、Bloom filter、块 CRC、按需块读取 + 两槽 scratch 环、文件背衬
+  reader / `BlockIterator` 块游标）、7 层版本化 manifest、原子 batch、
+  eager/lazy k 路归并迭代器 + 快照、flush/压缩（leveled/range/universal/FIFO、
+  流式压缩、`subcompaction_concurrency` 并行子压缩）。
+- **可插拔策略**：Comparer、Merger（默认逗号追加 / 分号测试符）、块压缩
+  （None / Snappy / LZ4 / Zstd）、Block/File cache、前缀与表属性过滤、
+  blob 大值分离 + GC、`DeleteSized`。
+- **SQL**：词法/语法/执行器，DDL/DML、`JOIN..ON`、`GROUP BY`/`HAVING`、
+  聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
+  `UNIQUE` 二索引、`BEGIN`/`COMMIT`/`ROLLBACK`/savepoint、`SELECT … FOR UPDATE`。
+- **事务**：基于快照隔离的 MVCC，first-committer-wins 冲突检测、行锁、
+  schema 冲突检测、savepoint 部分回滚、最老快照版本 GC。
+- **向量检索**：`VECTOR(n)` 列、`l2_distance` / `cosine_distance` /
+  `inner_product`、`CREATE VECTOR INDEX … LISTS … NPROBE … METRIC … [QUANTIZE sq8]`、
+  `REINDEX INDEX`、IVF posting、SQ8 质心量化、精确 KNN 回退。
+- **分布式**：Raft（选举、日志复制、提交/apply、ReadIndex、快照、单步成员变更、
+  请求去重/转发、准入控制、TCP 真实传输 + 确定性模拟器）以及主备 / 链式 /
+  同步复制、epoch fencing、Riak 风格 ring 控制面（稳定 claim、两阶段成员变更、
+  偏好列表、quorum 策略、分页 handoff、hinted handoff、反熵摘要）。
+- **工程验证**：种子化 metamorphic 模型对拍、恶意输入电池、`kill -9`
+  crash-loop、固定真值向量与 Zig 数据库互操作测试。
 
-- **KV core**: internal keys (`user ++ trailer` with seq+kind), memtable
-  (skiplist default, red-black tree via `Options.memtable_backend`),
-  32KB-block CRC-framed WAL, SSTables (prefix compression, bloom filter, CRC),
-  7-level versioned manifest, atomic batches, merging iterators + snapshots,
-  flush/compaction (levelled/range/universal/FIFO, parallel subcompactions).
-- **把它当库用之外的东西**: pluggable merger, `DeleteSized`, indexed-batch
-  iteration, `DisableWAL`/`WALDir`/`ReadOnly`, file/block caches, prefix +
-  property-filtered iteration, blob value separation with GC,
-  Snappy/LZ4/Zstd block compression (Zstd via runtime `dlopen`).
-- **SQL**: lexer/parser/executor — DDL/DML, `JOIN`, `GROUP BY`, `EXPLAIN`,
-  `UNIQUE` secondary indexes, `BEGIN`/`COMMIT`/`ROLLBACK`, savepoints,
-  `SELECT … FOR UPDATE`.
-- **Transactions**: snapshot isolation with first-committer-wins conflicts,
-  oldest-snapshot version GC, schema-conflict detection.
-- **Distribution**: Raft consensus (election/replication/commit/ReadIndex,
-  snapshots, deterministic simulator **plus** real TCP transport), and
-  primary-backup / chain / sync replication over a shared journal.
-- **Proven, not promised**: seeded chaos tests, hostile-input fuzzing battery,
-  `kill -9` crash loop, metamorphic conformance runner.
+## 目录布局
 
-## Layout
-
-Source is split by feature block; each block only depends on blocks listed
-above it (`kv` <- `txn`/`sql`, `kv` <- `replication`/`raft` via the `KvStore`
-interface — see `src/kv/kv.zig`):
-
-LSM core (`src/kv/`):
-
-- `kv/keys.zig` — internal keys, sequence numbers, comparators
-- `kv/skiplist.zig`, `kv/rbtree.zig`, `kv/memtable.zig` (+ `kv/backend.zig` selector) —
-  mutable in-memory store with a pluggable ordered index (`Options.memtable_backend`:
-  skiplist default, red-black tree alternative; identical contract, invariant-checked)
-- `kv/wal.zig` — write-ahead log (32KB blocked, CRC-framed records)
-- `kv/sstable.zig` — sorted string tables (prefix compression, bloom filter, CRC,
-  on-demand block reads with scratch ring)
-- `kv/manifest.zig` — 7-level version metadata + atomic persistence
-- `kv/batch.zig` — atomic write batches (point/range/range-key/LogData ops)
-- `kv/iterator.zig`, `kv/db.zig` — merging iterators, snapshots, flush/compaction
-- `kv/compaction.zig` — pure file-building step (size-rolled SST images, chunking)
-- `kv/kv.zig` — `KvStore` interface + DB adapter + memory fake (the seam upper
-  layers program against instead of the concrete DB)
-- `kv/keyspan.zig` — range deletions + range keys
-- `kv/merger.zig` — pluggable merge operators (`Options.merger_name`)
-- `kv/blob.zig` — large-value separation + GC
-
-Compression (`src/kv/` too: `compression.zig` facade + `snappy`/`lz4`/`zstd`):
-
-- `kv/snappy.zig`, `kv/lz4.zig` — self-contained codecs with heap tables
-- `kv/zstd.zig` — runtime `dlopen` of system libzstd (no build-time dep);
-  without libc/libzstd it cleanly reports `UnsupportedCompression`
-
-Distribution (`src/raft/`, toydb-inspired):
-
-- `raft/raft_types.zig`, `raft/raft_message.zig`, `raft/raft_log.zig` — types, envelopes, log
-- `raft/raft_node.zig` — node state machine (election/replication/commit/ReadIndex,
-  exact-once reply routing, no-spurious-abdication voting)
-- `raft/raft_cluster.zig` — deterministic in-process harness (kill/restart/partition scripts)
-- `raft/raft_store.zig`, `raft/raft_persist.zig` — furnace-backed state machine + persistence
-- `raft/raft_codec.zig`, `raft/raft_net.zig` — wire format v1 + loopback TCP mesh
-  (length-prefixed frames, 64MB cap, reconnect; loss-tolerant by Raft design)
-
-Replication (`src/replication/`: `replication.zig` facade + `repl_core`/`chain`/`primary_backup`):
-
-- roles with live lookup, tiered reads, lag accounting, receipts, failover
-  preserving acknowledged writes; seeded chaos coverage
-
-SQL (`src/sql/`) + transactions (`src/txn/`):
-
-- `sql/sql_lex.zig`, `sql/sql_parse.zig`, `sql/sql_exec.zig` — SELECT/INSERT/
-  UPDATE/DELETE, DDL, JOIN, GROUP BY, EXPLAIN, three-valued logic
-- `txn/txn.zig` — snapshot-isolated transactions over the public API + SQL
-
-Infra, options, tests:
-
-- `kv/options.zig` — configuration leaf types (no DB imports)
-- `kv/comparer.zig`, `kv/events.zig`, `kv/vfs.zig` — comparer, listeners, VFS (disk + mem)
-- `kv/blockprop.zig`, `kv/filecache.zig`, `kv/filenames.zig` — properties, handle cache, names
-- `kv/util.zig` — varint, CRC32C, bloom filter, seeded RNG (`FURNACE_SEED`)
-- `kv/db_test.zig`, `sql/sql_test.zig` — integration tests (public API only)
-- `kv/metamorphic.zig` — deterministic seeded conformance vs a reference model
-- `src/hostile_test.zig` — hostile-input battery (truncation/garbage/overflow → `Corruption`, never panic/OOM)
-- `src/main.zig` — the `furnacedb` CLI (12 verbs, testable `run()`)
-- `src/root.zig` — library root (re-exports every block)
-
-## Build & test
-
-```sh
-zig build          # library + CLI -> zig-out/
-zig build test     # unit tests (leak-checked, 200+ cases)
-zig build check    # typecheck only
-zig build run      # run the CLI
-zig fmt --check src/ build.zig   # CI enforces this
-FURNACE_SEED=3 zig build test     # deterministic seed override (CI sweeps 1..6)
-./scripts/crash-loop.sh 10       # kill -9 loop, batch-prefix assertions
-python3 scripts/serve-docs.py    # docs site at http://127.0.0.1:8000/
+```
+kv/              package kv           LSM 核心（原 src/kv/*.zig 全部）
+vec/             package vec          向量编码/距离/SQ8/IVF（原 src/vec/*.zig）
+txn/             package txn          快照隔离事务（原 src/txn/txn.zig）
+sql/             package sql          SQL 词法/语法/值/表达式/执行器（原 src/sql/*.zig）
+raft/            package raft         Raft 类型/日志/状态机/持久化/模拟器/TCP 网络
+replication/     package replication  多副本协议/ring/hints（原 src/replication/*.zig）
+cmd/furnacedb/   package main         CLI（13 个动词，原 src/main.zig）
+kv/testdata/     Zig 真值向量与 Zig 生成的数据库夹具（跨语言互操作测试）
 ```
 
-CI (`.github/workflows/ci.yml`): `fmt` + `build test` + `build` on pinned
-Zig 0.16.0; `crash-loop.sh 10`; seed matrix 1–6.
+各包都有包文档（核心包在 `doc.go`，CLI 在 `main.go`），导出类型与主要 API
+带 godoc 注释；各文件顶部注明 `对应 Zig: <原文件>`，便于与历史设计文档双向对照。
 
-## CLI (12 verbs)
+## 构建与测试
 
-```sh
-./zig-out/bin/furnacedb put /tmp/demo hello world
-./zig-out/bin/furnacedb get /tmp/demo hello
-./zig-out/bin/furnacedb delete /tmp/demo hello
-./zig-out/bin/furnacedb scan /tmp/demo [prefix]
-./zig-out/bin/furnacedb compact /tmp/demo [start] [end]
-./zig-out/bin/furnacedb checkpoint /tmp/demo <dst>
-./zig-out/bin/furnacedb ingest /tmp/demo <file> [file...]
-./zig-out/bin/furnacedb verify /tmp/demo
-./zig-out/bin/furnacedb dump /tmp/demo
-./zig-out/bin/furnacedb bench /tmp/demo [n]
-./zig-out/bin/furnacedb check /tmp/demo
-./zig-out/bin/furnacedb sql /tmp/demo "SELECT * FROM t;"
-```
-
-## SQL quickstart
+要求 Go 1.25+（开发环境 Go 1.27）。唯一第三方依赖是
+`github.com/klauspost/compress`（纯 Go Zstd 编解码）。
 
 ```sh
-./zig-out/bin/furnacedb sql /tmp/sqldb "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
-./zig-out/bin/furnacedb sql /tmp/sqldb "INSERT INTO t VALUES (1, 7), (2, 14);"
-./zig-out/bin/furnacedb sql /tmp/sqldb "SELECT * FROM t WHERE v > 10 ORDER BY id;"
-./zig-out/bin/furnacedb sql /tmp/sqldb "BEGIN; UPDATE t SET v = 21 WHERE id = 1; COMMIT;"
-./zig-out/bin/furnacedb sql /tmp/sqldb "EXPLAIN SELECT * FROM t;"
+go build -o furnacedb ./cmd/furnacedb
+go test -count=1 ./...
+go test -race -count=1 ./...
+go vet ./...
+gofmt -l .                              # 必须无输出
+./scripts/crash-loop.sh 10              # 需要先构建 ./furnacedb
 ```
 
-Supports `JOIN … ON`, `GROUP BY`, `UNIQUE` indexes, savepoints,
-`SELECT … FOR UPDATE`. No subqueries/outer joins (see `docs/21-*`).
+`FURNACE_SEED=N` 可覆盖 metamorphic / hostile 测试的随机种子（CI 扫 1..6）。
 
-## Transactions
-
-Snapshot isolation over the public API (`src/txn/txn.zig`) and SQL:
-`BEGIN` takes a snapshot, writes buffer privately, `COMMIT` runs
-first-committer-wins conflict checks against everything committed after the
-snapshot. Later committer aborts and retries. Old versions are GC'd once no
-snapshot can see them. SI does **not** promise serializability (write skew
-is possible) — see `docs/22-*`.
-
-## Vectors (exact KNN + IVF index)
-
-`VECTOR(n)` columns store validated embeddings (finite-only, fixed dims);
-`l2_distance` / `cosine_distance` / `inner_product` accept columns or
-`'[..]'` literals, `NULL` propagates, mismatches fail loudly:
+## CLI（13 个动词）
 
 ```sh
-./zig-out/bin/furnacedb sql /tmp/vdb "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));"
-./zig-out/bin/furnacedb sql /tmp/vdb "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]');"
-./zig-out/bin/furnacedb sql /tmp/vdb "SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;"
-./zig-out/bin/furnacedb sql /tmp/vdb "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2 METRIC l2 NPROBE 1;"
-./zig-out/bin/furnacedb sql /tmp/vdb "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;"
+./furnacedb put <dir> <key> <value>
+./furnacedb get <dir> <key>
+./furnacedb delete <dir> <key>
+./furnacedb scan <dir> [prefix]
+./furnacedb compact <dir> [start] [end]
+./furnacedb checkpoint <dir> <dst>
+./furnacedb ingest <dir> <file> [file...]
+./furnacedb verify <dir>
+./furnacedb dump <dir>
+./furnacedb bench <dir> [n]
+./furnacedb vecbench <dir> [n]
+./furnacedb check <dir>
+./furnacedb sql <dir> <statement...>
 ```
 
-`CREATE VECTOR INDEX` trains seeded-deterministic IVF centroids over existing
-rows and maintains postings transactionally on every write. Matching
-`ORDER BY dist LIMIT` queries scan only `NPROBE` lists (see the `Vector IVF`
-plan); anything else — `DESC`, no `LIMIT`, metric mismatch, `DISTINCT` /
-`GROUP BY` / `FOR UPDATE` — falls back to the exact path with identical
-results. Bulk-load before indexing for best recall; centroids are immutable
-(no `REINDEX` yet). Layout: `src/vec/` (`vec_codec` + `vec_index`).
+## SQL 快速上手
 
-## Raft & replication
+```sh
+./furnacedb sql /tmp/sqldb "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
+./furnacedb sql /tmp/sqldb "INSERT INTO t VALUES (1, 7), (2, 14);"
+./furnacedb sql /tmp/sqldb "SELECT * FROM t WHERE v > 10 ORDER BY id;"
+./furnacedb sql /tmp/sqldb "BEGIN; UPDATE t SET v = 21 WHERE id = 1; COMMIT;"
+./furnacedb sql /tmp/sqldb "EXPLAIN SELECT * FROM t;"
+```
 
-Two transports, one node implementation (`inbox`/`outbox`/`tick` is
-transport-agnostic):
+支持 `JOIN … ON`、`GROUP BY`、`UNIQUE` 索引、savepoints、
+`SELECT … FOR UPDATE`、`EXPLAIN [ANALYZE]`。当前 SQL 子集不支持子查询、
+LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）。
 
-- **Deterministic simulator** (`raft_cluster.zig`): `tick`-driven, fully
-  reproducible — the primary tested path (election, replication,
-  kill/re-elect/restart, minority partition, snapshot catch-up, seeded chaos).
-- **Real TCP** (`raft_codec.zig` + `raft_net.zig`): loopback mesh covering
-  elect/replicate/read/failover/restart end to end; 64MB frame cap, so very
-  large snapshots don't fit yet; no membership changes/TLS/backoff (see
-  `.commit/1caac21-*`).
+## 事务
 
-Deliberate deltas vs toydb: counter `RequestID` with `reply_to` rewriting for
-exact-once local delivery; same-term claims step down instead of panicking;
-snapshots exist. Picking between Raft / chain / primary-backup:
-`docs/19-*` (shared journal, fail-stop assumption).
+`BEGIN` 固定快照，写操作先缓冲在事务镜像与 batch 中；`COMMIT` 对快照之后
+已提交的键做 first-committer-wins 冲突检查。提交失败/回滚自动释放快照；
+旧版本在无快照可见后由压缩 GC。写偏斜（write skew）在 SI 下仍可能发生。
 
-## Learning docs (start here if you're new)
+## 向量检索
 
-- `junior-backend-guide.html` — 7-stage junior-backend roadmap (stages, labs,
-  interview questions, graduation checklist), double-click to open.
-- `docs/` (30 files) — course-style handbook: internals, labs, Raft, SQL,
-  replication, crash forensics, FAQ.
-- `.commit/` (91 notes) — **one design note per commit**: why, rejected
-  alternatives, mechanism, bugs caught, verification, honest limits.
-- `.data-structures/` + `.algorithms/` — 22+18 handbook pages with maps.
-- `python3 scripts/serve-docs.py` — browsable site rendering every `.md`.
+```sh
+./furnacedb sql /tmp/vdb "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));"
+./furnacedb sql /tmp/vdb "INSERT INTO docs VALUES (1, '[0, 0]'), (2, '[3, 0]');"
+./furnacedb sql /tmp/vdb "SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;"
+./furnacedb sql /tmp/vdb "CREATE VECTOR INDEX iv ON docs (emb) LISTS 2 METRIC l2 NPROBE 1;"
+./furnacedb sql /tmp/vdb "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;"
+```
 
-Convention: every `git commit` gets a `.commit/<shorthash>-<slug>.md`
-explaining the design reasoning (see `.commit/README.md`).
+向量编码为 `dims u16 LE ++ dims × f32 LE`（仅有限值）；IVF posting 使用保留前缀
+`\x00__vec__/`，与普通 SQL/SST 数据隔离。`REINDEX INDEX` 重新训练质心（质心
+不可变，数据漂移后需重训）；支持质心 SQ8 量化（行级量化仍是后续工作）。
 
-## Scope notes (honest deltas vs upstream Pebble)
+## Raft 与复制
 
-- **File formats are original** (SST footer/magic, WAL batch encoding, MANIFEST
-  snapshot): databases are **not** interchangeable with Pebble or RocksDB files.
-- **Merge operators are pluggable** (`Options.merger_name`, default
-  comma-append); see `docs/pluggable-merger.md`. `DeleteSized` behaves as a
-  tombstone; its size is recorded in the WAL only (advisory, unused by GC
-  heuristics).
-- **Iterators are detached snapshots** built at `newIter` time; `setBounds`
-  only tightens (keys filtered at construction cannot come back).
-- **Mostly single-threaded**: subcompaction chunk builds run on Io workers
-  (deterministic ordered publish); no async flush. Block reads are hybrid:
-  point lookups decode at most two blocks via a scratch ring (open only
-  parses footer/filter/index); full scans still decode once via
-  `ensureEntries`; decoded blocks are intentionally **not** cached yet.
-- Supported extras beyond a minimal port: range-bounded `compact(start, end)`,
-  `DeleteSized`, indexed-batch iteration, `DisableWAL`/`WALDir`/`ReadOnly`,
-  Snappy/LZ4/Zstd table compression, blob value separation with GC,
-  universal/FIFO compaction styles, parallel subcompactions, file/block caches,
-  prefix + property-filtered iteration, SQL + SI transactions + UNIQUE indexes,
-  Raft + 3 replication protocols, crash/chaos/hostile test batteries.
+- Raft 节点实现（`raft/`）：确定性的 `tick` 驱动状态机 + 集群模拟器，以及真实
+  回环 TCP 传输（`raft_net.go`）、客户端协议、per-peer 发送队列、成员变更、
+  快照与持久化；提供 64MB 帧上限、连接重建等。
+- 复制协议（`replication/`）：共享 journal、repl_core、chain、primary_backup、
+  代际围栏（epoch）、ring 控制面与 hinted handoff。
+
+## 互操作验证（与原 Zig 版）
+
+Go 实现与原 Zig 实现共享文件格式，并通过固定真值与数据库夹具验证：
+
+- `kv/reference_vectors_test.go`：对照 Zig 生成的 `kv/testdata/zigvec/*.bin`，
+  逐字节比对 Wyhash、Bloom、Snappy、LZ4、WAL、Batch、Manifest、
+  SSTable（none/snappy/lz4）编码与解码。
+- `kv/zig_interop_test.go`：直接打开 Zig 生成的数据库夹具
+  `kv/testdata/zigdb`（SST + blob + range del + manifest），校验 `Get` /
+  迭代 / `CheckLevels`。
+- CLI 双向实测：Go CLI 建库写 SQL/向量索引/压缩，Zig CLI
+  `verify/scan/get/sql` 可读；反之亦然。
+
+## 与原 Zig 版的差异（诚实声明）
+
+- **内存管理**：Go GC 取代手工 allocator/deinit；所有切片/字符串由 Go 管理。
+- **错误模型**：zig error 集合映射为 Go `error` + 哨兵（`errors.Is`）；
+  缺失键返回 `kv.ErrNotFound`；`DB.Close() error` 返回持久化错误。
+- **API 惯用化**：`Options.Default()`/`ForTests()` → `DefaultOptions()`/`TestOptions()`；
+  `WriteOptions{}` 零值为 `Sync=false`，便捷方法（`Set` 等）默认同步落盘；
+  `IterOptions{}` 零值快照表示最新（需要显式快照 0 时设 `SnapshotSet=true`）。
+- **并发**：`DB` 用互斥锁保护内部状态，事件回调在解锁后同步派发，避免回调重入死锁。
+- **Zstd**：用纯 Go 实现（标准 zstd frame + 原版 varint 长度前缀），与系统
+  libzstd 的压缩字节不保证逐字节一致，但标准 frame 已验证可双向解码；Snappy/LZ4
+  编码逐字节与原版一致。无 libzstd 环境也可用。另：原 Zig 的 blob 读取端白名单
+  漏了 codec 2（zstd），Go 版已修复从而读写都支持 zstd blob；旧 Zig 二进制不能读
+  这种 blob 记录，其余格式（含 zstd 压缩的 SST block）双向兼容。
+- **少量增强 / 修复**：`GCBlobs` 还会按目录扫描清理任意编号的孤儿 blob；
+  `TableReader` 支持文件背衬与块游标；懒合并迭代器/流式压缩为本仓库
+  先前的优化方向（在 Go 版一并实现）；CLI `sql` 遇到多语句脚本
+  （如 `BEGIN; … COMMIT;`）会回退 `ExecScript`（原 Zig CLI 在这里会报
+  parse error）；Zstd 单条 blob 记录读取端补上 codec 2 支持。
+  另外修复了原实现若干一致性/健壮性问题：WAL 重放后的旧日志在 flush 时
+  一并清理（不再被后续重启重复重放）、无效 range-key 写入在落 WAL 前拒绝、
+  空区间 `DeleteRange` 不越界扫描、同批 `Set` + `DeleteRange` 正确遮蔽、
+  空 key 的懒迭代 `Prev`/`SeekLT(nil)`、eager 默认快照、关闭后 API 不再 panic、
+  raft 覆盖写持久化/恢复 `CommitIndex`/快照 base 校验、控制前缀键拒绝、
+  复制协议 reserved key 拒绝、TCP dial 不再持锁阻塞心跳、客户端超时、
+  Chain kill+rejoin 去重、Raft 模拟器/TCP 集群节点真正落盘等。
+- **文档**：原中文学习手册/设计手记保留原貌（历史 Zig 引用），本 README
+  描述 Go 仓库。
+
+## 范围说明
+
+- SST footer/magic、WAL batch 编码、MANIFEST 快照为 FurnaceDB 自定义格式
+  （与原 Zig 版一致，不与 Pebble/RocksDB 文件互换）。
+- 点查在内存 reader 上最多解两块（两槽 scratch 环）；扫描/压缩走
+  `BlockIterator` 逐块解码；解码块缓存尚未实现（与参考实现范围一致）。
+- `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
+- SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。
