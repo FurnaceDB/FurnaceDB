@@ -2589,19 +2589,23 @@ mod tests {
         let dir = TempDir::new("netrm");
         let base = alloc_port_base();
         let c = open_test_net_cluster(&dir, 3, base);
-        let lid = c.run_until_leader(30000).unwrap();
+        c.run_until_leader(30000).unwrap();
+        let lid = c.leader().expect("leader");
         let fid = first_node_not(3, lid);
-        let rm = c.propose_conf_remove(fid).unwrap();
-        c.wait_committed(rm.index, 30000).unwrap();
-        c.wait_applied(rm.index, 30000).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            let has = match current_leader_has_peer(&c, fid) {
-                Some(h) => h,
-                None => panic!("no leader after removal"),
-            };
-            if !has {
+            let has = current_leader_has_peer(&c, fid);
+            if has == Some(false) {
                 break;
+            }
+            if has.is_some() {
+                // Re-propose removal on each pumped round: under heavy load a
+                // leader change can overwrite the uncommitted conf entry's
+                // index with a noop. wait_committed(index)/wait_applied(index)
+                // then return Ok even though the voter was never removed, so
+                // check the real peer table and retry until it converges.
+                // Already-applied/in-flight/no-leader errors are expected.
+                let _ = c.propose_conf_remove(fid);
             }
             c.pump_all().unwrap();
             thread::sleep(Duration::from_millis(2));
