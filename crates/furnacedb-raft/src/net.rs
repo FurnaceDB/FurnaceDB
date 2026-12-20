@@ -2607,11 +2607,12 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(current_leader_has_peer(&c, fid), Some(false));
-        let p = c.propose(&encode_set(b"rk", b"rv")).unwrap();
+        let p = propose_with_retry(&c, &encode_set(b"rk", b"rv"), 30000);
         c.wait_committed(p.index, 30000).unwrap();
         c.wait_applied(p.index, 30000).unwrap();
         c.kill(fid).unwrap();
-        assert!(c.leader().is_some());
+        let leader = c.run_until_leader(30000).unwrap();
+        assert_ne!(leader, fid);
     }
 
     #[test]

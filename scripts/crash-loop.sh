@@ -52,6 +52,20 @@ for ((i = 1; i <= ITERS; i++)); do
     # past this point — that is the crash point the assertions assume.
     kill -9 -- -$WPID 2>/dev/null
     wait $WPID 2>/dev/null
+    # SIGKILL is asynchronous: `wait` only reaps the loop subshell, while its
+    # in-flight `$BIN sql` child (same process group) can still be exiting on
+    # a loaded runner. Wait for the whole group to vanish before verify opens
+    # the directory; otherwise the dying writer and verify can race on the
+    # fixed MANIFEST.tmp name / CURRENT rewrite and fail with ENOENT.
+    for ((w = 0; w < 500; w++)); do
+        if ! kill -0 -- -$WPID 2>/dev/null; then
+            break
+        fi
+        sleep 0.01
+    done
+    if kill -0 -- -$WPID 2>/dev/null; then
+        fail "iter $i: writer process group survived SIGKILL"
+    fi
 
     "$BIN" verify "$DIR" >/dev/null || fail "iter $i: verify failed"
     "$BIN" sql "$DIR" "SELECT id, v FROM t ORDER BY id;" > /tmp/crashrows.txt \
