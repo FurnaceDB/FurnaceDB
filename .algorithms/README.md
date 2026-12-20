@@ -1,67 +1,100 @@
-# 算法地图：18 种算法/机制索引（初学者友好）
+# 算法地图：18 种机制，一张 FurnaceDB 城市交通图
 
-> 中文，比喻开场、技术收尾，每篇独立可读。行号漂移时一律以符号名为准。
-> 风格对齐 `docs/README.md`、`docs/00-总览-七层图书馆.md`、`.commit/README.md`。
+> 把“数据库怎么跑起来”拆成 18 条可以单独步行参观的路线：每篇先用生活比喻带路，
+> 再落到 **Rust 源码**、数据结构图、复杂度与可复现实验。第一次来建议先读 §地图总表
+> 和 §三条路线；每篇结尾都有自测与误区，读完能讲给别人听才算真的读过。
 
-## 地图总表（输入→输出 / 复杂度 / 源码 / 对应 commit）
+## 0. 先认识这座城市（Rust 工作区速览）
 
-| # | 篇（★=必会面试题） | 解决什么（输入→输出） | 复杂度/代价 | 核心源码（符号为准） | 关键 commit |
+FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线：
+
+| crate | 城市里的角色 | 核心入口（以源码符号为准） |
+|---|---|---|
+| `furnacedb-kv` | 地基仓库：LSM、WAL、SST、manifest、blob、keyspan、迭代器 | `DB::open/apply/get/new_iter/flush/compact`、`TableReader`、`LazyIterator` |
+| `furnacedb-vec` | 向量度量与 IVF/SQ8 工具箱 | `encode/decode_view`、`Metric`、`train/assign/nearest_lists` |
+| `furnacedb-txn` | 快照隔离事务协调员 | `Txn::begin/get/set/commit/rollback`、`savepoint` |
+| `furnacedb-sql` | SQL 翻译官 + 执行器 + 查询计划 | `SQL::new/exec/query/exec_script`、`Value`、`ResultSet` |
+| `furnacedb-raft` | 分馆选馆长与抄书网络 | `Node`、`RaftLog`、`Cluster`、`NetNode`、`Client` |
+| `furnacedb-replication` | 多种送货协议与一致性哈希环 | `ChainCluster`、`PBCluster`、`Replication`、`Ring`、`hints` |
+| `furnacedb-cli` | 13 个动词的终端驾驶舱 | `furnacedb put/get/scan/compact/checkpoint/ingest/verify/dump/bench/vecbench/check/sql` |
+
+> 本目录文章的主源码路径统一写成 `crate/...:符号`（例如
+> `crates/furnacedb-kv/src/db.rs:DB::new_iter`）。**行号会漂移，符号名和路径才是
+> 地图坐标**；如果某段比喻与代码冲突，以代码为准并顺手修文档。
+
+## 地图总表（输入→输出 / 复杂度 / Rust 源码 / 关键设计演进）
+
+| # | 篇（★ = 面试/排障高频） | 一句话（输入→输出） | 复杂度或代价 | 核心 Rust 源码（符号为准） | 关键演进 / 提交 |
 |---|---|---|---|---|---|
-| 1 | ★ `lsm-path.md` 城市大脑 | put/get→持久有序KV；crash→前缀恢复 | 写 O(log n)+WAL；读 O(层×log)；恢复 O(WAL) | `src/kv/db.zig:DB.open/get/flush/checkLevels/buildChunkFiles/publish` + `src/kv/rbtree.zig:RBTree`（可选后端） | `68f5aed, b7ec730, e4c6e03` |
-| 2 | ★ `compaction.md` 理架 | 乱层→有序层；区间→小手术 | 归并 O(n log n)；range 只付区间 | `src/kv/db.zig:compact/compactLevelRange/emitParallel/publishBuiltFiles` | `e4c6e03, 723bf33` |
-| 3 | ★ `wal-recovery.md` 黑匣子 | 操作→帧+CRC；kill-9→前缀重放 | 恢复 O(WAL)；sync 一次 fsync | `src/kv/wal.zig:WalWriter.addRecord/sync/readRecords` | `f74f507, 4db914b` + `scripts/crash-loop.sh` |
-| 4 | `ondemand-read.md` 懒开书 | key→块内二分；扫→ensure快道 | 点查 O(log块+log内)；内存 O(2块) | `src/kv/sstable.zig:TableReader.open/ensureEntries/scratch` | `c64527f` |
-| 5 | ★ `prefix-coding.md` 省纸术 | 有序key→shared/varint | 查 O(logR+16)；`restart=16` | `src/kv/sstable.zig:restart_interval` + `src/kv/util.zig:encodeUvarint/decodeUvarint` | `104d6f2, f74f507` |
-| 6 | `compression.md` 打包术 | 块→更小块 | Snappy快/LZ4中/Zstd最瘪；1GB封顶 | `src/kv/compression.zig` + `snappy/lz4/zstd.zig:encode/decode/dlopen` | `870ba01, 5e1dbca, 104d6f2` |
-| 7 | ★ `crc.md` 火漆印 | 数据→masked_crc；脏→Corruption | O(n) hash，可忽略 | `src/kv/util.zig:crc32c/maskCrc/checkedSlice` | `f74f507, 1caac21` |
-| 8 | ★ `raft.md` 选馆长抄书 | 命令→多数复制提交；加/减分馆；客户端接单去重 | 写 1RTT多数派；读 ReadIndex；成员单步；重试查表 O(1) | `src/raft/raft_node.zig:Node.tick/propose/proposeConfChange/onClientRequest` + `src/raft/raft_net.zig:NetNode/Client` | `6dddbe5, dcdba66, f74f507, d5c22dd, fba38b9, 62ab5c5, 984b230, 3b8f473, ca2d80d` |
-| 9 | ★ `chaos.md` 导演排练 | seed+故障→收敛+metrics | 秒~分钟；seed1..6矩阵；逻辑毫秒钟 | `src/kv/util.zig:testSeed` + `Cluster.tick/tickN`（`tick(now_ms)`） | `d5c22dd, aab5739, 104d6f2, 62ab5c5` |
-| 10 | `hostile.md` 脏水 | 脏输入→Corruption（不panic） | 毫秒~秒；300轮变异 | `src/hostile_test.zig` + `decodeUvarint/open` | `104d6f2, 496680d` |
-| 11 | `replication-protocols.md` 送货选型 | 写→Receipt；读分级；代际防僵尸 | 主备1主/链O(链长)/同步双确认；围栏查代际 O(1) | `src/replication/repl_core.zig:Journal/Op.epoch` + `chain/replication/primary_backup` | `680e19e, 998307f, dd23013` + `docs/18,19` |
-| 12 | `tcp-codec.md` 信封礼仪 | Envelope→u32 len+载荷（大包分片）；客户端接单 | 编解码 O(n)；64MB封顶；队列有界 | `src/raft/raft_codec.zig:encode/decode/chunkEncode` + `src/raft/raft_net.zig:NetNode/Client` | `1caac21, fd1e46e, 984b230, 3b8f473, ca2d80d` |
-| 13 | ★ `txn-si.md` 快照隔离 | 读写集→原子提交/abort | 冲突检查 O(写集) | `src/txn/txn.zig:Txn/savepoint` + `src/kv/db.zig:hasConflict/tryLock` | `ab7f6f0, a355461, 8b69c1e` |
-| 14 | `sql.md` 三段式 | SQL串→行；向量 KNN（精确/IVF） | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d)/候选窄化 | `src/sql/sql_lex/parse/exec/value/eval/scope.zig` + `src/vec/vec_codec/vec_index.zig` | `496680d, 9308f35, d3e9d10, 9b26bae, 53bc324, 58cf3b0` + `docs/21,24` |
-| 15 | `ring-vnode.md` 信箱墙与管家 | key→格主/preflist；成员变→搬家计划 | 查格 O(1)；搬家 O(P)；quorum O(1) | `src/replication/ring.zig:Ring/planHandoff/Quorum/Coverage` + `hints.zig` + `kv.zig:scanPage` | `c6d50a5, fb06d06, db978fd` |
-| 16 | `vector-search.md` 近似检索 | 表+距离ORDER+LIMIT→Top-K | 精确 O(n×d)；IVF O(候选×dims) | `src/sql/sql_exec.zig:planVectorUse/topKSelect` + `src/vec/vec_index.zig:nearestLists` | `55a3dbe, 9b26bae, 779f1ce, 9633121` + `docs/24` |
-| 17 | `topk-select.md` 有界堆 | n行+ORDER+LIMIT k→前k有序 | O(n log k) 时间 O(k) 堆 | `src/sql/sql_exec.zig:topKSelect/siftDownIdx` | `779f1ce, 58cf3b0` |
-| 18 | `raft-aux.md` 去重准入背压 | 重试→去重回放；超大→拒绝；满队→丢老保新 | 查表 O(1)；队列 O(1) | `src/raft/raft_node.zig:dedupBegin/appendAndReplicate` + `src/raft/raft_net.zig:SendQueue` | `fba38b9, 984b230, ca2d80d` |
+| 1 | ★ [lsm-path.md](lsm-path.md) 城市大脑 | put/get→持久有序 KV；kill-9→前缀恢复 | 写 O(log n)+WAL；读 O(层×log块)；恢复 O(WAL) | `crates/furnacedb-kv/src/db.rs:DB::open/apply/get/flush`、`memtable.rs`、`wal.rs`、`compact` | 原 Zig `68f5aed`；Rust 移植 `fbaf754`；无 panic 与关闭语义收紧 |
+| 2 | ★ [compaction.md](compaction.md) 闭馆理架 | L0 乱书→L1–L6 有序书；range/universal/FIFO/并行子压缩 | 归并 O(n log n)；流式 FileRoller 控制峰值内存 | `compaction.rs:FileRoller/BuildOptions/build_chunk_files`、`db.rs:scan_compaction_survivors/compact_level_streaming_locked` | 原 Zig `e4c6e03/723bf33`；Rust 流式扫描+失败清暂存 `fbaf754` |
+| 3 | ★ [wal-recovery.md](wal-recovery.md) 黑匣子 | 写操作→32KB 分块 CRC 帧；崩溃→只重放完整前缀 | 恢复 O(WAL 大小)；每次 sync 一次 fsync | `crates/furnacedb-kv/src/wal.rs:WalWriter/read_records/read_file_records`、`db.rs:DB::open` | 原 Zig `f74f507`；Rust `fbaf754` + `scripts/crash-loop.sh` 10/10 |
+| 4 | [ondemand-read.md](ondemand-read.md) 按页抽书 | 点查→footer/filter/index 定位，只解当前块；懒扫描按块归并 | 点查 O(log块+log块内)；内存 O(当前块) | `table_reader.rs:TableReader/BlockIterator`、`lazy_iter.rs:LazyIterator`、`merge_iter.rs:MergeIter` | 原 Zig `c64527f` + PR #1；Rust 移植 `fbaf754`；/proc/self/fd 重开 `c2c5a15` |
+| 5 | ★ [prefix-coding.md](prefix-coding.md) 省纸术 | 有序 key→shared/non_shared/varint 前缀压缩 | 顺序解码 O(块字节)；块内对解码 keys 二分 O(log m)（restart 表保留格式兼容，不直接跳读） | `crates/furnacedb-kv/src/sstable.rs:TableBuilder/decode_block`、`util.rs:append_uvarint/decode_uvarint` | 原 Zig `104d6f2/f74f507`；Rust 数学边界防溢出、hostile 拒绝 |
+| 6 | [compression.md](compression.md) 打包术 | 块/大值→更小字节块 | Snappy 快、LZ4 均衡、Zstd 更瘪；解压封顶 1GB | `compression.rs`、`snappy.rs`、`lz4.rs`、`zstd.rs` | 原 Zig `5e1dbca`；Rust 用 `zstd` crate（标准 frame）+ 纯 Rust 其余；`fbaf754` |
+| 7 | ★ [crc.md](crc.md) 火漆印 | 字节→masked CRC32C；篡改→`Corruption` | O(n) 位运算，常数小 | `crates/furnacedb-kv/src/util.rs:crc32c/mask_crc/checked_slice`、`wal.rs`、`sstable.rs` | 原 Zig `f74f507`；Rust `get_*_le` 越界返回 `None` |
+| 8 | ★ [raft.md](raft.md) 选馆长抄书 | 命令→多数派任期日志提交；单步成员变更；ReadIndex 线性读 | 写 1 个多数派往返；读 ReadIndex；心跳 30ms（测试可调） | `raft/node.rs:Node`、`log.rs:RaftLog`、`cluster.rs:Cluster`、`net.rs:NetNode/NetCluster` | 原 Zig `6dddbe5`→`ca2d80d`；Rust `fbaf754`；快照后缀清理、移除节点 Campaign 忽略 `807fb27` |
+| 9 | ★ [chaos.md](chaos.md) 导演排练 | seed+kill/isolate/heal→确定性收敛+metrics | 秒级到分钟级；种子矩阵 1..6 | `crates/furnacedb-raft/src/cluster.rs:cluster_chaos_converges_with_metrics`、`crates/furnacedb-kv/src/util.rs:test_seed` | 原 Zig `d5c22dd`；Rust 种子矩阵修正 harness `fbaf754`；`FURNACE_SEED=1..6` |
+| 10 | [hostile.md](hostile.md) 脏水测试 | 截断/位翻转/垃圾字节→`Corruption`，绝不 panic | 毫秒到秒；全偏移截断电池 | `crates/furnacedb-kv/src/{wal,sstable,manifest,blob,table_reader}.rs` 的 hostile 单测 | 原 Zig `104d6f2`；Rust 清理非测试 unwrap/expect + 属性测试 `fbaf754` |
+| 11 | [replication-protocols.md](replication-protocols.md) 送货选型 | 写→回执；读分级；旧主→代际围栏拒绝 | 主备 1 主多从；链式按链长；围栏查代际 O(1) | `repl_core.rs:Journal/Op/Protocol`、`chain.rs:ChainCluster`、`primary_backup.rs:PBCluster`、`replication.rs:Replication` | 原 Zig `680e19e/998307f/dd23013`；Rust 真实 DB 落盘、reserved key 拒绝 `fbaf754` |
+| 12 | [tcp-codec.md](tcp-codec.md) 信封礼仪 | 消息→u32 长度帧；大包分块；客户端转发去重 | 编解码 O(n)；64MB 帧上限；发送队列有界 | `crates/furnacedb-raft/src/codec.rs:encode_envelope/decode_envelope/chunk_encode/Assembler`、`net.rs:SendQueue/Client` | 原 Zig `1caac21/984b230`；Rust `fbaf754` + 墙钟测试稳定 `6a0ad94` |
+| 13 | ★ [txn-si.md](txn-si.md) 快照隔离 | 读写集→原子提交或冲突 abort；savepoint 局部回滚 | 冲突检查 O(写集/范围扫描) | `crates/furnacedb-txn/src/lib.rs:Txn`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn` | 原 Zig `ab7f6f0/a355461`；Rust `commit(self)`+RAII Drop、原子校验 `fbaf754` |
+| 14 | [sql.md](sql.md) 三段式翻译官 | SQL 串→词法/语法/作用域/求值/执行；向量 KNN | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d) 或 IVF 候选 | `crates/furnacedb-sql/src/{lex,parse,scope,eval,exec,select,value}.rs` | 原 Zig `496680d/9308f35/53bc324`；Rust AST 枚举化、signed-zero/SQ8 修复 `fbaf754` |
+| 15 | [ring-vnode.md](ring-vnode.md) 信箱墙与管家 | key→格主/preflist；成员变更→分页搬家；失败→hints | 查格 O(1)；搬家 O(P)；quorum O(1) | `crates/furnacedb-replication/src/ring.rs:Ring/Move/Coverage/Quorum`、`hints.rs` | 原 Zig `c6d50a5/fb06d06/db978fd`；Rust 稳定 claim/分页 handoff `fbaf754` |
+| 16 | [vector-search.md](vector-search.md) 近似检索 | 表+距离 ORDER+LIMIT→Top-K；IVF/SQ8 候选窄化 | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/{codec,index}.rs`、`crates/furnacedb-sql/src/select.rs` | 原 Zig `9b26bae/779f1ce`；Rust 位级对拍、SQ8 解码质心回填 `fbaf754` |
+| 17 | [topk-select.md](topk-select.md) 有界堆 | n 行+ORDER BY+LIMIT k→前 k 有序 | O(n log k) 时间、O(k) 堆 | `crates/furnacedb-sql/src/select.rs:top_k_select/less_idx`、`order_compare` | 原 Zig `779f1ce/58cf3b0`；Rust 稳定排序与 NULL/类型序一致 `fbaf754` |
+| 18 | [raft-aux.md](raft-aux.md) 去重准入背压 | 重试→去重应答；超大命令→拒绝；满队→丢旧保新 | 去重/队列查表 O(1)；命令 O(n) 校验 | `crates/furnacedb-raft/src/node.rs:Node::propose/propose_conf_change/dedup`、`net.rs:SendQueue` | 原 Zig `fba38b9/ca2d80d`；Rust 防御式解析 + 有界队列 `fbaf754` |
 
-★ 必会面试题（8 个）：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法论、SI 事务、WAL 恢复。
+★ 面试与排障高频 8 篇：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法、SI 事务、WAL 恢复。
 
-## 三条路线
+## 三条学习路线（按目标挑路，不必从第 1 篇硬啃）
 
-### A. 单机引擎（第 1–2 周：数据结构+OS）
+### 路线 A：单机引擎（第 1 周：数据结构 + OS）
 
 ```
-lsm-path → wal-recovery → crc → prefix-coding → ondemand-read → compression → compaction → sql → topk-select
+lsm-path → wal-recovery → crc → prefix-coding → ondemand-read → compression → compaction → topk-select → sql
 ```
 
-- 产出：能画 put/get 全路径，能讲 flush/compaction 区别，能算读写放大。
-- 实验：`zig build test` + `put/get/verify/compact` + `crash-loop.sh 3`。
-- 对应 `docs/00,03,04,05,07,08` + Lab2/3。
+- **产出**：能白板画 `put/get/flush/compact/recover` 全路径；能解释读写放大与块缓存。
+- **动手**：`cargo test -p furnacedb-kv --lib`、`./target/release/furnacedb put/get/verify/compact`、崩溃循环。
+- **配套故事**：`../docs/00-总览-七层图书馆.md`、`../docs/03-WAL-黑匣子.md`、`../docs/04-SSTable-压缩饼干.md`、`../docs/07-DB-城市大脑.md`、`../docs/17-实验手册-四个Lab.md`。
 
-### B. 分布式（第 4 周：分布式系统）
+### 路线 B：分布式（第 2 周：共识 + 复制 + 工程）
 
 ```
 raft → raft-aux → tcp-codec → replication-protocols → ring-vnode → chaos → wal-recovery（前缀性回看）
 ```
 
-- 产出：能讲多数派/任期/ReadIndex，能选主备vs链式，能画 key→格主→preflist，能用 seed 复现分区。
-- 实验：`zig test src/raft/raft_cluster.zig src/raft/raft_net.zig src/replication/chain.zig` + `TEST_SEED=1..6` 矩阵。
-- 对应 `docs/09,13,18,19,23` + Lab4。
+- **产出**：能讲清 term/log/commit/apply、ReadIndex、成员变更；能比较主备/链式/同步；能画 key→环上格主→preflist。
+- **动手**：`cargo test -p furnacedb-raft --lib`、`cargo test -p furnacedb-replication --lib`、`FURNACE_SEED=1..6 cargo test --workspace`。
+- **配套故事**：`../docs/09-Raft-选馆长抄书.md`、`../docs/13-Raft深水区-日志与沙盘.md`、`../docs/18-主从复制-一主多从.md`、`../docs/19-多种复制算法-怎么选.md`。
 
-### C. 测试质量（全程：工程素养）
+### 路线 C：正确性与测试工程（贯穿全程）
 
 ```
-crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（checkLevels）
+crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verify/check）
 ```
 
-- 产出：能写全偏移截断电池，能讲“未知即腐败/尾多一字节即腐败”，能用 metrics 断言收敛。
-- 实验：`zig test src/hostile_test.zig src/kv/util.zig src/kv/wal.zig` + 脏包手搓。
-- 对应 `docs/20,17` + 全 Lab。
+- **产出**：会给解码器写“未知即腐败、尾多字节即腐败”的 hostile 电池；会用种子和 metrics 断言收敛；能用 kill -9 验证原子批前缀性质。
+- **动手**：`cargo test --workspace`（debug + release）、`FURNACE_SEED=1..6 cargo test --workspace`、`BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10`。
 
-## 怎么用
+## 源码与文档怎么对照
 
-- 每篇 8 节固定结构：比喻→为什么→怎么做（图+表）→源码→演进→动手玩→自测→误区扩展。
-- 引用格式 `src/xx.zig:符号名`，行号仅参考，漂移后以符号名检索为准；比喻与代码冲突时删比喻。
-- 先走总表找“输入输出”，再按路线读 3–4 篇，最后做每篇“动手玩”与“自测 3 问”。
+- **Rust 源码是唯一事实来源**：每篇 §4 用 `crate/路径:符号` 标出类型/方法/不变量，行号不写入正文（避免漂移）。
+- **每篇固定 8 节**：生活比喻 → 为什么 → 怎么做（图/表/代价）→ 源码实现 → 演进 → 动手玩 → 自测（折叠答案）→ 误区与扩展。
+- **证据链**：设计取舍与历史原因查 `../.commit/`（文件名是 `<短hash>-slug.md`）；原始 Zig 故事保留在 `../docs/`，命令以本 README 的 Cargo/CLI 命令为准。
+- **当前验证基线**：全工作区 438 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
+- **写文档的约定**：比喻服务于理解，不替代代码；发现文档与符号不符时，以 Rust 源码为准并更新文档。
+
+## 一页纸速查：把 FurnaceDB 当一个“七层图书馆”
+
+```
+ 写入 → WAL(小票) → MemTable(黑板，默认跳表/可选红黑树) → flush → L0(乱书架)
+                                                             ↓ compact（流式归并 / FileRoller）
+ 读取 ← MemTable → L0 → L1..L6（每层二分；Bloom/缓存剪枝） ← Manifest(七层地图)
+ 恢复 ← CURRENT/MANIFEST + WAL 前缀重放 → 重建黑板 → 继续服务
+ 分布式 ← Raft(选馆长/抄日志/ReadIndex/快照) + 复制协议(主备/链式/同步) + Ring(格主/搬家/hints)
+ 查询 ← SQL(词法→解析→作用域→求值→执行) + 向量 IVF/SQ8 + 快照隔离事务
+```
+
+继续读：[数据结构地图](../.data-structures/README.md) · [七层图书馆总览](../docs/00-总览-七层图书馆.md) · [设计手记索引](../.commit/README.md)

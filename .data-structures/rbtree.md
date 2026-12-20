@@ -1,120 +1,168 @@
-# 红黑树：给内存黑板换一副自我平衡的骨架
+# 严格调平的书架：红黑树如何做 MemTable 的最坏 O(log n) 备选
 
-> 一句话：它是 MemTable 的**可选有序索引**（跳表的替代后端），像一棵戴红黑袖标、自己保持平衡的二叉搜索树；源码在 `src/kv/rbtree.zig`（`RBTree/Node/Color/put/insertFixup/checkInvariants`），切换开关 `Options.memtable_backend = .rbtree`，落地于 `1626c68`。（行号漂移，以符号名为准）
+> 一句话：`crates/furnacedb-kv/src/rbtree.rs` 的 `RBTree` 是 `MemTable` 的可选有序后端（`MemtableBackend::RbTree`），用竞技场 `Vec<RbNode>` + 下标实现 CLRS 式插入修复，保证最坏 O(log n)，并提供 `check_invariants() -> Result<()>` 在线体检；默认后端仍是跳表。（符号以源码为准）
 
 ## 1 生活比喻
 
-图书馆把新书插进书架：规矩很简单——左边的书比中间小，右边的比中间大。可如果每天来的书都越来越大，所有书都会堆到右边，书架变成一条长队，找一本书要走到头（这就是普通 BST 退化成链表）。红黑树给每本书夹一个红或黑的袖标，并约定：红书不能挨着红书、从任何一格出发走到尽头，路过的黑袖标一样多。谁坏了规矩，管理员就做一两次“整架挪位”（旋转）再换个袖标颜色。代价是插入时多几步整理，收益是**任何一次查找最多只走两倍于最短路径的步数**——书架永远不会变成长队。
+图书馆把新书插进书架，规矩是“左边比中间小、右边比中间大”。可如果每天来的书越来越大，所有书都堆到右边，书架会退化成一条长队（普通二叉搜索树最坏 O(n)）。红黑树给每本书夹一枚红或黑的袖标，并立下五条馆规：红书不能挨着红书、从任何一个位置走到叶子，路过的黑袖标数量必须相同；根节点必须戴黑袖标；空叶子也算黑；每本书非红即黑。谁坏了规矩，管理员就做一两次“整架挪位”（旋转）再换几枚袖标。
 
-MemTable 的“书架骨架”默认是跳表（给链表修高速公路，见跳表篇），红黑树是可选的另一副骨架：换骨架，不改“新盖旧、按内部键排序”的馆规。
+插入时多花几步整理，换来的是**任何查找最多走两倍于最短路径的步数**——书架永远不会变成长队。MemTable 的黑板默认用跳表（给链表修高速公路），红黑树是另一副骨架：换了骨架，“新盖旧、按内部键排序、墓碑遮蔽、merge 链语义”这些馆规一字不改。因为 MemTable 只增不删（旧版本靠 flush + compaction 清理），这棵树只需要插入与替换值，不需要实现红黑树的删除分支——这也是它比教科书版本短得多的原因。
 
 ## 2 为什么需要它
 
-跳表的 O(log n) 是**期望值**，靠固定种子的 xorshift 掷骰子决定塔高；最坏情况理论上会退化（概率极低，但存在），而且每个节点都要背 `next[12]` 指针数组和一份 PRNG 状态。红黑树把风险清零：
+跳表的 O(log n) 是**期望值**：塔高由固定种子 xorshift 掷出，理论上存在退化到最坏情况的概率（虽然极低），且每个节点都背着 `next[12]` 下标数组与一份 PRNG 状态。红黑树把这两笔账清掉：
 
-- **最坏 O(log n) 保证**：树高 ≤ 2·log₂(n+1)，不靠运气；
-- **每节点 3 个指针**（left/right/parent），没有 12 格塔数组；
-- **无随机状态**：行为完全由输入顺序决定，调试时可复现到节点级。
+- **最坏 O(log n) 保证**：树高 ≤ 2·log₂(n+1)，完全由红黑性质和黑高决定，与输入顺序无关；
+- **每节点 3 个链接**（left/right/parent）加 1 个颜色位，没有 12 格塔数组；
+- **完全确定性**：没有随机状态，同样输入序列得到同一棵树形，调试可复现到节点级；
+- **行为与跳表逐项一致**：同一套 `put/get/is_shadowed/iterator` 契约，由 `MemTable` 统一分派。
 
-代价也诚实写在脸上：旋转 + 变色的实现复杂度高于跳表；范围扫描靠 `successor` 中序走，没有跳表底层链表那么“顺脚”。所以本仓库**默认跳表、提供红黑树开关**，让两种“随机平衡 vs 严格平衡”的取舍都能在真实引擎里跑一跑。对应提交：`1626c68`（新增后端 + 双后端一致性测试，默认行为零变化）。
+代价也如实摆出：旋转 + 变色代码比跳表长；范围扫描靠 `successor` 中序遍历，没有跳表底层链那么直白。所以本仓库默认 `SkipList`，用 `Options::memtable_backend` 把选择权交给使用者与实验者。原始设计见 `1626c68`（Zig 版新增红黑树后端并接入 `MemTable`；历史细节见第 5 节）。
 
 ## 3 长什么样
 
 ```
             [b] M
-           /      \
-       [r] G       [r] T
-       /   \          \
-    [b] C  [b] P      [b] X        [b]=黑节点, [r]=红节点
+           /     \
+       [r] G      [r] T
+       /   \         \
+    [b] C  [b] P     [b] X        [b]=Black  [r]=Red
 
-五条红黑性质（CLRS）：
-1. 每节点非红即黑
-2. 根必黑
-3. 空叶（null）算黑
-4. 红节点的孩子必黑（红红不相邻）
-5. 任一节点到其所有叶子的路径上，黑节点数相同（黑高一致）
-⇒ 最长路径 ≤ 2 × 最短路径，树高 ≤ 2·log₂(n+1)
+CLRS 五条性质（`RBTree::check_invariants` 逐条核对）：
+1. 每个节点非红即黑（RbColor::{Red, Black}）
+2. 根节点必须为 Black，父指针为 None
+3. 空叶子（None）视为 Black，黑高为 1 的基线
+4. 红节点的左右孩子都必须为 Black（无红红相邻）
+5. 任一节点到其所有后代叶子的路径黑节点数相同（黑高一致）
+⇒ 最长路径 ≤ 2 × 最短路径 ⇒ 树高 ≤ 2·log₂(n+1)
 ```
 
-字段表（`Node` / `RBTree`，以符号名为准）：
+底层用竞技场存节点，`Option<usize>` 是“可能为空的孩子/父链接”：
 
-| 字段 | 含义 |
-|---|---|
-| `Node.key` / `Node.value` | 编码后内部键（owned） / opaque 值（墓碑为空，owned） |
-| `Node.color` | `.red` 或 `.black` |
-| `Node.left/right/parent` | 左右孩子与父指针（三指针，无塔数组） |
-| `RBTree.root/len/approx_size` | 树根、版本总数、字节估算（用于判 flush） |
+```
+nodes: Vec<RbNode>                  // 只 push，不在中间搬移
+  RbNode { key: Vec<u8>, value: Vec<u8>, color: RbColor,
+           left: Option<usize>, right: Option<usize>, parent: Option<usize> }
+root: Option<usize>                 // 根部下标
+len: usize                          // 版本节点数
+approx_size: usize                  // key+value+RB_NODE_OVERHEAD 累加
+```
+
+| 字段/类型 | 定义 | 含义 |
+|---|---|---|
+| `RbColor` | `pub enum RbColor { Red, Black }` | 节点颜色 |
+| `RbNode` | `{ key, value: Vec<u8>, color, left/right/parent: Option<usize> }` | 私有节点；key/value owned |
+| `RBTree.nodes` | `Vec<RbNode>` | 竞技场；节点下标稳定 |
+| `RBTree.root` | `Option<usize>` | 根节点下标，空树为 `None` |
+| `RBTree.len` | `pub usize` | 版本节点数（同编码键替换不增加） |
+| `RBTree.approx_size` | `pub usize` | key + value + `RB_NODE_OVERHEAD`（`size_of::<RbNode>()`） |
+| `RB_NODE_OVERHEAD` | `pub(crate) const usize` | 与跳表 `SKIP_NODE_OVERHEAD` 口径对应 |
+| `RBTreeIterator<'a>` | `{ tree: &'a RBTree, cur: Option<usize> }` | 中序前向游标，`seek/valid/next/key/value` |
 
 复杂度：
 
-| 操作 | 复杂度 | 说明 |
+| 操作 | 最坏复杂度 | 说明 |
 |---|---|---|
-| 点查/定位 `get`/`findGreaterOrEqual` | 最坏 O(log n) | 二叉下降，无概率成分 |
-| 插入 `put` | 最坏 O(log n) | BST 定位 + 至多 2 次旋转 + O(log n) 变色 |
-| 中序后继 `successor` | 最坏 O(log n) | 范围扫与版本链回溯靠它 |
-| 全量遍历 `iterator` | O(n) | 中序即内部键全序 |
-| 空间 | O(n) | 每节点 3 指针 + 颜色位 |
+| `put(enc_key, value)` | O(log n) | BST 下降定位 + 最多 2 次旋转 + O(log n) 变色；等编码键直接替换值 |
+| `get(user_key, snapshot)` | 最坏 O((1 + 链长)·log n)，均摊 O(log n + 链长) | `find_greater_or_equal_idx` 后沿 `successor` 扫描可见版本（`successor` 单次最坏 O(log n)，遍历全树均摊 O(1)） |
+| `is_shadowed` | 最坏 O((1 + 可见链长)·log n)，均摊 O(log n + 可见链长) | 沿 `successor` 找第一个可见终结 |
+| `find_greater_or_equal` | O(log n) | 返回最小 `>= enc_key` 的键切片 |
+| `iterator()` 全扫 | O(n) | 从最左节点起反复 `successor`，中序即内部键全序 |
+| `check_invariants()` | O(n) | 一次中序校验 BST 序、黑高、父指针、`len`/`approx_size` |
+| 空间 | O(n) | 每节点 3 个下标 + 颜色 + 两个 `Vec` |
 
 ## 4 源码实现
 
-- `src/kv/rbtree.zig: Color`：`pub const Color = enum { red, black };`
-- `src/kv/rbtree.zig: Node`：`{ key: []u8, value: []u8, color: Color, left/right/parent: ?*Node }`，key/value owned，`deinit` 递归释放整棵子树。
-- `src/kv/rbtree.zig: RBTree`：`{ allocator, root, len, approx_size }` 加 `init/deinit/put/get/isShadowed/iterator`。
-- `src/kv/rbtree.zig: rotateLeft/rotateRight`：只改三组指针（父、孩子、自己的子树），调用点保证旋转方向的子树存在。
-- `src/kv/rbtree.zig: insertFixup`：CLRS 三态循环——叔叔红则“变色上推”，叔叔黑则“三角先转、直线变色再转”，循环收尾把根染黑。
-- `src/kv/rbtree.zig: put`：先 BST 下降找位；等键（同编码内部键）走**替换 value** 分支并更新 `approx_size`；新节点红色挂上后 fixup，`len += 1`。
-- `src/kv/rbtree.zig: minimum/successor/findGreaterOrEqual`：最左节点（`iterator` 起点）、中序后继（范围扫推进）、下界（seek 定位）。
-- `src/kv/rbtree.zig: get/isShadowed`：与跳表后端逐行同语义——`userSeekKey` 用 1024 字节栈缓冲拼 `(user_key, maxSeq)` 定位版本链起点，超大 key 回退堆分配；`seq <= snapshot` 可见性、MERGE 续找、DEL 终结。
-- `src/kv/memtable.zig: Store`：`union(enum) { skiplist, rbtree }`，`MemTable.init(allocator, log_num, backend)` 三参选定后端；`getChain/isShadowed/iterator` 内部 switch 分派，外部只看到统一的 `MemTable.Iterator`。
-- `src/kv/rbtree.zig: checkInvariants`：测试专用在线体检——根黑、父指针一致、无红红、黑高一致、中序严格有序、`len`/`approx_size` 与重算值相等。差分模糊测试每 32 次写入就体检一次。
+`crates/furnacedb-kv/src/rbtree.rs` 关键接口：
+
+```rust
+pub struct RBTree { nodes: Vec<RbNode>, root: Option<usize>,
+                    pub len: usize, pub approx_size: usize }
+impl RBTree {
+    pub fn new() -> Self;
+    pub fn put(&mut self, enc_key: &[u8], value: &[u8]);
+    pub fn get(&self, user_key: &[u8], snapshot: SequenceNum) -> Option<VersionHit>;
+    pub fn is_shadowed(&self, user_key: &[u8], snapshot: SequenceNum) -> bool;
+    pub fn find_greater_or_equal(&self, enc_key: &[u8]) -> Option<&[u8]>;
+    pub fn iterator(&self) -> RBTreeIterator<'_>;
+    pub fn check_invariants(&self) -> Result<()>;
+}
+```
+
+- **插入与修复**：`put` 从 `root` 沿 `compare_encoded(enc_key, node.key)` 下降到 `None`，途中记下 `parent`；若遇到 `Ordering::Equal` 直接替换 value 并只调整 `approx_size`（先减旧值长度再加新值长度），`len` 不变。新节点初始颜色固定为 `Red`、挂到父节点左/右或成为根，然后进入 `insert_fixup`。修复循环与 CLRS 一致：父为红时看叔叔节点——叔叔红则“父与叔染黑、祖父染红”并把问题上推到祖父（零旋转）；叔叔黑则根据当前节点是“内侧/外侧”先做一次三角旋转（`rotate_left`/`rotate_right`），再给父/祖父换色并做一次直线旋转，随后结束。循环退出后无条件把根染黑。全程最多 2 次旋转，变色 O(log n) 次。
+- **旋转的防御式实现**：`rotate_left(x)` 先 `let Some(y) = self.nodes[x].right else { return; }`，`rotate_right` 对称；更新 `y` 的父指针、`x` 的父指针、祖父指向（或 `root`），再把 `x` 挪到 `y` 的另一侧。所有链接都是 `Option<usize>`，越界防御靠调用点不变式保证，不会出现裸指针或 `unsafe`。
+- **查找与版本语义**：`find_greater_or_equal_idx` 用标准 BST 下界搜索（候选向左、否则向右）返回下标；`get` 用 `encode_user_seek(user_key)`（`user ++ trailer(MAX_SEQUENCE_NUM, Kind::SET)`）找到起点，再用 `successor` 逐个查看同 user 版本：跳过 `seq > snapshot`，返回首个可见版本的 owned `VersionHit`（克隆 key/value）。`is_shadowed` 与跳表逐行同语义：`SET` 返回 false、`MERGE` 跳过继续、`DEL | SINGLE_DEL | DELETE_SIZED` 返回 true、其他继续，未命中返回 false。`successor` 先看右子树的最小节点（`minimum_from`），没有则沿 `parent` 上溯到第一个“从左孩子上来”的祖先。
+- **迭代器**：`RBTreeIterator<'a>` 持有 `&'a RBTree` 与 `cur`，构造时 `minimum_from(self.root)` 定位最左节点；`seek(enc_key)` 调 `find_greater_or_equal_idx`，`next` 调 `successor`，`key/value` 返回节点字段借用，无效时返回空切片。与 `SkipListIterator` 一样只读借用，生命周期内不可变借用 `RBTree`。
+- **不变式体检**：`check_invariants(&self) -> Result<()>` 在空树时要求 `len == 0 && approx_size == 0`；否则检查根为黑且无父节点，再 `check_node` 递归校验：每个节点的 `parent` 指回预期父节点、红节点的左右孩子不能红、中序遍历严格满足 `compare_encoded` 递增、左右黑高相等、节点数等于 `len`、累计字节等于 `approx_size`。任何违反返回 `Err(Error::RbInvariant)`。该函数只在测试/诊断调用（`rbtree_fuzz_small_invariants_and_order` 每 32 次写入体检一次），生产写路径不做全树扫描。与 Zig 版的 `checkInvariants` 等价，但 Rust 版返回 `Result` 而不是断言 panic。
+- **错误与所有权**：`put` 无 `Result`（内存结构不会出现可恢复 I/O 错误）；`get/is_shadowed` 遇坏内部键做保守返回（`ok()?`/`false`），不 panic；`find_greater_or_equal` 返回借用切片，`get` 返回 owned `VersionHit`；没有删除接口。节点 key/value 均为 `Vec<u8>`，`Drop` 自动释放整棵竞技场；`RBTree` 派生 `Clone` 会深拷贝节点数组。历史对照：Zig 原版用 `?*Node` 指针与显式 allocator，`deinit` 递归释放整棵子树；Rust 版用下标竞技场，避免递归 Drop 与裸指针。
 
 ## 5 在本仓库的演进
 
-- `68f5aed` first commit：内存层立起，**跳表是唯一后端**；`MemTable` 直接内嵌 `list: SkipList`。
-- `7a4bcbe` style pass：收窄错误、补 pub 文档，行为不变。
-- `c64527f` 按需读块、`8b69c1e` MVCC 收官等：改的是读路径/事务层，内存索引保持不动——底座稳定是企业级信号。
-- `1626c68` red-black tree backend（本篇主角）：新增 `src/kv/rbtree.zig`（572 行，CLRS 插入 + 不变量检查 + fuzz vs 有序模型），`MemTable` 改 `store: Store` union、init 加第三参、迭代器统一；新增三件验证：`src/kv/memtable.zig` 双后端逐项一致性单测、`src/kv/db_test.zig` 端到端 rbtree 用例、`src/kv/metamorphic.zig` seed 4242 对参考模型跑 600 步。默认仍 `.skiplist`，旧行为一字不变。
+- **`68f5aed`**（原始设计）：内存层只有跳表，`MemTable` 直接内嵌跳表结构，尚未考虑备选后端。
+- **`1626c68`**（红黑树入伙）：Zig 版新增 `src/kv/rbtree.zig`（约 572 行，CLRS 插入 + `checkInvariants` + 随机写入差分模型测试），`MemTable` 改为 `store: Store` union 按 `MemtableBackend` 分派，`init` 增加显式 backend 参数；默认仍 `.skiplist`，配套“双后端逐项一致”单测与 DB 端到端 rbtree 用例。
+- **`fa4a1e5` / `9d6c86c`**：文档与设计手记同步，记录双后端取舍与 `approx_size` 口径差异。
+- **Rust 移植 `fbaf754`**：新增 `crates/furnacedb-kv/src/rbtree.rs`，把指针树改写为竞技场 `Vec<RbNode>` + `Option<usize>`；`RB_NODE_OVERHEAD` 显式计入 `approx_size`；`check_invariants` 返回 `Result<(), Error::RbInvariant>`；`backend.rs` 定义 `MemtableBackend::{SkipList, RbTree}` 并由 `Options::memtable_backend` 选择（默认 `SkipList`）；`memtable.rs` 用两个 `Option` 容器分派并共享 `VersionHit`。
+- **后续**：`c2c5a15` 的懒迭代器对拍测试与 `80484c8` 合并 PR #1 未改变树核心；`furnacedb-kv` 的 `db_rbtree_memtable_backend`、`memtable_backends_iterate_in_order`、`rbtree_fuzz_small_invariants_and_order` 共同守住双后端一致性。
 
 ## 6 动手玩
 
-实验 1——体检红黑树（3 分钟）：
+实验 1——红黑树体检与排序：
 
 ```sh
-# 单测 + 1500 次随机写入 vs 有序模型差分（含不变量体检）
-zig test src/root.zig --test-filter "rbtree"
+cargo test -p furnacedb-kv --lib rbtree::tests::rbtree_fuzz_small_invariants_and_order
+cargo test -p furnacedb-kv --lib rbtree::tests::rbtree_get_snapshot_and_shadowed
 ```
 
-实验 2——换种子换命运（确定性可复现）：
+第一条用 500 次带 seq 的写入对照 `HashMap` 模型，每 32 次调 `check_invariants()`，最后按内部序全扫比对；第二条验证 `foo@1/foo@2` 的快照读以及 `set+delete+merge` 仍被 `is_shadowed` 判为遮蔽。
+
+实验 2——双后端一致性：
 
 ```sh
-FURNACE_SEED=3 zig test src/root.zig --test-filter "rbtree"
+cargo test -p furnacedb-kv --lib memtable::tests::memtable_backends_iterate_in_order
+cargo test -p furnacedb-kv --lib memtable::tests::memtable_approx_size_includes_node_overhead
+cargo test -p furnacedb-kv --lib db::tests::db_rbtree_memtable_backend
 ```
 
-实验 3——把 DB 换到红黑树后端（代码里切换，CLI 暂无开关）：
+第三条通过 `Options { memtable_backend: MemtableBackend::RbTree, ..Options::for_tests() }` 打开 DB，验证写/删/flush/compact/迭代与默认跳表一致。
 
-```zig
-var opts = Options.forTests();
-opts.memtable_backend = .rbtree;   // 默认是 .skiplist
-var db = try DB.open(gpa, io, "test-demo", opts);
-// 写/删/flush/compact/扫，断言与跳表后端完全一致
+实验 3——换种子复现；CLI 暂无后端开关：
+
+```sh
+FURNACE_SEED=3 cargo test -p furnacedb-kv --lib rbtree
+cargo build --release --workspace
+# CLI 固定用 Options::default()（SkipList）；要试红黑树请在 Rust 测试/程序里改 opts.memtable_backend
 ```
 
-再跑 `zig test src/root.zig --test-filter "backends agree"` 看两后端逐项比对。
+小 Rust 实验：
 
-## 7 自测3问
+```rust
+use furnacedb_kv::{encode_key, Kind, RBTree};
+let mut tr = RBTree::new();
+for i in 0..100u64 {
+    tr.put(&encode_key(format!("k{i:03}").as_bytes(), i + 1, Kind::SET), b"v");
+}
+tr.check_invariants().unwrap();
+let probe = encode_key(b"k050", u64::MAX, Kind::SET);
+assert!(tr.find_greater_or_equal(&probe).is_some());
+```
 
-1. 红黑树凭什么保证最坏 O(log n)？
-   <details><summary>答案</summary>五条性质推出黑高一致 + 红红不相邻 ⇒ 最长路径 ≤ 2×最短路径 ⇒ 树高 ≤ 2·log₂(n+1)，与插入顺序无关。</details>
+思考：如果把新节点初始颜色从 `Red` 改成 `Black`，哪条不变量最先被破坏？`is_red(None)` 为什么返回 false？
 
-2. 插入一次最多做几次旋转？
-   <details><summary>答案</summary>最多 2 次。叔叔红的情形只变色并把问题上推（O(log n) 次变色但零旋转）；只有叔叔黑的两种情形需要旋转，且做完立即收尾。</details>
+## 7 自测 3 问
 
-3. 两个后端的 `approx_size` 为什么不能直接比？
-   <details><summary>答案</summary>记账口径含节点结构体大小：跳表节点带 `next[12]` 塔数组，红黑树节点带 color/left/right/parent。两者都只保证“与真实占用同量级”，一致性测试特意不比这一项。</details>
+1. 红黑树凭什么保证**最坏** O(log n)？
+   <details><summary>答案</summary>性质 4（无红红相邻）与性质 5（所有根到叶路径黑高相同）推出任意路径长度不超过最短路径的 2 倍；最短路径至少包含约 log₂(n+1) 个节点，因此树高 ≤ 2·log₂(n+1)，与插入顺序无关。</details>
+
+2. 一次插入最多做几次旋转？变色多少次？
+   <details><summary>答案</summary>最多 2 次旋转。叔叔红时只把父/叔染黑、祖父染红并把问题上推，零旋转但可能逐层变色 O(log n) 次；只有叔叔黑的三角+直线两种情形会旋转，且做完立即收尾，所以总旋转次数上限是 2。</details>
+
+3. 为什么红黑树没有实现删除？`approx_size` 为什么不能和跳表直接比？
+   <details><summary>答案</summary>MemTable 的生命周期里只追加版本或对完全相同编码键替换值，从不物理删除；旧版本靠整表 flush 与 compaction 清理，所以只需要插入修复，不必写红黑树删除。`approx_size` 把节点结构体大小也算进账：跳表节点是 `[Option<usize>; 12]` 塔数组，红黑树节点是颜色 + 3 个下标，两者 `SKIP_NODE_OVERHEAD`/`RB_NODE_OVERHEAD` 不同，只保证与真实内存同量级，一致性测试特意不比较这一项。</details>
 
 ## 8 误区与扩展
 
-- 误区 1：“红黑树比跳表高级，就该默认用” → 纠正：严格平衡换来了旋转复杂度；跳表实现短、无旋转、并发改造友好。默认谁取决于场景，本仓库把选择权交给 `Options.memtable_backend`。
-- 误区 2：“切后端要改数据文件格式 / 需要迁移” → 纠正：后端只是**内存索引**，flush 后都是同样的 SSTable；重启时按 Options 重建内存结构即可，磁盘格式与后端无关。
-- 误区 3：“`checkInvariants` 生产也在跑，肯定慢” → 纠正：它只在测试与差分模糊里调用，生产路径零开销；它是“差分测试可信”的底气。
-- 下一步：CLRS 第 13 章（红黑树） → `.commit/1626c68-rbtree-memtable-backend.md`（设计手记） → `docs/02-跳表与内存表-小黑板.md`（双后端故事版） → 对比 `.data-structures/skiplist.md`。
+- **误区 1：“红黑树更高级，应该默认用”** → 纠正：严格平衡换来旋转和变色代码；跳表实现短、无旋转、锁粒度/并发改造更直观。默认谁取决于场景，本仓库保留跳表为默认，把红黑树作为 `Options::memtable_backend` 的可选项。
+- **误区 2：“切红黑树后端需要迁移磁盘格式”** → 纠正：后端只是内存有序索引；flush 后写出的都是同一种 SSTable 格式，重启时按 `Options::memtable_backend` 重新构建内存结构即可。
+- **误区 3：“`check_invariants` 在生产写路径上跑，所以插入很慢”** → 纠正：它只在测试与诊断里调用（如模糊测试每 32 次写入一次），生产 `put` 只做标准 CLRS 修复；把它当作差分测试可信的底气，而不是运行时开销。
+- **误区 4：“Rust 版用 `Option<usize>` 下标竞技场一定比指针版慢/更不安全”** → 纠正：下标竞技场避免裸指针与 `unsafe`，节点连续存放对缓存更友好；代价是旋转时需要额外数组索引访问，但正确性边界由借用检查器守住。
+- **下一步**：读 [跳表](skiplist.md) 对比随机平衡 → [内存表](memtable.md) 看统一分派 → [内部键](internal-key.md) 复习排序；扩展阅读 `../docs/02-跳表与内存表-小黑板.md`、`../.commit/1626c68-rbtree-memtable-backend.md`、`../.commit/9d6c86c-rbtree-round-notes.md`。
