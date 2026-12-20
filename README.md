@@ -71,7 +71,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 
 `FURNACE_SEED=N` 可覆盖 metamorphic / hostile / Raft 混沌测试的随机种子。
 
-当前工作区共 **435 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
+当前工作区共 **438 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
 `FURNACE_SEED=1..6` 全工作区种子矩阵与 `scripts/crash-loop.sh 10` 均通过，
 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均无警告。
@@ -176,7 +176,11 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   与原子提交；CLI `sql` 多语句脚本同样回退 `exec_script`。Rust 种子矩阵还额外
   暴露并修复了 Raft `InstallSnapshot` 只删除 `old_base+1..last_index`、遗留
   `last_index` 之上旧持久化日志后缀导致重启报 `Corruption`（或复活幽灵条目）
-  的问题，并将混沌测试固定为等待合法任期 leader、按“已尝试版本”校验重写键。
+  的问题，并将混沌测试固定为等待合法任期 leader、按“已尝试版本”校验重写键；
+  file-backed SST reader 的 `reopen` 在旧表已被压缩删除路径后（Linux）回退
+  `/proc/self/fd/<fd>` 重开独立句柄，使旧快照迭代器克隆仍可读；Raft 节点忽略
+  不在本地 voter 配置中的发送者（被移除节点的过期竞选/更高任期不再扰动集群），
+  crash-loop 在 verify 前等待被杀进程组完全退出以避免 SIGKILL 异步残留竞争。
 - **文档**：原中文学习手册/设计手记保留原貌（历史 Zig 引用），本 README 描述
   Rust 仓库。
 

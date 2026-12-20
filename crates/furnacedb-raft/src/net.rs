@@ -2303,7 +2303,17 @@ mod tests {
     }
 
     fn net_test_config() -> Config {
+        // Loopback tests run wall-clock Raft over real sockets/threads, unlike
+        // the deterministic simulator. `Config::for_tests()`'s 40-80ms
+        // election window is shorter than one initial dial-backoff retry
+        // (100ms full jitter + 50ms poll) and shorter than scheduler pauses
+        // on loaded runners, so a follower can expire before its outbound
+        // stream dials and force a spurious re-election mid-request. Give
+        // heartbeats and startup/reconnect dials ample wall-clock headroom.
         let mut cfg = Config::for_tests();
+        cfg.election_timeout_min_ms = 500;
+        cfg.election_timeout_max_ms = 1000;
+        cfg.heartbeat_interval_ms = 50;
         cfg.client_timeout_ms = 500;
         cfg
     }
@@ -2317,6 +2327,38 @@ mod tests {
             9000,
         )
         .unwrap()
+    }
+
+    /// Retries writes that observed a transient leaderless window (a wall-
+    /// clock re-election), pumping until a leader emerges again.
+    fn propose_with_retry(c: &NetCluster, command: &[u8], deadline_ms: u64) -> Proposal {
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+        loop {
+            match c.propose(command) {
+                Ok(p) => return p,
+                Err(Error::NoLeader) if Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = c.run_until_leader(remaining.as_millis() as u64);
+                }
+                Err(e) => panic!("propose failed: {e}"),
+            }
+        }
+    }
+
+    /// Linearizable read that retries on a leadership change (`Aborted` /
+    /// `NoLeader`), which ReadIndex reports instead of serving a stale answer.
+    fn read_on_leader_with_retry(c: &NetCluster, command: &[u8], deadline_ms: u64) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+        loop {
+            match c.read_on_leader(command, 2000) {
+                Ok(data) => return data,
+                Err(Error::Aborted) | Err(Error::NoLeader) if Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = c.run_until_leader(remaining.as_millis() as u64);
+                }
+                Err(e) => panic!("read_on_leader failed: {e}"),
+            }
+        }
     }
 
     fn net_decode_found(data: &[u8]) -> Option<Vec<u8>> {
@@ -2482,10 +2524,10 @@ mod tests {
             let k = format!("nk{i:03}");
             let v = format!("nv{i}");
             let op = encode_set(k.as_bytes(), v.as_bytes());
-            let p = c.propose(&op).unwrap();
+            let p = propose_with_retry(&c, &op, 30000);
             c.wait_committed(p.index, 30000).unwrap();
             c.wait_applied(p.index, 30000).unwrap();
-            let got = c.read_on_leader(&encode_get(k.as_bytes()), 30000).unwrap();
+            let got = read_on_leader_with_retry(&c, &encode_get(k.as_bytes()), 30000);
             let val = net_decode_found(&got);
             assert_eq!(val.as_deref(), Some(v.as_bytes()));
         }
@@ -2497,13 +2539,13 @@ mod tests {
         let base = alloc_port_base();
         let c = open_test_net_cluster(&dir, 3, base);
         let p0 = c.run_until_leader(30000).unwrap();
-        let p = c.propose(&encode_set(b"fk", b"fv")).unwrap();
+        let p = propose_with_retry(&c, &encode_set(b"fk", b"fv"), 30000);
         c.wait_committed(p.index, 30000).unwrap();
         c.wait_applied(p.index, 30000).unwrap();
         c.kill(p0).unwrap();
         let p1 = c.run_until_leader(30000).unwrap();
         assert_ne!(p1, p0);
-        let got = c.read_on_leader(&encode_get(b"fk"), 30000).unwrap();
+        let got = read_on_leader_with_retry(&c, &encode_get(b"fk"), 30000);
         assert_eq!(net_decode_found(&got).as_deref(), Some(&b"fv"[..]));
         c.restart(p0).unwrap();
         let p2 = c.run_until_leader(30000).unwrap();
@@ -2565,11 +2607,12 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(current_leader_has_peer(&c, fid), Some(false));
-        let p = c.propose(&encode_set(b"rk", b"rv")).unwrap();
+        let p = propose_with_retry(&c, &encode_set(b"rk", b"rv"), 30000);
         c.wait_committed(p.index, 30000).unwrap();
         c.wait_applied(p.index, 30000).unwrap();
         c.kill(fid).unwrap();
-        assert!(c.leader().is_some());
+        let leader = c.run_until_leader(30000).unwrap();
+        assert_ne!(leader, fid);
     }
 
     #[test]
@@ -2725,7 +2768,7 @@ mod tests {
         )
         .unwrap();
         c.run_until_leader(30000).unwrap();
-        let p = c.propose(&encode_set(b"netpersist", b"ondisk")).unwrap();
+        let p = propose_with_retry(&c, &encode_set(b"netpersist", b"ondisk"), 30000);
         c.wait_committed(p.index, 30000).unwrap();
         c.wait_applied(p.index, 30000).unwrap();
         c.close();
@@ -2738,9 +2781,7 @@ mod tests {
         )
         .unwrap();
         c2.run_until_leader(30000).unwrap();
-        let got = c2
-            .read_on_leader(&encode_get(b"netpersist"), 30000)
-            .unwrap();
+        let got = read_on_leader_with_retry(&c2, &encode_get(b"netpersist"), 30000);
         assert_eq!(net_decode_found(&got).as_deref(), Some(&b"ondisk"[..]));
     }
 }

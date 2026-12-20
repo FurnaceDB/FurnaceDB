@@ -750,6 +750,17 @@ impl Node {
             Message::ClientRequest(_) | Message::ClientResponse(_)
         );
         if !is_client {
+            // Ignore election campaigns from senders not in our current voter
+            // configuration. A node removed by a committed conf change may
+            // keep its old voter table and campaign with a higher term until
+            // the operator stops it; letting that message depose the live
+            // leader or earn votes would disrupt the cluster. (Non-campaign
+            // RPCs keep normal handling so legacy/direct append tests and
+            // client relays are unaffected; removed nodes cannot lead.)
+            let is_campaign = matches!(&env.message, Message::Campaign(_));
+            if is_campaign && env.from != self.id && !self.voter_addrs.contains_key(&env.from) {
+                return Ok(());
+            }
             if env.term < self.term {
                 return Ok(()); // stale: drop
             }
@@ -1588,9 +1599,11 @@ impl Node {
                 let last_index = self.log.last_index();
                 let up_to_date = c.last_term > last_term
                     || (c.last_term == last_term && c.last_index >= last_index);
-                // Removed nodes never grant votes. Deny fast without touching
-                // hard state (denials persist nothing).
-                let grant = self.is_voter() && vote_ok && up_to_date;
+                // Removed nodes never grant votes, and configured voters only
+                // grant to candidates in their own voter set. Deny fast
+                // without touching hard state (denials persist nothing).
+                let candidate_is_voter = self.voter_addrs.contains_key(&env.from);
+                let grant = self.is_voter() && candidate_is_voter && vote_ok && up_to_date;
                 if grant {
                     self.voted_for = Some(env.from);
                     save_hard_state(self.store.as_ref(), self.term, self.voted_for)?;
@@ -2882,6 +2895,57 @@ mod tests {
         assert_eq!(node.role_tag(), RoleTag::Follower);
         assert_eq!(node.metrics.elections_started, 0);
         assert!(node.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn voter_ignores_campaign_from_removed_node() {
+        let store = mem();
+        save_voters(
+            store.as_ref(),
+            0,
+            &[Voter::new(1, Vec::new()), Voter::new(3, Vec::new())],
+        )
+        .unwrap();
+        let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
+        let store_dyn: Arc<dyn KvStore> = store.clone();
+        let mut node = Node::open(1, &[3], Config::for_tests(), fsm, store_dyn, 7, 0).unwrap();
+        // Node 2 was removed from the config; its stale higher-term campaign
+        // must be ignored (no term bump, no vote, no hard-state write).
+        node.receive(Envelope {
+            from: 2,
+            to: 1,
+            term: 9,
+            message: Message::Campaign(CampaignMessage {
+                last_index: 0,
+                last_term: 0,
+            }),
+        });
+        node.tick(0).unwrap();
+        assert_eq!(node.term, 0);
+        assert_eq!(node.voted_for, None);
+        assert!(node.take_outbox().is_empty());
+        let hs = load_hard_state(store.as_ref()).unwrap();
+        assert_eq!((hs.term, hs.voted_for), (0, None));
+        // A configured voter campaigning in a legitimate new term still wins
+        // our vote.
+        node.receive(Envelope {
+            from: 3,
+            to: 1,
+            term: 1,
+            message: Message::Campaign(CampaignMessage {
+                last_index: 0,
+                last_term: 0,
+            }),
+        });
+        node.tick(0).unwrap();
+        assert_eq!(node.term, 1);
+        assert_eq!(node.voted_for, Some(3));
+        let out = node.take_outbox();
+        assert_eq!(out.len(), 1);
+        match &out[0].message {
+            Message::CampaignResponse(r) => assert!(r.vote),
+            m => panic!("unexpected {:?}", m),
+        }
     }
 
     #[test]
