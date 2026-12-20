@@ -202,10 +202,7 @@ pub fn open_table_reader(data: impl AsRef<[u8]>) -> Result<TableReader> {
     })
 }
 
-/// Open a file-backed table reader (metadata-only until blocks are read).
-pub fn open_table_reader_file(path: impl AsRef<Path>) -> Result<TableReader> {
-    let path_ref = path.as_ref();
-    let file = File::open(path_ref).map_err(|e| Error::from_io(&e))?;
+fn open_table_reader_handle(file: File, path: Option<PathBuf>) -> Result<TableReader> {
     let meta = file.metadata().map_err(|e| Error::from_io(&e))?;
     let size = meta.len();
     if size > usize::MAX as u64 {
@@ -219,13 +216,20 @@ pub fn open_table_reader_file(path: impl AsRef<Path>) -> Result<TableReader> {
             data: None,
             file: Some(file),
             file_size,
-            path: Some(path_ref.to_path_buf()),
+            path,
             entries: Mutex::new(EntriesState::default()),
             filter_bits: parsed.filter_bits,
             filter_probes: parsed.filter_probes,
             index: parsed.index,
         }),
     })
+}
+
+/// Open a file-backed table reader (metadata-only until blocks are read).
+pub fn open_table_reader_file(path: impl AsRef<Path>) -> Result<TableReader> {
+    let path_ref = path.as_ref();
+    let file = File::open(path_ref).map_err(|e| Error::from_io(&e))?;
+    open_table_reader_handle(file, Some(path_ref.to_path_buf()))
 }
 
 impl TableReader {
@@ -240,12 +244,36 @@ impl TableReader {
     }
 
     /// Open an independent reader (used for iterator clones).
+    ///
+    /// A file-backed reader prefers its original path, but an iterator clone
+    /// must still work after compaction has unlinked the old SST (a pinned
+    /// snapshot iterator still points at that inode). On Linux we reopen the
+    /// live descriptor through `/proc/self/fd/<fd>`, which creates an
+    /// independent open file description even when the pathname is gone.
     pub fn reopen(&self) -> Result<TableReader> {
         if let Some(data) = &self.inner.data {
             return open_table_reader(data.clone());
         }
         if let Some(path) = &self.inner.path {
-            return open_table_reader_file(path);
+            if let Ok(reader) = open_table_reader_file(path) {
+                return Ok(reader);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Some(file) = &self.inner.file {
+                let fd = {
+                    let guard = lock(file);
+                    guard.as_raw_fd()
+                };
+                let proc_path = format!("/proc/self/fd/{fd}");
+                if let Ok(handle) = File::open(&proc_path) {
+                    if let Ok(reader) = open_table_reader_handle(handle, None) {
+                        return Ok(reader);
+                    }
+                }
+            }
         }
         Err(Error::NotFound)
     }
@@ -1092,6 +1120,27 @@ mod tests {
         assert_eq!(ti.key(), all[2].enc_key.as_slice());
         ti.seek_lt(&all[2].enc_key);
         assert_eq!(ti.key(), all[1].enc_key.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn table_reader_reopen_survives_unlink_on_linux() {
+        let data = build_sample_table(64, Compression::Snappy);
+        let dir = temp_dir("reopenunlink");
+        let path = dir.join("gone.sst");
+        std::fs::write(&path, &data).unwrap();
+        let reader = open_table_reader_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Existing handle remains readable, and clones can reopen through the
+        // live fd even with no pathname left on disk.
+        assert_eq!(reader.get(b"b", u64::MAX).unwrap(), b"vb2");
+        let reopened = reader.reopen().unwrap();
+        assert_eq!(reopened.get(b"b", u64::MAX).unwrap(), b"vb2");
+        let mut it = reopened.reopen().unwrap().block_iterator();
+        it.seek_to_first().unwrap();
+        assert!(it.valid());
+        assert!(it.key().starts_with(b"a"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
