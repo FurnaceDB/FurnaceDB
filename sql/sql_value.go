@@ -408,6 +408,9 @@ func EncodeOrdered(dst []byte, v *Value) ([]byte, error) {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return nil, ErrNonFinite
 		}
+		if x == 0 {
+			x = 0 // canonicalize -0.0 to +0.0 (SQL numeric equality)
+		}
 		u := math.Float64bits(x)
 		if u>>63 == 1 {
 			u = ^u

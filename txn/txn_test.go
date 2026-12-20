@@ -423,3 +423,48 @@ func TestTxnEmptySnapshotSeesNothing(t *testing.T) {
 		t.Fatalf("ro commit: %v", err)
 	}
 }
+
+func TestConcurrentCommitsSameKeySerializeAtomically(t *testing.T) {
+	db := openTestDB(t)
+	for round := 0; round < 25; round++ {
+		key := []byte("race")
+		if err := db.Set(key, []byte("base")); err != nil {
+			t.Fatal(err)
+		}
+		tx1, err := Begin(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx2, err := Begin(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx1.Set(key, []byte("one")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx2.Set(key, []byte("two")); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		res := make(chan error, 2)
+		go func() { <-start; res <- tx1.Commit() }()
+		go func() { <-start; res <- tx2.Commit() }()
+		close(start)
+		e1, e2 := <-res, <-res
+		okCount := 0
+		for _, e := range []error{e1, e2} {
+			switch {
+			case e == nil:
+				okCount++
+			case errors.Is(e, ErrWriteConflict):
+			default:
+				t.Fatalf("round %d: unexpected commit err %v", round, e)
+			}
+		}
+		if okCount != 1 {
+			t.Fatalf("round %d: %d concurrent commits succeeded, want exactly 1 (e1=%v e2=%v)", round, okCount, e1, e2)
+		}
+		tx1.Deinit()
+		tx2.Deinit()
+	}
+}

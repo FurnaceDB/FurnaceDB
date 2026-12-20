@@ -92,6 +92,8 @@ type Txn struct {
 
 	schemaSeen  map[string]*seenSchema
 	rowsWritten map[string]struct{}
+	readKeys    map[string]struct{}
+	rowFences   map[string]struct{}
 	state       txnState
 }
 
@@ -114,6 +116,8 @@ func Begin(db *kv.DB) (*Txn, error) {
 		mirror:      make(map[string]*mirrorOp),
 		schemaSeen:  make(map[string]*seenSchema),
 		rowsWritten: make(map[string]struct{}),
+		readKeys:    make(map[string]struct{}),
+		rowFences:   make(map[string]struct{}),
 		state:       stateActive,
 	}, nil
 }
@@ -128,6 +132,8 @@ func (t *Txn) Deinit() {
 	t.sps = nil
 	t.schemaSeen = nil
 	t.rowsWritten = nil
+	t.readKeys = nil
+	t.rowFences = nil
 }
 
 func (t *Txn) checkActive() error {
@@ -359,6 +365,31 @@ func (t *Txn) NoteRowWrite(table []byte) error {
 	return nil
 }
 
+// FenceRows 记录该事务依赖 table 的全部行（键前缀 keyPrefix）：提交时
+// 若其他事务在 beginSeq 之后写过该前缀的行，则以写冲突中止（用于 DROP
+// TABLE / 建索引 / REINDEX 等读取整表的 DDL）。同时把表记入 schema 检查。
+func (t *Txn) FenceRows(table, keyPrefix []byte) error {
+	if err := t.checkActive(); err != nil {
+		return err
+	}
+	t.rowsWritten[string(table)] = struct{}{}
+	if t.rowFences == nil {
+		t.rowFences = make(map[string]struct{})
+	}
+	t.rowFences[string(keyPrefix)] = struct{}{}
+	return nil
+}
+
+// NoteReadKey 记录事务读过的一个键（提交时与并发提交做冲突校验，用于
+// 例如 DML 读取向量质心后并发 REINDEX 的场景）。
+func (t *Txn) NoteReadKey(key []byte) error {
+	if err := t.checkActive(); err != nil {
+		return err
+	}
+	t.readKeys[string(key)] = struct{}{}
+	return nil
+}
+
 func (t *Txn) abortActive() {
 	if t.state != stateActive {
 		return
@@ -380,43 +411,39 @@ func (t *Txn) Commit() (err error) {
 			t.abortActive()
 		}
 	}()
-	writes := 0
+	writeKeys := make([][]byte, 0, len(t.mirror))
 	for k := range t.mirror {
-		writes++
-		if t.db.HasConflict(t.snap.Seq, []byte(k)) {
-			t.db.NoteWriteConflict()
-			return ErrWriteConflict
-		}
+		writeKeys = append(writeKeys, []byte(k))
 	}
-	if writes > 0 && t.db.RangeConflicted(t.snap.Seq) {
-		t.db.NoteWriteConflict()
-		return ErrWriteConflict
+	readKeys := make([][]byte, 0, len(t.readKeys))
+	for k := range t.readKeys {
+		readKeys = append(readKeys, []byte(k))
 	}
+	fences := make([][]byte, 0, len(t.rowFences))
+	for p := range t.rowFences {
+		fences = append(fences, []byte(p))
+	}
+	schemas := make([]kv.TxnSchemaCheck, 0, len(t.rowsWritten))
 	for table := range t.rowsWritten {
 		seen := t.schemaSeen[table]
 		if seen == nil {
 			return ErrSchemaUntracked
 		}
-		cur, err := t.db.Get(seen.catkey)
-		if err != nil && !errors.Is(err, kv.ErrNotFound) {
-			return err
-		}
-		hasCur := err == nil
-		if !hasCur {
-			cur = nil
-		}
-		same := false
-		if seen.bytes != nil {
-			same = hasCur && string(seen.bytes) == string(cur)
-		} else {
-			same = !hasCur
-		}
-		if !same {
-			t.db.NoteWriteConflict()
-			return ErrWriteConflict
-		}
+		schemas = append(schemas, kv.TxnSchemaCheck{Key: seen.catkey, Value: seen.bytes})
 	}
-	if err := t.db.Apply(t.batch); err != nil {
+	err = t.db.CommitTxn(kv.TxnCommitRequest{
+		BeginSeq:      t.snap.Seq,
+		Batch:         t.batch,
+		WriteKeys:     writeKeys,
+		ReadKeys:      readKeys,
+		FencePrefixes: fences,
+		Schemas:       schemas,
+		CheckRange:    len(writeKeys) > 0,
+	})
+	if errors.Is(err, kv.ErrTxnConflict) {
+		return ErrWriteConflict
+	}
+	if err != nil {
 		return err
 	}
 	t.db.UnregisterTxn(t.id)

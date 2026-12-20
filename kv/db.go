@@ -1642,6 +1642,76 @@ func (db *DB) RangeConflicted(beginSeq SequenceNum) bool {
 	return db.lastRangeSeq > beginSeq
 }
 
+// TxnSchemaCheck pins one committed catalog key observation for commit.
+// Value == nil expects the key absent; non-nil (including empty) expects
+// an exact byte match.
+type TxnSchemaCheck struct {
+	Key   []byte
+	Value []byte
+}
+
+// TxnCommitRequest describes one atomic transaction commit: conflict
+// validation (point write keys, read dependencies, range fence, table-row
+// prefixes, catalog schema bytes) and the batch apply happen under one DB
+// lock so concurrent commits cannot both pass stale checks.
+type TxnCommitRequest struct {
+	BeginSeq      SequenceNum
+	Batch         *Batch
+	WriteKeys     [][]byte
+	ReadKeys      [][]byte
+	FencePrefixes [][]byte
+	Schemas       []TxnSchemaCheck
+	CheckRange    bool
+}
+
+// CommitTxn validates and applies a transaction atomically. Conflicts return
+// ErrTxnConflict (and increment the write-conflict metric) without applying.
+func (db *DB) CommitTxn(req TxnCommitRequest) error {
+	db.mu.Lock()
+	defer db.finishOp()
+	conflict := func() error {
+		db.metrics.WriteConflicts++
+		return ErrTxnConflict
+	}
+	for _, k := range req.WriteKeys {
+		if s, ok := db.recentWrites[string(k)]; ok && s > req.BeginSeq {
+			return conflict()
+		}
+	}
+	if req.CheckRange && len(req.WriteKeys) > 0 && db.lastRangeSeq > req.BeginSeq {
+		return conflict()
+	}
+	for _, k := range req.ReadKeys {
+		if s, ok := db.recentWrites[string(k)]; ok && s > req.BeginSeq {
+			return conflict()
+		}
+	}
+	for _, pfx := range req.FencePrefixes {
+		for k, s := range db.recentWrites {
+			if s > req.BeginSeq && bytes.HasPrefix([]byte(k), pfx) {
+				return conflict()
+			}
+		}
+	}
+	for _, sc := range req.Schemas {
+		cur, err := db.getAtLocked(sc.Key, db.lastSeq)
+		has := err == nil
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		same := false
+		if sc.Value != nil {
+			same = has && bytes.Equal(sc.Value, cur)
+		} else {
+			same = !has
+		}
+		if !same {
+			return conflict()
+		}
+	}
+	return db.applyLocked(req.Batch, DefaultWriteOptions)
+}
+
 // NoteWriteConflict 记录一次写冲突计数。
 func (db *DB) NoteWriteConflict() {
 	db.mu.Lock()

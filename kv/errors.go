@@ -55,6 +55,8 @@ var (
 
 	// ErrEmptyRange 表示 range op 的 [start,end) 为空。
 	ErrEmptyRange = errors.New("furnacedb: empty range")
+	// ErrTxnConflict 表示原子事务提交时点/范围/读依赖/表栅栏/schema 冲突。
+	ErrTxnConflict = errors.New("furnacedb: transaction conflict")
 )
 
 // ErrRBInvariant 表示红黑树内部不变量校验失败（测试/诊断用）。

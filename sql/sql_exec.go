@@ -754,12 +754,29 @@ func (s *SQL) execCreate(ct *CreateTable) (uint64, error) {
 	return 0, nil
 }
 
+func (s *SQL) fenceTableRows(table string) error {
+	if s.txn == nil {
+		return nil
+	}
+	pfx, err := RowPrefix(table)
+	if err != nil {
+		return err
+	}
+	if err := s.txn.FenceRows([]byte(table), pfx); err != nil {
+		return translateTxnErr(err)
+	}
+	return nil
+}
+
 func (s *SQL) execDrop(name string, ifExists bool) (uint64, error) {
 	schema, err := s.loadSchema(name)
 	if err != nil {
 		if errors.Is(err, ErrTableNotFound) && ifExists {
 			return 0, nil
 		}
+		return 0, err
+	}
+	if err := s.fenceTableRows(name); err != nil {
 		return 0, err
 	}
 	sk := newSink(s)
@@ -838,6 +855,9 @@ func (s *SQL) execCreateIndex(ci *CreateIndex) (uint64, error) {
 	}
 	schema, err := s.loadSchema(ci.Table)
 	if err != nil {
+		return 0, err
+	}
+	if err := s.fenceTableRows(ci.Table); err != nil {
 		return 0, err
 	}
 	for _, c := range ci.Cols {
@@ -1003,6 +1023,9 @@ func (s *SQL) trainVectorIndex(schema *TableSchema, name, col string, vd VectorD
 	if cs.CType != ColTypeVector {
 		return nil, ErrTypeMismatch
 	}
+	if err := s.fenceTableRows(schema.Name); err != nil {
+		return nil, err
+	}
 	rows, err := s.scanTable(schema, nil, nil)
 	if err != nil {
 		return nil, err
@@ -1039,21 +1062,28 @@ func (s *SQL) trainVectorIndex(schema *TableSchema, name, col string, vd VectorD
 		Unique: false,
 		Vector: &vd,
 	}
+	image, err := vec.EncodeCentroids(cs.VecDims, cents, vd.Quant)
+	if err != nil {
+		return nil, sqlVecErr(err)
+	}
+	// Queries and later maintenance load centroids through the stored image.
+	// Assign backfill with those decoded centroids too so SQ8 rounding cannot
+	// put a row in a different list at CREATE than at INSERT/UPDATE/DELETE.
+	effectiveCents, err := vec.DecodeCentroids(image, cs.VecDims, vd.Lists, vd.Quant)
+	if err != nil {
+		return nil, sqlVecErr(err)
+	}
 	postings := make([]vectorPosting, 0, len(rows))
 	for i := range rows {
 		row, err := scopeRow(&rows[i], len(schema.Cols))
 		if err != nil {
 			return nil, err
 		}
-		vp, err := buildVectorPosting(schema, defTmp, cents, row)
+		vp, err := buildVectorPosting(schema, defTmp, effectiveCents, row)
 		if err != nil {
 			return nil, err
 		}
 		postings = append(postings, vp)
-	}
-	image, err := vec.EncodeCentroids(cs.VecDims, cents, vd.Quant)
-	if err != nil {
-		return nil, sqlVecErr(err)
 	}
 	return &builtVectorIndex{image: image, postings: postings}, nil
 }
@@ -1137,6 +1167,9 @@ func (s *SQL) execDropIndex(name string, ifExists bool) (uint64, error) {
 	}
 	schema, err := s.loadSchema(tname)
 	if err != nil {
+		return 0, err
+	}
+	if err := s.fenceTableRows(tname); err != nil {
 		return 0, err
 	}
 	keep := make([]IndexDef, 0, len(schema.Indexes))
@@ -3785,7 +3818,11 @@ func normalizeSeekValue(schema *TableSchema, col string, v *Value) (Value, bool)
 			if math.IsNaN(v.Real) || math.IsInf(v.Real, 0) {
 				return Value{}, false
 			}
-			return *v, true
+			x := v.Real
+			if x == 0 {
+				x = 0
+			}
+			return Value{Kind: ValueReal, Real: x}, true
 		case ValueInteger:
 			return Value{Kind: ValueReal, Real: float64(v.Integer)}, true
 		default:
@@ -4055,6 +4092,12 @@ func (s *SQL) scanTable(schema *TableSchema, use *indexUse, vuse *vectorUse) ([]
 			}
 			out = append(out, sc)
 		}
+		if len(out) == 0 {
+			// No rows matched the seek. Run the sequential scan instead so
+			// residual WHERE predicates (type errors, divide-by-zero, ...)
+			// are still evaluated rather than hidden by an empty index path.
+			return s.scanTable(schema, nil, nil)
+		}
 		return out, nil
 	}
 	if vuse != nil {
@@ -4154,6 +4197,11 @@ func (s *SQL) loadVectorCentroids(schema *TableSchema, def *IndexDef) ([][]float
 	}
 	dims := schema.Cols[ci].VecDims
 	ck := vec.CentroidsKey(schema.Name, def.Name)
+	if s.txn != nil {
+		if err := s.txn.NoteReadKey(ck); err != nil {
+			return nil, translateTxnErr(err)
+		}
+	}
 	raw, ok, err := s.sGet(ck)
 	if err != nil {
 		return nil, err
