@@ -1,0 +1,11 @@
+[package]
+name = "furnacedb-replication"
+description = "FurnaceDB replication protocols, ring control plane and hinted handoff (Rust port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+furnacedb-kv = { path = "../furnacedb-kv" }
+furnacedb-raft = { path = "../furnacedb-raft" }

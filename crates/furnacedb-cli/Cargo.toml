@@ -1,0 +1,19 @@
+[package]
+name = "furnacedb-cli"
+description = "FurnaceDB command-line interface (Rust port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "furnacedb_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "furnacedb"
+path = "src/main.rs"
+
+[dependencies]
+furnacedb-kv = { path = "../furnacedb-kv" }
+furnacedb-sql = { path = "../furnacedb-sql" }

@@ -1,10 +1,14 @@
-# Zig build artifacts
+# Rust build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Test scratch databases
+test-*/
+
+# Historical Zig artifacts (docs kept)
 .zig-cache/
 zig-out/
-zig-pkg/
-
-# Test scratch databases (created by `zig test` in repo root)
-test-*/
 
 # Editor / OS noise
 .vscode/

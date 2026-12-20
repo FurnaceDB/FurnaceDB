@@ -1,0 +1,10 @@
+[package]
+name = "furnacedb-kv"
+description = "FurnaceDB LSM-tree storage engine (Rust port)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zstd = "=0.13.3"
