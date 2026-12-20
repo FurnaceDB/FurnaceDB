@@ -1,162 +1,149 @@
-# 一致性哈希环与 vnode 归属：谁家的钥匙归谁管
+# 藏书楼的格口与代班便签：一致性哈希环、稳定认领、分页搬家与 hinted handoff
 
-> 一句话：解决“key 该找哪台机器、主不在家信放哪、回来怎么还”——像小区信箱墙：key 先哈希落到某个格子（partition），格子有且仅有一个主人（vnode）；要 N 份就顺墙往下数 N 个不同的主人（preflist）；搬家只搬易主格子的信（handoff），先看房再搬（stage/commit），定期查水表发现 Zen 偏（反熵摘要）；主人出差时代收的信记小本本，人回来原样奉还（hinted handoff）。源码 `src/replication/ring.zig`（放置/搬家） + `src/replication/hints.zig`（暂存归还） + `src/kv/kv.zig:scanPage`（分页），思想源 riak_core，控制面实现见本仓库。
-> 行号漂移，以符号名为准。
+> 一句话：给每个 key 找固定格口和主馆员（vnode），按偏好列表复制 N 份，用 R+W>N 保证读写相交；换成员时尽量不动老格口、先预览再搬家，分页搬完再删源；主馆员出差时邻居代收并贴代际便签，回来按代际归还。实现见 `crates/furnacedb-replication/src/ring.rs` 与 `hints.rs`，分页契约来自 `crates/furnacedb-kv/src/kvstore.rs:KvStore::scan_page`（`DbStore` 与 `MemStore` 各自实现）。符号名为准。
 
-## 1 生活比喻（故事化开场）
+## 1 生活比喻
 
-小区有 64 个信箱格，每户认领若干格（vnode 就是“某格子的管家”）：
+一座藏书楼把藏书位分成 P 个小格（partition），每位馆员（node）认领若干格，格子的归属表就是环（`Ring.owners`）：
 
-- **投信**：信上写收件人（key），门卫按固定规则算出格号（`partitionForKey`），只投给格主，不管谁值班。
-- **重要信要 N 份**：从格主开始顺墙往下，找 N 个**不同**的主人（preflist）；写要 W 家签收、读要 R 家点头，且 R+W>N，保证读 quorum 与写 quorum 必有交集。
-- **搬家（handoff）**：小区加了一户，格子重分——只搬“换了主人”的格子：先复印过去（copy），对一遍（verify），再撕掉原件（delete），三步缺一不可；而且**老住户的格子能不动就不动**（稳定认领），新户只从最挤的几家匀。
-- **先看房再搬（stage/commit）**：重分方案先算出来给大家看（plan：新花名册 + 搬家单），没问题再签字生效（commit）——看房不搬家，签字才动手。
-- **查水表（反熵）**：定期给每格算个指纹（digest），两家一对就知道哪格对不上，只修对不上的格（repair = 复印 + 对账，不撕原件）。
-- **分批搬家（流式）**：格子太大一次搬不动，就一页一页搬（`scanPage` + 游标 + key/字节预算）：每页照样复印→对账→撕原件，崩了从游标续搬，不丢不重（游标指向上页最后**拿走**的 key，没拿的下页重看）。
-- **代收代还（hinted handoff）**：主人出差时，信交 fallback 邻居并在小本本记一笔（key + 值/墓碑 + 收件人 + 代际）；人回来按代际对得上才还（代际对不上留着数 stale，等人工处理，绝不把旧信盖过新信）；小本本有上限，满了大声报 `HintsFull`；删 hint 要走显式 `discardHints`。
-- **分档 quorum（bucket 思想）**：热 key 高配、冷数据低配——按前缀最长匹配查表，无匹配走默认；错配（弱 quorum）写不进表，只能在构造时定。
-- **有人出差（down）**：信先放顺墙下一位活着的邻居那（fallback），人回来再把信还回去（hinted handoff 的思想：暂存 + 归还，不丢信）。
+- **找格口**：每本书（key）先按 `Wyhash(key) % P` 算出格号，再看格主的名字——同一本书永远落在同一格，和今天谁值班无关。建环冷启动时用 `Wyhash(格号) % 选民数` 定初始格主；这是确定性的，但加人时如果每次重算，会搬动大半格。
+- **重要书要 N 份**：从格号出发顺环往前走，找 N 个**不同**馆员组成偏好列表（`preference_list`）；有人请假（`down`）就跳过，饿死就报 `NotEnoughReplicas`，绝不拿同一个人凑两份。写要 W 人签收、读要 R 人点头，配置必须满足 R+W>N，否则读可能永远错过最新写。
+- **稳定认领与两阶段调岗**：来一位新馆员，先保住所有仍在职的老馆员手里的格（零搬迁优先），孤儿格按格号升序补给“最闲且未达标”的馆员，再把超标者的格匀给欠标者，平局一律按馆员 id/格号升序，全网算出同一张表。`stage_membership` 只把新表和搬家单（`StagedPlan`）拿给你看，不碰活环；`commit_plan` 才换表并剪掉离场者的请假条。
+- **分批搬家**：格子太大一页搬不完，就按 `PageLimit { max_keys, max_bytes }` 分页：每页先收集（`collect_handoff_keys_paged`），再拷贝（`apply_handoff_keys`）、逐键对账（`verify_handoff_keys`）、最后原子删除源（`delete_handoff_keys`）。游标指向“本页最后**拿走**的 key”，没拿的下一轮再看，保证不重不漏；崩在中间从游标续搬，已完成页是已验证副本。
+- **查水表**：给每格算一个与顺序无关的指纹（`partition_digest`：所有 live 键的 `Wyhash(key) ^ Wyhash(value)` 异或），两边一对 `divergent_partitions` 就列出分歧格；修复只做“按格收集 + 拷贝 + 对账”，**不删源**。
+- **代班便签（hinted handoff）**：格主出差时，写先交给 fallback 邻居；邻居在保留前缀 `\x00__ring__/hint/` 下落盘一张便签（目标节点 + 用户 key → 代际 + 墓碑标志 + 值），同键后写覆盖。人回来后 `handback_hints` 只归还代际匹配的，代际不对的留着并计 `stale`，满了大声报 `HintsFull`，清理必须走显式的 `discard_hints`。
+- **按前缀的 quorum 与 dijkstra 式巡检**：`QuorumPolicy` 给热 key 配高 quorum、冷数据用默认，最长前缀优先；`Coverage`/`fold_ring` 能从任意格出发恰好走遍全环一次。
 
-## 2 为什么需要它（不做会怎样，对应 commit）
+## 2 为什么需要它
 
-| 不做 | 后果 | commit |
+| 不做 | 后果 | 对应提交 / 实现 |
 |---|---|---|
-| 无 placement 层 | key 路由靠“全发一遍”或写死映射，加节点就全量搬家 | 本提交 `Ring/planHandoff`：确定性映射 + 只列易主格 |
-| 无 preflist | 副本选谁靠拍脑袋，主挂了不知道找谁 | `requireAliveTargets`：跳过 down 节点，不够就大声报 `NotEnoughReplicas` |
-| 无 quorum 参数校验 | R+W≤N 的弱配置上线，读到旧值还以为是最新的 | `Quorum.init`：弱 quorum 构造期即 `WeakQuorum` |
-| 搬家一步到位 | 拷贝中途崩了，信两边都有或两边都没 | copy→verify→delete 三段式，verify 前不删源 |
-| 控制键跟着搬 | Raft 任期/复制 applied 序号被当用户数据搬走 | 收集时跳过 `0x00` 前缀并计数（`skipped_reserved`），不是静默跳过 |
+| 无 placement 层 | key 路由靠广播或写死映射，加节点全量搬家 | `c6d50a5`：`Ring`、`plan_handoff`、preflist |
+| preflist 可重复主人 | 同一节点算两份副本，挂一台丢两份，quorum 失真 | `fill_preference_list` 去重 + `require_alive_targets` |
+| 弱 quorum 上线 | R+W≤N，读集合与写集合可能不相交，永远读旧值 | `new_quorum` 构造期报 `WeakQuorum` |
+| 只按哈希重分 | 多一个节点搬动大半格，运维成本不可控 | `fb06d06`：稳定认领 + 两阶段 + 反熵摘要 |
+| 搬家一步到位 | 拷贝中途崩，数据两边都有/都没 | copy → verify → delete 三段式 |
+| 全量物化搬一格 | 热格一次 scan 爆内存，没有续搬语义 | `db978fd`：`scan_page` + 分页游标 + 驱动循环 |
+| 游标指“最后看过” | limit 在页中截断后，未收集的匹配 key 被永久跳过 | `db978fd` 修复：游标指最后拿走的 key |
+| 代班写没归还路径 | 主人回归后数据留在邻居手里，或旧代际复活覆盖新值 | `hints.rs` 落盘暂存、按 epoch 归还、stale 留置 |
+| 控制键被当用户数据搬走 | Raft/repl 元数据被迁移或摘要污染 | `is_reserved_key` 跳过并计 `skipped_reserved` |
 
-## 3 怎么做（步骤 + 图 + 代价表）
+## 3 怎么做
 
-```
-key ──Wyhash──► partition = hash % P ──owners[p]──► 格主 vnode
-                                            │
-preflist: 从 p 出发顺环找 N 个不同主人（跳过 down 即 fallback）
-                                            │
-quorum:   W 家签收算写成，R 家应答算读成，要求 R+W > N
-                                            │
-搬家:     planHandoff(旧环, 新环) → 每个易主格 collect→apply→verify→delete
-                                            │
-全量巡检: Coverage 从任意格出发恰好走完 P 格（repair/coverage 查询）
-```
-
-```
-P=8, voters={1,2} → owners=[2,1,1,2,1,2,2,1]（示意，实际由哈希定）
-key "u/k07" → partition 5 → owner 2
-preflist(N=3, down={}) → [2, 再往下两个不同主人...]
-加 node 3 → planHandoff 列出所有 owner 变了的格子 → 只迁那些 key
-```
-
-| 操作 | 复杂度/代价 |
-|---|---|
-| 建环 | O(P log n)（选民排序一次） |
-| 查格主/preflist | O(P) 最坏（顺环找不同主人），P≤4096 有界 |
-| quorum 校验/计数 | O(1) |
-| handoff 计划 | O(P) |
-| 搬一批 key | 一次 scan + 一次原子 apply + 一次 verify |
-
-成员从哪来：`buildFromVoters` 吃 Raft 确认后的选民表（`Node.voters()` 的 id 部分，地址对放置层透明——和共识层一样 opaque）；`syncMembership`（= 先 `stageMembership` 再 `commitPlan`）换选民集、剪掉离场节点的 down 标记、返回搬家计划。Raft 管“谁是成员”，ring 只管“成员定下来后 key 归谁”。
-
-```
-成员变 → stageMembership(不碰活环) → 看 moves → commitPlan( pointer 交换 + 剪 down )
-认领规则：留存老主人 → 孤儿格按“最闲优先”分配 → 超/欠目标的 donor/recipient 对倒
-         （每步总偏差 -2，必终止；平局一律按 id/格号升序，全网算出同一张表）
+```text
+key ──Wyhash(key) % P──> partition p ──owners[p]──> 格主 vnode
+preflist: 从 p 顺环走，收集不重复主人；alive 版本跳过 down 成员
+quorum:   new_quorum(n, r, w) 校验 r+w>n；acks_met(acks, need) 且 need==0 视为未满足
+搬家:     plan_handoff(old, new) 只列 from!=to 的格；同形才允许比较
+成员变:   stage_membership(voters) -> StagedPlan{owners, moves}
+          └─ 留存老主人 -> 孤儿格给最闲者 -> 超标/欠标对倒 -> 同输入必得同表
+          commit_plan(plan) -> 换 owners + 剪离场 down 标记 -> 返回 moves
+分页:     collect_handoff_keys_paged(source, ring, new_owner, prefix, start_after, limit)
+          -> PagedBatch { batch, next: Option<key> }；next=None 才表示流到头
+          migrate_handoff_paged: 循环 collect -> apply -> verify -> delete 直到 next=None
+反熵:     partition_digest = XOR(Wyhash(key) ^ Wyhash(value))
+          divergent_partitions -> 对每格 collect_partition_keys + apply + verify（不删源）
+hint:     stash_hint -> handback_hints(dest_store, stash, dest, expected_epoch, limit)
+          -> HandbackStats { applied, stale }；不匹配 epoch 留原地；discard_hints 显式清
 ```
 
-## 4 源码实现（以符号名为准）
+| 操作 | 复杂度 / 代价 | 说明 |
+|---|---|---|
+| 建环 `Ring::build` | O(P log n)（选民排序一次） | P 上限 `MAX_PARTITIONS = 4096`，默认 64 |
+| 查格主 / preflist | 最坏 O(P)（顺环找不同主人） | P 有界；`require_*` 缺人即报错 |
+| `stage_membership` / `sync_membership` | O(P·n) 最坏 | 每步再均衡总偏差减 2，必终止；确定性平局 |
+| 查 quorum / `for_key` | O(1) / O(overrides) | 最长前缀匹配，默认 quorum 兜底 |
+| 全量搬家一页 | 一次 `scan_page` + 一次原子 apply + verify | 源删除再走一次原子 batch |
+| 反熵摘要 | O(P·keys) | XOR 与顺序无关，key 唯一保证不互相抵消 |
 
-- `src/replication/ring.zig:Ring.build/buildFromVoters/syncMembership/stageMembership/commitPlan`：建环、两阶段换成员（`StagedPlan` 预览 + 指针交换生效）；`owners` 长度恒等于 `partitions`；`down` 是显式标记（`markDown/markUp/isUp`，未知节点大声报错）。
-- `claimOwners`（稳定认领，`syncMembership` 内部用）：留存 + 孤儿分配 + 再均衡三步，全平局确定性。
-- `partitionDigest/divergentPartitions/collectPartitionKeys/ringFingerprint/foldRing`：反熵摘要与按格修复（复用 handoff 的拷贝 + 校验，不删源）+ 全环指纹速查 + 覆盖折叠。
-- `collectHandoffKeysPaged/migrateHandoffPaged/PageLimit/PagedBatch/MigrateStats`：分页收集（游标指上页最后拿走的 key）+ 整命名空间驱动循环（每页拷贝→校验→删除，崩了续搬）。
-- `hints.zig:stashHint/hintCount/handbackHints/discardHints`：`\x00__ring__/hint/` 前缀下落盘 hint（`dest + key` 唯一，后写覆盖），按代际归还（不对就留着数 stale），满了 `HintsFull`，清理走显式 discard。
-- `QuorumPolicy.set/forKey`：前缀→quorum 表（最长匹配），空前缀拒绝（那是 default 的写法）。
-- `kv.zig:scanPage`：前缀 + 起始后 + 条数分页（返回 slice 有界；transient 内存以 `DB.newIter` 注释为准，懒迭代器落地前签名不变即可真有界）。
-- `partitionForKey/ownerForKey/preferenceList/alivePreferenceList/requirePreferenceList/requireAliveTargets/distinctOwners/partitionsOwnedBy/containsOwner`：查格主与 preflist 全家桶（严格版缺人就报错，宽松版返回实际个数由调用方决定）。
-- `planHandoff`：同形环之间列易主格（`from != to` 才列，按格号升序）；异形直接 `RingMismatch`（改环大小是显式操作，不许误比）。
-- `Quorum.init/acksMet`：N/R/W 构造校验（`r+w>n` 否则 `WeakQuorum`）+ 应答计数。
-- `Ring.Coverage.init/next`：全环恰好一遍的游标。
-- `collectHandoffKeys/applyHandoffKeys/verifyHandoffKeys/deleteHandoffKeys/HandoffBatch/HandoffStats`：命名空间前缀内收集→整批原子写入→逐键验等→整批原子删除；`0x00` 键计数跳过。
+## 4 源码实现
 
-## 5 在本仓库的演进（git show 核实）
+`ring.rs` 与 `hints.rs` 都是纯值 + `KvStore` 窄接口：输入校验失败返回 typed `Error`（`BadPartitionCount`、`DuplicateNode`、`WeakQuorum`、`RingMismatch`、`NotReplicated`、`Mismatch`、`HintsFull` 等），不 panic；`Ring` 拥有 `owners: Vec<NodeId>` 与 `down: HashSet<NodeId>`，`HandoffBatch` 拥有收集到的 `Vec<kv::Kv>`，`PagedBatch` 拥有本页与游标，返回给调用方后生命周期独立。`DbStore::scan_page` 用 `DB::new_iter` + `seek_ge` 跳过 `start_after` 本身，`limit == 0` 报 `BadLimit`；`MemStore::scan_page` 在有序扫描结果上做同义截取，行为一致（`DbStore` 的迭代器仍可能在内部物化文件，分页保证的是返回批次与 apply/delete 批大小，而非 transient 内存严格有界）。
 
-- `680e19e/aab5739/998307f` 三协议与混沌：复制层只有“整库复制”，没有 key 级归属。
-- `dd23013` 代际围栏：`Op.epoch` 防僵尸写污染——handoff 搬的是已确认数据，围栏语义不受影响（搬运工不碰代际判断，只搬字节）。
-- `3b8f473` 成员变更：Raft 选民可变——ring 的 `buildFromVoters/syncMembership` 正是消费它的入口（ conf 提交后调一次，拿回搬家计划）。
-- `c6d50a5` ring placement…：`src/replication/ring.zig` + 单测（非法形状/确定性映射/preflist 前走/成员同步完备性/存活 preflist/参数校验/全覆盖/命名空间搬家端到端）。
-- `fb06d06` stable claim + stage/commit + 反熵…：认领只动必须动的格子并均衡；成员变更两阶段（预览/生效）；分格摘要找分歧、按格修复（复用拷贝校验）。
-- `db978fd` streaming + hints…：分页搬家（游标 + 预算 + 驱动循环，修过“游标跳过同页未收集 key”的静默漏迁）；hint 暂存与按代际归还（stale 留置 + 显式清理）；按前缀 quorum 表；`scanPage` 入存储缝。
+```rust
+// ring.rs
+pub fn build_ring(partitions: u32, voters: &[NodeId]) -> Result<Ring>;
+pub fn partition_for_key(key: &[u8], partitions: u32) -> Partition;
+impl Ring {
+    pub fn stage_membership(&self, voters: &[NodeId]) -> Result<StagedPlan>;
+    pub fn commit_plan(&mut self, plan: StagedPlan) -> Result<Vec<Move>>;
+    pub fn preference_list(&self, key: &[u8], out: &mut [NodeId]) -> Result<usize>;
+}
+pub fn collect_handoff_keys_paged(
+    source: &dyn kv::KvStore, ring: &Ring, new_owner: NodeId, prefix: &[u8],
+    start_after: Option<&[u8]>, limit: PageLimit,
+) -> Result<PagedBatch>;
+// hints.rs
+pub fn stash_hint(stash: &dyn kv::KvStore, key: &[u8], value: Option<&[u8]>,
+                  dest: NodeId, epoch: u64, max_per_dest: usize) -> Result<()>;
+pub fn handback_hints(dest_store: &dyn kv::KvStore, stash: &dyn kv::KvStore,
+                      dest: NodeId, expected_epoch: u64, limit: usize) -> Result<HandbackStats>;
+```
 
-## 6 动手玩（5 个实验）
+- **放置与偏好列表**：`partition_for_key` 直接用 `kv::wyhash(key) % partitions`（`partitions==0` 返回 0 防崩）；`Ring::build` 用 `hash_partition(p) = kv::wyhash(&p.to_le_bytes()) % n` 从排序选民选格主；`build_from_voters` 只取 `Voter.id`，地址对放置层透明。`require_preference_list` 与 `require_alive_targets` 分层报错：`BadQuorum`（n=0）、`SmallBuffer`、`NotEnoughOwners`/`NotEnoughReplicas`。`mark_down/mark_up` 对不在环里的 id 报 `UnknownNode`。`Coverage::new(partitions, start)` 拒绝 0 环或越界起点，`next()` 走完恰好一圈。
+- **稳定认领细节**：`claim_owners` 先把不在新成员集里的 owner 标成内部哨兵 0；目标配额 `targets[i] = P/n + (i < P%n ? 1 : 0)`（按成员 id 升序，前余数个多一格）；孤儿格按格号升序交给 `counts[j] < targets[j]` 且当前计数最小的成员（平局最小 id）；然后循环找超标最多与欠标最多的成员，把 donor 编号最小的格改给 recipient，每步总偏差减 2。`stage_membership` 失败不碰活环（测试 `test_stage_previews_without_touching_commit_adopts`）；`commit_plan` 校验形状不匹配返回 `RingMismatch` 且不改环，成功时只保留仍为 owner 的 down 标记。
+- **分页搬家的游标**：`collect_handoff_keys_paged` 循环 `scan_page(prefix, after, scan_limit)`，`scan_limit = max_keys.max(64)`；跳过控制键（计入 `skipped_reserved`）与非新主人的键；达到 `max_keys` 或累计 `key.len()+value.len()` 达到 `max_bytes` 时停止，`next` 设为 `last_taken`（若本页一条没拿则用页尾键，保证继续前进）。达到限制就返回 `Some(cursor)`（调用方需再取一页确认耗尽，`next == None` 才确定到头），下一页从严格大于游标的键开始。测试 `test_paged_handoff_empty_key_cursor_is_non_nil` 专门钉住空 key 作游标不能与“流到头 `None`”混淆；`test_paged_migration_byte_budget_and_resume_cursors` 验证字节预算与 `next == 最后拿走 key`。
+- **三段式与反熵**：`verify_handoff_keys` 缺键报 `NotReplicated`，值不等报 `Mismatch`；`delete_handoff_keys` 是单次 `apply` 批删，源在 verify 通过前不被触碰。`migrate_handoff_paged` 每页 `apply → verify → delete`，`MigrateStats { pages, keys, bytes }` 累计；验证失败直接返回，失败页源数据仍在。反熵的 `collect_partition_keys` 只按 `partition_for_key` 过滤不按 owner，`apply` 到目标再 `verify`，不删源；`ring_fingerprint` 对所有格摘要异或做快速预检，`fold_ring` 回调返回错误立即中止。
+- **hints 格式与语义**：`HINT_PREFIX = b"\x00__ring__/hint/"`，键为 `prefix ++ dest(u64LE) ++ key`，值为 `epoch(u64LE) ++ tombstone(u8, 0/1) ++ value`；`decode_hint` 拒绝长度不足、epoch=0、tombstone 非 0/1、墓碑带多余字节。`stash_hint` 要求 dest≠0、epoch≠0、key 非控制键、`max_per_dest > 0`；先扫描该 dest 前缀，若同 key 已存在则覆盖（即使满了），否则 `existing.len() >= max_per_dest` 返回 `HintsFull`。`handback_hints` 按 `scan` 的键序检查最多 `limit` 条（stale 也消耗 limit）：代际相等则应用 set/delete 并把 stash 键加入待删列表，最后一次性从 stash 批删；代际不等只计数 `stale` 并保留；损坏 payload 在解码处报 `Corruption` 并中止本轮（该条不应用，stash 批量删除也不会执行）。
+- **策略与夹具**：`QuorumPolicy::set` 拒绝空前缀、同前缀替换而非重复追加；`QuorumPolicy::for_key` 只在更长前缀匹配时替换默认值。`build_ring_from_voters` 与 `test_ring_build_from_voters_mirrors_raft_membership` 保证消费 Raft 确认后的选民表；`plan_handoff` 对 shape 不同（partition 数或 owners 长度）直接 `RingMismatch`。
 
-1. 建环看归属：
+## 5 在本仓库的演进
+
+- **Zig 参考实现**：`c6d50a5` 首轮落地 `Ring`、preflist、`Quorum` 校验、`Coverage`、copy/verify/delete 搬家与命名空间收集，明确“只取 riak_core 的放置/协调思想，不做 gossip/后台线程”；`fb06d06` 第二轮加入 `claim_owners` 稳定认领、`StagedPlan` 两阶段成员变更、分格 XOR 摘要与按格修复；`db978fd` 第三轮加 `scan_page` 缝、分页 handoff（修复“游标指最后看过导致漏 key”真 bug）、`hints.rs` 落盘暂存/归还/stale/清理、`QuorumPolicy` 前缀 quorum 与 `fold_ring`/`ring_fingerprint`。
+- **Rust 移植 `fbaf754`**：`Ring`/`StagedPlan`/`HandoffBatch`/`PagedBatch`/`HandbackStats` 全部改为拥有 `Vec` 的 Rust 结构体，函数签名从错误码/allocator 改为 `Result<T>` + `KvStore` trait；`MemStore` 与真实 `DbStore` 共享 `scan_page` 契约，`Drop` 清理临时目录的测试工具替代手工释放。
+- **相关后续**：`c2c5a15`补齐 KV 懒迭代器与旧 SST 重开，不改变 ring/hints API，但 `DbStore::scan_page` 正建立在 `DB::new_iter`/`seek_ge` 之上；`3359513` 把 ring/vector 手册合并进 `.algorithms/.data-structures` 体系。本轮没有引入 gossip、后台 AAE 线程或向量时钟，成员权威始终是 Raft 选民表。
+
+## 6 动手玩
+
 ```sh
-zig test src/root.zig --test-filter "placement is deterministic"
-# 改 voters/partition 数，看同一 key 的 owner 变化与 preflist 前走
+# 建环确定性、preflist 前走、存活列表跳过 down
+cargo test -p furnacedb-replication test_placement_is_deterministic_and_preflists_walk_forward
+cargo test -p furnacedb-replication test_alive_preflists_skip_down_members_and_fail_loudly_when_short
+# 稳定认领与两阶段预览
+cargo test -p furnacedb-replication test_sync_membership_is_stable_balanced_complete_and_prunes
+cargo test -p furnacedb-replication test_stage_previews_without_touching_commit_adopts
+# 分页搬家、字节预算、空 key 游标
+cargo test -p furnacedb-replication test_paged_migration_moves_namespace_in_bounded_chunks_with_resume
+cargo test -p furnacedb-replication test_paged_migration_byte_budget_and_resume_cursors
+cargo test -p furnacedb-replication test_paged_handoff_empty_key_cursor_is_non_nil
+# 副本三段式、反熵、quorum 策略
+cargo test -p furnacedb-replication test_ownership_handoff_copies_verifies_then_deletes_one_namespace
+cargo test -p furnacedb-replication test_anti_entropy_finds_exactly_divergent_partitions_and_repairs_them
+cargo test -p furnacedb-replication test_quorum_parameters_reject_weak_and_malformed_settings
+cargo test -p furnacedb-replication test_quorum_policy_matches_longest_prefix_else_default
+# hint 暂存/归还/stale/满表/损坏
+cargo test -p furnacedb-replication test_hint_stash_handback_and_stale_generations
+cargo test -p furnacedb-replication test_hint_handback_limit_and_tombstone_and_empty_value
 ```
 
-2. 加节点看搬家计划：
-```sh
-zig test src/root.zig --test-filter "stable, balanced"
-# 断言：只列易主格、每格恰一次、均衡精确、离场 down 标记被剪
+小实验（Rust 测试片段）：在 `MemStore` 上给节点 2 暂存一张代际 5 的 hint，再用代际 7 归还应被留置：
+
+```rust
+use furnacedb_kv::{KvStore, MemStore};
+use furnacedb_replication::{handback_hints, hint_count, stash_hint};
+
+let stash = MemStore::new();
+let dest = MemStore::new();
+stash_hint(&stash, b"u/a", Some(b"v"), 2, 5, 1024).unwrap();
+let bad = handback_hints(&dest, &stash, 2, 7, 100).unwrap();
+assert_eq!((bad.applied, bad.stale), (0, 1));
+assert_eq!(hint_count(&stash, 2).unwrap(), 1);
+assert_eq!(dest.get(b"u/a").unwrap(), None);
+let ok = handback_hints(&dest, &stash, 2, 5, 100).unwrap();
+assert_eq!((ok.applied, ok.stale), (1, 0));
+assert_eq!(dest.get(b"u/a").unwrap(), Some(b"v".to_vec()));
 ```
 
-3. 命名空间搬家端到端：
-```sh
-zig test src/root.zig --test-filter "ownership handoff copies"
-# 看 u/ 命名空间迁移、`0x00` 控制键与 other/ 原地不动
-```
+## 7 自测 3 问
 
-4. 稳定认领与两阶段提交：
-```sh
-zig test src/root.zig --test-filter "stable, balanced"
-zig test src/root.zig --test-filter "stage previews"
-# 看加节点只从超载者匀格、预览不碰活环、生效即采用
-```
+<details><summary>1. 为什么 preflist 必须找 N 个不同主人，且 R+W>N？</summary>`N` 是副本数，如果同一个节点在列表里出现两次，它宕机等于一次丢两份副本，quorum 计数也失去意义。`R+W>N` 保证任意读集合与任意写集合至少有一个共同副本，否则存在一组读节点永远看不到最新写，数学上无法保证读到新值；本仓在 `new_quorum` 构造期就拒绝 `WeakQuorum`。</details>
+<details><summary>2. 稳定认领与“每次按哈希重建”差在哪？stage/commit 解决什么问题？</summary>重建按哈希重算，加一个节点可能搬动大半格；稳定认领保留所有仍在成员集里的老 owner，只把离场者的孤儿格和超出配额的格按确定性规则重新分配，搬家量最小且所有节点算出同一结果。stage 把“算方案”与“生效”拆开，运维可先看 `StagedPlan.moves` 评估影响面；commit 只做形状校验、换 `owners`、剪 down 标记并返回 moves，本身不搬数据。</details>
+<details><summary>3. 分页游标为什么必须指“最后拿走的 key”，而 `None` 与空页是什么关系？</summary>若游标指“最后检查过的 key”，当页中达到 `limit` 截断收集时，同页后面尚未收集的匹配 key 会被下一页的“严格大于游标”跳过，造成静默漏迁；指最后拿走的 key，未拿的会被下一轮重看（若整页没拿到才推进到页尾）。`next == None` 才表示流已耗尽；空批次也可能有非空游标（例如空字节 key），所以停机条件必须是 `next == None`，而不是 `batch.keys.is_empty()`。</details>
 
-5. 反熵找分歧并修复：
-```sh
-zig test src/root.zig --test-filter "anti-entropy"
-# 篡改/删除各一键，看恰好列出它们所在的格，修复后归零
-```
+## 8 误区与扩展
 
-6. 分页搬家与 hint 归还：
-```sh
-zig test src/root.zig --test-filter "paged migration"
-zig test src/root.zig --test-filter "hint stash"
-# 看有界分块 + 游标续搬；看暂存→归还→清空，代际不对留置数 stale
-```
-
-## 7 自测 7 问（含答案）
-
-1. 问：preflist 为什么要“不同主人”？
-答：同一主人的两份不是两份——挂一台丢两份。N 份必须落在 N 个不同节点，quorum 计数才有意义。
-
-2. 问：为什么要求 R+W>N？
-答：读集合与写集合必须相交，否则读可能错过最新写。构造期校验比上线后读到旧值再查强。
-
-3. 问：搬家为什么不能“拷完就删”？
-答：拷贝和删除之间可能崩溃/数据对不上。verify（逐键等值）是删除的前提；删本身走一次原子 batch。
-
-4. 问：down 标记和 Raft 的 down/isolated 是什么关系？
-答：Raft 的是传输层故障注入，ring 的是调用方显式输入的运维状态。ring 不猜谁挂了——谁挂了由调用方（人或健康检查）告诉它，未知节点标记直接报错。
-
-5. 问：稳定认领和“重建一张环”有什么区别？stage 有什么用？
-答：重建按哈希重分，加一个节点可能搬动大半格子；稳定认领保留所有留存主人的格子，只动孤儿格和均衡必须动的格子，搬家量最小。stage 把“算出来”和“生效”拆开：运维先看搬家单（影响面）再签字，签字只是指针交换，不可失败。
-
-6. 问：分页游标为什么指“最后拿走的 key”而不是“最后看过的 key”？
-答：因为 limit 会在页中途截断收集：游标若指最后看过的，后面没拿的匹配 key 就被永久跳过（静默漏迁）。指最后拿走的，没拿的下页重看；整页没拿到才用页尾——两种情况都保证前进，也都不丢。
-
-7. 问：代际对不上的 hint 为什么不直接应用、也不直接扔掉？
-答：应用会把旧值盖过新值（复活）；扔掉是静默丢数据。留置 + 计数 + 显式清理三件套：数据还在（可审计），决策权在人（`discardHints` 带数返回）。
-
-## 8 误区与扩展（6 误解纠正 + 读什么）
-
-- 误解“一致性哈希 = 哈希取模就行”：错。取模只是“key→格”；一致性还包括“格→主人确定、preflist 前走、成员变只动易主格”。取模是第一步，不是全部。
-- 误解“搬家越快越好，可以边拷边删”：错。先 verify 后 delete 是铁序；删早了就是丢数据。
-- 误解“quorum 只是配个数字”：错。R+W≤N 的配置在数学上就不保证读到最新写，必须在构造时拦下。
-- 误解“ring 该自己发现成员变化”：错。本仓库里成员的权威是 Raft（conf 日志提交），ring 只消费确认后的选民集；自己 gossip 另起一套成员视图会和 Raft 打架——这正是 riak_core 里 gossip/claim 最复杂的部分，本仓库刻意不做。
-- 误解“分页返回空就可以停”：错。空页只说明“这页没拿到”，可能是整页被过滤——停机条件是游标 `next == null`（流确实到头了），不是 batch 为空。
-- 误解“hint 过期了就该自动清理”：错。hint 是 durability 承诺，自动清理等于自动丢数据；`stale` 计数 + `discardHints` 显式清理，把“扔”变成操作员签字动作。
-- 读什么：`docs/19-多种复制算法-怎么选.md`、`.commit/dd23013-repl-epoch-fencing.md`、`.commit/fb06d06-ring-round-two.md`、riak_core 的 handoff/coordinator 文档（对照看：本仓库取了 ring/preflist/handoff/quorum/stage/hint，没取 gossip/AAE 后台线程/向量时钟）。
+- **误解“一致性哈希就是 `hash % N`”**：错。取模只是 key→格；一致性还包括格→主人的确定性映射、preflist 去重前走、成员变更只动必须动的格子、以及 quorum 配置校验。本仓把冷启动 `build`（哈希分配）和稳态 `sync_membership`（稳定认领）分成两套哲学，不混用。
+- **误解“ring 应该自己发现成员变化”**：错。成员权威属于 Raft conf 日志，ring 只消费确认后的 `Voter` 列表（`build_from_voters`/`sync_membership`）；另起 gossip 会和 Raft 打架。`down` 也只是调用方显式传入的健康标记，不是 ring 猜出来的。
+- **误解“hint 代际对不上就自动清掉或直接覆盖”**：错。直接应用会复活旧值，自动清理等于静默丢数据；本仓选择留置 + `stale` 计数 + `discard_hints` 显式清理，把决定权留给运维，代价是需要监控和人工收尾。
+- **误解“分页 = 真流式、内存有界”**：错。`scan_page` 界定的是返回批次与 apply/delete batch 的大小；`DbStore::scan_page` 仍通过 `DB::new_iter` 创建迭代器，底层可能物化文件/块，transient 内存并不由分页 API 严格封顶，真实内存控制要靠窄前缀与多分区。签名已为未来更懒的迭代器预留。
+- 继续读：复制协议 `replication-protocols.md`；结构侧 `../.data-structures/ring.md`、`../.data-structures/replication.md`；用户故事 `../docs/19-多种复制算法-怎么选.md`；手记 `../.commit/c6d50a5-riak-ring.md`、`../.commit/fb06d06-ring-round-two.md`、`../.commit/db978fd-ring-round-three.md`、`../.commit/dd23013-repl-epoch-fencing.md`、`../.commit/fbaf754-rust-port.md`。
