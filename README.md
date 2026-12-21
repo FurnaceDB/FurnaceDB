@@ -6,16 +6,17 @@ Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检�
 > 本仓库是原 Zig 版 FurnaceDB（`src/*.zig`、手工 allocator、`std.Io`）的
 > **完整 Rust 移植**（同时吸收了 Go 移植分支上的格式与一致性修复）。文件格式与
 > 协议格式保持兼容：WAL / SSTable / MANIFEST / blob 记录 / SQL 行编码与向量键
-> 编码均可与原 Zig 实现双向读写（见「互操作验证」）。`docs/`、`.algorithms/`、
-> `.data-structures/` 与 `.commit/` 保留原始设计手记与中文课程手册（历史内容中
-> 引用的 Zig 路径对应原参考实现）。
+> 编码均可与原 Zig 实现双向读写（见「互操作验证」）。当前 Rust 版结构/算法说明
+> 见 `.algorithms/`、`.data-structures/` 与
+> [`docs/25-新人图解-数据结构与算法全景.md`](docs/25-新人图解-数据结构与算法全景.md)；
+> `docs/` 其余课程与 `.commit/` 历史手记保留原貌（其中 Zig 路径对应原参考实现）。
 
 ## 特性地图
 
 - **KV 内核**：内部键（`user ++ trailer(seq+kind)`）、MemTable（默认跳表，
   `Options::memtable_backend` 可切红黑树）、32KB 块 CRC 帧 WAL、SSTable
-  （前缀压缩、Bloom filter、块 CRC、按需块读取 + 两槽 scratch 环、file-backed
-  reader / `BlockIterator` 块游标）、7 层版本化 manifest、原子 batch、
+  （前缀压缩、Bloom filter、块 CRC、按需块读取、file-backed reader 位置读 +
+  `BlockIterator` 块游标）、7 层版本化 manifest、原子 batch、
   eager/lazy k 路归并迭代器 + 快照、flush/压缩（leveled/range/universal/FIFO、
   流式压缩、`subcompaction_concurrency` 并行子压缩）。
 - **可插拔策略**：Comparer、Merger（默认逗号追加 / 分号测试符）、块压缩
@@ -70,8 +71,10 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 ```
 
 `FURNACE_SEED=N` 可覆盖 metamorphic / hostile / Raft 混沌测试的随机种子。
+第一次读源码？建议从 [`docs/25-新人图解-数据结构与算法全景.md`](docs/25-新人图解-数据结构与算法全景.md)
+开始，再按 `.algorithms/README.md` / `.data-structures/README.md` 的地图深入。
 
-当前工作区共 **438 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
+当前工作区共 **439 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
 `FURNACE_SEED=1..6` 全工作区种子矩阵与 `scripts/crash-loop.sh 10` 均通过，
 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均无警告。
@@ -188,7 +191,9 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
 
 - SST footer/magic、WAL batch 编码、MANIFEST 快照为 FurnaceDB 自定义格式
   （与原 Zig/Go 一致，不与 Pebble/RocksDB 文件互换）。
-- 点查在内存 reader 上最多解两块（两槽 scratch 环）；扫描/压缩走
-  `BlockIterator` 逐块解码；解码块缓存尚未实现（与参考实现范围一致）。
+- 点查按需解码所需数据块（跨块版本链才继续读下一块）；file-backed `TableReader`
+  共享 `File` 用位置读（Unix `read_at` / Windows `seek_read`），不共享 seek 光标、
+  不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码；解码块缓存尚未实现
+  （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。

@@ -1,6 +1,7 @@
 # 数据结构地图：22 件零件，搭起一座七层图书馆
 
-> 这里不是“名词解释词典”，而是一张**零件装配图**：每个结构先给一个生活原型，
+> 新读者可先读 [`../docs/25-新人图解-数据结构与算法全景.md`](../docs/25-新人图解-数据结构与算法全景.md)，
+> 再回来按下面总表查零件。这里不是“名词解释词典”，而是一张**零件装配图**：每个结构先给一个生活原型，
 > 再告诉你它解决哪条瓶颈、在 Rust 源码里长什么样、怎么复现实验。建议先读本页的
 > 全景图与学习路线，再按批次挑篇精读。
 
@@ -41,7 +42,7 @@
 | 12 | [Blob](blob.md) | 大值分离 + GC（大件行李托运） | 读写 O(value) | `crates/furnacedb-kv/src/blob.rs:BlobHandle/read_blob_record_from_data` | 第 3 批 |
 | 13 | [区间跨度](keyspan.md) | 区间删除 + 区间键（片区拆迁令） | 覆盖查 O(spans)；提交 O(span) | `crates/furnacedb-kv/src/keyspan.rs:RangeDelStore/RangeKeyStore` | 第 3 批 |
 | 14 | [块属性与比较器](blockprop.md) | 整表剪枝 + 可插拔键序（表目录标签） | 剪枝 O(1)；比较 O(key) | `crates/furnacedb-kv/src/blockprop.rs:TableProperties/Filter/PrefixFilter`、`comparer.rs:Comparer` | 第 2 批 |
-| 15 | [存储缝合层](storage-seam.md) | VFS + 文件名 + 配置事件 + 窄接口分页 | 分页 O(页)；查表 O(1) | `vfs.rs:Vfs/MemFs`、`filenames.rs:FileType`、`options.rs:Options`、`kvstore.rs:KvStore/MemStore/DbStore` | 第 1 批 |
+| 15 | [存储缝合层](storage-seam.md) | VFS + 文件名 + 配置事件 + 窄接口分页 | 分页 O(页)；查表 O(1) | `vfs.rs:Vfs/MemFs`、`filenames.rs:FileType`、`options.rs:Options`、`kvstore.rs:KvStore/MemStore`、`db.rs:DbStore` | 第 1 批 |
 | 16 | [二级索引](secondary-index.md) | 等值直达 + 唯一占位（图书馆检索卡） | 点查 O(log n)；维护 O(索引数) | `crates/furnacedb-sql/src/value.rs:IndexDef`、`exec.rs` 唯一索引逻辑 | 第 4 批 |
 | 17 | [MVCC 事务](mvcc-txn.md) | 快照隔离 + 冲突检测（平行时空账本） | 提交 O(写集/范围)；回滚 O(写集) | `crates/furnacedb-txn/src/lib.rs:Txn`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn` | 第 4 批 |
 | 18 | [向量索引](vector-index.md) | 向量编码 + 距离 + IVF/SQ8（指纹分堆） | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/codec.rs`、`index.rs:train/assign/nearest_lists` | 第 5 批 |
@@ -100,7 +101,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 438 个单元/集成测试全绿。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 439 个单元/集成测试全绿。
 - **设计手记**：`../.commit/` 中保留了从 Zig 到 Rust 的每次取舍；当前主线包含完整 Rust 移植 `fbaf754`、PR #1 的懒合并/流式压缩安全补齐 `c2c5a15`、Raft 快照后缀/移除节点竞选修复 `807fb27` 等。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)
