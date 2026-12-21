@@ -15,15 +15,16 @@ Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检�
 
 - **KV 内核**：内部键（`user ++ trailer(seq+kind)`）、MemTable（默认跳表，
   `Options::memtable_backend` 可切红黑树）、32KB 块 CRC 帧 WAL、SSTable
-  （前缀压缩、Bloom filter、块 CRC、按需块读取、file-backed reader 位置读 +
-  `BlockIterator` 块游标）、7 层版本化 manifest、原子 batch、
-  eager/lazy k 路归并迭代器 + 快照、flush/压缩（leveled/range/universal/FIFO、
-  流式压缩、`subcompaction_concurrency` 并行子压缩）。
+  （前缀压缩、Bloom filter、块 CRC、按需块读取 + 有界 `DecodedBlockCache`、
+  file-backed reader 位置读 + `BlockIterator` 块游标）、7 层版本化 manifest、
+  原子 batch、eager/lazy k 路归并迭代器 + 快照、flush/压缩
+  （leveled/range/universal/FIFO、流式压缩、`subcompaction_concurrency` 并行子压缩）。
 - **可插拔策略**：Comparer、Merger（默认逗号追加 / 分号测试符）、块压缩
-  （None / Snappy / LZ4 / Zstd）、Block/File cache、前缀与表属性过滤、
-  blob 大值分离 + GC、`DeleteSized`。
-- **SQL**：词法/语法/执行器，DDL/DML、`JOIN..ON`、`GROUP BY`/`HAVING`、
-  聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
+  （None / Snappy / LZ4 / Zstd）、BlockCache（Blob 镜像）/解码块缓存/FileCache
+  reader 句柄池、前缀与表属性过滤、blob 大值分离 + GC、`DeleteSized`。
+- **SQL**：词法/语法/执行器，DDL/DML、`JOIN..ON`（安全等值列走哈希连接、否则
+  嵌套循环回退）、`GROUP BY`/`HAVING`、聚合、等值索引/IVF 批量回表、
+  `ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
   `UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`/savepoint、`SELECT … FOR UPDATE`。
 - **事务**：基于快照隔离的 MVCC，first-committer-wins 冲突检测、行锁、
   schema 冲突检测、savepoint 部分回滚、最老快照版本 GC，以及原子提交、
@@ -74,7 +75,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 第一次读源码？建议从 [`docs/25-新人图解-数据结构与算法全景.md`](docs/25-新人图解-数据结构与算法全景.md)
 开始，再按 `.algorithms/README.md` / `.data-structures/README.md` 的地图深入。
 
-当前工作区共 **439 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
+当前工作区共 **447 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
 `FURNACE_SEED=1..6` 全工作区种子矩阵与 `scripts/crash-loop.sh 10` 均通过，
 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均无警告。
@@ -193,7 +194,13 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   （与原 Zig/Go 一致，不与 Pebble/RocksDB 文件互换）。
 - 点查按需解码所需数据块（跨块版本链才继续读下一块）；file-backed `TableReader`
   共享 `File` 用位置读（Unix `read_at` / Windows `seek_read`），不共享 seek 光标、
-  不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码；解码块缓存尚未实现
-  （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
+  不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码。DB 现在按
+  `(file_num, block_idx)` 有界缓存已验证解码块（`DecodedBlockCache`，容量
+  `block_cache_capacity`），`FileCache` 池化点查与懒迭代器共享的 reader 句柄；
+  `BlockCache` 只缓存 Blob 原始镜像。非只读打开会清理编号不低于 manifest
+  `next_file` 的孤儿暂存 SST 与残留 `MANIFEST.tmp`。
+- SQL 索引/向量候选先收集 rowkey 再走 `DB::get_many`/`Txn::get_many` 一次加锁批量
+  回表；简单等值列 `INNER JOIN` 走哈希连接（NULL/类型不匹配等边界自动回退嵌套
+  循环），重复聚合表达式去重；只改变性能，不改变可观察结果。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。

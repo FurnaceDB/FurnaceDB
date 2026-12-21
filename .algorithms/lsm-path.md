@@ -163,6 +163,6 @@ fn main() -> furnacedb_kv::Result<()> {
 - **误解“flush 就是 compaction”。** 纠正：flush 是把内存黑板装订成 L0 新表（纵向落盘）；compaction 是把 L0 与下层按 key 归并、做快照 GC 后重排到更深层（横向理架）。
 - **误解“compaction 会把 Merge 操作数合成值”。** 纠正：本仓 compaction 只搬操作数并做版本 GC，读时由配置的 `Merger` 装配；这样换算子才能追溯历史数据。见 `../docs/pluggable-merger.md` 与 `../.commit/014ab8d-pluggable-merger.md`。
 - **误解“迭代器能看到构造之后的写入”。** 纠正：`DB::new_iter` 在构造时固定 `snapshot = last_seq`（显式 `Some(0)` 则看不到任何数据）；后续写入只在旧快照 GC 前保留版本，迭代器不会“偷看未来”。
-- **误解“点查每次都从磁盘读整张 SST”。** 纠正：数据面有 `FileCache`/`BlockCache` 缓存与按块解码；但缓存的是 SST 文件镜像字节而非解码块，热点 key 仍会重复解块。详见 `ondemand-read.md`。
+- **误解“点查每次都从磁盘读整张 SST”。** 纠正：数据面有 `FileCache` reader 池、位置读与有界 `DecodedBlockCache`；DB 打开文件背衬 reader 并按 `(file_num, block_index)` 缓存已验证解码块（`cache c2eccf0`），热点块命中时免读盘/解压/解码，但容量受 `block_cache_capacity` 限制。详见 `ondemand-read.md`。
 
 延伸阅读：[城市大脑](../docs/07-DB-城市大脑.md)、[存储分层缝](../.data-structures/storage-seam.md)、[MemTable](../.data-structures/memtable.md)、[SSTable](../.data-structures/sstable.md)、[LSM 地基手记](../.commit/68f5aed-lsm-foundation.md)、[Rust 移植手记](../.commit/fbaf754-rust-port.md)、[WAL 恢复](wal-recovery.md)、[压缩理架](compaction.md)。

@@ -34,7 +34,7 @@
 | 4 | [红黑树](rbtree.md) | 内存有序的最坏 O(log n) 备选（严格调平的书架） | 最坏 O(log n) | `crates/furnacedb-kv/src/rbtree.rs:RBTree` | 随内存表 |
 | 5 | [SSTable](sstable.md) | 有序只读持久文件（压缩饼干书） | 点查 O(log 块)；扫描 O(k) | `crates/furnacedb-kv/src/sstable.rs:TableBuilder`、`table_reader.rs:TableReader/BlockIterator` | 第 2 批 |
 | 6 | [布隆过滤器](bloom-filter.md) | 跳过整文件（门口速查试纸） | O(探针数≈7) | `crates/furnacedb-kv/src/util.rs:BloomFilter`、`sstable.rs`/`table_reader.rs` | 随 SSTable |
-| 7 | [块缓存 + 文件缓存](block-cache.md) | 空间换 I/O（手边常用书与书架抽屉） | 命中 O(1)；容量有界 | `crates/furnacedb-kv/src/util.rs:BlockCache`、`filecache.rs:FileCache` | 随 SSTable |
+| 7 | [块缓存 + 文件缓存](block-cache.md) | 空间换 I/O（验好的单页译文、常用书架与 Blob 推车） | 命中 O(1)；容量有界 | `table_reader.rs:DecodedBlockCache`、`util.rs:BlockCache`、`filecache.rs:FileCache` | 随 SSTable；解码块缓存/reader 池 `c2eccf0` |
 | 8 | [WAL](wal.md) | 掉电重放（黑匣子小票） | 写 O(payload)；恢复 O(WAL) | `crates/furnacedb-kv/src/wal.rs:WalWriter/read_records` | 第 2 批 |
 | 9 | [Manifest](manifest.md) | 七层版本集 + 原子换图（楼层总图） | 定位 O(文件数) | `crates/furnacedb-kv/src/manifest.rs:Version/FileMeta/load_version` | 第 2 批 |
 | 10 | [合并迭代器](merging-iterator.md) | 多路归并 + 快照 + 现场煮 Merge（传送带） | 堆调整 O(log k)；逐项 O(k log k) 构造 | `crates/furnacedb-kv/src/merge_iter.rs:MergeIter`、`lazy_iter.rs:LazyIterator`、`iterator.rs:DbIterator` | 第 3 批 |
@@ -101,7 +101,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 439 个单元/集成测试全绿。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 447 个单元/集成测试全绿。
 - **设计手记**：`../.commit/` 中保留了从 Zig 到 Rust 的每次取舍；当前主线包含完整 Rust 移植 `fbaf754`、PR #1 的懒合并/流式压缩安全补齐 `c2c5a15`、Raft 快照后缀/移除节点竞选修复 `807fb27` 等。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)
