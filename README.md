@@ -194,6 +194,8 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
 - 点查按需解码所需数据块（跨块版本链才继续读下一块）；file-backed `TableReader`
   共享 `File` 用位置读（Unix `read_at` / Windows `seek_read`），不共享 seek 光标、
   不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码；解码块缓存尚未实现
-  （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
+  （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。非只读 `DB::open`
+  会清理崩溃残留的编号不低于 manifest `next_file` 的孤儿暂存 SST 与 `MANIFEST.tmp`；
+  `read_only` 打开不改动目录。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。
