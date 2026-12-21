@@ -1167,9 +1167,11 @@ impl DbInner {
 
     // -- iterators ----------------------------------------------------------
 
-    fn open_file_table_for_iter_locked(&self, file_num: u64) -> Result<TableReader> {
-        let sp = sst_path(&self.dirname, file_num);
-        TableReader::open_file(&sp)
+    fn open_file_table_for_iter_locked(&mut self, file_num: u64) -> Result<TableReader> {
+        // Reuse the bounded reader pool instead of opening a fresh descriptor
+        // per iterator/table; the returned clone keeps its handle alive even if
+        // the cache later evicts the pool entry.
+        Ok(self.get_cached_reader_locked(file_num)?.as_ref().clone())
     }
 
     fn build_lazy_iter_locked(
@@ -4019,6 +4021,43 @@ mod tests {
             "hits={} misses={}",
             m.block_cache_hits,
             m.block_cache_misses
+        );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn iter_reuses_reader_pool() {
+        let dir = TempDir::new("readerpool");
+        let mut opts = Options::for_tests();
+        opts.l0_compaction_threshold = 100;
+        opts.file_cache_capacity = 2;
+        let db = open_in(&dir, opts);
+        db.set(b"a", b"va").unwrap();
+        db.set(b"b", b"vb").unwrap();
+        db.flush().unwrap();
+
+        let first_hits = db.get_metrics().file_cache_hits;
+        for _ in 0..2 {
+            let mut it = db.new_iter(IterOptions::default()).unwrap();
+            it.seek_to_first().unwrap();
+            let mut rows = Vec::new();
+            while it.valid() {
+                rows.push((it.key().to_vec(), it.value().to_vec()));
+                it.next().unwrap();
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    (b"a".to_vec(), b"va".to_vec()),
+                    (b"b".to_vec(), b"vb".to_vec())
+                ]
+            );
+        }
+        let m = db.get_metrics();
+        assert!(
+            m.file_cache_hits > first_hits,
+            "second iterator should reuse pooled reader: hits={}",
+            m.file_cache_hits
         );
         db.close().unwrap();
     }
