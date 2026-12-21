@@ -296,3 +296,26 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     assert_eq!(err, Error::WriteConflict);
     expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
 }
+
+#[test]
+fn sql_insert_duplicate_pk_in_statement_is_rejected() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    expect_exec(
+        &mut s,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut s, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    expect_exec_err(
+        &mut s,
+        "INSERT INTO t VALUES (3, 30), (3, 40);",
+        Error::DuplicateKey,
+    );
+    expect_exec_err(&mut s, "INSERT INTO t VALUES (1, 99);", Error::DuplicateKey);
+    expect_query(
+        &mut s,
+        "SELECT id, v FROM t ORDER BY id;",
+        &["1|10", "2|20"],
+    );
+}
