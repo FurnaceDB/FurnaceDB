@@ -47,7 +47,8 @@ IVF 路径:
   scan_table(vuse):
     load_vector_centroids(读 c/<表>/<索引>，事务内 note_read_key)
     nearest_lists(metric, cents, qfloats, vd.nprobe)
-    先扫 NULL_LIST 帖子 -> 再扫 nprobe 个 list 前缀 -> posting 值即 rowkey -> s_get 回表
+    先扫 NULL_LIST 帖子 -> 再扫 nprobe 个 list 前缀（s_scan_values 只取 rowkey）
+    -> 收集全部候选 rowkey -> s_get_many 一次加锁批量回表 -> decode_scope 每行一次
     db.note_vector_scan(out.len())
   之后的 build_rows/project/finish 与原管线完全相同（只丢召回，不改语义）
 
@@ -89,7 +90,7 @@ pub(crate) fn exec_explain(&mut self, ex: &Explain) -> Result<ResultSet>;
 
 - **规范字节与距离**：布局固定 `dims u16LE ++ dims × f32LE`（最大 4096 维 = 16,386 字节）；`l2_sq` 返回平方欧氏（省 sqrt，单调等价），SQL 的 `l2_distance` 展示层再开方返回真欧氏；`cosine` 返回 `1 - cos`，任一侧零范数返回 `Error::ZeroNorm`；`inner_product` 取负内积，使三种 metric 都统一成“越小越近、ASC 排序”。指标解析接受 `l2/l2sq/euclidean`、`cosine`、`ip/inner_product/dot`，大小写不敏感。
 - **IVF 键与训练**：`VEC_PFX = b"\x00__vec__/"`；质心键 `c/<table>/<iname>`，posting 族 `p/<table>/<iname>/`，单堆前缀为族前缀 + `list.to_be_bytes()` + `/`（大端让同一 list 的键连续成前缀），完整键再拼 `pkenc`，值存完整 rowkey。`encode_centroids` 写 `nlists uvarint ++ dims u16LE ++ quant u8 ++ payload`（SQ8 每行 `dims u16LE ++ min f32LE ++ span f32LE ++ dims 个 u8`，共 `10+dims` 字节），`decode_centroids` 交叉校验 dims/lists/quant 并解量化回 f32。`train` 用固定种子 `TRAIN_SEED = 0x5645_4354_4F52_4156` 的 `SplitMix64` 做 k-means++ 初始化 + 最多 25 轮 Lloyd 迭代（空输入产生确定性伪质心；cosine 归一化）；`assign`/`nearest_lists` 对零范数 cosine 距离按 `+inf` 处理、并列取较小下标，`nearest_lists` 最多返回 `min(nprobe, centroids.len())` 个 list。`NULL_LIST = u32::MAX`，`MAX_LISTS = 4096`。
-- **SQL 规划与扫描**：`bind_table` 仅在单表无连接且没有普通等值索引 seek 命中时尝试 `plan_vector_use`；它要求 `sel.from.len()==1`、无 `distinct/group_by/having/for_update`、`order_by` 非空、`limit >= 0`、首个排序项非 DESC 且是距离函数、恰好一个列参数（列限定名等于别名）与一个可求值为文本并成功 `parse_text(.., Some(vec_dims))` 的常量、找到同 metric 且同列的单列向量索引。`scan_table` 加载质心（事务内 `note_read_key(ck)` 记录读依赖）、`decode_vec` 查询向量、`nearest_lists` 选堆；先扫 `posting_prefix(..., NULL_LIST)` 再扫所选堆，每条 posting 的值当作 rowkey 去 `s_get` 取行并 `decode_scope`，最后 `note_vector_scan(out.len())` 计入指标。`EXPLAIN` 走同一个 planner 打印 `Vector IVF <name> ON <alias> (<col>, metric <m>, nprobe <p>/<lists>[, quant <q>])`；`EXPLAIN ANALYZE` 先真执行取 `Execution: N rows in Xus`，若期间有向量扫描再追加 `Vector: C candidates in S scans`（metrics 差值），执行错误直接穿透不输出半截计划。
+- **SQL 规划与扫描**：`bind_table` 仅在单表无连接且没有普通等值索引 seek 命中时尝试 `plan_vector_use`；它要求 `sel.from.len()==1`、无 `distinct/group_by/having/for_update`、`order_by` 非空、`limit >= 0`、首个排序项非 DESC 且是距离函数、恰好一个列参数（列限定名等于别名）与一个可求值为文本并成功 `parse_text(.., Some(vec_dims))` 的常量、找到同 metric 且同列的单列向量索引。`scan_table` 加载质心（事务内 `note_read_key(ck)` 记录读依赖）、`decode_vec` 查询向量、`nearest_lists` 选堆；先扫 `posting_prefix(..., NULL_LIST)` 再扫所选堆，`s_scan_values` 只收 posting 值（rowkey）收集成候选列表，随后 `s_get_many`（事务内走 `Txn::get_many` overlay）一次批量回表，逐行 `decode_scope` 一次，最后 `note_vector_scan(out.len())` 计入指标。`EXPLAIN` 走同一个 planner 打印 `Vector IVF <name> ON <alias> (<col>, metric <m>, nprobe <p>/<lists>[, quant <q>])`；`EXPLAIN ANALYZE` 先真执行取 `Execution: N rows in Xus`，若期间有向量扫描再追加 `Vector: C candidates in S scans`（metrics 差值），执行错误直接穿透不输出半截计划。
 - **维护、事务与冲突**：`train_vector_index` 扫描非 NULL 行、训练质心、编码后再 **decode 质心**并用同一份 `effective_cents` 回填 posting（保证 SQ8 建索引与后续维护一致，`review.rs` 的 `sq8_quantized_vector_index_backfill_matches_decoded_centroids` 验证）。`exec_create_vector_index`、`exec_reindex`、`exec_drop_index`、`exec_drop_table` 以及 INSERT/UPDATE/DELETE 的 posting 更新都通过 `Sink` 与目录/行数据在同一事务或原子 batch 中落盘；`REINDEX` 删旧 posting 族、写新质心像与新帖子；向量索引 DDL/整表训练调 `fence_table_rows` 对并发行写做前缀冲突检查，`load_vector_centroids` 把质心键记为读依赖使并发 `REINDEX` 与用旧质心的写入冲突（`vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids`）。精确与 IVF 共享 `finish` 的排序/切片，`WHERE` 在 `build_rows` 执行，所以 IVF + WHERE 只影响召回不影响过滤正确性；`FOR UPDATE` 使规划器回退 `Seq Scan` 以保留行锁语义；`vector_index_under_transactions` 覆盖回滚/提交与 `ROLLBACK` 后索引可见性。
 - **结果正确性回归**：`vector_ivf_with_full_nprobe_equals_exact_search` 用 40 行数据对比 `nprobe=lists` 与无索引精确路径逐行相等；`vector_planner_fallbacks_stay_correct` 覆盖 DESC、无 LIMIT、普通 WHERE、metric 不一致、DISTINCT、GROUP BY、FOR UPDATE 回退与 NULL 行维护；`vector_index_matches_exact_path_with_nulls_present` 钉住 NULL 行在索引前后的顺序与 LIMIT 结果；`vector_drop_index_and_drop_table_clean_postings` 钉住删索引/删表后同名重建不串旧帖子；`explain_analyze_reports_actuals` 钉住计划/执行/向量统计行与维度错误穿透。
 
@@ -98,7 +99,7 @@ pub(crate) fn exec_explain(&mut self, ex: &Explain) -> Result<ResultSet>;
 - **Zig 参考实现**：`d3e9d10` 先落规范字节、三种距离、文本探针与 SQ8 叶子；`55a3dbe` 加 `VECTOR(n)` 列类型、距离函数与精确 KNN；`9b26bae` 打通 IVF 训练/维护/规划器，确立“只窄化候选、管线重跑、nprobe=lists 等价”设计；`779f1ce` 给精确侧加 Top-K 堆与 `vec_index_scans/vec_candidates` 计数（见 `topk-select.md`）；`9633121` 加 `vecbench`；`53bc324` 加 `REINDEX` 与 SQ8 质心；`58cf3b0` 加 `EXPLAIN ANALYZE`；`46b5dbf` 加向量脏水电池；`506addb` 修 NULL 行丢失（引入 `NULL_LIST`）并补诚实度。
 - **Go 复查修复（Rust 移植 `fbaf754` 继承）**：SQ8 回填改用解码后的质心、向量质心读依赖与 DDL 行栅栏（并发 REINDEX 与写冲突）、`-0.0/+0.0` 规范化与索引零命中残余谓词回退——这些修复都在 Rust `crates/furnacedb-sql/src/tests/review.rs` 留有回归测试。
 - **Rust 完整移植 `fbaf754`**：`furnacedb-vec` 成为独立叶子 crate（无 unsafe、`Result` 错误、解析即限 max_dims、所有键布局逐字节对齐）；SQL 规划/扫描/维护以 `plan_vector_use`、`scan_table`、`train_vector_index`、`build_vector_posting` 重写并全部用 owned `Vec<u8>` 与 `Sink` 原子写入。
-- **移植后修复**：`c2c5a15`补 KV 懒迭代器 clone/reopen 与旧 SST 重开，支撑 SQL 扫描和快照迭代在压缩后仍稳定；`807fb27`/`6a0ad94` 属于 Raft 侧，不改变向量路径。
+- **移植后修复**：`c2c5a15`补 KV 懒迭代器 clone/reopen 与旧 SST 重开，支撑 SQL 扫描和快照迭代在压缩后仍稳定；`807fb27`/`6a0ad94` 属于 Raft 侧，不改变向量路径；`580b291` 将 IVF 回表改为先收集全部 posting rowkey 再 `s_get_many` 批量取行/单次解码，并新增事务 overlay 下向量查询回归。
 
 ## 6 动手玩
 
