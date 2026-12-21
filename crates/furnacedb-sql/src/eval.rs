@@ -572,10 +572,12 @@ pub fn eval_scalar_func(name: &str, items: &[Value]) -> Result<Value> {
         if items[0].is_null() || items[1].is_null() {
             return Ok(Value::Null);
         }
-        let a = vec_operand(&items[0], None)?;
-        let (adims, _) = vec_glue::decode_vec(&a)?;
-        let b = vec_operand(&items[1], Some(adims))?;
-        let d = vec_glue::metric_distance(metric, &a, &b)?;
+        // Borrow `Value::Vec` payloads directly and validate dimensions through
+        // the borrowed codec view; only text literals need owned parsed bytes.
+        // This avoids allocating three `Vec<f32>` copies per row-distance eval.
+        let a = coerce_vec_operand(&items[0], None)?;
+        let b = coerce_vec_operand(&items[1], Some(a.dims))?;
+        let d = vec_glue::metric_distance(metric, a.as_slice(), b.as_slice())?;
         if metric == Metric::L2 {
             return Ok(real_result(d.sqrt()));
         }
@@ -599,26 +601,61 @@ pub fn vec_distance_func(name: &str) -> Option<Metric> {
     }
 }
 
+enum VecOperandBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+struct VecOperand<'a> {
+    bytes: VecOperandBytes<'a>,
+    dims: u16,
+}
+
+impl VecOperand<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match &self.bytes {
+            VecOperandBytes::Borrowed(b) => b,
+            VecOperandBytes::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+fn coerce_vec_operand<'a>(v: &'a Value, expect_dims: Option<u16>) -> Result<VecOperand<'a>> {
+    match v {
+        Value::Vec(bytes) => {
+            let dims = vec_glue::vec_dims(bytes)?;
+            if let Some(exp) = expect_dims {
+                if dims != exp {
+                    return Err(Error::DimensionMismatch);
+                }
+            }
+            Ok(VecOperand {
+                bytes: VecOperandBytes::Borrowed(bytes),
+                dims,
+            })
+        }
+        Value::Text(text) => {
+            let s = std::str::from_utf8(text).map_err(|_| Error::BadVector)?;
+            let owned = vec_glue::parse_text(s, expect_dims)?;
+            let dims = vec_glue::vec_dims(&owned)?;
+            Ok(VecOperand {
+                bytes: VecOperandBytes::Owned(owned),
+                dims,
+            })
+        }
+        _ => Err(Error::TypeMismatch),
+    }
+}
+
 /// Coerces one distance operand to canonical bytes: vec values pass through
 /// (re-validated), text is parsed (dimensions checked against the peer when
 /// known), anything else is [`Error::TypeMismatch`].
 ///
 /// 对应 Go: `VecOperand`.
 pub fn vec_operand(v: &Value, expect_dims: Option<u16>) -> Result<Vec<u8>> {
-    match v {
-        Value::Vec(bytes) => {
-            let (dims, _) = vec_glue::decode_vec(bytes)?;
-            if let Some(exp) = expect_dims {
-                if dims != exp {
-                    return Err(Error::DimensionMismatch);
-                }
-            }
-            Ok(bytes.clone())
-        }
-        Value::Text(text) => {
-            let s = std::str::from_utf8(text).map_err(|_| Error::BadVector)?;
-            vec_glue::parse_text(s, expect_dims)
-        }
-        _ => Err(Error::TypeMismatch),
-    }
+    let operand = coerce_vec_operand(v, expect_dims)?;
+    Ok(match operand.bytes {
+        VecOperandBytes::Borrowed(bytes) => bytes.to_vec(),
+        VecOperandBytes::Owned(owned) => owned,
+    })
 }
