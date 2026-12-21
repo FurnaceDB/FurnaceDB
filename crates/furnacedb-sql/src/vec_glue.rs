@@ -84,6 +84,15 @@ pub(crate) fn quant_from_tag(tag: u8) -> Result<Quant> {
     }
 }
 
+/// Validates canonical vector bytes and returns only the dimension count.
+///
+/// This borrows the validated view instead of materializing `Vec<f32>`, for
+/// hot paths that only need dimension checking before a distance call.
+pub(crate) fn vec_dims(buf: &[u8]) -> Result<u16> {
+    let view = vec::decode_view(buf).map_err(translate_vec_err)?;
+    Ok(view.dims)
+}
+
 /// Validates canonical vector bytes and returns dimensions and float values.
 pub(crate) fn decode_vec(buf: &[u8]) -> Result<(u16, Vec<f32>)> {
     let view = vec::decode_view(buf).map_err(translate_vec_err)?;

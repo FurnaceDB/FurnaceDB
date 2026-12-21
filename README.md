@@ -196,4 +196,6 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码；解码块缓存尚未实现
   （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
+- 向量距离求值直接借用 codec 校验视图与 `Value::Vec` 字节，不逐行分配 `Vec<f32>`；
+  只影响求值分配，不改变距离数值与错误语义。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。
