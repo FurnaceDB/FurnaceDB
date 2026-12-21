@@ -296,3 +296,25 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     assert_eq!(err, Error::WriteConflict);
     expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
 }
+
+#[test]
+fn sql_duplicate_aggregate_expressions_share_state() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    expect_exec(
+        &mut s,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);", 3);
+    expect_query(
+        &mut s,
+        "SELECT SUM(v), SUM(v), COUNT(*), COUNT(*), SUM(v) + 1 FROM t;",
+        &["6|6|3|3|7"],
+    );
+    expect_query(
+        &mut s,
+        "SELECT v, SUM(v), SUM(v) FROM t GROUP BY v ORDER BY v;",
+        &["1|1|1", "2|2|2", "3|3|3"],
+    );
+}

@@ -1399,7 +1399,11 @@ struct Group {
 
 fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
     match e {
-        Expr::Agg(_) => out.push(e.clone()),
+        Expr::Agg(_) => {
+            if !out.iter().any(|seen| expr_eql(seen, e)) {
+                out.push(e.clone());
+            }
+        }
         Expr::Unary { expr, .. } => collect_aggs(expr, out),
         Expr::Binary { left, right, .. } => {
             collect_aggs(left, out);
