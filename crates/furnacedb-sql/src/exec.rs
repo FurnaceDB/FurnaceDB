@@ -853,6 +853,7 @@ impl SQL {
         }
         // Primary keys: against the DB (snapshot-aware) and within the statement.
         let mut pks: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+        let mut pk_seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
         for row in &rows {
             if schema.pk_index < 0 || schema.pk_index as usize >= row.len() {
                 return Err(Error::Corruption);
@@ -861,7 +862,7 @@ impl SQL {
             if self.s_get(&kk)?.is_some() {
                 return Err(Error::DuplicateKey);
             }
-            if pks.iter().any(|p| p == &kk) {
+            if !pk_seen.insert(kk.clone()) {
                 return Err(Error::DuplicateKey);
             }
             pks.push(kk);
