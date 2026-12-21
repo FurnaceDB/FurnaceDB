@@ -164,7 +164,7 @@ fn main() -> furnacedb_kv::Result<()> {
 
 - **误解“懒打开 = 不校验”。** 纠正：校验前置且按需发生，只是推迟数据块解码；`parse_header` 校验 magic、handle 范围、filter/index 块 CRC，`decode_data_block` 每次访问都校验块 trailer。
 - **误解“Rust 版仍有原 Zig 的两槽 scratch 环”。** 纠正：源码里没有 `scratch` 字段；复用发生在 `DecodedBlockCache` 按 `(file_num, block_index)` 缓存已验证解码块、`FileCache` 池化 reader，以及 `BlockCache` 缓存 Blob 原始镜像的层面。不要把历史文档的优化描述当成当前实现。
-- **误解“`BlockCache` 缓存的是解码后的数据块”。** 纠正：`BlockCache` 现在只给 Blob 原始镜像用；SST 解码块由 `DecodedBlockCache` 缓存，`BlockCache` 整表镜像方案已经移除（`c2eccf0`）。`EntriesState` 仍只保存 eager 全量解码结果。
+- **误解“`BlockCache` 缓存的是解码后的数据块”。** 纠正：`BlockCache` 现在只给小型 Blob 整镜像用（文件不超过 `block_cache_capacity`）；SST 解码块由 `DecodedBlockCache` 缓存，`BlockCache` 整表镜像方案已经移除（`c2eccf0`）；大 blob 文件由 `read_blob_record_from_path` 按 offset 流式解析（`47354dd`）。`EntriesState` 仍只保存 eager 全量解码结果。
 - **误解“扫描也应该逐块懒解码到永远”。** 纠正：顺序大扫描用 `BlockIterator` 一次只解一块可控制内存；但需要全量条目或反复统计时 `ensure_entries` 一次解完更摊薄开销。选哪条路取决于访问模式。
 
 延伸阅读：[SSTable 压缩饼干](../docs/04-SSTable-压缩饼干.md)、[SSTable 结构](../.data-structures/sstable.md)、[块缓存](../.data-structures/block-cache.md)、[归并迭代器](../.data-structures/merging-iterator.md)、[按需读设计手记](../.commit/c64527f-ondemand-block-reads.md)、[PR #1 Rust 补齐](../.commit/c2c5a15-pr1-rust-parity.md)、[前缀编码](prefix-coding.md)、[块压缩](compression.md)。

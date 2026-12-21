@@ -75,7 +75,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 第一次读源码？建议从 [`docs/25-新人图解-数据结构与算法全景.md`](docs/25-新人图解-数据结构与算法全景.md)
 开始，再按 `.algorithms/README.md` / `.data-structures/README.md` 的地图深入。
 
-当前工作区共 **447 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
+当前工作区共 **450 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
 `FURNACE_SEED=1..6` 全工作区种子矩阵与 `scripts/crash-loop.sh 10` 均通过，
 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均无警告。
@@ -201,6 +201,10 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   `next_file` 的孤儿暂存 SST 与残留 `MANIFEST.tmp`。
 - SQL 索引/向量候选先收集 rowkey 再走 `DB::get_many`/`Txn::get_many` 一次加锁批量
   回表；简单等值列 `INNER JOIN` 走哈希连接（NULL/类型不匹配等边界自动回退嵌套
-  循环），重复聚合表达式去重；只改变性能，不改变可观察结果。
+  循环），重复聚合表达式去重；向量距离求值直接借用 codec 校验视图不分配
+  `Vec<f32>`，IVF 多条 posting 列表用单迭代器多前缀扫描；只改变性能，不改变可观察结果。
+- Blob 记录可按 offset 流式读取：只有整份 blob 文件不超过 `block_cache_capacity`
+  时才缓存/读取整镜像，超过预算时只读目标记录（含 CRC 校验/解压），不再为取一个大值
+  把整个 `BLOB-*.blob` 读进内存。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。

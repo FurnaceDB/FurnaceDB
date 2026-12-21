@@ -7,7 +7,7 @@
 管理员每天都遇到反复翻同一本书、同一页、同一份大附件：
 
 - **解码块缓存（`DecodedBlockCache`，新）**：把已经“验过防伪、翻译好”的**单页正文**夹在书架旁的透明活页夹里，键是 `(file_num, block_index)`，值是不可变 `Arc<DecodedBlock>`。同一页再次被点查/块游标访问时，不用再 `pread`、解压、校验 CRC、解前缀压缩，直接拿这份只读译文。活页夹容量按估算字节封顶，满了按 FIFO 顺序淘汰最老的页；表号被压缩/删除时整本表的页一起抽走。
-- **前台小推车（`BlockCache`）**：仍缓存**整份 BLOB 文件的原始字节镜像**（键 `blob-{file_num}`）。遇到 blob 句柄时先看推车，命中就直接从镜像解析 `BlobRecord` 并校验 key/len，省一次 `fs::read`。SST 不再走整文件镜像——解码块缓存 + 位置读比“先读整张表进内存”更省内存也更快。
+- **前台小推车（`BlockCache`）**：缓存**小型 BLOB 文件的整份原始字节镜像**（键 `blob-{file_num}`，仅文件长度不超过 `block_cache_capacity` 时）；遇到 blob 句柄先看推车，命中直接从镜像解析 `BlobRecord` 并校验 key/len。大 blob 文件不再整份读入，而是 `read_blob_record_from_path` 从 offset 流式读目标记录。SST 不再走整文件镜像——解码块缓存 + 位置读更省内存也更快。
 - **常用书架（`FileCache`）**：把已经拆封登记好的 `TableReader` 按文件号摆成一个 FIFO 池，默认最多 32 个句柄。点查、懒迭代器、统计/检查路径都从这里拿 `Arc<TableReader>` 克隆（`TableReader` 内部共享同一 `File` 与解码缓存），不再为每张表、每次迭代器构造重复 `open` + 解析 footer/filter/index；缓存把句柄换出时，仍被迭代器持有的 `Arc` 会自然把 fd 用到最后，不会悬垂。
 - **只读镜像背衬（`TableReader::open(data)`）**：当调用方或测试显式把整张表字节交进来时仍存在，但 DB 自己的 `get_cached_reader_locked` 现在一律打开**文件背衬** reader 并接上共享解码缓存；文件句柄用位置读 `read_at`/`seek_read`，不共享 seek 光标、不需要文件互斥锁。
 
@@ -96,7 +96,7 @@ impl DecodedBlockCache {
 - **`BlockIterator`**：当前块字段改为 `Option<Arc<DecodedBlock>>`；`load_block` 调 `decode_data_block`，命中时几乎零成本，未中才解码并写缓存。`ensure_entries` 同样逐块走缓存路径再克隆进 `all_entries`。
 - **`FileCache`**（`crates/furnacedb-kv/src/filecache.rs`）：公开字段 `capacity`、`order`、`readers`、`hits`、`misses`；`new(0)` 规范化为 32；`lookup` 只读 map 不修改 `order`（严格 FIFO）；`insert` 已存在则替换，否则 `while readers.len() >= capacity && !order.is_empty()` 弹出队头并删除；`evict` 同步移除 map 与 `order`。`FileCache` 自身 hit/miss 字段与 DB `Metrics` 是两套计数：`DbInner::get_cached_reader_locked` 在调用前后另记 `metrics.file_cache_hits/misses`。
 - **DB 接线（`db.rs`）**：`DbInner::get_cached_reader_locked` 先查 `FileCache`；未中则 `TableReader::open_file_cached(&sst_path, file_num, decoded_block_cache.clone())` 打开文件背衬 reader 并插入池，返回 `Arc<TableReader>`。点查 `sst_get_chain_locked`、懒迭代器 `open_file_table_for_iter_locked`/`build_lazy_iter_locked`、`gc_blobs_locked`、`checkpoint_locked`、`check_levels_locked`、`sstables_locked` 都复用这条池化路径；迭代器持有 reader 克隆，因此池后续驱逐不影响已打开的迭代器。`evict_caches_locked(file_num)` 同时 `file_cache.evict(file_num)` 与 `decoded_block_cache.invalidate_file(file_num)`。
-- **Blob 镜像与失效**：`resolve_value_locked` 用 `blob_cache_key(h.file_num)`（`blob-{n}`）查 `BlockCache`；命中时复制整份 blob 文件字节到 `resolve_from_blob_image_locked` 解析，未中则 `fs::read` 并插入。`read_blob_record_from_data` 后校验记录长度等于 `h.len`、记录 key 等于请求 key，否则返回 `Corruption`（fail-closed）。`gc_blobs_locked` 删除 BLOB 文件时移除对应 `blob-{n}` 键；`free_resources_locked` 清空 `FileCache`、把 `block_cache = None` 并 `decoded_block_cache.clear()`。
+- **Blob 镜像与失效**：`resolve_value_locked` 用 `blob_cache_key(h.file_num)`（`blob-{n}`）查 `BlockCache`；命中时复制整份 blob 文件字节到 `resolve_from_blob_image_locked` 解析。未中则 `fs::metadata` 取文件长度：`file_len <= block_cache_capacity` 时 `fs::read` 整份并插入 `BlockCache`；更大的 blob 走 `read_blob_record(&dirname, file_num, offset)` 仅流式解析目标记录，不占整文件内存。`materialize_range_del` resolver 同样走流式读取。`read_blob_record_from_data` 后校验记录长度等于 `h.len`、记录 key 等于请求 key，否则返回 `Corruption`（fail-closed）。`gc_blobs_locked` 删除 BLOB 文件时移除对应 `blob-{n}` 键；`free_resources_locked` 清空 `FileCache`、把 `block_cache = None` 并 `decoded_block_cache.clear()`。
 - **指标映射**：`get_metrics_locked` 把 `metrics.block_cache_hits/misses`（Blob 原始镜像命中）加上 `decoded_block_cache.hits()/misses()`，因此同一字段反映两类块缓存的总命中/未中；`table_stats_locked` 只看当前仍在 `FileCache` 内的 reader 的条目数（未缓存的表不强行打开）。
 - **所有权与并发**：`DbInner` 自身仍由 `DB { inner: Arc<Mutex<DbInner>> }` 保护；`FileCache`/`BlockCache` 是普通 `Clone + Default`，`DecodedBlockCache` 用内部 `Arc<Mutex<...>>` 以便 `TableReader` 在 DB 锁外（懒迭代器扫描、并发 `TableReader` 克隆）也能查缓存。`TableReader` 用 `Arc<TableReaderInner>` 共享，文件句柄是标准库 `File`（RAII 关闭）；`TableReader::reopen` 的 Linux `/proc/self/fd` 回退保证压缩删掉旧 SST 后，被快照钉住的独立迭代器仍能继续读旧 inode。
 - **与旧实现差异**：移植初期 `get_cached_reader_locked` 把整张 SST 原始镜像塞进 `BlockCache` 再用 `TableReader::open(data)` 建内存 reader；迭代器则直接 `TableReader::open_file` 不经池、也不缓存解码块。现在改为：SST 不再存整表镜像，DB 一律文件背衬 + 位置读 + 共享有界解码块缓存；懒迭代器也走 `FileCache` 句柄池。`BlockCache` 只保留给 Blob 原始镜像，`BlockCache::new(0)` 的历史保底语义未变。
@@ -104,6 +104,7 @@ impl DecodedBlockCache {
 ## 5 在本仓库的演进
 
 - **原始设计 `68f5aed`**：Zig 首提交同时带 `src/kv/filecache.zig`（约 100 行 FIFO reader 缓存）与 `util.BlockCache`，缓存表原始字节。
+- **`47354dd`**：Blob 记录改为按 offset 流式解析（`read_blob_record_from_path`）；DB 只对不超过块缓存预算的小 blob 读取/缓存整份镜像，超大 blob 文件不再整文件 slurp，避免大值读取内存峰值与缓存预算冲突。
 - **`e4c6e03`**：把 BlockCache 与 blob cache 真正接入 DB 读路径（`sst-{n}` 键、`remove` 供删表失效），并补 `disable_wal`/`wal_dir`/`read_only` 选项与 `DeleteSized`。
 - **`870ba01`**：blob 整镜像进 BlockCache、`cached_data_bytes/smallest/largest` 表统计缓存、WAL 尾追加、`dirty` 脏关跟踪；迭代器按 span 剪枝文件。
 - **`c8c1320`**：修复迭代器借用缓存条目导致的 use-after-free（即时代替借用为拷贝），并把 `materialize_range_del` 改为有界扫描；Rust 版对应测试是 `db_iterator_survives_cache_eviction`（`file_cache_capacity=2` 下逐条断言 10 张表）。
@@ -174,7 +175,7 @@ db.close().unwrap();
 
 ## 8 误区与扩展
 
-- **误区 1：“`BlockCache` 缓存解码块，`DecodedBlockCache` 是多余的”** → 纠正：两者键值形态不同。`BlockCache` 是 `Vec<u8>` 原始字节缓存，现在只给 Blob 镜像用（保留通用 API 与零容量历史语义）；解码块是含 `Vec<Vec<u8>>` 的结构，按 `(file_num, block_index)` 共享 `Arc<DecodedBlock>`，单独维护字节预算和按表失效。
+- **误区 1：“`BlockCache` 缓存解码块，`DecodedBlockCache` 是多余的”** → 纠正：两者键值形态不同。`BlockCache` 是 `Vec<u8>` 原始字节缓存，现在只给小型 Blob 镜像用（保留通用 API 与零容量历史语义）；解码块是含 `Vec<Vec<u8>>` 的结构，按 `(file_num, block_index)` 共享 `Arc<DecodedBlock>`，单独维护字节预算和按表失效。大 blob 文件超过块缓存预算时直接流式读记录，不写 `BlockCache`。
 - **误区 2：“`FileCache` 是 LRU，`lookup` 会把书移到最新”** → 纠正：`FileCache::lookup` 只读 map，不修改 `order`；`insert` 只从队头淘汰，是严格 FIFO。解码块缓存同样按 FIFO 顺序淘汰，不做最近使用排序。
 - **误区 3：“缓存越大一定越好”** → 纠正：解码块缓存与 Blob 镜像缓存共享同一个 `block_cache_capacity` 数值但各自独立封顶，大 blob 与大量数据块仍可能互相逐出、或让总内存接近两份预算；观察 `Metrics` 的命中/未中比与 workload 再调容量和 `blob_threshold_bytes`。
 - **误区 4：“缓存命中即跨过快照/事务语义”** → 纠正：解码块缓存只存不可变 SST 的物理块，可见性仍由 `get_at_locked` 的 snapshot/事务 overlay、memtable/immutable 与每层版本选择决定；事务自己的读写仍走 `Txn` 镜像与 `s_get_many`，缓存不参与隔离判断。

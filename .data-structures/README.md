@@ -101,7 +101,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 447 个单元/集成测试全绿。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 450 个单元/集成测试全绿。
 - **设计手记**：`../.commit/` 中保留了从 Zig 到 Rust 的每次取舍；当前主线包含完整 Rust 移植 `fbaf754`、PR #1 的懒合并/流式压缩安全补齐 `c2c5a15`、Raft 快照后缀/移除节点竞选修复 `807fb27` 等。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)
