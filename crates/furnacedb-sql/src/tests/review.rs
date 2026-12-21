@@ -296,3 +296,236 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     assert_eq!(err, Error::WriteConflict);
     expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
 }
+
+#[test]
+fn sql_begin_serializable_syntax_and_controls() {
+    assert_eq!(
+        parse("BEGIN SERIALIZABLE;").unwrap().stmt,
+        Stmt::BeginSerializable
+    );
+    assert_eq!(
+        parse("BEGIN TRANSACTION SERIALIZABLE;").unwrap().stmt,
+        Stmt::BeginSerializable
+    );
+    assert_eq!(parse("BEGIN;").unwrap().stmt, Stmt::Begin);
+    assert_eq!(parse("BEGIN TRANSACTION;").unwrap().stmt, Stmt::Begin);
+    assert_eq!(
+        parse("BEGIN SERIALIZABLE TRANSACTION;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+    assert_eq!(
+        parse("BEGIN TRANSACTION SERIALIZABLE TRANSACTION;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+}
+
+#[test]
+fn sql_serializable_prevents_write_skew_and_phantoms() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER);",
+        0,
+    );
+    expect_exec(
+        &mut setup,
+        "INSERT INTO accounts VALUES (1, 100), (2, 100);",
+        2,
+    );
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN SERIALIZABLE;", 0);
+    assert_eq!(
+        grid(
+            &s1.query("SELECT balance FROM accounts WHERE id = 2;")
+                .unwrap()
+        ),
+        vec!["100"]
+    );
+    expect_exec(
+        &mut s1,
+        "UPDATE accounts SET balance = balance - 10 WHERE id = 1;",
+        1,
+    );
+    expect_exec(&mut s2, "BEGIN SERIALIZABLE;", 0);
+    assert_eq!(
+        grid(
+            &s2.query("SELECT balance FROM accounts WHERE id = 1;")
+                .unwrap()
+        ),
+        vec!["100"]
+    );
+    expect_exec(
+        &mut s2,
+        "UPDATE accounts SET balance = balance - 10 WHERE id = 2;",
+        1,
+    );
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_exec_err(&mut s2, "COMMIT;", Error::WriteConflict);
+    expect_query(
+        &mut setup,
+        "SELECT id, balance FROM accounts ORDER BY id;",
+        &["1|90", "2|100"],
+    );
+
+    // Read-only serializable transaction aborts if a phantom row is inserted.
+    expect_exec(&mut s1, "BEGIN SERIALIZABLE;", 0);
+    assert_eq!(
+        grid(&s1.query("SELECT COUNT(*) FROM accounts;").unwrap()),
+        vec!["2"]
+    );
+    expect_exec(&mut setup, "INSERT INTO accounts VALUES (3, 50);", 1);
+    expect_exec_err(&mut s1, "COMMIT;", Error::WriteConflict);
+    expect_query(
+        &mut setup,
+        "SELECT id FROM accounts ORDER BY id;",
+        &["1", "2", "3"],
+    );
+
+    // Disjoint table write does not conflict with a serializable read.
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE other (id INTEGER PRIMARY KEY);",
+        0,
+    );
+    expect_exec(&mut s1, "BEGIN SERIALIZABLE;", 0);
+    let _ = s1.query("SELECT id FROM accounts ORDER BY id;").unwrap();
+    expect_exec(&mut setup, "INSERT INTO other VALUES (1);", 1);
+    expect_exec(&mut s1, "COMMIT;", 0);
+
+    // Index scans record the scanned index prefix as a phantom dependency.
+    expect_exec(&mut setup, "CREATE INDEX acc_bal ON accounts (balance);", 0);
+    expect_exec(&mut s1, "BEGIN SERIALIZABLE;", 0);
+    assert_eq!(
+        grid(
+            &s1.query("SELECT id FROM accounts WHERE balance = 100;")
+                .unwrap()
+        ),
+        vec!["2"]
+    );
+    expect_exec(&mut setup, "INSERT INTO accounts VALUES (4, 100);", 1);
+    expect_exec_err(&mut s1, "COMMIT;", Error::WriteConflict);
+
+    // Savepoints keep the serializable flag and rollback resets it.
+    expect_exec(&mut s1, "BEGIN SERIALIZABLE;", 0);
+    expect_exec(&mut s1, "SAVEPOINT sp;", 0);
+    expect_exec(&mut s1, "INSERT INTO other VALUES (2);", 1);
+    expect_exec(&mut s1, "ROLLBACK TO sp;", 0);
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_query(&mut setup, "SELECT id FROM other ORDER BY id;", &["1"]);
+    expect_exec(&mut s1, "BEGIN;", 0);
+    let _ = s1.query("SELECT id FROM other;").unwrap();
+    expect_exec(&mut setup, "INSERT INTO other VALUES (3);", 1);
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_query(&mut setup, "SELECT id FROM other ORDER BY id;", &["1", "3"]);
+
+    // ROLLBACK clears strict mode too; the next plain BEGIN stays SI.
+    expect_exec(&mut s1, "BEGIN SERIALIZABLE;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "BEGIN;", 0);
+    let _ = s1.query("SELECT id FROM other ORDER BY id;").unwrap();
+    expect_exec(&mut setup, "INSERT INTO other VALUES (4);", 1);
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_query(
+        &mut setup,
+        "SELECT id FROM other ORDER BY id;",
+        &["1", "3", "4"],
+    );
+}
+
+#[test]
+fn sql_default_begin_still_allows_write_skew() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER);",
+        0,
+    );
+    expect_exec(
+        &mut setup,
+        "INSERT INTO accounts VALUES (1, 100), (2, 100);",
+        2,
+    );
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_query(
+        &mut s1,
+        "SELECT balance FROM accounts WHERE id = 2;",
+        &["100"],
+    );
+    expect_exec(
+        &mut s1,
+        "UPDATE accounts SET balance = balance - 10 WHERE id = 1;",
+        1,
+    );
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_query(
+        &mut s2,
+        "SELECT balance FROM accounts WHERE id = 1;",
+        &["100"],
+    );
+    expect_exec(
+        &mut s2,
+        "UPDATE accounts SET balance = balance - 10 WHERE id = 2;",
+        1,
+    );
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_exec(&mut s2, "COMMIT;", 0);
+    expect_query(
+        &mut setup,
+        "SELECT id, balance FROM accounts ORDER BY id;",
+        &["1|90", "2|90"],
+    );
+}
+
+#[test]
+fn sql_serializable_read_key_and_missing_reads_conflict() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER);",
+        0,
+    );
+    expect_exec(
+        &mut setup,
+        "INSERT INTO items VALUES (1, 10, 100), (2, 10, 200);",
+        2,
+    );
+    expect_exec(&mut setup, "CREATE INDEX ig ON items (grp);", 0);
+
+    // The index fetch records the row key; updating a non-indexed column
+    // changes only that row key (the index entry is untouched), so the
+    // conflict must come from read_keys rather than the index prefix.
+    let mut s = SQL::new(t.db.clone());
+    expect_exec(&mut s, "BEGIN SERIALIZABLE;", 0);
+    expect_query(
+        &mut s,
+        "SELECT val FROM items WHERE grp = 10 AND id = 1;",
+        &["100"],
+    );
+    expect_exec(&mut setup, "UPDATE items SET val = 101 WHERE id = 1;", 1);
+    expect_exec_err(&mut s, "COMMIT;", Error::WriteConflict);
+    expect_query(
+        &mut setup,
+        "SELECT id, val FROM items ORDER BY id;",
+        &["1|101", "2|200"],
+    );
+
+    // Missing point reads and empty-prefix scans are dependencies too.
+    let t2 = open_test_sql_db();
+    let mut s = SQL::new(t2.db.clone());
+    expect_exec(&mut s, "BEGIN SERIALIZABLE;", 0);
+    assert!(s.s_get(b"missing-key").unwrap().is_none());
+    t2.db.set(b"missing-key", b"v").unwrap();
+    expect_exec_err(&mut s, "COMMIT;", Error::WriteConflict);
+
+    let mut s2 = SQL::new(t2.db.clone());
+    expect_exec(&mut s2, "BEGIN SERIALIZABLE;", 0);
+    assert!(s2.s_scan(b"empty-pfx/").unwrap().is_empty());
+    t2.db.set(b"empty-pfx/1", b"v").unwrap();
+    expect_exec_err(&mut s2, "COMMIT;", Error::WriteConflict);
+}

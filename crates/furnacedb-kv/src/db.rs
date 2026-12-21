@@ -81,6 +81,9 @@ pub struct TxnCommitRequest {
     pub batch: Batch,
     pub write_keys: Vec<Vec<u8>>,
     pub read_keys: Vec<Vec<u8>>,
+    /// User-key prefixes read by the transaction (strict-serializable scan
+    /// anti-phantom dependencies).
+    pub read_prefixes: Vec<Vec<u8>>,
     pub fence_prefixes: Vec<Vec<u8>>,
     pub schemas: Vec<TxnSchemaCheck>,
     pub check_range: bool,
@@ -1331,7 +1334,11 @@ impl DbInner {
                 }
             }
         }
-        if req.check_range && !req.write_keys.is_empty() && self.last_range_seq > req.begin_seq {
+        let has_reads = !req.read_keys.is_empty() || !req.read_prefixes.is_empty();
+        if req.check_range
+            && (!req.write_keys.is_empty() || has_reads)
+            && self.last_range_seq > req.begin_seq
+        {
             return conflict(&mut self.metrics);
         }
         for k in req.read_keys.iter() {
@@ -1341,7 +1348,7 @@ impl DbInner {
                 }
             }
         }
-        for pfx in req.fence_prefixes.iter() {
+        for pfx in req.read_prefixes.iter().chain(req.fence_prefixes.iter()) {
             let mut found = false;
             for (k, s) in self.recent_writes.iter() {
                 if *s > req.begin_seq && k.starts_with(pfx.as_slice()) {
@@ -5029,6 +5036,7 @@ mod tests {
             batch: cb,
             write_keys: vec![b"w".to_vec()],
             read_keys: Vec::new(),
+            read_prefixes: Vec::new(),
             fence_prefixes: Vec::new(),
             schemas: Vec::new(),
             check_range: true,
@@ -5048,6 +5056,7 @@ mod tests {
             batch: sb,
             write_keys: vec![b"committed".to_vec()],
             read_keys: Vec::new(),
+            read_prefixes: Vec::new(),
             fence_prefixes: Vec::new(),
             schemas: vec![TxnSchemaCheck {
                 key: b"cat".to_vec(),
@@ -5065,6 +5074,7 @@ mod tests {
             batch: sb2,
             write_keys: vec![b"committed2".to_vec()],
             read_keys: Vec::new(),
+            read_prefixes: Vec::new(),
             fence_prefixes: Vec::new(),
             schemas: vec![TxnSchemaCheck {
                 key: b"cat".to_vec(),
@@ -5085,6 +5095,7 @@ mod tests {
             batch: rb,
             write_keys: vec![b"other".to_vec()],
             read_keys: vec![b"tbl/1".to_vec()],
+            read_prefixes: Vec::new(),
             fence_prefixes: Vec::new(),
             schemas: Vec::new(),
             check_range: false,
@@ -5097,6 +5108,7 @@ mod tests {
             batch: fb,
             write_keys: vec![b"other2".to_vec()],
             read_keys: Vec::new(),
+            read_prefixes: Vec::new(),
             fence_prefixes: vec![b"tbl/".to_vec()],
             schemas: Vec::new(),
             check_range: false,
@@ -5293,6 +5305,7 @@ mod tests {
                     batch: b,
                     write_keys: vec![b"race".to_vec()],
                     read_keys: Vec::new(),
+                    read_prefixes: Vec::new(),
                     fence_prefixes: Vec::new(),
                     schemas: Vec::new(),
                     check_range: false,
