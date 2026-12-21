@@ -15,12 +15,13 @@ Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检�
 
 - **KV 内核**：内部键（`user ++ trailer(seq+kind)`）、MemTable（默认跳表，
   `Options::memtable_backend` 可切红黑树）、32KB 块 CRC 帧 WAL、SSTable
-  （前缀压缩、Bloom filter、块 CRC、按需块读取、file-backed reader 位置读 +
-  `BlockIterator` 块游标）、7 层版本化 manifest、原子 batch、
+  （前缀压缩、Bloom filter、块 CRC、按需块读取 + 有界 `DecodedBlockCache`、
+  file-backed reader 位置读 + `BlockIterator` 块游标）、7 层版本化 manifest、原子 batch、
   eager/lazy k 路归并迭代器 + 快照、flush/压缩（leveled/range/universal/FIFO、
   流式压缩、`subcompaction_concurrency` 并行子压缩）。
 - **可插拔策略**：Comparer、Merger（默认逗号追加 / 分号测试符）、块压缩
-  （None / Snappy / LZ4 / Zstd）、Block/File cache、前缀与表属性过滤、
+  （None / Snappy / LZ4 / Zstd）、BlockCache（Blob 镜像）/解码块缓存/FileCache、
+  前缀与表属性过滤、
   blob 大值分离 + GC、`DeleteSized`。
 - **SQL**：词法/语法/执行器，DDL/DML、`JOIN..ON`、`GROUP BY`/`HAVING`、
   聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
@@ -193,7 +194,8 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   （与原 Zig/Go 一致，不与 Pebble/RocksDB 文件互换）。
 - 点查按需解码所需数据块（跨块版本链才继续读下一块）；file-backed `TableReader`
   共享 `File` 用位置读（Unix `read_at` / Windows `seek_read`），不共享 seek 光标、
-  不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码；解码块缓存尚未实现
-  （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
+  不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码。DB 按
+  `(file_num, block_idx)` 有界缓存已验证解码块（`DecodedBlockCache`，容量
+  `block_cache_capacity`）；`BlockCache` 只缓存 Blob 原始镜像。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。
