@@ -23,7 +23,8 @@ Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检�
   （None / Snappy / LZ4 / Zstd）、Block/File cache、前缀与表属性过滤、
   blob 大值分离 + GC、`DeleteSized`。
 - **SQL**：词法/语法/执行器，DDL/DML、`JOIN..ON`、`GROUP BY`/`HAVING`、
-  聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
+  `JOIN..ON`（安全等值列走哈希连接、否则嵌套循环回退）、聚合、
+  `ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
   `UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`/savepoint、`SELECT … FOR UPDATE`。
 - **事务**：基于快照隔离的 MVCC，first-committer-wins 冲突检测、行锁、
   schema 冲突检测、savepoint 部分回滚、最老快照版本 GC，以及原子提交、
@@ -196,4 +197,6 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   不靠文件互斥锁串行；扫描/压缩走 `BlockIterator` 逐块解码；解码块缓存尚未实现
   （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
+- 简单等值列 `INNER JOIN` 走哈希连接（NULL/类型不匹配/复合 ON 等自动回退嵌套循环），
+  只改变连接代价，不改变结果或错误语义。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。

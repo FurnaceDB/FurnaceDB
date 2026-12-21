@@ -296,3 +296,47 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     assert_eq!(err, Error::WriteConflict);
     expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
 }
+
+#[test]
+fn sql_hash_join_handles_nulls_duplicates_and_falls_back_cleanly() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    expect_exec(
+        &mut s,
+        "CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT);",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO l VALUES (1, 1, 'x'), (2, 2, 'y'), (3, NULL, NULL);",
+        3,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO r VALUES (10, 2, 'y'), (11, 1, 'x'), (12, 1, 'x'), (13, NULL, NULL);",
+        4,
+    );
+    // Both orientations, integer and text keys, duplicates, NULLs, and the
+    // nested-loop fallback for a compound ON predicate must agree.
+    for on in [
+        "r.k = l.k",
+        "l.k = r.k",
+        "r.v = l.tag",
+        "l.tag = r.v",
+        "l.k = r.k AND r.id <> 12",
+        "l.k + 0 = r.k",
+    ] {
+        let q = format!("SELECT l.id, r.id FROM l INNER JOIN r ON {on} ORDER BY l.id, r.id;");
+        let want: &[&str] = if on.contains("r.id <> 12") {
+            &["1|11", "2|10"]
+        } else {
+            &["1|11", "1|12", "2|10"]
+        };
+        expect_query(&mut s, &q, want);
+    }
+}
