@@ -2783,6 +2783,32 @@ impl DB {
         self.run(|g| g.get_at_locked(key, snapshot))
     }
 
+    /// 在同一把数据库锁下批量读取多个 key，返回与输入等长、顺序一致的结果。
+    ///
+    /// 每个 key 独立返回 `Result`（缺失/错误只影响对应项）；批量读取共享同一
+    /// 最新快照并复用 reader 池与解码块缓存，减少逐行点查的锁与 I/O 开销。
+    pub fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Result<Vec<u8>>> {
+        self.run_plain(|g| {
+            let snapshot = g.last_seq;
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(g.get_at_locked(key, snapshot));
+            }
+            out
+        })
+    }
+
+    /// [`DB::get_many`] 的快照版本。
+    pub fn get_many_at(&self, keys: &[Vec<u8>], snapshot: SequenceNum) -> Vec<Result<Vec<u8>>> {
+        self.run_plain(|g| {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(g.get_at_locked(key, snapshot));
+            }
+            out
+        })
+    }
+
     /// 返回缓存的表 reader（Arc 与缓存共享）。
     pub fn get_cached_reader(&self, file_num: u64) -> Result<Arc<TableReader>> {
         self.run(|g| {
@@ -3997,6 +4023,42 @@ mod tests {
         opts.read_only = true;
         assert!(DB::open(&target, opts).is_err());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn db_get_many_preserves_order_errors_and_snapshot() {
+        let dir = TempDir::new("getmany");
+        let db = open_in(&dir, Options::for_tests());
+        db.set(b"a", b"1").unwrap();
+        db.set(b"b", b"2").unwrap();
+        db.flush().unwrap();
+        db.set(b"b", b"22").unwrap();
+        let keys = vec![
+            b"b".to_vec(),
+            b"missing".to_vec(),
+            b"a".to_vec(),
+            b"b".to_vec(),
+        ];
+        let got = db.get_many(&keys);
+        assert_eq!(got.len(), keys.len());
+        assert_eq!(got[0], Ok(b"22".to_vec()));
+        assert_eq!(got[1], Err(Error::NotFound));
+        assert_eq!(got[2], Ok(b"1".to_vec()));
+        assert_eq!(got[3], Ok(b"22".to_vec()));
+        assert!(db.get_many(&[]).is_empty());
+
+        let snap = db.new_snapshot().unwrap();
+        let snapshot_seq = snap.seq;
+        db.release_snapshot(snap);
+        db.set(b"b", b"333").unwrap();
+        let pinned = db.get_many_at(&keys, snapshot_seq);
+        assert_eq!(pinned[0], Ok(b"22".to_vec()));
+        assert_eq!(pinned[1], Err(Error::NotFound));
+        assert_eq!(pinned[2], Ok(b"1".to_vec()));
+        assert_eq!(pinned[3], Ok(b"22".to_vec()));
+        db.close().unwrap();
+        let closed = db.get_many_at(&keys, snapshot_seq);
+        assert!(closed.iter().all(|r| matches!(r, Err(Error::Closed))));
     }
 
     #[test]

@@ -169,6 +169,57 @@ impl SQL {
         Ok(out)
     }
 
+    /// Prefix scan returning only values (index/postings/row scans never need
+    /// the scanned key), avoiding an extra key allocation per entry.
+    pub(crate) fn s_scan_values(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if let Some(t) = &self.txn {
+            let kvs = t.scan_prefix(prefix).map_err(translate_txn_err)?;
+            return Ok(kvs.into_iter().map(|kv| kv.value).collect());
+        }
+        let opts = kv::IterOptions {
+            prefix: Some(prefix.to_vec()),
+            ..Default::default()
+        };
+        let mut it = self.db.new_iter(opts)?;
+        it.seek_to_first()?;
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        while it.valid() {
+            out.push(it.value().to_vec());
+            it.next()?;
+        }
+        if let Some(e) = it.err() {
+            return Err(Error::Kv(e.clone()));
+        }
+        Ok(out)
+    }
+
+    /// Batch point fetches with transaction overlay awareness; one DB lock is
+    /// acquired for the whole batch in autocommit mode.
+    pub(crate) fn s_get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        if let Some(t) = &self.txn {
+            for r in t.get_many(keys) {
+                match r {
+                    Ok(v) => out.push(Some(v)),
+                    Err(txn::Error::Kv(kv::Error::NotFound)) => out.push(None),
+                    Err(e) => return Err(translate_txn_err(e)),
+                }
+            }
+        } else {
+            for r in self.db.get_many(keys) {
+                match r {
+                    Ok(v) => out.push(Some(v)),
+                    Err(kv::Error::NotFound) => out.push(None),
+                    Err(e) => return Err(Error::Kv(e)),
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Parses and executes one DDL/DML or transaction-control statement,
     /// returning the affected row count. `SELECT` and `EXPLAIN` are rejected
     /// with [`Error::IsQuery`].
@@ -1127,9 +1178,10 @@ impl SQL {
             }
             let def = &schema.indexes[use_idx.def_index];
             let pfx = index_prefix(&schema.name, def, &use_idx.prefix)?;
-            let hits = self.s_scan(&pfx)?;
-            for hit in &hits {
-                let Some(row) = self.s_get(&hit.value)? else {
+            let row_keys = self.s_scan_values(&pfx)?;
+            let fetched = self.s_get_many(&row_keys)?;
+            for row in fetched {
+                let Some(row) = row else {
                     return Err(Error::Corruption);
                 };
                 out.push(decode_scope(schema, &row)?);
@@ -1153,31 +1205,29 @@ impl SQL {
             let cents = self.load_vector_centroids(schema, def)?;
             let (_, qfloats) = vec_glue::decode_vec(&vuse.query)?;
             let lists = vec_glue::nearest_lists(vd.metric, &cents, &qfloats, vd.nprobe)?;
+            // Prefetch all posting hits for the selected lists (plus the NULL
+            // posting list) first, then batch-fetch every referenced row under
+            // one DB lock and decode each row exactly once.
             let null_pfx = vec_glue::posting_prefix(&schema.name, &def.name, NULL_LIST);
-            let null_hits = self.s_scan(&null_pfx)?;
-            for hit in &null_hits {
-                let Some(row) = self.s_get(&hit.value)? else {
+            let mut row_keys = self.s_scan_values(&null_pfx)?;
+            for li in lists {
+                let pfx = vec_glue::posting_prefix(&schema.name, &def.name, li);
+                row_keys.append(&mut self.s_scan_values(&pfx)?);
+            }
+            let fetched = self.s_get_many(&row_keys)?;
+            for row in fetched {
+                let Some(row) = row else {
                     return Err(Error::Corruption);
                 };
                 out.push(decode_scope(schema, &row)?);
-            }
-            for li in lists {
-                let pfx = vec_glue::posting_prefix(&schema.name, &def.name, li);
-                let hits = self.s_scan(&pfx)?;
-                for hit in &hits {
-                    let Some(row) = self.s_get(&hit.value)? else {
-                        return Err(Error::Corruption);
-                    };
-                    out.push(decode_scope(schema, &row)?);
-                }
             }
             self.db.note_vector_scan(out.len());
             return Ok(out);
         }
         let pfx = row_prefix(&schema.name);
-        let kvs = self.s_scan(&pfx)?;
-        for entry in &kvs {
-            out.push(decode_scope(schema, &entry.value)?);
+        let values = self.s_scan_values(&pfx)?;
+        for value in &values {
+            out.push(decode_scope(schema, value)?);
         }
         Ok(out)
     }
