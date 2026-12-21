@@ -10,6 +10,7 @@
 //! on a file mutex; memory-backed readers own their image. `TableReader` itself
 //! is a cheap cloneable handle around shared state.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 #[cfg(not(any(unix, windows)))]
 use std::io::{Read, Seek, SeekFrom};
@@ -46,6 +47,158 @@ struct TableReaderInner {
     filter_bits: Vec<u8>,
     filter_probes: u8,
     index: Vec<IndexEntry>,
+    decoded_cache: Option<(DecodedBlockCache, u64)>,
+}
+
+/// Bounded cache of verified, decoded SST data blocks shared by DB readers.
+///
+/// Keys are `(file_num, block_index)`; values are immutable decoded blocks
+/// behind an `Arc`, so a cache hit returns without file I/O, decompression,
+/// CRC verification or block parsing. Capacity is measured in estimated
+/// decoded bytes; blocks larger than the budget are decoded but not cached.
+#[derive(Clone)]
+pub(crate) struct DecodedBlockCache {
+    inner: Arc<Mutex<DecodedBlockCacheInner>>,
+}
+
+struct DecodedBlockCacheInner {
+    capacity_bytes: usize,
+    used_bytes: usize,
+    next_generation: u64,
+    map: HashMap<(u64, usize), CachedDecodedBlock>,
+    order: VecDeque<((u64, usize), u64)>,
+    hits: u64,
+    misses: u64,
+}
+
+struct CachedDecodedBlock {
+    block: Arc<DecodedBlock>,
+    size: usize,
+    generation: u64,
+}
+
+fn decoded_block_size(block: &DecodedBlock) -> usize {
+    // Include a conservative per-entry Vec/header allowance so the byte budget
+    // tracks real heap usage instead of only payload bytes.
+    let mut bytes = 32usize;
+    for k in &block.keys {
+        bytes = bytes.saturating_add(k.len().saturating_add(24));
+    }
+    for v in &block.values {
+        bytes = bytes.saturating_add(v.len().saturating_add(24));
+    }
+    bytes
+}
+
+impl DecodedBlockCache {
+    pub(crate) fn new(capacity_bytes: usize) -> Self {
+        DecodedBlockCache {
+            inner: Arc::new(Mutex::new(DecodedBlockCacheInner {
+                capacity_bytes,
+                used_bytes: 0,
+                next_generation: 1,
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                hits: 0,
+                misses: 0,
+            })),
+        }
+    }
+
+    pub(crate) fn lookup(&self, file_num: u64, block_idx: usize) -> Option<Arc<DecodedBlock>> {
+        let mut inner = lock(&self.inner);
+        if inner.capacity_bytes == 0 {
+            return None;
+        }
+        let key = (file_num, block_idx);
+        if let Some(block) = inner.map.get(&key).map(|entry| entry.block.clone()) {
+            inner.hits += 1;
+            return Some(block);
+        }
+        inner.misses += 1;
+        None
+    }
+
+    pub(crate) fn insert(&self, file_num: u64, block_idx: usize, block: Arc<DecodedBlock>) {
+        let size = decoded_block_size(&block);
+        let mut inner = lock(&self.inner);
+        if inner.capacity_bytes == 0 || size > inner.capacity_bytes {
+            return;
+        }
+        let key = (file_num, block_idx);
+        if inner.map.contains_key(&key) {
+            return;
+        }
+        while inner.used_bytes.saturating_add(size) > inner.capacity_bytes {
+            let Some((old_key, generation)) = inner.order.pop_front() else {
+                break;
+            };
+            let evict = inner
+                .map
+                .get(&old_key)
+                .is_some_and(|entry| entry.generation == generation);
+            if evict {
+                if let Some(removed) = inner.map.remove(&old_key) {
+                    inner.used_bytes = inner.used_bytes.saturating_sub(removed.size);
+                }
+            }
+        }
+        if inner.used_bytes.saturating_add(size) > inner.capacity_bytes {
+            return;
+        }
+        let generation = inner.next_generation;
+        inner.next_generation = inner.next_generation.wrapping_add(1);
+        inner.used_bytes += size;
+        inner.order.push_back((key, generation));
+        inner.map.insert(
+            key,
+            CachedDecodedBlock {
+                block,
+                size,
+                generation,
+            },
+        );
+    }
+
+    pub(crate) fn invalidate_file(&self, file_num: u64) {
+        let mut inner = lock(&self.inner);
+        let keys: Vec<(u64, usize)> = inner
+            .map
+            .keys()
+            .filter(|(file, _)| *file == file_num)
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(removed) = inner.map.remove(&key) {
+                inner.used_bytes = inner.used_bytes.saturating_sub(removed.size);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut inner = lock(&self.inner);
+        inner.map.clear();
+        inner.order.clear();
+        inner.used_bytes = 0;
+    }
+
+    pub(crate) fn hits(&self) -> u64 {
+        lock(&self.inner).hits
+    }
+
+    pub(crate) fn misses(&self) -> u64 {
+        lock(&self.inner).misses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.inner).map.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        lock(&self.inner).used_bytes
+    }
 }
 
 /// Prefix extractor callback used to widen bloom checks.
@@ -250,11 +403,16 @@ pub fn open_table_reader(data: impl AsRef<[u8]>) -> Result<TableReader> {
             filter_bits: parsed.filter_bits,
             filter_probes: parsed.filter_probes,
             index: parsed.index,
+            decoded_cache: None,
         }),
     })
 }
 
-fn open_table_reader_handle(file: File, path: Option<PathBuf>) -> Result<TableReader> {
+fn open_table_reader_handle(
+    file: File,
+    path: Option<PathBuf>,
+    decoded_cache: Option<(DecodedBlockCache, u64)>,
+) -> Result<TableReader> {
     let meta = file.metadata().map_err(|e| Error::from_io(&e))?;
     let size = meta.len();
     if size > usize::MAX as u64 {
@@ -272,6 +430,7 @@ fn open_table_reader_handle(file: File, path: Option<PathBuf>) -> Result<TableRe
             filter_bits: parsed.filter_bits,
             filter_probes: parsed.filter_probes,
             index: parsed.index,
+            decoded_cache,
         }),
     })
 }
@@ -280,7 +439,17 @@ fn open_table_reader_handle(file: File, path: Option<PathBuf>) -> Result<TableRe
 pub fn open_table_reader_file(path: impl AsRef<Path>) -> Result<TableReader> {
     let path_ref = path.as_ref();
     let file = File::open(path_ref).map_err(|e| Error::from_io(&e))?;
-    open_table_reader_handle(file, Some(path_ref.to_path_buf()))
+    open_table_reader_handle(file, Some(path_ref.to_path_buf()), None)
+}
+
+fn open_table_reader_file_cached(
+    path: impl AsRef<Path>,
+    file_num: u64,
+    cache: DecodedBlockCache,
+) -> Result<TableReader> {
+    let path_ref = path.as_ref();
+    let file = File::open(path_ref).map_err(|e| Error::from_io(&e))?;
+    open_table_reader_handle(file, Some(path_ref.to_path_buf()), Some((cache, file_num)))
 }
 
 impl TableReader {
@@ -292,6 +461,15 @@ impl TableReader {
     /// Open a file-backed reader (associated-function form).
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
         open_table_reader_file(path)
+    }
+
+    /// Open a file-backed reader wired to a shared decoded-block cache.
+    pub(crate) fn open_file_cached(
+        path: impl AsRef<Path>,
+        file_num: u64,
+        cache: DecodedBlockCache,
+    ) -> Result<Self> {
+        open_table_reader_file_cached(path, file_num, cache)
     }
 
     /// Open an independent reader (used for iterator clones).
@@ -306,7 +484,13 @@ impl TableReader {
             return open_table_reader(data.clone());
         }
         if let Some(path) = &self.inner.path {
-            if let Ok(reader) = open_table_reader_file(path) {
+            let reopened = match &self.inner.decoded_cache {
+                Some((cache, file_num)) => {
+                    open_table_reader_file_cached(path, *file_num, cache.clone())
+                }
+                None => open_table_reader_file(path),
+            };
+            if let Ok(reader) = reopened {
                 return Ok(reader);
             }
         }
@@ -317,7 +501,9 @@ impl TableReader {
                 let fd = file.as_raw_fd();
                 let proc_path = format!("/proc/self/fd/{fd}");
                 if let Ok(handle) = File::open(&proc_path) {
-                    if let Ok(reader) = open_table_reader_handle(handle, None) {
+                    if let Ok(reader) =
+                        open_table_reader_handle(handle, None, self.inner.decoded_cache.clone())
+                    {
                         return Ok(reader);
                     }
                 }
@@ -344,10 +530,23 @@ impl TableReader {
         )
     }
 
-    fn decode_data_block(&self, block_idx: usize) -> Result<DecodedBlock> {
+    fn decode_data_block(&self, block_idx: usize) -> Result<Arc<DecodedBlock>> {
         if block_idx >= self.inner.index.len() {
             return Err(Error::Corruption);
         }
+        if let Some((cache, file_num)) = &self.inner.decoded_cache {
+            if let Some(block) = cache.lookup(*file_num, block_idx) {
+                return Ok(block);
+            }
+        }
+        let block = Arc::new(self.decode_data_block_uncached(block_idx)?);
+        if let Some((cache, file_num)) = &self.inner.decoded_cache {
+            cache.insert(*file_num, block_idx, block.clone());
+        }
+        Ok(block)
+    }
+
+    fn decode_data_block_uncached(&self, block_idx: usize) -> Result<DecodedBlock> {
         let h = self.inner.index[block_idx].handle;
         let max_int = usize::MAX as u64;
         if h.offset > max_int || h.size > max_int {
@@ -389,7 +588,7 @@ impl TableReader {
                     return Err(e);
                 }
             };
-            for (i, key) in blk.keys.into_iter().enumerate() {
+            for (i, key) in blk.keys.iter().enumerate() {
                 if i >= blk.values.len() {
                     rollback(&mut st);
                     return Err(Error::Corruption);
@@ -397,7 +596,7 @@ impl TableReader {
                 let value = blk.values[i].clone();
                 st.cached_data_bytes += key.len() + value.len();
                 st.all_entries.push(TableEntry {
-                    enc_key: key,
+                    enc_key: key.clone(),
                     value,
                 });
             }
@@ -836,7 +1035,7 @@ impl TableIterator {
 pub struct BlockIterator {
     reader: TableReader,
     block_idx: usize,
-    block: Option<DecodedBlock>,
+    block: Option<Arc<DecodedBlock>>,
     pos: usize,
     valid_flag: bool,
 }
@@ -1200,6 +1399,97 @@ mod tests {
                 });
             }
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoded_block_cache_shared_bounded_and_invalidated() {
+        let data = build_sample_table(64, Compression::Snappy);
+        let dir = temp_dir("decodedcache");
+        let path = dir.join("t.sst");
+        std::fs::write(&path, &data).unwrap();
+
+        // Disabled capacity never stores or counts entries.
+        let zero = DecodedBlockCache::new(0);
+        let r0 = TableReader::open_file_cached(&path, 5, zero.clone()).unwrap();
+        assert_eq!(r0.get(b"a", u64::MAX).unwrap(), b"va3");
+        assert_eq!(zero.len(), 0);
+        assert_eq!(zero.used_bytes(), 0);
+        assert_eq!(zero.hits(), 0);
+        assert_eq!(zero.misses(), 0);
+
+        // Hits are shared between separately opened readers for the same file.
+        let cache = DecodedBlockCache::new(1 << 20);
+        let r1 = TableReader::open_file_cached(&path, 7, cache.clone()).unwrap();
+        assert_eq!(r1.get(b"a", u64::MAX).unwrap(), b"va3");
+        assert!(cache.misses() >= 1);
+        let misses_after_first = cache.misses();
+        let hits_after_first = cache.hits();
+        let r2 = TableReader::open_file_cached(&path, 7, cache.clone()).unwrap();
+        assert_eq!(r2.get(b"a", u64::MAX).unwrap(), b"va3");
+        assert!(
+            cache.hits() > hits_after_first,
+            "second reader should hit shared decoded block cache"
+        );
+        assert_eq!(
+            cache.misses(),
+            misses_after_first,
+            "cached key must not miss again"
+        );
+        assert!(cache.len() >= 1 && cache.used_bytes() > 0);
+
+        // Invalidating one file drops all of its blocks while preserving stats.
+        let hits_before = cache.hits();
+        cache.invalidate_file(7);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.hits(), hits_before);
+        assert_eq!(r1.get(b"a", u64::MAX).unwrap(), b"va3");
+        assert!(cache.misses() > misses_after_first);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+
+        // A budget equal to one decoded block stays bounded while decoding all.
+        let probe = DecodedBlockCache::new(1 << 20);
+        let rp = TableReader::open_file_cached(&path, 9, probe.clone()).unwrap();
+        rp.get(b"a", u64::MAX).unwrap();
+        let one_block = probe.used_bytes();
+        assert!(one_block > 0);
+        let bounded = DecodedBlockCache::new(one_block);
+        let rb = TableReader::open_file_cached(&path, 10, bounded.clone()).unwrap();
+        rb.ensure_entries().unwrap();
+        assert!(
+            bounded.used_bytes() <= one_block,
+            "used={} budget={}",
+            bounded.used_bytes(),
+            one_block
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoded_block_cache_concurrent_readers_are_consistent() {
+        let data = build_sample_table(64, Compression::Snappy);
+        let dir = temp_dir("decodedcachemt");
+        let path = dir.join("t.sst");
+        std::fs::write(&path, &data).unwrap();
+        let cache = DecodedBlockCache::new(64 * 1024);
+        let reader = TableReader::open_file_cached(&path, 77, cache.clone()).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let r = reader.clone();
+                scope.spawn(move || {
+                    for _ in 0..25 {
+                        assert_eq!(r.get(b"a", u64::MAX).unwrap(), b"va3");
+                        assert_eq!(r.get(b"a", 2).unwrap(), b"va2");
+                        assert_eq!(r.get(b"b", u64::MAX).unwrap(), b"vb2");
+                        assert_eq!(r.get(b"d", 4).unwrap(), b"vd4");
+                        assert_eq!(r.get(b"zzz", u64::MAX), Err(Error::NotFound));
+                    }
+                });
+            }
+        });
+        assert!(cache.len() > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

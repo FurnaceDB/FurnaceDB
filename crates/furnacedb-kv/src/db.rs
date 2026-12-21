@@ -38,7 +38,7 @@ use crate::options::{
     WriteOptions,
 };
 use crate::sstable::TableBuilder;
-use crate::table_reader::TableReader;
+use crate::table_reader::{DecodedBlockCache, TableReader};
 use crate::util::{append_uvarint, checked_slice, decode_uvarint, BlockCache};
 use crate::wal::{read_file_records, WalWriter};
 
@@ -110,6 +110,7 @@ struct DbInner {
     range_keys: RangeKeyStore,
     file_cache: FileCache,
     block_cache: Option<BlockCache>,
+    decoded_block_cache: DecodedBlockCache,
     closed: bool,
     dirty: bool,
     metrics: Metrics,
@@ -195,12 +196,43 @@ fn fsync_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn sst_cache_key(file_num: u64) -> Vec<u8> {
-    format!("sst-{}", file_num).into_bytes()
-}
-
 fn blob_cache_key(file_num: u64) -> Vec<u8> {
     format!("blob-{}", file_num).into_bytes()
+}
+
+/// Remove output files left behind by a crash between staging an SST and
+/// publishing the next MANIFEST. Compaction/flush allocate `<n>.sst` names at
+/// or above the manifest's `next_file`; any such unreferenced file observed at
+/// open can never be part of the committed version. Best-effort so a stray
+/// undeletable file cannot prevent database startup.
+fn cleanup_orphan_staged_files(dirname: &str, manifest_next_file: u64, version: &Version) {
+    let mut live: HashSet<u64> = HashSet::new();
+    for level in version.levels.iter() {
+        for fm in level.iter() {
+            live.insert(fm.file_num);
+        }
+    }
+    let Ok(entries) = fs::read_dir(dirname) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == "MANIFEST.tmp" {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".sst") else {
+            continue;
+        };
+        let Ok(num) = stem.parse::<u64>() else {
+            continue;
+        };
+        if num >= manifest_next_file && !live.contains(&num) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn write_file(path: &str, data: &[u8]) -> Result<()> {
@@ -1058,42 +1090,18 @@ impl DbInner {
         }
         self.metrics.file_cache_misses += 1;
         let p = sst_path(&self.dirname, file_num);
-        let ck = sst_cache_key(file_num);
-        let mut data: Vec<u8> = Vec::new();
-        let mut from_cache = false;
-        if self.opts.block_cache_capacity > 0 {
-            if let Some(bc) = self.block_cache.as_mut() {
-                if let Some(cached) = bc.lookup(&ck) {
-                    self.metrics.block_cache_hits += 1;
-                    data = cached.to_vec();
-                    from_cache = true;
-                } else {
-                    self.metrics.block_cache_misses += 1;
-                }
-            }
-        }
-        if !from_cache {
-            data = fs::read(&p).map_err(|e| io_error(&e))?;
-            if self.opts.block_cache_capacity > 0 {
-                if let Some(bc) = self.block_cache.as_mut() {
-                    bc.insert(&ck, &data);
-                }
-            }
-        }
-        let r = Arc::new(TableReader::open(data)?);
+        let r = Arc::new(TableReader::open_file_cached(
+            &p,
+            file_num,
+            self.decoded_block_cache.clone(),
+        )?);
         self.file_cache.insert(file_num, r.clone());
         Ok(r)
     }
 
     fn evict_caches_locked(&mut self, file_num: u64) {
         self.file_cache.evict(file_num);
-        if self.opts.block_cache_capacity == 0 {
-            return;
-        }
-        if let Some(bc) = self.block_cache.as_mut() {
-            let ck = sst_cache_key(file_num);
-            bc.remove(&ck);
-        }
+        self.decoded_block_cache.invalidate_file(file_num);
     }
 
     fn resolve_value_locked(&mut self, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
@@ -1167,9 +1175,11 @@ impl DbInner {
 
     // -- iterators ----------------------------------------------------------
 
-    fn open_file_table_for_iter_locked(&self, file_num: u64) -> Result<TableReader> {
-        let sp = sst_path(&self.dirname, file_num);
-        TableReader::open_file(&sp)
+    fn open_file_table_for_iter_locked(&mut self, file_num: u64) -> Result<TableReader> {
+        // Reuse the bounded reader pool instead of opening a fresh descriptor
+        // per iterator/table; the returned clone keeps its handle alive even if
+        // the cache later evicts the pool entry.
+        Ok(self.get_cached_reader_locked(file_num)?.as_ref().clone())
     }
 
     fn build_lazy_iter_locked(
@@ -2220,10 +2230,17 @@ impl DbInner {
         self.range_keys = RangeKeyStore::default();
         self.file_cache = FileCache::new(self.opts.file_cache_capacity);
         self.block_cache = None;
+        self.decoded_block_cache.clear();
     }
 
     fn get_metrics_locked(&self) -> Metrics {
         let mut m = self.metrics.clone();
+        m.block_cache_hits = m
+            .block_cache_hits
+            .wrapping_add(self.decoded_block_cache.hits());
+        m.block_cache_misses = m
+            .block_cache_misses
+            .wrapping_add(self.decoded_block_cache.misses());
         m.live_sst_files = self.version.num_files() as u64;
         m.live_memtable_bytes = self.mem.as_ref().map_or(0, |mem| mem.approx_size() as u64);
         m.pinned_snapshots = self.snapshots.len() as u64;
@@ -2443,6 +2460,11 @@ impl DB {
         if existing.is_some() && opts.error_if_exists {
             return Err(Error::AlreadyExists);
         }
+        if !opts.read_only && existing.is_some() {
+            if let Some(existing) = &existing {
+                cleanup_orphan_staged_files(&dirname, existing.next_file, &existing.version);
+            }
+        }
 
         let mut inner = DbInner {
             dirname: dirname.clone(),
@@ -2460,6 +2482,7 @@ impl DB {
             range_keys: RangeKeyStore::default(),
             file_cache: FileCache::new(opts.file_cache_capacity),
             block_cache: Some(BlockCache::new(opts.block_cache_capacity)),
+            decoded_block_cache: DecodedBlockCache::new(opts.block_cache_capacity),
             closed: false,
             dirty: false,
             metrics: Metrics::default(),
@@ -2781,6 +2804,32 @@ impl DB {
     /// 返回 key 在 snapshot 下的值的 owned 副本。
     pub fn get_at(&self, key: &[u8], snapshot: SequenceNum) -> Result<Vec<u8>> {
         self.run(|g| g.get_at_locked(key, snapshot))
+    }
+
+    /// 在同一把数据库锁下批量读取多个 key，返回与输入等长、顺序一致的结果。
+    ///
+    /// 每个 key 独立返回 `Result`（缺失/错误只影响对应项）；批量读取共享同一
+    /// 最新快照并复用 reader 池与解码块缓存，减少逐行点查的锁与 I/O 开销。
+    pub fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Result<Vec<u8>>> {
+        self.run_plain(|g| {
+            let snapshot = g.last_seq;
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(g.get_at_locked(key, snapshot));
+            }
+            out
+        })
+    }
+
+    /// [`DB::get_many`] 的快照版本。
+    pub fn get_many_at(&self, keys: &[Vec<u8>], snapshot: SequenceNum) -> Vec<Result<Vec<u8>>> {
+        self.run_plain(|g| {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(g.get_at_locked(key, snapshot));
+            }
+            out
+        })
     }
 
     /// 返回缓存的表 reader（Arc 与缓存共享）。
@@ -4024,6 +4073,42 @@ mod tests {
     }
 
     #[test]
+    fn db_get_many_preserves_order_errors_and_snapshot() {
+        let dir = TempDir::new("getmany");
+        let db = open_in(&dir, Options::for_tests());
+        db.set(b"a", b"1").unwrap();
+        db.set(b"b", b"2").unwrap();
+        db.flush().unwrap();
+        db.set(b"b", b"22").unwrap();
+        let keys = vec![
+            b"b".to_vec(),
+            b"missing".to_vec(),
+            b"a".to_vec(),
+            b"b".to_vec(),
+        ];
+        let got = db.get_many(&keys);
+        assert_eq!(got.len(), keys.len());
+        assert_eq!(got[0], Ok(b"22".to_vec()));
+        assert_eq!(got[1], Err(Error::NotFound));
+        assert_eq!(got[2], Ok(b"1".to_vec()));
+        assert_eq!(got[3], Ok(b"22".to_vec()));
+        assert!(db.get_many(&[]).is_empty());
+
+        let snap = db.new_snapshot().unwrap();
+        let snapshot_seq = snap.seq;
+        db.release_snapshot(snap);
+        db.set(b"b", b"333").unwrap();
+        let pinned = db.get_many_at(&keys, snapshot_seq);
+        assert_eq!(pinned[0], Ok(b"22".to_vec()));
+        assert_eq!(pinned[1], Err(Error::NotFound));
+        assert_eq!(pinned[2], Ok(b"1".to_vec()));
+        assert_eq!(pinned[3], Ok(b"22".to_vec()));
+        db.close().unwrap();
+        let closed = db.get_many_at(&keys, snapshot_seq);
+        assert!(closed.iter().all(|r| matches!(r, Err(Error::Closed))));
+    }
+
+    #[test]
     fn db_sst_table_stats() {
         let dir = TempDir::new("tabstats");
         let db = open_in(&dir, Options::for_tests());
@@ -4458,6 +4543,94 @@ mod tests {
         assert_eq!(get_str(&db2, "k"), (String::new(), false));
         assert_eq!(get_str(&db2, "y"), ("2".to_string(), true));
         db2.close().unwrap();
+    }
+
+    #[test]
+    fn open_cleans_orphan_staged_ssts_and_manifest_tmp() {
+        let dir = TempDir::new("orphanclean");
+        let opts = Options::for_tests();
+        let db = open_in(&dir, opts.clone());
+        db.set(b"live", b"value").unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        let live_files = sst_files(dir.path());
+        assert_eq!(live_files.len(), 1);
+        let live_name = live_files[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Simulate staged outputs written before a crash, a leftover temp
+        // manifest, and an unrelated lower-numbered file that must be kept.
+        let orphan = dir.child("900000001.sst");
+        let stale_tmp = dir.child("MANIFEST.tmp");
+        let lower = dir.child("1.sst");
+        let non_numeric = dir.child("keep.sst");
+        fs::write(&orphan, b"staged").unwrap();
+        fs::write(&stale_tmp, b"tmp").unwrap();
+        fs::write(&lower, b"old").unwrap();
+        fs::write(&non_numeric, b"keep").unwrap();
+
+        // Read-only open must leave the directory untouched.
+        let mut ro_opts = opts.clone();
+        ro_opts.read_only = true;
+        let ro = DB::open(dir.path(), ro_opts).unwrap();
+        assert!(orphan.exists());
+        assert!(stale_tmp.exists());
+        ro.close().unwrap();
+
+        let db = open_in(&dir, opts);
+        assert!(!orphan.exists(), "orphan staged SST was not cleaned");
+        assert!(!stale_tmp.exists(), "MANIFEST.tmp was not cleaned");
+        assert!(lower.exists(), "lower-numbered file must be preserved");
+        assert!(non_numeric.exists(), "non-numeric file must be preserved");
+        assert!(dir.child(&live_name).exists(), "live SST must be preserved");
+        assert_eq!(get_str(&db, "live"), ("value".to_string(), true));
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn iter_reuses_reader_pool_and_shared_block_cache() {
+        let dir = TempDir::new("readerpool");
+        let mut opts = Options::for_tests();
+        opts.l0_compaction_threshold = 100;
+        opts.file_cache_capacity = 2;
+        let db = open_in(&dir, opts);
+        db.set(b"a", b"va").unwrap();
+        db.set(b"b", b"vb").unwrap();
+        db.flush().unwrap();
+
+        let first_hits = db.get_metrics().file_cache_hits;
+        {
+            let mut it = db.new_iter(IterOptions::default()).unwrap();
+            it.seek_to_first().unwrap();
+            assert!(it.valid());
+        }
+        {
+            let mut it = db.new_iter(IterOptions::default()).unwrap();
+            it.seek_to_first().unwrap();
+            assert!(it.valid());
+        }
+        let m = db.get_metrics();
+        assert!(
+            m.file_cache_hits > first_hits,
+            "second iterator should reuse pooled reader: hits={}",
+            m.file_cache_hits
+        );
+
+        for _ in 0..3 {
+            assert_eq!(get_str(&db, "a"), ("va".to_string(), true));
+            assert_eq!(get_str(&db, "b"), ("vb".to_string(), true));
+        }
+        let m = db.get_metrics();
+        assert!(
+            m.block_cache_hits >= 1 && m.block_cache_misses >= 1,
+            "decoded block cache counters: hits={} misses={}",
+            m.block_cache_hits,
+            m.block_cache_misses
+        );
+        db.close().unwrap();
     }
 
     #[test]
