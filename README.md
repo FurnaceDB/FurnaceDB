@@ -1,6 +1,6 @@
 # FurnaceDB (`furnacedb`) — Rust 版
 
-FurnaceDB 是一个用 **Rust** 编写的 LSM-tree 键值存储，带 SQL、快照隔离事务、
+FurnaceDB 是一个用 **Rust** 编写的 LSM-tree 键值存储，带 SQL、快照隔离/可选严格可串行化事务、
 Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检索。
 
 > 本仓库是原 Zig 版 FurnaceDB（`src/*.zig`、手工 allocator、`std.Io`）的
@@ -24,10 +24,12 @@ Raft 共识、三种复制协议（主备 / 链式 / 同步）与 IVF 向量检�
   blob 大值分离 + GC、`DeleteSized`。
 - **SQL**：词法/语法/执行器，DDL/DML、`JOIN..ON`、`GROUP BY`/`HAVING`、
   聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、
-  `UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`/savepoint、`SELECT … FOR UPDATE`。
+  `UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`/savepoint、
+  `BEGIN [TRANSACTION] SERIALIZABLE` 严格可串行化、`SELECT … FOR UPDATE`。
 - **事务**：基于快照隔离的 MVCC，first-committer-wins 冲突检测、行锁、
   schema 冲突检测、savepoint 部分回滚、最老快照版本 GC，以及原子提交、
-  DDL 行栅栏与读依赖冲突检测。
+  DDL 行栅栏与读依赖冲突检测。SQL `BEGIN [TRANSACTION] SERIALIZABLE` 可 opt-in
+  读键/读前缀/范围验证严格可串行化（默认 `BEGIN` 仍为 SI）。
 - **向量检索**：`VECTOR(n)` 列、`l2_distance` / `cosine_distance` /
   `inner_product`、`CREATE VECTOR INDEX … LISTS … NPROBE … METRIC … [QUANTIZE sq8]`、
   `REINDEX INDEX`、IVF posting、SQ8 质心量化、精确 KNN 回退。
@@ -74,7 +76,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 第一次读源码？建议从 [`docs/25-新人图解-数据结构与算法全景.md`](docs/25-新人图解-数据结构与算法全景.md)
 开始，再按 `.algorithms/README.md` / `.data-structures/README.md` 的地图深入。
 
-当前工作区共 **439 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
+当前工作区共 **444 个单元/集成测试**（debug 与 release 均 0 失败、0 ignored）；
 `FURNACE_SEED=1..6` 全工作区种子矩阵与 `scripts/crash-loop.sh 10` 均通过，
 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均无警告。
@@ -113,10 +115,24 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
 
 ## 事务
 
-`BEGIN` 固定快照，写操作先缓冲在事务镜像与 batch 中；`COMMIT` 在单次 DB 锁内
+默认 `BEGIN` 固定快照，写操作先缓冲在事务镜像与 batch 中；`COMMIT` 在单次 DB 锁内
 完成 first-committer-wins / 范围 / DDL 行栅栏 / 读依赖 / schema 冲突检查并原子
-提交批次。提交失败/回滚自动释放快照；旧版本在无快照可见后由压缩 GC。写偏斜
-（write skew）在 SI 下仍可能发生。
+提交批次。提交失败/回滚自动释放快照；旧版本在无快照可见后由压缩 GC。默认
+`BEGIN` 仍是快照隔离（SI），写偏斜（write skew）可能发生。
+
+需要严格可串行化时显式开启：
+
+```sql
+BEGIN SERIALIZABLE;   -- 或 BEGIN TRANSACTION SERIALIZABLE
+SELECT balance FROM accounts WHERE id = 2;
+UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+COMMIT;               -- 若读键/读前缀/范围被并发改变 -> WriteConflict 并回滚
+```
+
+开启后 `s_get`/`s_scan` 自动登记精确读键、扫描前缀（行/索引/目录/向量 posting）
+及缺失键读取，提交时在同一把 DB 锁内验证并发点写与区间删除；只读事务同样受
+保护。冲突返回 `WriteConflict` 并回滚整个事务（乐观并发控制，应用可重试）。
+前缀与范围检查偏保守，可能对无关并发写误报；默认 `BEGIN` 保持原 SI 语义与性能。
 
 ## 向量检索
 
@@ -197,3 +213,7 @@ LEFT/RIGHT JOIN、UNION、CASE、预编译参数等（与原版范围一致）�
   （`BlockCache` 缓存原始 SST/blob 镜像，与参考实现范围一致）。
 - `subcompaction_concurrency > 1` 使用确定性并行分块构建；发布顺序保持确定。
 - SQL 与向量索引当前为单进程引擎内的教学/嵌入级实现，尚非生产级分布式 SQL。
+- 严格可串行化仅通过显式 `BEGIN [TRANSACTION] SERIALIZABLE` 开启；默认 `BEGIN`/
+  `Txn::begin` 仍是 SI。读前缀/范围验证是保守 OCC（可能误报），不是谓词锁/SSI/
+  2PL 的零误报实现；底层 `Txn` 调用方需自行 `note_read_key`/`note_read_prefix`。
+  该特性不改任何 SQL/向量/存储键编码，只增加可选读集验证。
