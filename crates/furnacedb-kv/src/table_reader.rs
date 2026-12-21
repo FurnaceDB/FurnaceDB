@@ -4,11 +4,14 @@
 //! 对应 Go: `kv/table_reader.go`。
 //!
 //! A reader opens eagerly only for footer/filter/index metadata; data blocks
-//! are decoded on demand. File-backed readers keep a handle behind a mutex
-//! and re-read blocks by offset, while memory-backed readers own their image.
-//! `TableReader` itself is a cheap cloneable handle around shared state.
+//! are decoded on demand. File-backed readers keep one shared file handle and
+//! re-read blocks by offset with positional reads (`read_at` / `seek_read`),
+//! so concurrent point/block reads neither seek a shared cursor nor serialize
+//! on a file mutex; memory-backed readers own their image. `TableReader` itself
+//! is a cheap cloneable handle around shared state.
 
 use std::fs::File;
+#[cfg(not(any(unix, windows)))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,7 +39,7 @@ struct EntriesState {
 
 struct TableReaderInner {
     data: Option<Vec<u8>>,
-    file: Option<Mutex<File>>,
+    file: Option<File>,
     file_size: usize,
     path: Option<PathBuf>,
     entries: Mutex<EntriesState>,
@@ -81,9 +84,62 @@ fn range_in(total: usize, off: usize, size: usize, trailer: usize) -> bool {
     trailer <= rem - size
 }
 
+#[cfg(unix)]
+fn read_file_range(file: &File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        let pos = off.checked_add(done as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow")
+        })?;
+        match file.read_at(&mut buf[done..], pos) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short positional read",
+                ));
+            }
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_file_range(file: &File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        let pos = off.checked_add(done as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow")
+        })?;
+        match file.seek_read(&mut buf[done..], pos) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short positional read",
+                ));
+            }
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_file_range(file: &File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut clone = file.try_clone()?;
+    clone.seek(SeekFrom::Start(off))?;
+    clone.read_exact(buf)
+}
+
 fn read_range_copy(
     data: Option<&[u8]>,
-    file: Option<&Mutex<File>>,
+    file: Option<&File>,
     total: usize,
     off: usize,
     length: usize,
@@ -100,15 +156,15 @@ fn read_range_copy(
     let Some(file) = file else {
         return Err(Error::Corruption);
     };
-    let mut f = lock(file);
     let mut buf = vec![0u8; length];
-    f.seek(SeekFrom::Start(off as u64))
-        .map_err(|e| Error::from_io(&e))?;
-    match f.read_exact(&mut buf) {
-        Ok(()) => Ok(buf),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::Corruption),
-        Err(e) => Err(Error::from_io(&e)),
-    }
+    read_file_range(file, off as u64, &mut buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Corruption
+        } else {
+            Error::from_io(&e)
+        }
+    })?;
+    Ok(buf)
 }
 
 struct ParsedHeader {
@@ -117,11 +173,7 @@ struct ParsedHeader {
     index: Vec<IndexEntry>,
 }
 
-fn parse_header(
-    data: Option<&[u8]>,
-    file: Option<&Mutex<File>>,
-    total: usize,
-) -> Result<ParsedHeader> {
+fn parse_header(data: Option<&[u8]>, file: Option<&File>, total: usize) -> Result<ParsedHeader> {
     if total < FOOTER_LEN {
         return Err(Error::Corruption);
     }
@@ -209,7 +261,6 @@ fn open_table_reader_handle(file: File, path: Option<PathBuf>) -> Result<TableRe
         return Err(Error::Corruption);
     }
     let file_size = size as usize;
-    let file = Mutex::new(file);
     let parsed = parse_header(None, Some(&file), file_size)?;
     Ok(TableReader {
         inner: Arc::new(TableReaderInner {
@@ -263,10 +314,7 @@ impl TableReader {
         {
             use std::os::unix::io::AsRawFd;
             if let Some(file) = &self.inner.file {
-                let fd = {
-                    let guard = lock(file);
-                    guard.as_raw_fd()
-                };
+                let fd = file.as_raw_fd();
                 let proc_path = format!("/proc/self/fd/{fd}");
                 if let Ok(handle) = File::open(&proc_path) {
                     if let Ok(reader) = open_table_reader_handle(handle, None) {
@@ -1120,6 +1168,38 @@ mod tests {
         assert_eq!(ti.key(), all[2].enc_key.as_slice());
         ti.seek_lt(&all[2].enc_key);
         assert_eq!(ti.key(), all[1].enc_key.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_reader_concurrent_positional_reads_are_independent() {
+        let data = build_sample_table(64, Compression::Snappy);
+        let dir = temp_dir("pread");
+        let path = dir.join("t.sst");
+        std::fs::write(&path, &data).unwrap();
+        let reader = open_table_reader_file(&path).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let r = reader.clone();
+                scope.spawn(move || {
+                    for _ in 0..25 {
+                        assert_eq!(r.get(b"a", u64::MAX).unwrap(), b"va3");
+                        assert_eq!(r.get(b"a", 2).unwrap(), b"va2");
+                        assert_eq!(r.get(b"b", u64::MAX).unwrap(), b"vb2");
+                        assert_eq!(r.get(b"d", 4).unwrap(), b"vd4");
+                        assert_eq!(r.get(b"zzz", u64::MAX), Err(Error::NotFound));
+                        let mut it = r.block_iterator();
+                        it.seek_to_first().unwrap();
+                        let mut n = 0usize;
+                        while it.valid() {
+                            n += 1;
+                            it.next().unwrap();
+                        }
+                        assert_eq!(n, 6);
+                    }
+                });
+            }
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
