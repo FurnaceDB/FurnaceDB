@@ -2351,10 +2351,26 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(deadline_ms);
         loop {
             match c.read_on_leader(command, 2000) {
-                Ok(data) => return data,
-                Err(Error::Aborted) | Err(Error::NoLeader) if Instant::now() < deadline => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let _ = c.run_until_leader(remaining.as_millis() as u64);
+                Ok(data) => {
+                    if net_decode_found(&data).is_some() {
+                        return data;
+                    }
+                    if Instant::now() >= deadline {
+                        return data;
+                    }
+                    // A newly elected leader can serve an empty read before its
+                    // state machine has applied the committed write. Pump and retry
+                    // until the expected value is visible (or deadline expires).
+                    let _ = c.pump_all();
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e @ (Error::Aborted | Error::NoLeader)) => {
+                    if Instant::now() < deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let _ = c.run_until_leader(remaining.as_millis() as u64);
+                    } else {
+                        panic!("read_on_leader failed: {e}");
+                    }
                 }
                 Err(e) => panic!("read_on_leader failed: {e}"),
             }
