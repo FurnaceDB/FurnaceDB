@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::batch::Batch;
-use crate::blob::{append_blob_record, decode_blob_handle, read_blob_record_from_data, BlobHandle};
+use crate::blob::{
+    append_blob_record, decode_blob_handle, read_blob_record, read_blob_record_from_data,
+    BlobHandle, BlobRecord,
+};
 use crate::blockprop::{Filter, PrefixFilter, TableProperties};
 use crate::compaction::{
     build_chunk_files, chunk_bounds, gc_group_no_snaps, gc_group_with_snap, BuildOptions,
@@ -922,17 +925,14 @@ impl DbInner {
             let Some(h) = decode_blob_handle(raw) else {
                 return Ok(raw.to_vec());
             };
-            let p = blob_path(&dir, h.file_num);
-            let data = match fs::read(&p) {
-                Ok(d) => d,
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        return Err(Error::Corruption);
-                    }
-                    return Err(io_error(&e));
-                }
+            let rec = match read_blob_record(&dir, h.file_num, h.offset) {
+                Ok(r) => r,
+                Err(Error::Io {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }) => return Err(Error::Corruption),
+                Err(e) => return Err(e),
             };
-            let rec = read_blob_record_from_data(&data, h.offset)?;
             if rec.value.len() as u64 != h.len {
                 return Err(Error::Corruption);
             }
@@ -1121,8 +1121,8 @@ impl DbInner {
             }
         }
         let p = blob_path(&self.dirname, h.file_num);
-        let data = match fs::read(&p) {
-            Ok(d) => d,
+        let file_len = match fs::metadata(&p) {
+            Ok(meta) => meta.len(),
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     return Err(Error::Corruption);
@@ -1130,12 +1130,38 @@ impl DbInner {
                 return Err(io_error(&e));
             }
         };
-        if use_cache {
+        let cache_whole = use_cache && file_len <= self.opts.block_cache_capacity as u64;
+        if cache_whole {
+            let data = fs::read(&p).map_err(|e| io_error(&e))?;
             if let Some(bc) = self.block_cache.as_mut() {
                 bc.insert(&ck, &data);
             }
+            return self.resolve_from_blob_image_locked(key, &data, &h);
         }
-        self.resolve_from_blob_image_locked(key, &data, &h)
+        let rec = match read_blob_record(&self.dirname, h.file_num, h.offset) {
+            Ok(r) => r,
+            Err(Error::Io {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }) => return Err(Error::Corruption),
+            Err(e) => return Err(e),
+        };
+        self.resolve_from_blob_record_locked(key, &h, rec)
+    }
+
+    fn resolve_from_blob_record_locked(
+        &self,
+        key: &[u8],
+        h: &BlobHandle,
+        rec: BlobRecord,
+    ) -> Result<Vec<u8>> {
+        if rec.value.len() as u64 != h.len {
+            return Err(Error::Corruption);
+        }
+        if rec.key.as_slice() != key {
+            return Err(Error::Corruption);
+        }
+        Ok(rec.value)
     }
 
     fn resolve_from_blob_image_locked(
@@ -1145,13 +1171,7 @@ impl DbInner {
         h: &BlobHandle,
     ) -> Result<Vec<u8>> {
         let rec = read_blob_record_from_data(image, h.offset)?;
-        if rec.value.len() as u64 != h.len {
-            return Err(Error::Corruption);
-        }
-        if rec.key.as_slice() != key {
-            return Err(Error::Corruption);
-        }
-        Ok(rec.value)
+        self.resolve_from_blob_record_locked(key, h, rec)
     }
 
     fn sst_get_chain_locked(
@@ -4267,6 +4287,31 @@ mod tests {
         let db2 = DB::open(dir.path(), opts).unwrap();
         assert_eq!(db2.get(b"bigkey").unwrap(), big);
         db2.close().unwrap();
+    }
+
+    #[test]
+    fn db_large_blob_reads_stream_when_larger_than_block_cache() {
+        let dir = TempDir::new("blobstreamdb");
+        let mut opts = Options::for_tests();
+        opts.block_cache_capacity = 64;
+        opts.blob_threshold_bytes = 32;
+        let db = open_in(&dir, opts);
+        let big: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+        db.set(b"big", &big).unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.get(b"big").unwrap(), big);
+        db.delete(b"big").unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.get(b"big"), Err(Error::NotFound));
+
+        let a = vec![b'a'; 200];
+        let b = vec![b'b'; 300];
+        db.set(b"a", &a).unwrap();
+        db.set(b"b", &b).unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.get(b"a").unwrap(), a);
+        assert_eq!(db.get(b"b").unwrap(), b);
+        db.close().unwrap();
     }
 
     #[test]
