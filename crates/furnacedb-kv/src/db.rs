@@ -38,7 +38,7 @@ use crate::options::{
     WriteOptions,
 };
 use crate::sstable::TableBuilder;
-use crate::table_reader::TableReader;
+use crate::table_reader::{DecodedBlockCache, TableReader};
 use crate::util::{append_uvarint, checked_slice, decode_uvarint, BlockCache};
 use crate::wal::{read_file_records, WalWriter};
 
@@ -110,6 +110,7 @@ struct DbInner {
     range_keys: RangeKeyStore,
     file_cache: FileCache,
     block_cache: Option<BlockCache>,
+    decoded_block_cache: DecodedBlockCache,
     closed: bool,
     dirty: bool,
     metrics: Metrics,
@@ -193,10 +194,6 @@ fn fsync_path(path: &str) -> Result<()> {
         .map_err(|e| io_error(&e))?;
     f.sync_all().map_err(|e| io_error(&e))?;
     Ok(())
-}
-
-fn sst_cache_key(file_num: u64) -> Vec<u8> {
-    format!("sst-{}", file_num).into_bytes()
 }
 
 fn blob_cache_key(file_num: u64) -> Vec<u8> {
@@ -1058,42 +1055,18 @@ impl DbInner {
         }
         self.metrics.file_cache_misses += 1;
         let p = sst_path(&self.dirname, file_num);
-        let ck = sst_cache_key(file_num);
-        let mut data: Vec<u8> = Vec::new();
-        let mut from_cache = false;
-        if self.opts.block_cache_capacity > 0 {
-            if let Some(bc) = self.block_cache.as_mut() {
-                if let Some(cached) = bc.lookup(&ck) {
-                    self.metrics.block_cache_hits += 1;
-                    data = cached.to_vec();
-                    from_cache = true;
-                } else {
-                    self.metrics.block_cache_misses += 1;
-                }
-            }
-        }
-        if !from_cache {
-            data = fs::read(&p).map_err(|e| io_error(&e))?;
-            if self.opts.block_cache_capacity > 0 {
-                if let Some(bc) = self.block_cache.as_mut() {
-                    bc.insert(&ck, &data);
-                }
-            }
-        }
-        let r = Arc::new(TableReader::open(data)?);
+        let r = Arc::new(TableReader::open_file_cached(
+            &p,
+            file_num,
+            self.decoded_block_cache.clone(),
+        )?);
         self.file_cache.insert(file_num, r.clone());
         Ok(r)
     }
 
     fn evict_caches_locked(&mut self, file_num: u64) {
         self.file_cache.evict(file_num);
-        if self.opts.block_cache_capacity == 0 {
-            return;
-        }
-        if let Some(bc) = self.block_cache.as_mut() {
-            let ck = sst_cache_key(file_num);
-            bc.remove(&ck);
-        }
+        self.decoded_block_cache.invalidate_file(file_num);
     }
 
     fn resolve_value_locked(&mut self, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
@@ -2220,10 +2193,17 @@ impl DbInner {
         self.range_keys = RangeKeyStore::default();
         self.file_cache = FileCache::new(self.opts.file_cache_capacity);
         self.block_cache = None;
+        self.decoded_block_cache.clear();
     }
 
     fn get_metrics_locked(&self) -> Metrics {
         let mut m = self.metrics.clone();
+        m.block_cache_hits = m
+            .block_cache_hits
+            .wrapping_add(self.decoded_block_cache.hits());
+        m.block_cache_misses = m
+            .block_cache_misses
+            .wrapping_add(self.decoded_block_cache.misses());
         m.live_sst_files = self.version.num_files() as u64;
         m.live_memtable_bytes = self.mem.as_ref().map_or(0, |mem| mem.approx_size() as u64);
         m.pinned_snapshots = self.snapshots.len() as u64;
@@ -2460,6 +2440,7 @@ impl DB {
             range_keys: RangeKeyStore::default(),
             file_cache: FileCache::new(opts.file_cache_capacity),
             block_cache: Some(BlockCache::new(opts.block_cache_capacity)),
+            decoded_block_cache: DecodedBlockCache::new(opts.block_cache_capacity),
             closed: false,
             dirty: false,
             metrics: Metrics::default(),
@@ -4020,6 +4001,38 @@ mod tests {
             m.block_cache_hits,
             m.block_cache_misses
         );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn db_decoded_block_cache_hits_across_file_cache_eviction() {
+        let dir = TempDir::new("decodeddb");
+        let mut opts = Options::for_tests();
+        opts.file_cache_capacity = 1;
+        opts.l0_compaction_threshold = 100;
+        let db = open_in(&dir, opts);
+        db.set(b"a", b"va").unwrap();
+        db.set(b"b", b"vb").unwrap();
+        db.flush().unwrap();
+        db.set(b"c", b"vc").unwrap();
+        db.flush().unwrap();
+        for _ in 0..3 {
+            assert_eq!(get_str(&db, "a"), ("va".to_string(), true));
+            assert_eq!(get_str(&db, "c"), ("vc".to_string(), true));
+        }
+        {
+            let g = db.lock_inner();
+            assert!(
+                g.decoded_block_cache.hits() >= 2,
+                "decoded cache hits={}",
+                g.decoded_block_cache.hits()
+            );
+            assert!(
+                g.decoded_block_cache.misses() >= 2,
+                "decoded cache misses={}",
+                g.decoded_block_cache.misses()
+            );
+        }
         db.close().unwrap();
     }
 
