@@ -55,7 +55,7 @@ get_chain(user_key, snapshot)
 ```
 build_lazy_iter_locked(IterOptions)
   → 固定 snapshot（None 用 last_seq）
-  → MemTable/immutable 变成 OwnedCursor；每个相关 SST 调 TableReader::open_file
+  → MemTable/immutable 变成 OwnedCursor；每个相关 SST 经 FileCache reader 池取共享表 reader
   → LazyIterator 用 MergeIter 多路归并
        TableCursor 内含 BlockIterator：只保留 Option<DecodedBlock> 当前块
        seek_ge/seek_lt 通过 index 定位块 → 解当前块 → 定位
@@ -81,7 +81,7 @@ build_lazy_iter_locked(IterOptions)
   - `get_chain` 先在 Bloom 预检，再二分 index；块内对解码后的 `blk.keys` 二分找 `user_key`，处理 `SET/MERGE/DEL/SINGLE_DEL/DELETE_SIZED` 与未知 kind（降 seq 继续）；支持空 SET 值（`base=[]` 且 `has_base=true` 与“无 base”区分）；`get` 用默认 merger 结算，`is_shadowed` 是墓碑语义的对偶检查。
   - `ensure_entries` 在 `Mutex<EntriesState>` 内逐块解码，失败时 `rollback` 截断到进入前长度并清 `num_entries`；成功后缓存首尾用户键。`entries/stats/new_iterator` 都先 `ensure_entries`；`TableIterator` 是 eager 全量游标，`block_iterator()` 返回惰性 `BlockIterator`。
   - `BlockIterator` 字段 `reader: TableReader, block_idx, block: Option<DecodedBlock>, pos, valid_flag`：`load_block` 一次只解一块；`seek_ge`/`seek_lt` 用 index 二分后读块，再在块内用 `compare_encoded_strict` 做下界二分；`next`/`prev` 到块边界才加载相邻块；所有移动返回 `Result`，坏块通过 `Result` 上抛而不是 panic。
-- `crates/furnacedb-kv/src/db.rs`：点查走 `get_cached_reader_locked`，它先查 `FileCache`（按 `file_num`，容量 0 回退 32），再查 `BlockCache` 是否缓存整张 SST 文件镜像；未命中则 `fs::read` 整个 SST 并插入 `BlockCache` 后 `TableReader::open(data)`（内存背衬）。迭代器路径 `open_file_table_for_iter_locked` 用 `TableReader::open_file`（文件背衬），`build_lazy_iter_locked` 构造 `LazyIterator` 并只加入与 bounds/prefix 相交且通过属性过滤的表。压缩/校验/`sstables` 统计也走各自 reader；`DB::check_levels` 调 `read_all_entries`（内部 `ensure_entries`）。
+- `crates/furnacedb-kv/src/db.rs`：点查与懒迭代器都走 `get_cached_reader_locked`。它先查 `FileCache`（按 `file_num` FIFO，容量 0 规范化为 32），未中则在 `block_cache_capacity > 0` 时查 `BlockCache("sst-{n}")`，再 `fs::read` / `TableReader::open(data)` 或文件背衬打开并插入池。`build_lazy_iter_locked` 对每个相关 SST 调 `open_file_table_for_iter_locked` → `get_cached_reader_locked` 并克隆 `TableReader`（共享内部 `Arc`）；池驱逐不影响迭代器已持有的 reader。压缩/校验/`sstables` 统计也走各自 reader；`DB::check_levels` 调 `read_all_entries`（内部 `ensure_entries`）。
 - `crates/furnacedb-kv/src/lazy_iter.rs` 与 `merge_iter.rs`：`MergeSource::{Owned,Table}`；`OwnedCursor` 与 `TableCursor` 都提供 `seek_to_first/last/ge/lt/next/prev/try_clone`；`TableCursor::try_clone` 调 `reader.reopen()` 并重新 `seek_ge` 到当前位置；`MergeIter` 选最小内部键并推进该源；`LazyIterator` 字段含 `snapshot/merger/resolver/lower/upper/prefix/prefix_hi/cur_key/cur_value/err: Option<Error>`，内部 I/O 或坏块错误写入 `err` 并经 `DbIterator::err()` 暴露（不 panic），`clone_iter()` 做独立游标克隆。`DB::new_external_iter` 则把外部 SST 读成 eager `BorrowedEntry` 并解析 blob。
 - 错误/所有权：`open`/`get`/`get_chain`/`ensure_entries`/`BlockIterator` 移动与迭代器移动都返回 `Result<T>`；`TableReader` 用 `Arc` 共享，文件句柄是标准库 `File`（RAII 关闭；位置读无锁并发），内存表拥有 `Vec<u8>`，没有手工 `free` 与裸指针。
 
@@ -90,6 +90,7 @@ build_lazy_iter_locked(IterOptions)
 - 历史 Zig 阶段：`68f5aed` SSTable 首版是 eager 全量解码；`870ba01` 加表内统计缓存、`fileRelevantForIter` 剪枝与 blob 镜像缓存；`f74f507` 做溢出安全解析、`rangeIn` 与 1 GiB 上限；`104d6f2` 修失败路径泄漏；`c64527f` 大改读路径：只解 footer/filter/index、点查按块解码（配两槽 `scratch` 环与 `ensureEntries` 快速路径）、用 9 快照×12 探针的 eager oracle 做对等测试；`c5cc59a` 补设计手记；`9130462` 收紧剪枝边界；原 Zig PR #1 引入懒合并迭代器与流式压缩方向，Rust 版在 `fbaf754` 落地并由 `c2c5a15` 补齐安全 reopen 与端到端 parity。
 - Rust 完整移植 `fbaf754`：实现元数据懒开、`BlockIterator` 单块游标、`MergeIter`/`LazyIterator` 与 eager `TableIterator` 双后端；`TableReader` 改为 `Arc` 共享，文件背衬初版用 `File + Mutex` 锁内 `seek + read_exact`；没有移植两槽 scratch 环（块解码结果即用即弃，`BlockCache` 仍缓存原始 SST/blob 镜像而非解码块），并把打开/读取所有边界错误统一成 typed `Result`。
 - 后续读优化（本分支 `file: Option<File>` + 位置读）：去掉文件互斥锁与共享 `seek` 光标，Unix/Windows 用 `read_at`/`seek_read`、其他平台回退克隆 seek；新增并发回归 `file_reader_concurrent_positional_reads_are_independent`（4 线程并发点查 + `BlockIterator` 扫描）保证并发正确性。`testdata/zigdb` 与 `testdata/zigvec/sst_*` 用于互操作/字节兼容测试。
+- 懒迭代器 reader 池 `cc54682`：`open_file_table_for_iter_locked` 改为复用 `FileCache`/`get_cached_reader_locked` 的 reader 克隆，避免每次建迭代器都为每张表重新 `open_file` 并解析 footer/index；迭代器持有 `Arc` 保证池驱逐后句柄存活，新增 `iter_reuses_reader_pool` 回归（第二次 `new_iter` 命中 `file_cache_hits` 且扫描结果一致）。
 - 后续修复 `c2c5a15`：新增 `table_reader_reopen_survives_unlink_on_linux` 与 `lazy_iterator_forward_backward_seek_clone_parity` 端到端测试；修复 `/proc/self/fd` 回退与二次 `reopen` 不记录临时 procfd 路径的细节，确保压缩删掉旧表后克隆快照迭代器仍能读。`6a0ad94`/`807fb27` 是分支上的 Raft 与 crash-loop 测试硬化，不改变 `TableReader` 语义。
 
 ## 6 动手玩
@@ -105,6 +106,7 @@ cargo test -p furnacedb-kv --lib table_reader_reopen_survives_unlink_on_linux
 2. 懒迭代器与损坏块：
 
 ```sh
+cargo test -p furnacedb-kv --lib iter_reuses_reader_pool
 cargo test -p furnacedb-kv --lib lazy_iterator_forward_backward_seek_clone_parity
 cargo test -p furnacedb-kv --lib lazy_iter_surfaces_data_block_corruption_via_err
 cargo test -p furnacedb-kv --lib sstable_hostile_inputs_never_panic

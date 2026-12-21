@@ -69,7 +69,7 @@ chunk_bounds(owned, kept, parts)  // 切点遇同 user key 向前滑，绝不切
   - 自动策略在 `maybe_auto_compact_locked`：`CompactionStyle::{Leveled,Universal,Fifo}`；Leveled 检查 L0 阈值与 L1+ 体积阈值；`DB::compact` 对所有非空层逐层压实，`DB::compact_level_subcompacted(level, parts)` 指定层与并发度。
   - 校验 `check_levels_locked`：逐表 `read_all_entries` 后检查表内顺序、首尾键匹配 `FileMeta`、L1+ 相邻表最小用户键严格递增；缺失表映射为 `Error::Corruption`。
 - 错误与所有权：输出 `Vec<u8>` 经 `FileRoller` 传成 `BuiltFile`，发布后写盘再按 `FileMeta` owned 拷贝入 `Version`；失败路径显式 `fs::remove_file` 清理（Rust 无 `errdefer`，靠函数内 `Result` 显式分支）。选项校验 `Options::validate` 拒绝零 `target_file_size`/零并发度；`CompactionInfo` 事件在持锁时入队，解锁后触发回调。
-- 与读路径的连接：`FileCache`/`BlockCache` 按 `file_num` 缓存表/镜像，删除输入前 `evict_caches_locked`；流式迭代器读的是 `TableReader::open_file` 的独立句柄，旧文件被删后已打开句柄仍可读，克隆则走 `TableReader::reopen` 的 Linux `/proc/self/fd` 回退。
+- 与读路径的连接：`FileCache`/`BlockCache` 按 `file_num` 缓存 reader/镜像，删除输入前 `evict_caches_locked`；流式迭代器经 `FileCache` 池拿 reader 克隆（池驱逐后迭代器持有 `Arc` 保持句柄存活），旧文件被删后已打开句柄仍可读，克隆则走 `TableReader::reopen` 的 Linux `/proc/self/fd` 回退。
 
 ## 5 在本仓库的演进
 
