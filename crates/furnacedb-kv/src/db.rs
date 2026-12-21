@@ -203,6 +203,41 @@ fn blob_cache_key(file_num: u64) -> Vec<u8> {
     format!("blob-{}", file_num).into_bytes()
 }
 
+/// Remove output files left behind by a crash between staging an SST and
+/// publishing the next MANIFEST. Compaction/flush allocate `<n>.sst` names at
+/// or above the manifest's `next_file`; any such unreferenced file observed at
+/// open can never be part of the committed version. Best-effort so a stray
+/// undeletable file cannot prevent database startup.
+fn cleanup_orphan_staged_files(dirname: &str, manifest_next_file: u64, version: &Version) {
+    let mut live: HashSet<u64> = HashSet::new();
+    for level in version.levels.iter() {
+        for fm in level.iter() {
+            live.insert(fm.file_num);
+        }
+    }
+    let Ok(entries) = fs::read_dir(dirname) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == "MANIFEST.tmp" {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".sst") else {
+            continue;
+        };
+        let Ok(num) = stem.parse::<u64>() else {
+            continue;
+        };
+        if num >= manifest_next_file && !live.contains(&num) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn write_file(path: &str, data: &[u8]) -> Result<()> {
     fs::write(path, data).map_err(|e| io_error(&e))
 }
@@ -2443,6 +2478,11 @@ impl DB {
         if existing.is_some() && opts.error_if_exists {
             return Err(Error::AlreadyExists);
         }
+        if !opts.read_only && existing.is_some() {
+            if let Some(existing) = &existing {
+                cleanup_orphan_staged_files(&dirname, existing.next_file, &existing.version);
+            }
+        }
 
         let mut inner = DbInner {
             dirname: dirname.clone(),
@@ -4458,6 +4498,51 @@ mod tests {
         assert_eq!(get_str(&db2, "k"), (String::new(), false));
         assert_eq!(get_str(&db2, "y"), ("2".to_string(), true));
         db2.close().unwrap();
+    }
+
+    #[test]
+    fn open_cleans_orphan_staged_ssts_and_manifest_tmp() {
+        let dir = TempDir::new("orphanclean");
+        let opts = Options::for_tests();
+        let db = open_in(&dir, opts.clone());
+        db.set(b"live", b"value").unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        let live_files = sst_files(dir.path());
+        assert_eq!(live_files.len(), 1);
+        let live_name = live_files[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Simulate staged outputs written before a crash, a leftover temp
+        // manifest, and unrelated files that must be kept.
+        let orphan = dir.child("900000001.sst");
+        let stale_tmp = dir.child("MANIFEST.tmp");
+        let lower = dir.child("1.sst");
+        let non_numeric = dir.child("keep.sst");
+        fs::write(&orphan, b"staged").unwrap();
+        fs::write(&stale_tmp, b"tmp").unwrap();
+        fs::write(&lower, b"old").unwrap();
+        fs::write(&non_numeric, b"keep").unwrap();
+
+        // Read-only open must leave the directory untouched.
+        let mut ro_opts = opts.clone();
+        ro_opts.read_only = true;
+        let ro = DB::open(dir.path(), ro_opts).unwrap();
+        assert!(orphan.exists());
+        assert!(stale_tmp.exists());
+        ro.close().unwrap();
+
+        let db = open_in(&dir, opts);
+        assert!(!orphan.exists(), "orphan staged SST was not cleaned");
+        assert!(!stale_tmp.exists(), "MANIFEST.tmp was not cleaned");
+        assert!(lower.exists(), "lower-numbered file must be preserved");
+        assert!(non_numeric.exists(), "non-numeric file must be preserved");
+        assert!(dir.child(&live_name).exists(), "live SST must be preserved");
+        assert_eq!(get_str(&db, "live"), ("value".to_string(), true));
+        db.close().unwrap();
     }
 
     #[test]
