@@ -17,8 +17,8 @@ use crate::eval::{
 use crate::exec::SQL;
 use crate::lex::ascii_equal_fold;
 use crate::parse::{
-    AggExpr, AggFunc, BinOp, ColumnRef, Explain, Expr, FuncCall, Literal, Select, SelectItem,
-    TableRef, UnOp,
+    AggExpr, AggFunc, BinOp, ColType, ColumnRef, Explain, Expr, FuncCall, Literal, Select,
+    SelectItem, TableRef, UnOp,
 };
 use crate::scope::{merge_scopes, resolve_col, Binding, Scope};
 use crate::value::{
@@ -175,6 +175,8 @@ impl SQL {
                 b.table = new_alias.clone();
             }
         }
+        let mut schemas_by_alias: HashMap<String, TableSchema> = HashMap::new();
+        schemas_by_alias.insert(new_alias.clone(), schema.clone());
         for j in &tr.joins {
             let jalias = j.alias.clone().unwrap_or_else(|| j.table.clone());
             if jalias == new_alias {
@@ -195,16 +197,24 @@ impl SQL {
                     b.table = jalias.clone();
                 }
             }
-            let mut combined: Vec<Scope> = Vec::new();
-            for lrow in &rows {
-                for rrow in &jrows {
-                    let m = merge_scopes(lrow, rrow);
-                    if eval_where(&j.on, &m)? {
-                        combined.push(m);
+            let combined =
+                match try_hash_join(&j.on, &rows, &jrows, &schemas_by_alias, &jalias, &jschema) {
+                    Some(combined) => combined,
+                    None => {
+                        let mut combined: Vec<Scope> = Vec::new();
+                        for lrow in &rows {
+                            for rrow in &jrows {
+                                let m = merge_scopes(lrow, rrow);
+                                if eval_where(&j.on, &m)? {
+                                    combined.push(m);
+                                }
+                            }
+                        }
+                        combined
                     }
-                }
-            }
+                };
             rows = combined;
+            schemas_by_alias.insert(jalias, jschema);
         }
         tables.push(BoundTable {
             alias: new_alias,
@@ -901,6 +911,116 @@ impl SQL {
         }
         Ok(None)
     }
+}
+
+fn join_key(v: &Value, ctype: ColType) -> Option<Option<Vec<u8>>> {
+    match (v, ctype) {
+        (Value::Null, _) => Some(None),
+        (Value::Integer(x), ColType::Integer) => Some(Some(x.to_be_bytes().to_vec())),
+        (Value::Real(x), ColType::Real) => {
+            if !x.is_finite() {
+                return None;
+            }
+            let bits = if *x == 0.0 { 0u64 } else { x.to_bits() };
+            Some(Some(bits.to_be_bytes().to_vec()))
+        }
+        (Value::Text(b), ColType::Text) => Some(Some(b.clone())),
+        (Value::Blob(b), ColType::Blob) => Some(Some(b.clone())),
+        _ => None,
+    }
+}
+
+fn binding_index(scope: &Scope, table: &str, col: &str) -> Option<usize> {
+    scope
+        .bindings
+        .iter()
+        .position(|b| b.table == table && b.col == col)
+}
+
+/// Hash-join fast path for a plain `left.col = right.col` INNER JOIN ON clause.
+///
+/// Returns `None` for any non-equi/ambiguous/type-unsupported condition or a
+/// row whose binding/type does not match the declared schema, so the caller
+/// falls back to the exact nested-loop evaluator (including its error rules).
+fn try_hash_join(
+    on: &Expr,
+    left_rows: &[Scope],
+    right_rows: &[Scope],
+    left_schemas: &HashMap<String, TableSchema>,
+    right_alias: &str,
+    right_schema: &TableSchema,
+) -> Option<Vec<Scope>> {
+    if left_rows.is_empty() || right_rows.is_empty() {
+        return Some(Vec::new());
+    }
+    let Expr::Binary {
+        op: BinOp::Eq,
+        left,
+        right,
+    } = on
+    else {
+        return None;
+    };
+    let (Expr::Column(a), Expr::Column(b)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    let atab = a.table.as_deref()?;
+    let btab = b.table.as_deref()?;
+    let (left_tab, left_col, right_col) =
+        if atab == right_alias && btab != right_alias && left_schemas.contains_key(btab) {
+            (btab, b.name.as_str(), a.name.as_str())
+        } else if btab == right_alias && atab != right_alias && left_schemas.contains_key(atab) {
+            (atab, a.name.as_str(), b.name.as_str())
+        } else {
+            return None;
+        };
+    let left_schema = left_schemas.get(left_tab)?;
+    let li = left_schema.col_index(left_col)?;
+    let ri = right_schema.col_index(right_col)?;
+    let ltype = left_schema.cols[li].ctype;
+    let rtype = right_schema.cols[ri].ctype;
+    if ltype != rtype
+        || !matches!(
+            ltype,
+            ColType::Integer | ColType::Real | ColType::Text | ColType::Blob
+        )
+    {
+        return None;
+    }
+    let lpos = binding_index(&left_rows[0], left_tab, left_col)?;
+    let rpos = binding_index(&right_rows[0], right_alias, right_col)?;
+
+    let mut right_map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+    for (ri, row) in right_rows.iter().enumerate() {
+        let b = row.bindings.get(rpos)?;
+        if b.table != right_alias || b.col != right_col {
+            return None;
+        }
+        let Some(key) = join_key(&b.val, rtype)? else {
+            continue;
+        };
+        right_map.entry(key).or_default().push(ri);
+    }
+    let mut left_keys: Vec<Option<Vec<u8>>> = Vec::with_capacity(left_rows.len());
+    for row in left_rows {
+        let b = row.bindings.get(lpos)?;
+        if b.table != left_tab || b.col != left_col {
+            return None;
+        }
+        left_keys.push(join_key(&b.val, ltype)?);
+    }
+    let mut combined: Vec<Scope> = Vec::new();
+    for (lrow, key) in left_rows.iter().zip(left_keys) {
+        let Some(key) = key else {
+            continue;
+        };
+        if let Some(matches) = right_map.get(&key) {
+            for &ri in matches {
+                combined.push(merge_scopes(lrow, &right_rows[ri]));
+            }
+        }
+    }
+    Some(combined)
 }
 
 fn append_text_binding(bindings: &mut Vec<Binding>, table: &str, col: &str, text: &str) {
