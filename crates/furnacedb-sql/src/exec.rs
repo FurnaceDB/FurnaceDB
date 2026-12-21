@@ -193,6 +193,78 @@ impl SQL {
         Ok(out)
     }
 
+    /// Scan several prefixes inside one `family` with a single lazy iterator in
+    /// autocommit mode. Results are concatenated in the caller's requested
+    /// prefix order (duplicates are preserved), which lets IVF fetch all
+    /// selected posting lists without rebuilding an iterator per list.
+    pub(crate) fn s_scan_values_many(
+        &self,
+        family: &[u8],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.txn.is_some() {
+            let mut out = Vec::new();
+            for pfx in prefixes {
+                out.extend(self.s_scan_values(pfx)?);
+            }
+            return Ok(out);
+        }
+        let mut sorted: Vec<(&[u8], usize)> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(idx, pfx)| (pfx.as_slice(), idx))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        let mut groups: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+        let mut group_of = vec![0usize; prefixes.len()];
+        for (pfx, idx) in sorted {
+            if let Some(gi) = groups.len().checked_sub(1) {
+                if groups[gi].0.as_slice() == pfx {
+                    groups[gi].1.push(idx);
+                    group_of[idx] = gi;
+                    continue;
+                }
+            }
+            let gi = groups.len();
+            groups.push((pfx.to_vec(), vec![idx]));
+            group_of[idx] = gi;
+        }
+        let opts = kv::IterOptions {
+            prefix: Some(family.to_vec()),
+            ..Default::default()
+        };
+        let mut it = self.db.new_iter(opts)?;
+        let mut scanned: Vec<Vec<Vec<u8>>> = Vec::with_capacity(groups.len());
+        for (pfx, _) in &groups {
+            it.seek_ge(pfx)?;
+            let mut vals = Vec::new();
+            while it.valid() && it.key().starts_with(pfx.as_slice()) {
+                vals.push(it.value().to_vec());
+                it.next()?;
+            }
+            if let Some(e) = it.err() {
+                return Err(Error::Kv(e.clone()));
+            }
+            scanned.push(vals);
+        }
+        let mut counts = vec![0usize; groups.len()];
+        for gi in &group_of {
+            counts[*gi] += 1;
+        }
+        let mut out = Vec::new();
+        for gi in group_of {
+            if counts[gi] == 1 {
+                out.append(&mut scanned[gi]);
+            } else {
+                out.extend(scanned[gi].iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+
     /// Batch point fetches with transaction overlay awareness; one DB lock is
     /// acquired for the whole batch in autocommit mode.
     pub(crate) fn s_get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -904,6 +976,7 @@ impl SQL {
         }
         // Primary keys: against the DB (snapshot-aware) and within the statement.
         let mut pks: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+        let mut pk_seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
         for row in &rows {
             if schema.pk_index < 0 || schema.pk_index as usize >= row.len() {
                 return Err(Error::Corruption);
@@ -912,7 +985,7 @@ impl SQL {
             if self.s_get(&kk)?.is_some() {
                 return Err(Error::DuplicateKey);
             }
-            if pks.iter().any(|p| p == &kk) {
+            if !pk_seen.insert(kk.clone()) {
                 return Err(Error::DuplicateKey);
             }
             pks.push(kk);
@@ -1206,14 +1279,15 @@ impl SQL {
             let (_, qfloats) = vec_glue::decode_vec(&vuse.query)?;
             let lists = vec_glue::nearest_lists(vd.metric, &cents, &qfloats, vd.nprobe)?;
             // Prefetch all posting hits for the selected lists (plus the NULL
-            // posting list) first, then batch-fetch every referenced row under
-            // one DB lock and decode each row exactly once.
-            let null_pfx = vec_glue::posting_prefix(&schema.name, &def.name, NULL_LIST);
-            let mut row_keys = self.s_scan_values(&null_pfx)?;
+            // posting list) in one multi-prefix iterator, then batch-fetch
+            // every referenced row under one DB lock and decode each row once.
+            let family = vec_glue::posting_family(&schema.name, &def.name);
+            let mut prefixes: Vec<Vec<u8>> = Vec::with_capacity(lists.len() + 1);
+            prefixes.push(vec_glue::posting_prefix(&schema.name, &def.name, NULL_LIST));
             for li in lists {
-                let pfx = vec_glue::posting_prefix(&schema.name, &def.name, li);
-                row_keys.append(&mut self.s_scan_values(&pfx)?);
+                prefixes.push(vec_glue::posting_prefix(&schema.name, &def.name, li));
             }
+            let row_keys = self.s_scan_values_many(&family, &prefixes)?;
             let fetched = self.s_get_many(&row_keys)?;
             for row in fetched {
                 let Some(row) = row else {
