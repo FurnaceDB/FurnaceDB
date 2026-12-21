@@ -296,3 +296,59 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     assert_eq!(err, Error::WriteConflict);
     expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
 }
+
+#[test]
+fn sql_scan_values_many_preserves_prefix_order_and_overlay() {
+    let t = open_test_sql_db();
+    for (k, v) in [
+        ("p/t/i/1/a", "1a"),
+        ("p/t/i/1/b", "1b"),
+        ("p/t/i/2/a", "2a"),
+        ("p/t/i/3/a", "3a"),
+        ("p/t/o/x", "ox"),
+    ] {
+        t.db.set(k.as_bytes(), v.as_bytes()).expect("set");
+    }
+    let mut s = SQL::new(t.db.clone());
+    let prefixes = vec![
+        b"p/t/i/2/".to_vec(),
+        b"p/t/i/1/".to_vec(),
+        b"p/t/i/2/".to_vec(),
+    ];
+    let got = s
+        .s_scan_values_many(b"p/t/i/", &prefixes)
+        .expect("multi-prefix scan");
+    assert_eq!(
+        got,
+        vec![
+            b"2a".to_vec(),
+            b"1a".to_vec(),
+            b"1b".to_vec(),
+            b"2a".to_vec()
+        ]
+    );
+    assert!(s.s_scan_values_many(b"p/t/i/", &[]).unwrap().is_empty());
+
+    expect_exec(&mut s, "BEGIN;", 0);
+    {
+        let tx = s.txn.as_mut().expect("txn");
+        tx.set(b"p/t/i/1/c", b"1c").unwrap();
+        tx.set(b"p/t/i/2/z", b"2z").unwrap();
+    }
+    let got_txn = s
+        .s_scan_values_many(b"p/t/i/", &prefixes)
+        .expect("txn multi-prefix scan");
+    assert_eq!(
+        got_txn,
+        vec![
+            b"2a".to_vec(),
+            b"2z".to_vec(),
+            b"1a".to_vec(),
+            b"1b".to_vec(),
+            b"1c".to_vec(),
+            b"2a".to_vec(),
+            b"2z".to_vec()
+        ]
+    );
+    expect_exec(&mut s, "ROLLBACK;", 0);
+}

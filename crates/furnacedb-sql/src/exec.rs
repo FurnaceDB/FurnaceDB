@@ -169,6 +169,79 @@ impl SQL {
         Ok(out)
     }
 
+    /// Scan several prefixes inside one `family` with a single lazy iterator in
+    /// autocommit mode. Results are concatenated in the caller's requested
+    /// prefix order (duplicates preserved), letting IVF fetch all selected
+    /// posting lists without rebuilding an iterator per list.
+    pub(crate) fn s_scan_values_many(
+        &self,
+        family: &[u8],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(t) = &self.txn {
+            let mut out = Vec::new();
+            for pfx in prefixes {
+                let kvs = t.scan_prefix(pfx).map_err(translate_txn_err)?;
+                out.extend(kvs.into_iter().map(|kv| kv.value));
+            }
+            return Ok(out);
+        }
+        let mut sorted: Vec<(&[u8], usize)> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(idx, pfx)| (pfx.as_slice(), idx))
+            .collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        let mut groups: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+        let mut group_of = vec![0usize; prefixes.len()];
+        for (pfx, idx) in sorted {
+            if let Some(gi) = groups.len().checked_sub(1) {
+                if groups[gi].0.as_slice() == pfx {
+                    groups[gi].1.push(idx);
+                    group_of[idx] = gi;
+                    continue;
+                }
+            }
+            let gi = groups.len();
+            groups.push((pfx.to_vec(), vec![idx]));
+            group_of[idx] = gi;
+        }
+        let opts = kv::IterOptions {
+            prefix: Some(family.to_vec()),
+            ..Default::default()
+        };
+        let mut it = self.db.new_iter(opts)?;
+        let mut scanned: Vec<Vec<Vec<u8>>> = Vec::with_capacity(groups.len());
+        for (pfx, _) in &groups {
+            it.seek_ge(pfx)?;
+            let mut vals = Vec::new();
+            while it.valid() && it.key().starts_with(pfx.as_slice()) {
+                vals.push(it.value().to_vec());
+                it.next()?;
+            }
+            if let Some(e) = it.err() {
+                return Err(Error::Kv(e.clone()));
+            }
+            scanned.push(vals);
+        }
+        let mut counts = vec![0usize; groups.len()];
+        for gi in &group_of {
+            counts[*gi] += 1;
+        }
+        let mut out = Vec::new();
+        for gi in group_of {
+            if counts[gi] == 1 {
+                out.append(&mut scanned[gi]);
+            } else {
+                out.extend(scanned[gi].iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+
     /// Parses and executes one DDL/DML or transaction-control statement,
     /// returning the affected row count. `SELECT` and `EXPLAIN` are rejected
     /// with [`Error::IsQuery`].
@@ -1153,23 +1226,20 @@ impl SQL {
             let cents = self.load_vector_centroids(schema, def)?;
             let (_, qfloats) = vec_glue::decode_vec(&vuse.query)?;
             let lists = vec_glue::nearest_lists(vd.metric, &cents, &qfloats, vd.nprobe)?;
-            let null_pfx = vec_glue::posting_prefix(&schema.name, &def.name, NULL_LIST);
-            let null_hits = self.s_scan(&null_pfx)?;
-            for hit in &null_hits {
-                let Some(row) = self.s_get(&hit.value)? else {
+            // Fetch all selected posting lists in one iterator (single DB
+            // snapshot / reader assembly) and preserve requested prefix order.
+            let family = vec_glue::posting_family(&schema.name, &def.name);
+            let mut prefixes: Vec<Vec<u8>> = Vec::with_capacity(lists.len() + 1);
+            prefixes.push(vec_glue::posting_prefix(&schema.name, &def.name, NULL_LIST));
+            for li in lists {
+                prefixes.push(vec_glue::posting_prefix(&schema.name, &def.name, li));
+            }
+            let row_keys = self.s_scan_values_many(&family, &prefixes)?;
+            for row_key in &row_keys {
+                let Some(row) = self.s_get(row_key)? else {
                     return Err(Error::Corruption);
                 };
                 out.push(decode_scope(schema, &row)?);
-            }
-            for li in lists {
-                let pfx = vec_glue::posting_prefix(&schema.name, &def.name, li);
-                let hits = self.s_scan(&pfx)?;
-                for hit in &hits {
-                    let Some(row) = self.s_get(&hit.value)? else {
-                        return Err(Error::Corruption);
-                    };
-                    out.push(decode_scope(schema, &row)?);
-                }
             }
             self.db.note_vector_scan(out.len());
             return Ok(out);
