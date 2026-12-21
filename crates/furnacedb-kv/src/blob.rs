@@ -2,7 +2,7 @@
 //!
 //! 对应 Zig: `src/kv/blob.zig`；对应 Go: `kv/blob.go`。
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::compression::{compress_level, decompress, Compression};
@@ -132,14 +132,112 @@ pub fn append_blob_record(
     Ok(off)
 }
 
+fn read_exact_limited<R: Read>(reader: &mut R, remaining: &mut u64, buf: &mut [u8]) -> Result<()> {
+    let len = buf.len() as u64;
+    if len > *remaining {
+        return Err(Error::Corruption);
+    }
+    reader.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Corruption
+        } else {
+            Error::from_io(&e)
+        }
+    })?;
+    *remaining -= len;
+    Ok(())
+}
+
+fn read_uvarint_stream<R: Read>(reader: &mut R, remaining: &mut u64, crc: &mut u32) -> Result<u64> {
+    let mut x: u64 = 0;
+    let mut shift: u32 = 0;
+    for i in 0..10 {
+        let mut one = [0u8; 1];
+        read_exact_limited(reader, remaining, &mut one)?;
+        *crc = crc32c(&one, *crc);
+        let b = one[0];
+        if b < 0x80 {
+            if i == 9 && b > 1 {
+                return Err(Error::Corruption);
+            }
+            x |= u64::from(b) << shift;
+            return Ok(x);
+        }
+        if i == 9 {
+            return Err(Error::Corruption);
+        }
+        x |= u64::from(b & 0x7f) << shift;
+        shift += 7;
+    }
+    Err(Error::Corruption)
+}
+
+/// Stream-parse, CRC-check and decompress one record at `offset` from `path`
+/// without slurping the whole blob file into memory.
+pub fn read_blob_record_from_path(path: impl AsRef<Path>, offset: u64) -> Result<BlobRecord> {
+    let path = path.as_ref();
+    let file = std::fs::File::open(path).map_err(|e| Error::from_io(&e))?;
+    let file_len = file.metadata().map_err(|e| Error::from_io(&e))?.len();
+    if offset >= file_len {
+        return Err(Error::Corruption);
+    }
+    let mut remaining = file_len - offset;
+    let mut reader = BufReader::new(file);
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| Error::from_io(&e))?;
+    let mut crc: u32 = 0;
+
+    let key_len = read_uvarint_stream(&mut reader, &mut remaining, &mut crc)?;
+    if key_len > remaining || key_len > usize::MAX as u64 {
+        return Err(Error::Corruption);
+    }
+    let mut key = vec![0u8; key_len as usize];
+    read_exact_limited(&mut reader, &mut remaining, &mut key)?;
+    crc = crc32c(&key, crc);
+
+    let mut seq_bytes = [0u8; 8];
+    read_exact_limited(&mut reader, &mut remaining, &mut seq_bytes)?;
+    crc = crc32c(&seq_bytes, crc);
+    let seq = u64::from_le_bytes(seq_bytes);
+
+    let mut codec_byte = [0u8; 1];
+    read_exact_limited(&mut reader, &mut remaining, &mut codec_byte)?;
+    crc = crc32c(&codec_byte, crc);
+    let codec = codec_byte[0];
+    if codec > 3 {
+        return Err(Error::Corruption);
+    }
+
+    let stored_len = read_uvarint_stream(&mut reader, &mut remaining, &mut crc)?;
+    if stored_len > remaining || stored_len > usize::MAX as u64 {
+        return Err(Error::Corruption);
+    }
+    let mut stored = vec![0u8; stored_len as usize];
+    read_exact_limited(&mut reader, &mut remaining, &mut stored)?;
+    crc = crc32c(&stored, crc);
+
+    let mut want_bytes = [0u8; 4];
+    read_exact_limited(&mut reader, &mut remaining, &mut want_bytes)?;
+    let want = u32::from_le_bytes(want_bytes);
+    if mask_crc(crc) != want {
+        return Err(Error::Corruption);
+    }
+    let comp = Compression::from_u8(codec);
+    let value = decompress(comp, &stored)?;
+    Ok(BlobRecord { key, seq, value })
+}
+
 /// Read, CRC-check and decompress one record from a blob file.
+///
+/// Only the requested record (plus a small read buffer) is read; large blob
+/// files no longer need to fit in memory just to fetch one value.
 pub fn read_blob_record(
     dirname: impl AsRef<Path>,
     file_num: u64,
     offset: u64,
 ) -> Result<BlobRecord> {
-    let data = std::fs::read(blob_path(dirname, file_num)).map_err(|e| Error::from_io(&e))?;
-    read_blob_record_from_data(&data, offset)
+    read_blob_record_from_path(blob_path(dirname, file_num), offset)
 }
 
 /// Parse one blob record from an in-memory file image.
@@ -243,6 +341,46 @@ mod tests {
         let mut bad = enc.clone();
         bad[43] ^= 1;
         assert_eq!(decode_blob_handle(&bad), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_record_stream_reads_selected_record_and_rejects_truncation() {
+        let dir = test_dir("blobstream");
+        let v1 = b"first-value-".repeat(10);
+        let v2 = b"second-value-".repeat(20);
+        let off1 = append_blob_record(&dir, 3, b"k1", 11, &v1, Compression::None, 3).unwrap();
+        let off2 = append_blob_record(&dir, 3, b"k2", 12, &v2, Compression::Snappy, 3).unwrap();
+        let r1 = read_blob_record(&dir, 3, off1).unwrap();
+        assert_eq!(r1.key, b"k1");
+        assert_eq!(r1.seq, 11);
+        assert_eq!(r1.value, v1);
+        let r2 = read_blob_record(&dir, 3, off2).unwrap();
+        assert_eq!(r2.key, b"k2");
+        assert_eq!(r2.seq, 12);
+        assert_eq!(r2.value, v2);
+
+        let p = blob_path(&dir, 3);
+        let original = std::fs::read(&p).unwrap();
+        let mut flipped = original.clone();
+        flipped[off2 as usize + 4] ^= 0x01;
+        std::fs::write(&p, &flipped).unwrap();
+        assert!(matches!(
+            read_blob_record(&dir, 3, off2),
+            Err(Error::Corruption)
+        ));
+
+        let mut truncated = original.clone();
+        truncated.pop();
+        std::fs::write(&p, &truncated).unwrap();
+        assert!(matches!(
+            read_blob_record(&dir, 3, off2),
+            Err(Error::Corruption)
+        ));
+        assert!(matches!(
+            read_blob_record(&dir, 3, truncated.len() as u64),
+            Err(Error::Corruption)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
