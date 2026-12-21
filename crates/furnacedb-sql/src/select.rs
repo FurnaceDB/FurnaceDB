@@ -114,7 +114,7 @@ impl SQL {
             };
             self.bind_table(tr, &mut tables, where_clause, vsel)?;
         }
-        let rows = self.build_rows(sel, &tables)?;
+        let rows = self.build_rows(sel, &mut tables)?;
         let out = self.project(sel, &tables, rows)?;
         self.finish(sel, out)
     }
@@ -170,9 +170,11 @@ impl SQL {
             }
         }
         let mut rows = self.scan_table(&schema, use_idx.as_ref(), vuse.as_ref())?;
-        for row in rows.iter_mut() {
-            for b in row.bindings.iter_mut() {
-                b.table = new_alias.clone();
+        if new_alias != schema.name {
+            for row in rows.iter_mut() {
+                for b in row.bindings.iter_mut() {
+                    b.table = new_alias.clone();
+                }
             }
         }
         for j in &tr.joins {
@@ -190,9 +192,11 @@ impl SQL {
             }
             let jschema = self.load_schema(&j.table)?;
             let mut jrows = self.scan_table(&jschema, None, None)?;
-            for row in jrows.iter_mut() {
-                for b in row.bindings.iter_mut() {
-                    b.table = jalias.clone();
+            if jalias != jschema.name {
+                for row in jrows.iter_mut() {
+                    for b in row.bindings.iter_mut() {
+                        b.table = jalias.clone();
+                    }
                 }
             }
             let mut combined: Vec<Scope> = Vec::new();
@@ -390,10 +394,18 @@ impl SQL {
         Ok(ResultSet { cols, rows })
     }
 
-    fn build_rows(&self, sel: &Select, tables: &[BoundTable]) -> Result<Vec<Scope>> {
-        let mut out: Vec<Scope> = vec![Scope::new()];
-        for t in tables {
-            let mut next: Vec<Scope> = Vec::new();
+    fn build_rows(&self, sel: &Select, tables: &mut [BoundTable]) -> Result<Vec<Scope>> {
+        let mut out: Vec<Scope> = if tables.is_empty() {
+            vec![Scope::new()]
+        } else {
+            std::mem::take(&mut tables[0].rows)
+        };
+        for t in tables.iter().skip(1) {
+            if t.rows.is_empty() {
+                out.clear();
+                break;
+            }
+            let mut next: Vec<Scope> = Vec::with_capacity(out.len().saturating_mul(t.rows.len()));
             for b in &out {
                 for r in &t.rows {
                     next.push(merge_scopes(b, r));
@@ -403,9 +415,9 @@ impl SQL {
         }
         if let Some(w) = &sel.where_clause {
             let mut kept: Vec<Scope> = Vec::with_capacity(out.len());
-            for row in &out {
-                if eval_where(w, row)? {
-                    kept.push(row.clone());
+            for row in out {
+                if eval_where(w, &row)? {
+                    kept.push(row);
                 }
             }
             out = kept;
@@ -522,7 +534,7 @@ impl SQL {
         }
         if !need_agg {
             let mut wrows: Vec<WorkRow> = Vec::with_capacity(rows.len());
-            for scope in &rows {
+            for scope in rows {
                 if let Some(lock) = &lock {
                     if lock.pk < 0 || lock.pk as usize >= scope.bindings.len() {
                         return Err(Error::Corruption);
@@ -536,15 +548,15 @@ impl SQL {
                 let mut vals: Vec<Value> = Vec::with_capacity(exp.len());
                 for e in &exp {
                     if let Some(fc) = &e.from_col {
-                        let v = resolve_col(scope, Some(&fc.table), &fc.name)?;
+                        let v = resolve_col(&scope, Some(&fc.table), &fc.name)?;
                         vals.push(v);
                     } else {
                         let expr = e.expr.as_ref().ok_or(Error::InternalError)?;
-                        vals.push(eval_expr(expr, scope)?);
+                        vals.push(eval_expr(expr, &scope)?);
                     }
                 }
                 wrows.push(WorkRow {
-                    scope: scope.clone(),
+                    scope,
                     vals,
                     order: Vec::new(),
                 });
