@@ -296,3 +296,120 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     assert_eq!(err, Error::WriteConflict);
     expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
 }
+
+#[test]
+fn sql_hash_join_handles_nulls_duplicates_and_falls_back_cleanly() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    expect_exec(
+        &mut s,
+        "CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT);",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO l VALUES (1, 1, 'x'), (2, 2, 'y'), (3, NULL, NULL);",
+        3,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO r VALUES (10, 2, 'y'), (11, 1, 'x'), (12, 1, 'x'), (13, NULL, NULL);",
+        4,
+    );
+    // Both orientations, integer and text keys, duplicates, NULLs, and the
+    // nested-loop fallback for a compound ON predicate must agree.
+    for on in [
+        "r.k = l.k",
+        "l.k = r.k",
+        "r.v = l.tag",
+        "l.tag = r.v",
+        "l.k = r.k AND r.id <> 12",
+        "l.k + 0 = r.k",
+    ] {
+        let q = format!("SELECT l.id, r.id FROM l INNER JOIN r ON {on} ORDER BY l.id, r.id;");
+        let want: &[&str] = if on.contains("r.id <> 12") {
+            &["1|11", "2|10"]
+        } else {
+            &["1|11", "1|12", "2|10"]
+        };
+        expect_query(&mut s, &q, want);
+    }
+    expect_query(
+        &mut s,
+        "SELECT l.id, COUNT(r.id) FROM l INNER JOIN r ON r.k = l.k GROUP BY l.id ORDER BY l.id;",
+        &["1|2", "2|1"],
+    );
+}
+
+#[test]
+fn sql_batched_fetches_see_transaction_overlay_and_aggregate_dedup() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    expect_exec(
+        &mut s,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, name TEXT);",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO items VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c');",
+        3,
+    );
+    expect_exec(&mut s, "CREATE INDEX items_cat ON items (cat);", 0);
+    t.db.flush().expect("flush items");
+
+    expect_exec(&mut s, "BEGIN;", 0);
+    expect_exec(&mut s, "UPDATE items SET name = 'a-new' WHERE id = 1;", 1);
+    expect_exec(&mut s, "INSERT INTO items VALUES (4, 1, 'd');", 1);
+    expect_query(
+        &mut s,
+        "SELECT id, name FROM items WHERE cat = 1 ORDER BY id;",
+        &["1|a-new", "2|b", "4|d"],
+    );
+    expect_query(
+        &mut s,
+        "SELECT SUM(cat), SUM(cat), COUNT(*), COUNT(*) FROM items;",
+        &["5|5|4|4"],
+    );
+    expect_exec(&mut s, "COMMIT;", 0);
+    expect_query(
+        &mut s,
+        "SELECT id, name FROM items WHERE cat = 1 ORDER BY id;",
+        &["1|a-new", "2|b", "4|d"],
+    );
+
+    expect_exec(
+        &mut s,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, emb VECTOR(2));",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO docs VALUES (1, '[0,0]'), (2, '[10,0]'), (3, '[20,0]');",
+        3,
+    );
+    expect_exec(
+        &mut s,
+        "CREATE VECTOR INDEX dv ON docs (emb) LISTS 2 NPROBE 2 METRIC l2;",
+        0,
+    );
+    t.db.flush().expect("flush docs");
+    expect_exec(&mut s, "BEGIN;", 0);
+    expect_exec(&mut s, "INSERT INTO docs VALUES (4, '[0.1,0]');", 1);
+    expect_query(
+        &mut s,
+        "SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;",
+        &["1", "4"],
+    );
+    expect_exec(&mut s, "ROLLBACK;", 0);
+    expect_query(
+        &mut s,
+        "SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;",
+        &["1", "2"],
+    );
+}

@@ -354,6 +354,66 @@ impl Txn {
         }
     }
 
+    /// Batch point read with the same snapshot + read-your-writes visibility as
+    /// [`Txn::get`]. Returns one result per input key in input order; base
+    /// snapshot misses are fetched under a single database lock.
+    pub fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Result<Vec<u8>>> {
+        if let Err(err) = self.check_active() {
+            return keys.iter().map(|_| Err(err.clone())).collect();
+        }
+        let mut base_positions: Vec<(usize, usize)> = Vec::new();
+        let mut base_keys: Vec<Vec<u8>> = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let needs_base = match self.mirror.get(key) {
+                None => true,
+                Some(m) => m.base.is_none() && !m.deleted && !m.merges.is_empty(),
+            };
+            if needs_base {
+                base_positions.push((idx, base_keys.len()));
+                base_keys.push(key.clone());
+            }
+        }
+        let base_results = self.db.get_many_at(&base_keys, self.begin_seq);
+        let mut by_index: Vec<Option<kv::Result<Vec<u8>>>> =
+            (0..keys.len()).map(|_| None).collect();
+        for ((orig_idx, _), res) in base_positions.into_iter().zip(base_results) {
+            by_index[orig_idx] = Some(res);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (idx, key) in keys.iter().enumerate() {
+            let base = by_index[idx].take();
+            if let Some(m) = self.mirror.get(key) {
+                if m.base.is_none() && !m.deleted && !m.merges.is_empty() {
+                    let res = match base.unwrap_or(Err(kv::Error::NotFound)) {
+                        Ok(base_val) => match self.materialize(Some(&base_val), m) {
+                            Ok(Some(v)) => Ok(v),
+                            Ok(None) => Err(Error::Kv(kv::Error::NotFound)),
+                            Err(e) => Err(e),
+                        },
+                        Err(kv::Error::NotFound) => match self.materialize(None, m) {
+                            Ok(Some(v)) => Ok(v),
+                            Ok(None) => Err(Error::Kv(kv::Error::NotFound)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(Error::from(e)),
+                    };
+                    out.push(res);
+                } else {
+                    out.push(
+                        self.materialize(None, m)
+                            .and_then(|v| v.ok_or(Error::Kv(kv::Error::NotFound))),
+                    );
+                }
+            } else {
+                out.push(
+                    base.unwrap_or(Err(kv::Error::NotFound))
+                        .map_err(Error::from),
+                );
+            }
+        }
+        out
+    }
+
     /// Scan all keys with `prefix` (empty prefix scans all keys), merging the
     /// pinned snapshot rows with this transaction's buffered overlay. Results
     /// are ordered by ascending key bytes.
@@ -778,6 +838,40 @@ mod tests {
         must_get(&db, b"k", b"v2");
         must_get(&db, b"other", b"o");
         assert_eq!(db.get_metrics().pinned_snapshots, 0);
+    }
+
+    #[test]
+    fn txn_get_many_matches_point_get_with_overlay() {
+        let db = open_test_db();
+        db.set(b"a", b"base-a").unwrap();
+        db.set(b"b", b"base-b").unwrap();
+        db.set(b"d", b"base-d").unwrap();
+        db.flush().unwrap();
+        let mut tx = Txn::begin(&db).unwrap();
+        tx.set(b"a", b"overlay-a").unwrap();
+        tx.delete(b"b").unwrap();
+        tx.set(b"c", b"overlay-c").unwrap();
+        tx.merge(b"d", b"suffix-d").unwrap();
+        let keys: Vec<Vec<u8>> = [b"a".as_slice(), b"b", b"c", b"d", b"missing"]
+            .iter()
+            .map(|k| k.to_vec())
+            .collect();
+        let batch = tx.get_many(&keys);
+        for (key, got) in keys.iter().zip(batch.iter()) {
+            match (tx.get(key), got) {
+                (Ok(a), Ok(b)) => assert_eq!(a, *b, "key {key:?}"),
+                (Err(a), Err(b)) => assert_eq!(a, *b, "key {key:?}"),
+                (a, b) => panic!("key {key:?}: point={a:?} batch={b:?}"),
+            }
+        }
+        assert_eq!(tx.get_many(&[]).len(), 0);
+        assert_eq!(tx.get_many(&keys)[0], Ok(bytes(b"overlay-a")));
+        assert_eq!(tx.get_many(&keys)[3], Ok(bytes(b"base-d,suffix-d")));
+        assert_eq!(tx.get_many(&keys)[4], Err(Error::Kv(kv::Error::NotFound)));
+        tx.commit().unwrap();
+        must_get(&db, b"a", b"overlay-a");
+        must_get(&db, b"c", b"overlay-c");
+        must_get(&db, b"d", b"base-d,suffix-d");
     }
 
     #[test]
