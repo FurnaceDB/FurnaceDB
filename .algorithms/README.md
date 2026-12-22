@@ -12,7 +12,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 |---|---|---|
 | `furnacedb-kv` | 地基仓库：LSM、WAL、SST、manifest、blob、keyspan、迭代器 | `DB::open/apply/get/new_iter/flush/compact`、`TableReader`、`LazyIterator` |
 | `furnacedb-vec` | 向量度量与 IVF/SQ8 工具箱 | `encode/decode_view`、`Metric`、`train/assign/nearest_lists` |
-| `furnacedb-txn` | 快照隔离事务协调员 | `Txn::begin/get/set/commit/rollback`、`savepoint`、`note_read_key/prefix` |
+| `furnacedb-txn` | 快照隔离与严格可串行化事务协调 | `Txn::begin/get/set/commit/rollback`、`savepoint`、`note_read_key/note_read_prefix` |
 | `furnacedb-sql` | SQL 翻译官 + 执行器 + 查询计划 | `SQL::new/exec/query/exec_script`、`Value`、`ResultSet` |
 | `furnacedb-raft` | 分馆选馆长与抄书网络 | `Node`、`RaftLog`、`Cluster`、`NetNode`、`Client` |
 | `furnacedb-replication` | 多种送货协议与一致性哈希环 | `ChainCluster`、`PBCluster`、`Replication`、`Ring`、`hints` |
@@ -47,7 +47,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | 16 | [vector-search.md](vector-search.md) 近似检索 | 表+距离 ORDER+LIMIT→Top-K；IVF/SQ8 候选窄化 | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/{codec,index}.rs`、`crates/furnacedb-sql/src/select.rs` | 原 Zig `9b26bae/779f1ce`；Rust 位级对拍、SQ8 解码质心回填 `fbaf754` |
 | 17 | [topk-select.md](topk-select.md) 有界堆 | n 行+ORDER BY+LIMIT k→前 k 有序 | O(n log k) 时间、O(k) 堆 | `crates/furnacedb-sql/src/select.rs:top_k_select/less_idx`、`order_compare` | 原 Zig `779f1ce/58cf3b0`；Rust 稳定排序与 NULL/类型序一致 `fbaf754` |
 | 18 | [raft-aux.md](raft-aux.md) 去重准入背压 | 重试→去重应答；超大命令→拒绝；满队→丢旧保新 | 去重/队列查表 O(1)；命令 O(n) 校验 | `crates/furnacedb-raft/src/node.rs:Node::propose/propose_conf_change/dedup`、`net.rs:SendQueue` | 原 Zig `fba38b9/ca2d80d`；Rust 防御式解析 + 有界队列 `fbaf754` |
-| 19 | ★ [strict-serializability.md](strict-serializability.md) 严格可串行化 | `BEGIN SERIALIZABLE`→读集/前缀登记→提交验证写偏斜/幻影 | 点查 O(1) 登记；提交 O(R + P×W + S) | `crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest/commit_txn_locked`、`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan` | VeloxDB 启发；Rust opt-in 严格可串行化 `1474731` |
+| 19 | [strict-serializability.md](strict-serializability.md) 严格可串行化 | `BEGIN SERIALIZABLE`→读键/读前缀登记→提交 OCC 验证 | 登记均摊 O(1)；提交 O(R + P×W + S) | `crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest/commit_txn_locked`、`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan` | Rust 版新增 `1474731` |
 
 ★ 面试与排障高频 8 篇：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法、SI 事务、WAL 恢复。
 

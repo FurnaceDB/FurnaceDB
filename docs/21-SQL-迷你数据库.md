@@ -21,7 +21,7 @@
 - 表达式：比较/算术/`AND/OR/NOT`/`IS NULL`/`LIKE`（`%_`）/`IN`/`BETWEEN`/`||`、标量函数 `coalesce/length/upper/lower/abs`、`SELECT 1+1` 无表查询
 - 内省：只读视图 `sql_catalog(name, sql)`、`sql_indexes(name, tbl, is_unique, cols[, kind, vmetric, vlists, vnprobe, vquant])`（向量索引见 24 号文档）、`EXPLAIN [ANALYZE] SELECT`
 - 索引：`CREATE [UNIQUE] INDEX [IF NOT EXISTS] i ON t (a, b)`、`DROP INDEX`（见下节）
-- 事务：`BEGIN [TRANSACTION]/COMMIT/ROLLBACK`、`BEGIN [TRANSACTION] SERIALIZABLE`（读集验证，opt-in）、`SAVEPOINT/ROLLBACK TO/RELEASE`、`SELECT..FOR UPDATE`（单表，见 22 号文档）
+- 事务：`BEGIN [TRANSACTION]/COMMIT/ROLLBACK`、`SAVEPOINT/ROLLBACK TO/RELEASE`、`SELECT..FOR UPDATE`（单表，见 22 号文档）
 - 工具：`execScript` 分号脚本、`furnacedb sql <dir> <语句...>`（SELECT 打表，其余报 affected）
 
 **明确不做**：外键/TRIGGER/ALTER、LEFT/RIGHT JOIN、子查询/CASE/UNION、预编译参数、非等值索引扫描（范围查询走全表扫+过滤，保证对）。
@@ -58,19 +58,10 @@
 > - 代价：写放大（每行多 N 个条目）、`DROP TABLE` 连带清、复合索引只认前缀
 >   （`WHERE b=?` 用不上 `(a,b)` 索引，老老实实全表扫）。
 
-## 严格可串行化（opt-in）
-
-默认 `BEGIN` 是快照隔离（SI），写偏斜仍可能发生；需要严格可串行化时写
-`BEGIN [TRANSACTION] SERIALIZABLE`。事务内 SQL 的 `s_get`/`s_scan` 自动把
-读键与读前缀（含缺失键/空扫描）记进 `read_keys`/`read_prefixes`，`COMMIT` 在
-同一把 DB 锁内验证并发点写与区间操作；任一读依赖被改则返回 `WriteConflict`
-并整事务回滚（应用重试）。只读严格事务同样受保护；前缀/范围检查偏保守，
-可能对无关并发写误报。详见 22 号文档与 `../.algorithms/strict-serializability.md`。
-
 ## 中毒模型（一句话）
 
-> 事务里任何 DML/DDL/带锁查询报错，事务即中毒：后续语句（除事务控制语句，如
-> `ROLLBACK`/`ROLLBACK TO`）原样重放首错，`COMMIT` 回滚并报根因。这是对“半截缓冲”
+> 事务里任何 DML/DDL/带锁查询报错，事务即中毒：后续语句（除 `ROLLBACK`/
+> `ROLLBACK TO`）原样重放首错，`COMMIT` 回滚并报根因。这是对“半截缓冲”
 > 的根治——宁可逼你重开，不让脏状态混进提交。
 
 ## 记忆口诀 + 自测
