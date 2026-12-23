@@ -17,7 +17,7 @@
                            Manifest（七层楼层图）←── compaction（流式 FileRoller）
                                                            │
                ┌──────────── 查询路径 ────────────┐        ▼
-   SQL / Vec → │ Txn（快照隔离）→ 二级索引/区间键 │ → DBIterator（eager/lazy 双后端）
+   SQL / Vec → │ Txn（快照隔离/可选严格可串行化）→ 二级索引/区间键 │ → DBIterator（eager/lazy 双后端）
                │ 向量编码 + IVF/SQ8              │ → Merger 现场折叠 Merge 链
                └──────────────────────────────────┘
    分布式：RaftLog/Raft 持久化/复制协议/Ring（格主、搬家、hints）
@@ -44,7 +44,7 @@
 | 14 | [块属性与比较器](blockprop.md) | 整表剪枝 + 可插拔键序（表目录标签） | 剪枝 O(1)；比较 O(key) | `crates/furnacedb-kv/src/blockprop.rs:TableProperties/Filter/PrefixFilter`、`comparer.rs:Comparer` | 第 2 批 |
 | 15 | [存储缝合层](storage-seam.md) | VFS + 文件名 + 配置事件 + 窄接口分页 | 分页 O(页)；查表 O(1) | `vfs.rs:Vfs/MemFs`、`filenames.rs:FileType`、`options.rs:Options`、`kvstore.rs:KvStore/MemStore`、`db.rs:DbStore` | 第 1 批 |
 | 16 | [二级索引](secondary-index.md) | 等值直达 + 唯一占位（图书馆检索卡） | 点查 O(log n)；维护 O(索引数) | `crates/furnacedb-sql/src/value.rs:IndexDef`、`exec.rs` 唯一索引逻辑 | 第 4 批 |
-| 17 | [MVCC 事务](mvcc-txn.md) | 快照隔离 + 冲突检测（平行时空账本） | 提交 O(写集/范围)；回滚 O(写集) | `crates/furnacedb-txn/src/lib.rs:Txn`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn` | 第 4 批 |
+| 17 | [MVCC 事务](mvcc-txn.md) | 快照隔离 + first-committer-wins + 严格可串行化读集（平行时空账本） | 提交 O(写集/读集/前缀×活跃写/范围)；回滚 O(写集) | `crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn`、`crates/furnacedb-sql/src/exec.rs:SQL::s_get/s_scan` | 第 4 批 |
 | 18 | [向量索引](vector-index.md) | 向量编码 + 距离 + IVF/SQ8（指纹分堆） | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/codec.rs`、`index.rs:train/assign/nearest_lists` | 第 5 批 |
 | 19 | [Raft 日志](raft-log.md) | 选主复制提交 + 成员变更 + 去重（三馆共抄目录） | 追加/读 O(1)；复制 O(节点数) | `crates/furnacedb-raft/src/log.rs:RaftLog`、`node.rs:Node` | 第 4 批 |
 | 20 | [Raft 持久化](raft-persist.md) | 任期投票/日志/快照/选民表/发送队列（防失忆档案） | 写 O(payload)；查询 O(1) | `crates/furnacedb-raft/src/persist.rs:HardState/Snapshot/save_*/load_*`、`net.rs:SendQueue` | 随 Raft |
@@ -101,7 +101,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 439 个单元/集成测试全绿。
-- **设计手记**：`../.commit/` 中保留了从 Zig 到 Rust 的每次取舍；当前主线包含完整 Rust 移植 `fbaf754`、PR #1 的懒合并/流式压缩安全补齐 `c2c5a15`、Raft 快照后缀/移除节点竞选修复 `807fb27` 等。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 444 个单元/集成测试全绿。
+- **设计手记**：`../.commit/` 记录从 Zig 到 Rust 的设计取舍、格式兼容修复与各功能点验证；阅读源码时以当前 Rust 符号为准。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)

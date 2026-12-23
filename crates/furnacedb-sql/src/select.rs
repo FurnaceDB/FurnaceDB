@@ -215,7 +215,7 @@ impl SQL {
         Ok(())
     }
 
-    fn catalog_rows(&self, alias: &str) -> Result<Vec<Scope>> {
+    fn catalog_rows(&mut self, alias: &str) -> Result<Vec<Scope>> {
         let kvs = self.s_scan(CATALOG_PFX)?;
         let mut out: Vec<Scope> = Vec::with_capacity(kvs.len());
         for entry in &kvs {
@@ -235,7 +235,7 @@ impl SQL {
         Ok(out)
     }
 
-    fn index_view_rows(&self, alias: &str) -> Result<Vec<Scope>> {
+    fn index_view_rows(&mut self, alias: &str) -> Result<Vec<Scope>> {
         let kvs = self.s_scan(CATALOG_PFX)?;
         let mut out: Vec<Scope> = Vec::new();
         for entry in &kvs {

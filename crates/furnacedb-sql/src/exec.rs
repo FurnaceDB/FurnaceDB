@@ -34,6 +34,9 @@ pub struct SQL {
     pub(crate) db: kv::DB,
     pub(crate) txn: Option<txn::Txn>,
     pub(crate) txn_err: Option<Error>,
+    /// True for `BEGIN [TRANSACTION] SERIALIZABLE`: `s_get`/`s_scan` record
+    /// read-key and read-prefix dependencies validated at commit.
+    serializable: bool,
 }
 
 /// Rolls back and releases any active transaction.
@@ -57,6 +60,7 @@ impl SQL {
             db,
             txn: None,
             txn_err: None,
+            serializable: false,
         }
     }
 
@@ -73,6 +77,7 @@ impl SQL {
             t.rollback();
         }
         self.txn_err = None;
+        self.serializable = false;
     }
 
     /// Reports whether an explicit transaction is active.
@@ -82,12 +87,13 @@ impl SQL {
         self.txn.is_some()
     }
 
-    fn begin_txn(&mut self) -> Result<()> {
+    fn begin_txn(&mut self, serializable: bool) -> Result<()> {
         if self.txn.is_some() {
             return Err(Error::AlreadyInTransaction);
         }
         let t = txn::Txn::begin(&self.db).map_err(translate_txn_err)?;
         self.txn = Some(t);
+        self.serializable = serializable;
         Ok(())
     }
 
@@ -100,9 +106,11 @@ impl SQL {
             if let Some(t) = self.txn.take() {
                 t.rollback();
             }
+            self.serializable = false;
             return Err(e);
         }
         let t = self.txn.take().ok_or(Error::NoTransaction)?;
+        self.serializable = false;
         t.commit().map_err(translate_txn_err)
     }
 
@@ -111,6 +119,7 @@ impl SQL {
             return Err(Error::NoTransaction);
         };
         self.txn_err = None;
+        self.serializable = false;
         t.rollback();
         Ok(())
     }
@@ -121,7 +130,12 @@ impl SQL {
         }
     }
 
-    pub(crate) fn s_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn s_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.serializable {
+            if let Some(t) = self.txn.as_mut() {
+                t.note_read_key(key).map_err(translate_txn_err)?;
+            }
+        }
         if let Some(t) = &self.txn {
             match t.get(key) {
                 Ok(v) => Ok(Some(v)),
@@ -137,7 +151,12 @@ impl SQL {
         }
     }
 
-    pub(crate) fn s_scan(&self, prefix: &[u8]) -> Result<Vec<KvEntry>> {
+    pub(crate) fn s_scan(&mut self, prefix: &[u8]) -> Result<Vec<KvEntry>> {
+        if self.serializable {
+            if let Some(t) = self.txn.as_mut() {
+                t.note_read_prefix(prefix).map_err(translate_txn_err)?;
+            }
+        }
         if let Some(t) = &self.txn {
             let kvs = t.scan_prefix(prefix).map_err(translate_txn_err)?;
             let out = kvs
@@ -282,7 +301,11 @@ impl SQL {
             Stmt::Update(u) => self.exec_update(u),
             Stmt::Delete(d) => self.exec_delete(d),
             Stmt::Begin => {
-                self.begin_txn()?;
+                self.begin_txn(false)?;
+                Ok(0)
+            }
+            Stmt::BeginSerializable => {
+                self.begin_txn(true)?;
                 Ok(0)
             }
             Stmt::Commit => {
@@ -361,7 +384,7 @@ impl SQL {
         Ok(())
     }
 
-    fn find_index_table(&self, name: &str) -> Result<Option<String>> {
+    fn find_index_table(&mut self, name: &str) -> Result<Option<String>> {
         let kvs = self.s_scan(CATALOG_PFX)?;
         for entry in &kvs {
             if !entry.key.starts_with(CATALOG_PFX) {
@@ -1295,7 +1318,7 @@ impl Sink {
 fn recovers_txn(stmt: &Stmt) -> bool {
     matches!(
         stmt,
-        Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::RollbackTo(_)
+        Stmt::Begin | Stmt::BeginSerializable | Stmt::Commit | Stmt::Rollback | Stmt::RollbackTo(_)
     )
 }
 
@@ -1303,6 +1326,7 @@ fn is_control_stmt(stmt: &Stmt) -> bool {
     matches!(
         stmt,
         Stmt::Begin
+            | Stmt::BeginSerializable
             | Stmt::Commit
             | Stmt::Rollback
             | Stmt::Savepoint(_)

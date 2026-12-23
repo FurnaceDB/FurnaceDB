@@ -347,6 +347,8 @@ pub enum Stmt {
     CreateTable(CreateTable),
     DropTable(DropTable),
     Begin,
+    /// `BEGIN [TRANSACTION] SERIALIZABLE`: strict-serializable transaction.
+    BeginSerializable,
     Commit,
     Rollback,
     Savepoint(String),
@@ -486,7 +488,16 @@ impl<'a> Parser<'a> {
             TokenKind::KwBegin => {
                 self.next();
                 self.eat(TokenKind::KwTransaction);
-                Ok(Stmt::Begin)
+                let peek = self.peek();
+                if peek.kind == TokenKind::Ident
+                    && !peek.quoted
+                    && ascii_equal_fold(&peek.span, "serializable")
+                {
+                    self.next();
+                    Ok(Stmt::BeginSerializable)
+                } else {
+                    Ok(Stmt::Begin)
+                }
             }
             TokenKind::KwCommit => {
                 self.next();

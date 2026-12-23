@@ -1,146 +1,170 @@
-# 自习室旧地图与结账小票：快照隔离、先提交者胜、行锁与保存点
+# 快照隔离、先提交者胜与严格可串行化
 
-> 一句话：事务进门先钉住一个序列号快照，写先进草稿镜像与 batch，提交时在 DB 的单次锁内完成冲突校验与原子落盘——后提交者撞上先提交者就 `WriteConflict` 重来；实现见 `crates/furnacedb-txn/src/lib.rs:Txn` 与 `crates/furnacedb-kv/src/db.rs:DB::commit_txn/try_lock/claim_unique/truncate_unique_pending`，SQL 接线在 `crates/furnacedb-sql/src/exec.rs:SQL`。符号名为准。
+> 一句话：事务在 `BEGIN` 时固定 `begin_seq` 快照，写操作先进入草稿镜像与 batch；`COMMIT` 在单次 DB 锁内完成冲突校验并原子落盘。默认是快照隔离（SI）+ first-committer-wins；SQL 可用 `BEGIN [TRANSACTION] SERIALIZABLE` 显式开启严格可串行化（读集/读前缀/范围验证，见 [strict-serializability.md](strict-serializability.md)）。
+>
+> 源码：`crates/furnacedb-txn/src/lib.rs:Txn`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn/try_lock/claim_unique/truncate_unique_pending`、`crates/furnacedb-sql/src/exec.rs:SQL`。符号名为准。
 
 ## 1 生活比喻
 
-学校自习室允许每个人进门时先拍一张**馆藏目录照片**（`Txn::begin` 固定 `begin_seq`）：
+学校自习室进门时先拍一张**馆藏目录照片**（`Txn::begin` 固定 `begin_seq`）：
 
-- **只看照片 + 自己草稿**：整场写作业只按进门那张照片读（`get_at(key, begin_seq)`）；别人后来把书改了、搬了，你看不见。自己写的内容先写进一本草稿（`mirror` 覆盖层 + `ops` 点操作列表），自己能看到（read-your-writes），但还没上架（`commit` 前对外不可见）。
-- **交卷时的结账柜台**：`COMMIT` 时把整篮草稿递进柜台（`DB::commit_txn`）。收银员在**同一把锁**里逐项核对：你改过的每个点键（`write_keys`）在你进门后有没有被别人提交过？有没有人做过范围删除（`last_range_seq`）？你声明依赖的读键（`read_keys`）、整表前缀栅栏（`fence_prefixes`）与目录字节（`schemas`）有没有变？任何一项冲突 -> 整单退回 `WriteConflict`，一行不落；全过 -> 整篮一次性贴上墙（`apply_locked` 原子持久化），先到先得（first-committer-wins）。
-- **占座牌（行锁）**：`SELECT ... FOR UPDATE` 或 `Txn::lock` 是“我把这张桌子占了”的牌子，**NOWAIT**：别人已占就立刻 `LockConflict`，不排队不等；同事务可重入，提交/回滚/`Drop` 自动摘牌。
-- **书签（savepoint）**：写一半夹一张书签（记录 `ops` 长度 + 深拷贝当前 `mirror`）；写坏了撕回书签（截断 `ops`、恢复 `mirror`、按游标撤销未提交 UNIQUE 占位），书签本身还在，可以反复回滚；它不是嵌套事务，提交仍随外层一次落盘。
-- **忘交卷自动作废**：`Txn` 的 `Drop` 发现仍是 `Active` 就自动 `abort_active`——释放快照 pin、注销活跃事务、清掉行锁与 UNIQUE pending，不让一个被遗忘的事务钉死 GC。
+- **只看照片 + 自己草稿**：整场写作业只按进门那张照片读（`DB::get_at(key, begin_seq)`），别人后来改书、搬书你看不见。自己的写先记进草稿（`mirror` 覆盖层 + `ops` 点操作列表），自己能读到（read-your-writes），提交前对外不可见。
+- **交卷时结账**：`COMMIT` 把整篮草稿交给 `DB::commit_txn`。柜台在**同一把锁**里核对：改过的点键（`write_keys`）是否被别人在你进门后写过；是否存在并发区间操作（`last_range_seq`）；显式登记的读键/读前缀（`read_keys` / `read_prefixes`）、DDL 行前缀栅栏（`fence_prefixes`）与目录字节（`schemas`）是否变化。任一冲突就整单退回 `WriteConflict`，一行不落；全部通过才 `apply_locked` 原子持久化。
+- **严格模式**：显式开启 `BEGIN SERIALIZABLE` 后，SQL 读路径会把读键与扫描前缀记入 `read_keys` / `read_prefixes`，让写偏斜（两事务各读一半、各写另一半）和幻影读在提交时暴露为 `WriteConflict`。
+- **占座牌（行锁）**：`SELECT ... FOR UPDATE` 或 `Txn::lock` 以 NOWAIT 方式占用行主键；别人已占立即 `LockConflict`，同事务可重入，提交/回滚/`Drop` 自动释放。
+- **书签（savepoint）**：记录 `ops` 长度 + `mirror` 深拷贝；`ROLLBACK TO` 截断之后的点操作、恢复镜像并撤销之后的 UNIQUE pending 占位，书签本身保留可重复回滚。
+- **忘交卷自动作废**：`Txn` 的 `Drop` 若发现仍为 `Active`，自动 `abort_active` 释放快照 pin、行锁与 UNIQUE pending。
 
 ## 2 为什么需要它
 
-| 不做 | 后果 | 对应提交 / 实现 |
+| 不做 | 后果 | 本仓机制 |
 |---|---|---|
-| 无快照 | 不可重复读/幻读，长查询读到一半被并发写撕裂 | `ab7f6f0`：`Txn::begin` 钉 Snapshot、草稿覆盖层 |
-| 无冲突检查 | 并发写同键后提交覆盖先提交，丢更新 | `a355461`：first-committer-wins + `recent_writes` |
-| 无版本回收 | 老快照钉住后旧版本永不回收，磁盘涨 | `a355461`：oldest-snapshot 感知 GC + `pinned_snapshots` |
-| 先查冲突再另锁 apply | 两个提交同时通过检查，后写覆盖前写 | `fbaf754`（继承 Go 复审修复）：`DB::commit_txn` 单锁原子校验+应用 |
-| 无行锁 | 抢同一行只能等提交后才吵架，重试风暴 | `8b69c1e`：`try_lock`/`locked_by_other` NOWAIT |
-| 无 schema 冲突检查 | 并发 DDL 改列后旧事务把“毒行”写进新表 | `8b69c1e`：`note_schema` 首见字节比对 |
-| 无 savepoint/唯一占位撤销 | 一错全事务报废；回滚后幽灵 UNIQUE 占位挡路 | `8b69c1e`、`9308f35`：savepoint + `truncate_unique_pending` |
-| 脏数据行栅栏缺失 | 并发 `DROP TABLE`/`CREATE INDEX`/`REINDEX` 与行写交错 | `fbaf754`（继承 Go 复审修复）：`fence_rows` + 向量质心 `note_read_key` |
-| prune 边遍历边删 | 冲突索引残留旧 seq，无辜事务假冲突 | `9130462`：两阶段 prune（Rust `Vec::retain` 语义自然安全） |
+| 无快照 | 长查询读到一半被并发写撕裂，不可重复读 | `Txn::begin` 用 Snapshot 固定 `begin_seq` |
+| 无冲突检测 | 并发写同键后提交覆盖先提交，丢失更新 | first-committer-wins + `recent_writes` |
+| 校验与 apply 分两把锁 | 两个事务同时通过检查后各自提交 | `DB::commit_txn` 单锁校验并应用 |
+| 老快照钉住旧版本 | 旧版本永不回收，磁盘膨胀 | 最老快照感知 compaction GC + `pinned_snapshots` |
+| 并发 DDL 改列 | 旧事务把旧结构行写进新表 | `note_schema` 首见字节比对 + `fence_rows` |
+| 无行锁 / savepoint | 写冲突只能提交时发现；一错全事务报废 | NOWAIT 行锁、savepoint 与 UNIQUE pending 撤销 |
+| 默认 SI 的隔离边界 | 写偏斜与幻影读仍可能发生 | 显式 `BEGIN [TRANSACTION] SERIALIZABLE` 读依赖验证 |
+
+隔离保证一览：
+
+| 维度 | 默认 SI | 显式严格模式 / 边界 |
+|---|---|---|
+| 快照读 | `begin_seq` 固定可见版本，重复读一致 | 要看新提交需开新事务 |
+| 提交 | 单锁原子校验 + `apply_locked`，first-committer-wins | 默认不防写偏斜；严格模式追加读键/读前缀/范围验证 |
+| 冲突面 | 点写 + 区间删除 + 读依赖 + 行前缀栅栏 + schema 字节 | 前缀/范围校验是保守 OCC，可能误报但不漏报 |
+| 行锁 | 行级 NOWAIT、自锁可重入 | 无阻塞等待、死锁检测或锁升级 |
+| GC | 最老快照之前的不可见历史可回收 | 长事务会推迟版本回收 |
 
 ## 3 怎么做
 
 ```text
 BEGIN:
-  snap = db.new_snapshot() -> begin_seq = snap.seq（钉住，Drop/commit/rollback 释放）
+  snap = db.new_snapshot() -> begin_seq = snap.seq（Drop/commit/rollback 释放）
   id = db.next_txn_id(); db.register_txn(id, begin_seq)
+
 读:
-  get(key): 看 mirror；merge-only 条目回查 db.get_at(key, begin_seq) 后按 merger 折叠
-  scan_prefix(prefix): new_iter(snapshot=Some(begin_seq)) 读快照行，再叠加 mirror
+  get(key): 先看 mirror；merge-only 条目回查 db.get_at(key, begin_seq) 后由 merger 折叠
+  scan_prefix(prefix): 以 snapshot=Some(begin_seq) 读快照行，再叠加 mirror
+  （SQL 严格模式下，s_get/s_scan 在读取前先登记 read_keys/read_prefixes）
+
 写:
   set/delete/merge: check_write_lock(key) -> ops.push(PointOp) + 更新 mirror
-  lock(key): db.try_lock(key, id)（他人活锁即 LockConflict）
+  lock(key): db.try_lock(key, id)（他人活锁 -> LockConflict）
   register_unique(prefix): db.claim_unique(prefix, id, ops.len())
+
 COMMIT(self):
-  build_commit_request: batch(ops) + write_keys(mirror.keys) + read_keys
-    + fence_prefixes + schemas(rows_written 每表查 schema_seen，缺失报 SchemaUntracked)
-    + check_range = !write_keys.is_empty()
-  db.commit_txn(req)  // 单锁内：点写冲突 -> 区间 fence -> 读键 -> 前缀栅栏 -> schema -> apply_locked
+  build_commit_request:
+    batch(ops) + write_keys(mirror.keys) + read_keys + read_prefixes
+    + fence_prefixes(row_fences) + schemas(rows_written 查 schema_seen)
+    + check_range = !write_keys.empty() || !read_keys.empty() || !read_prefixes.empty()
+  db.commit_txn(req) // 单锁：写键冲突 -> 区间检查 -> 读键 -> 读前缀/行栅栏 -> schema -> apply_locked
   成功: unregister_txn + 释放 snapshot -> Committed
-  失败: abort_active（unregister + 释放 snapshot + 释放锁/pending） -> WriteConflict/Kv
+  失败: abort_active（注销事务、释放行锁/pending/快照）-> RolledBack
+
 ROLLBACK(self) / Drop: abort_active -> RolledBack
-SAVEPOINT sp: 重名 DuplicateSavepoint；保存 ops.len() + mirror.clone()
-ROLLBACK TO sp: ops.truncate(batch_len); db.truncate_unique_pending(id, batch_len); mirror 恢复
-RELEASE sp: 删除书签
+SAVEPOINT sp: 记录 batch_len + mirror 深拷贝（重名 DuplicateSavepoint）
+ROLLBACK TO sp: 截断 ops、恢复 mirror、truncate_unique_pending；sp 保留
+RELEASE sp: 销毁书签（未知 NoSuchSavepoint）
 ```
 
-| 隔离保证 | 本仓语义 | 不保证 |
-|---|---|---|
-| 快照读 | `begin_seq` 固定可见版本，重复读一致 | 最新读（要看新提交需新事务） |
-| 提交 | 单锁原子校验 + `apply_locked`，先提交者胜 | 串行化（写偏斜仍可能） |
-| 冲突面 | 点写 + 范围删除 fence + 读依赖 + 行前缀栅栏 + 目录字节 | 谓词级精确冲突（fence 是保守误杀） |
-| 锁 | 行级 NOWAIT，自锁可重入 | 阻塞等待/死锁检测/锁升级 |
-| GC | 最老快照之前的不可见历史可回收 | 长事务钉住水位会拖慢/停滞回收 |
+## 4 源码实现与数据结构
 
-## 4 源码实现
-
-`Txn` 拥有 `db: kv::DB`（廉价 `Arc` 克隆）、`snap: Option<kv::Snapshot>`（RAII，drop 触发释放回调）、`ops: Vec<PointOp>`、`mirror: HashMap<Vec<u8>, MirrorOp>`、`sps: Vec<Savepoint>`、`schema_seen/rows_written/read_keys/row_fences` 集合与状态机 `State { Active, Committed, RolledBack }`。`commit(mut self)`、`rollback(mut self)` 以消费 `self` 的方式防止关闭后误用；状态关闭后的任何操作返回 `Error::TxnClosed`，底层存储错误包装为 `Error::Kv(kv::Error)`，冲突为 `Error::WriteConflict`。
+`Txn` 持有 `db: kv::DB` 克隆、`id`、`begin_seq`、`snap: Option<kv::Snapshot>`、`ops: Vec<PointOp>`、`mirror: HashMap<Vec<u8>, MirrorOp>`、`sps: Vec<Savepoint>`、`schema_seen: HashMap<..., SeenSchema>`、`rows_written/read_keys/read_prefixes/row_fences: HashSet<Vec<u8>>` 与状态机 `Active | Committed | RolledBack`。`commit(mut self)`、`rollback(mut self)` 消费式转换，关闭后的任何操作返回 `TxnClosed`。
 
 ```rust
 pub fn begin(db: &kv::DB) -> Result<Txn>;
+pub fn get(&self, key: &[u8]) -> Result<Vec<u8>>;
+pub fn get_opt(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Kv>>;
 pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+pub fn delete(&mut self, key: &[u8]) -> Result<()>;
 pub fn merge(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+pub fn lock(&mut self, key: &[u8]) -> Result<()>;
+pub fn note_read_key(&mut self, key: &[u8]) -> Result<()>;
+pub fn note_read_prefix(&mut self, prefix: &[u8]) -> Result<()>;
 pub fn savepoint(&mut self, name: &[u8]) -> Result<()>;
 pub fn rollback_to(&mut self, name: &[u8]) -> Result<()>;
+pub fn release_savepoint(&mut self, name: &[u8]) -> Result<()>;
+pub fn register_unique(&mut self, prefix: &[u8]) -> Result<()>;
 pub fn commit(mut self) -> Result<()>;
-impl Drop for Txn { /* Active 自动 abort_active */ }
 ```
 
-- **快照与读己所写**：`begin` 先 `new_snapshot()` 再 `register_txn`；注册失败立刻 `release_snapshot` 避免泄漏 pin。`get_active` 先看 `mirror`：`deleted` 返回 NotFound；有 `merges` 时把快照基或 `base` 与新到操作数交给 `db.merger().assemble`（newest-first 传入）。`scan_prefix` 用 `IterOptions { prefix, snapshot: Some(begin_seq) }`（`Some(0)` 是合法空快照，不能与“最新”的 `None` 混用），读完快照后叠加所有覆盖项并按 key 字节升序输出。`get_opt` 把 `NotFound` 映射 `Ok(None)`，`get` 保留 `Err(Error::Kv(kv::Error::NotFound))`；空值 `Some(vec![])` 与不存在严格区分。
-- **提交原子性**：`build_commit_request` 把 `ops` 顺序重放成 `kv::Batch`（保留 merge 顺序与 savepoint 截断语义），`write_keys` 取 `mirror` 全部键（包含只 merge 的键），`rows_written` 中每张表必须在 `schema_seen` 有首见记录，否则 `SchemaUntracked`；`FenceRows` 还会把表加入 `rows_written`，所以缺 schema 同样大声报错。`DB::commit_txn` 通过 `run` 拿单把内部锁执行 `commit_txn_locked`：依次检查 `recent_writes[k] > begin_seq`（点写）、`check_range && last_range_seq > begin_seq`、读依赖、前缀栅栏（遍历 `recent_writes` 匹配前缀）、目录键当前值是否等于首见 `Some(bytes)`/`None`，全过才 `apply_locked`；`Txn::commit` 把 `kv::Error::TxnConflict` 映射为 `WriteConflict`，其余错误 `abort_active` 后原样返回。
-- **冲突索引与 prune**：`DB` 维护 `recent_writes: HashMap<Vec<u8>, SequenceNum>` 与 `last_range_seq`，仅在存在活跃事务时记录提交（`record_commit_locked`，autocommit 快路径零开销），`unregister_txn` 后 `prune_recent_writes_locked` 以最老活跃 `begin_seq` 为地板清理过期项（`retain` 两阶段语义，避免旧 Zig 版边遍历边删导致假冲突，见 `9130462`）。`active_txns` 是 `Vec<ActiveTxn { id, begin_seq }>`，按 id 注销，修掉了按 seq 值删除的歧义。
-- **行锁、唯一占位与 savepoint**：`try_lock` 若持有者是他人且仍 live 返回 `LockConflict`，同 owner 重入，持有者已退出的 stale 锁可被覆盖；`locked_by_other` 用于写前 `check_write_lock`。`claim_unique(prefix, owner, cursor)` 检查其他 live owner 的 pending 冲突，同 owner 重claim 保留最早 `cursor`；`unregister_txn` 统一释放行锁与 pending；`truncate_unique_pending(owner, cursor)` 在 `rollback_to` 时删掉 `cursor >= sp.batch_len` 的占位。savepoint 重名报 `DuplicateSavepoint`，未知名字报 `NoSuchSavepoint`；`rollback_to` 恢复 `mirror` 与 `ops` 但故意保留已取得的行锁与 schema 笔记（超集 fail-safe：宁可多锁大声冲突，不可漏锁静默错）。
-- **SQL 集成与事务毒化**：`SQL { db, txn: Option<txn::Txn>, txn_err: Option<Error> }`；`BEGIN` 调 `Txn::begin`，`COMMIT` 取出事务提交，`ROLLBACK` 调 `rollback(self)`，`SAVEPOINT/ROLLBACK TO/RELEASE` 映射到同名方法。事务内普通语句出错后 `poison` 只记录第一个根错误，后续 `exec/query` 直接重放该错误；`ROLLBACK`/`ROLLBACK TO` 是恢复路径（`ROLLBACK TO` 清 `txn_err`），`COMMIT` 遇到毒化事务会回滚并返回根错误。`Drop for SQL` 自动回滚活动事务。`SELECT ... FOR UPDATE` 要求处于事务中，且限制为单表、无 `DISTINCT`/聚合/连接；在 `WHERE` 过滤后、`LIMIT` 截断前逐行对主键 `row_key` 加锁（pre-LIMIT 超集加锁），形状不合法返回 `ForUpdateUnsupported`，无事务返回 `NoTransaction`。
-- **与 DDL/向量索引的协同**：SQL 的 `CREATE INDEX`、`DROP INDEX`、`CREATE VECTOR INDEX`、`REINDEX`、`DROP TABLE` 等读整表操作会 `fence_rows` 栅栏住行前缀；`load_vector_centroids` 把质心键 `note_read_key` 记为读依赖，使并发 `REINDEX` 与使用旧质心的写入在提交时冲突（测试 `vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids`）。`sql` 侧唯一性检查 `check_unique` 组合 `seen` 集合、`s_scan`（含本事务 overlay）与 `check_unique_pending`，UPDATE 搬键时用 `ignore_key` 豁免自家旧条目。
+- **快照与读己之写**：`begin` 先 `db.new_snapshot()` 再 `register_txn`，注册失败立即释放快照避免泄漏 pin。`get_active` 命中 `mirror` 时按 `MirrorOp` 物化：`deleted` 返回不存在；有 merges 时把快照基值（或 SET base）与操作数交给 `db.merger().assemble`（newest-first）。`scan_prefix` 用 `IterOptions { prefix, snapshot: Some(begin_seq) }` 读快照行，再叠加镜像覆盖/删除/合并后按 key 升序返回。`Some(0)` 是合法空快照，不能与表示最新状态的 `None` 混用。
+- **写入、行锁与唯一占位**：`set/delete/merge` 先 `check_active` 与 `check_write_lock`，再追加 `PointOp` 并更新 `mirror`（SET 清 merges、置 base、取消 deleted；DELETE 清 base/merges、置 deleted；MERGE 追加操作数）。`lock` 调用 `DB::try_lock`，仅其他活跃事务持有时返回 `LockConflict`，同事务可重入。`register_unique` 调用 `DB::claim_unique(prefix, id, ops.len())`，其他活跃 owner 占用返回 `LockConflict`；`truncate_unique_pending` 在 savepoint 回滚时按游标撤销占位。
+- **Schema 与读依赖**：`note_schema` 用 `or_insert_with` 只保留每表首次观测的已提交 catalog 字节；`note_row_write` 把表加入 `rows_written`；`fence_rows(table, prefix)` 同时登记 `rows_written` 与 `row_fences`；`note_read_key` / `note_read_prefix` 登记精确读键与前缀（空前配合法）。`build_commit_request` 收集 `write_keys`（`mirror.keys()`）、`read_keys`、`read_prefixes`、`fence_prefixes`，并为每个 `rows_written` 表查找 `schema_seen`，缺失返回 `SchemaUntracked`；`check_range` 在写集或任一读依赖非空时为 true。
+- **Savepoint**：`savepoint(name)` 记录当前 `ops.len()` 与 `mirror.clone()`；`rollback_to` 截断 `ops`、恢复 `mirror`、调用 `truncate_unique_pending`。行锁、`schema_seen`、`rows_written`、`read_keys`、`read_prefixes`、`row_fences` 故意不撤回，保持 fail-safe 超集；SQL 层 `ROLLBACK TO` 还会清 `txn_err` 治愈中毒状态。
+- **提交校验与冲突索引**：`DB::commit_txn` 在 `Arc<Mutex<DbInner>>` 单次锁内执行 `commit_txn_locked`：写键撞 `recent_writes`（`seq > begin_seq`）→ 区间检查（`check_range` 且 `last_range_seq > begin_seq`）→ 读键检查 → `read_prefixes` 与 `fence_prefixes` 串联前缀检查 → schema 当前字节比对 → `apply_locked`。任一冲突递增 `write_conflicts` 并返回 `TxnConflict`，由 `Txn::commit` 映射为 `WriteConflict` 并调用 `abort_active`。
+- **近期提交索引维护**：`record_commit_locked` 仅在存在活跃事务时记录点写 `key -> base + i`，有区间操作时把 `last_range_seq` 抬到批末尾；`prune_recent_writes_locked` 以最老活跃事务 `begin_seq` 为地板裁剪；`unregister_txn` 清理活跃事务、行锁、pending unique 并裁剪索引。
+- **SQL 接入与事务中毒**：`SQL { db, txn: Option<txn::Txn>, txn_err: Option<Error>, serializable: bool }`。`BEGIN` / `BEGIN TRANSACTION` 走默认 SI；`BEGIN [TRANSACTION] SERIALIZABLE` 解析成 `Stmt::BeginSerializable` 并置 `serializable`。`s_get` / `s_scan` 在该标志下先调用 `note_read_key` / `note_read_prefix`；`commit_txn`/`rollback_txn`/`close`/中毒回滚清标志。事务内首个普通语句错误写入 `txn_err` 并毒化事务，后续语句重放根错误，控制语句（`BEGIN`、`BEGIN SERIALIZABLE`、`COMMIT`、`ROLLBACK`、`ROLLBACK TO`）可恢复；`COMMIT` 遇到毒化事务会回滚并返回根错误。`SQL::Drop` 自动回滚活动事务。`SELECT ... FOR UPDATE` 仅允许单表、无 `DISTINCT`/聚合/连接，在 WHERE 后、LIMIT 前对主键行键加锁。
+- **DDL 与向量索引协同**：`CREATE INDEX`、`DROP INDEX`、`CREATE VECTOR INDEX`、`REINDEX`、`DROP TABLE` 等读整表操作调用 `fence_rows` 保护行前缀；`load_vector_centroids` 用 `note_read_key` 登记质心键依赖，使并发 `REINDEX` 与基于旧质心的写入在提交时冲突。`check_unique` 组合 `seen` 集合、`s_scan`（含本事务镜像）与 `check_unique_pending`，UPDATE 搬键时用旧键豁免自身。
 
 ## 5 在本仓库的演进
 
-- **Zig 参考实现**：`ab7f6f0` 立快照隔离最小闭环（`begin` pin 快照、草稿镜像、原子提交、SQL `BEGIN/COMMIT/ROLLBACK`）；`a355461` 把后写覆盖改为 first-committer-wins，加 `recent_writes`/`rangeConflicted`、最老快照感知 GC 与 `write_conflicts`/`pinned_snapshots` 指标；`8b69c1e` 补齐行锁、schema 冲突、savepoint 与 fail-closed blob GC；`9308f35` 加 UNIQUE pending 声明与 savepoint 游标撤销；`9130462` 修 `pruneRecentWrites`/`removePendsOf` 迭代器失效导致的假冲突。
-- **Go 复查修复（Rust 移植 `fbaf754` 继承）**：把 `WriteConflict`、范围、读依赖、行栅栏、schema 字节校验与 batch 应用合并为一个 `CommitTxn` 单锁原子操作，修复“先检查后另锁 apply”的竞态；补 `note_read_key`/`fence_rows` 支撑 DDL 与向量质心冲突；该修复被 Rust 移植完整吸收（`DB::commit_txn`/`TxnCommitRequest`，`sql` 回归见 `crates/furnacedb-sql/src/tests/review.rs`）。
-- **Rust 完整移植 `fbaf754`**：`Txn::commit(self)` / `rollback(self)` 消费式状态转换，`Drop for Txn` 自动回滚，`TxnCommitRequest` + `DB::commit_txn` 单锁校验应用；`Snapshot` 用 `Option<SequenceNum>`/`with_release` 回调 RAII 释放；测试 `concurrent_commits_same_key_serialize_atomically` 用多线程屏障 25 轮验证任意并发提交恰有一个成功。
-- **后续与周边**：`c2c5a15`补 KV 懒迭代器 clone/reopen（Linux `/proc/self/fd` 回退），保证旧快照迭代器在 SST 被压缩删除后仍可克隆读取；`9308f35` 的 SQL `check_unique` 与 savepoint 占位撤销在 Rust `sql_transactional_unique_reuse_after_delete` / `txn_register_unique_pending_and_savepoint_truncation` 中继续有回归覆盖。
+- **Zig 参考实现**：`ab7f6f0` 建立快照隔离闭环；`a355461` 引入 first-committer-wins、`recent_writes` / `last_range_seq`、最老快照 GC 与冲突指标；`8b69c1e` 补齐行锁、schema 冲突、savepoint 与 blob GC；`9308f35` 加入 UNIQUE pending 占位与游标撤销；`9130462` 修复 prune 时迭代器失效导致的假冲突。
+- **Go 复审与 Rust 移植 `fbaf754`**：将写/范围/读依赖/行栅栏/schema 校验与 batch 应用合并进 `DB::commit_txn` 单锁临界区；Rust 版用 `Result`/typed `Error`、`Option<SequenceNum>` 快照、`Arc<Mutex<_>>` 与消费式 `Txn::commit(self)` 实现，`Drop` 自动回滚。
+- **严格可串行化 `1474731`**：新增 `BEGIN [TRANSACTION] SERIALIZABLE`、`Txn::read_prefixes` / `note_read_prefix`、`TxnCommitRequest.read_prefixes`，把读键、读前缀与区间删除纳入单锁校验；默认 SI 语义与存储编码不变。详见 [strict-serializability.md](strict-serializability.md) 与 [设计手记](../.commit/1474731-sql-strict-serializability.md)。
+- **后续基础设施修复**：`c2c5a15` 补齐懒迭代器与 `TableReader::reopen` 在旧 SST 被压缩删除后的可读性（Linux `/proc/self/fd` 独立句柄），确保快照/事务钉住的迭代器克隆仍可读；该改动不改变事务语义。
 
 ## 6 动手玩
 
 ```sh
-# 事务核心：冲突、savepoint、行锁、唯一占位、快照 pin、并发提交
+# 事务核心
+cargo test -p furnacedb-txn --lib txn_read_your_writes_invisible_until_commit
 cargo test -p furnacedb-txn --lib txn_write_write_conflict
 cargo test -p furnacedb-txn --lib txn_savepoints
 cargo test -p furnacedb-txn --lib txn_row_locks
 cargo test -p furnacedb-txn --lib txn_register_unique_pending_and_savepoint_truncation
-cargo test -p furnacedb-txn --lib txn_commit_failure_releases_locks_snapshot_and_unique_pending
-cargo test -p furnacedb-txn --lib txn_snapshot_pins_released
 cargo test -p furnacedb-txn --lib concurrent_commits_same_key_serialize_atomically
-# SQL 层事务、FOR UPDATE、savepoint 与 CLI
-cargo test -p furnacedb-sql --lib sql_transaction_write_conflict
-cargo test -p furnacedb-sql --lib sql_transaction_schema_conflict
-cargo test -p furnacedb-sql --lib sql_select_for_update_locks_rows
-cargo test -p furnacedb-sql --lib sql_savepoint_partial_rollback
-cargo test -p furnacedb-sql --lib vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids
-
-# 命令行：多语句脚本会走 exec_script 回退
-cargo run -p furnacedb-cli -- sql /tmp/tx "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
-cargo run -p furnacedb-cli -- sql /tmp/tx "BEGIN; INSERT INTO t VALUES (1,7); ROLLBACK;"
-cargo run -p furnacedb-cli -- sql /tmp/tx "SELECT * FROM t;"
+# 严格可串行化
+cargo test -p furnacedb-txn --lib txn_read_prefix_detects_phantom_writes_and_range_deletes
+cargo test -p furnacedb-sql --lib sql_begin_serializable_syntax_and_controls
+cargo test -p furnacedb-sql --lib sql_serializable_prevents_write_skew_and_phantoms
+cargo test -p furnacedb-sql --lib sql_serializable_read_key_and_missing_reads_conflict
+cargo test -p furnacedb-sql --lib sql_default_begin_still_allows_write_skew
 ```
 
-小实验（Rust 测试片段）：两个事务同时写同一键，先 `commit` 的赢，后者失败且自动释放快照与锁：
+两个事务同时写同一键，先提交者胜，后者失败并自动释放快照与锁：
 
 ```rust
 use furnacedb_kv::{DB, Options};
 use furnacedb_txn::{Error, Txn};
 
-let dir = std::env::temp_dir().join("txn-lab");
-let _ = std::fs::remove_dir_all(&dir);
-let db = DB::open(&dir, Options::for_tests()).unwrap();
+let db = DB::open("/tmp/txn-lab", Options::for_tests()).unwrap();
 let mut t1 = Txn::begin(&db).unwrap();
 let mut t2 = Txn::begin(&db).unwrap();
 t1.set(b"k", b"a").unwrap();
 t2.set(b"k", b"b").unwrap();
+assert_eq!(t1.get(b"k").unwrap(), b"a");
+assert_eq!(t2.get(b"k").unwrap(), b"b"); // 读己之写
 t1.commit().unwrap();
 assert_eq!(t2.commit(), Err(Error::WriteConflict));
 assert_eq!(db.get_metrics().pinned_snapshots, 0);
 ```
 
+命令行可运行多语句事务脚本：
+
+```sh
+cargo run -p furnacedb-cli -- sql /tmp/tx \
+  "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); BEGIN; INSERT INTO t VALUES (1,7); ROLLBACK;"
+```
+
 ## 7 自测 3 问
 
-<details><summary>1. 先提交为什么能赢？后提交者还有机会吗？</summary>先提交者在 `DB` 锁内把 batch 落盘并推进 `last_seq`，`record_commit_locked` 把被写键记入 `recent_writes`。后提交者的 `commit_txn_locked` 发现其 `write_keys/read_keys/fence` 或 schema 在 `begin_seq` 之后被改，返回 `TxnConflict` -> `WriteConflict`，不应用任何一行。它可以在失败后开新事务重读最新快照再试。</details>
-<details><summary>2. 保存点为什么不是嵌套事务？行锁和唯一占位在回滚点后怎么处理？</summary>savepoint 只是外层事务的 `ops` 长度 + `mirror` 深拷贝，不拥有独立提交/可见性/快照；提交仍由外层一次 `commit` 完成。`rollback_to` 截断 `ops` 并恢复 `mirror`，同时按 `batch_len` 游标 `truncate_unique_pending` 撤掉之后登记的 UNIQUE 前缀；已取得的行锁与 schema 笔记故意保留（多锁只会带来显式 `LockConflict`，漏锁则可能静默破坏约束）。</details>
-<details><summary>3. 为什么提交校验和 batch 应用必须放进同一个 DB 锁内？</summary>若先调 `has_conflict` 检查、释放锁后再 `apply`，两个事务可能在同一时刻都看到“无冲突”，随后先后落盘，后写静默覆盖先写（lost update）。`DB::commit_txn` 把点写、区间、读键、前缀栅栏、schema 比对与 `apply_locked` 都包在一次 `run` 锁内，使冲突判定与写入成为不可分割的临界区。</details>
+<details><summary>1. 先提交为什么能赢？后提交者还有机会吗？</summary>先提交者在 DB 锁内把 batch 落盘并推进 `last_seq`，`record_commit_locked` 把被写键记入 `recent_writes`。后提交者提交时发现其 `write_keys` / `read_keys` / `read_prefixes` / `fence_prefixes` / schema 在 `begin_seq` 后被修改，返回 `WriteConflict` 且不应用任何写入。它可以用新事务读取最新快照后重试。</details>
+
+<details><summary>2. 保存点为什么不是嵌套事务？回滚点后锁和依赖怎么处理？</summary>savepoint 只保存外层事务的 `ops` 长度与 `mirror` 深拷贝，没有独立提交、可见性或快照。`rollback_to` 截断后续写操作、恢复镜像并撤销后续 UNIQUE pending；已取得的行锁和读依赖/schema 观测故意保留（超集 fail-safe，宁可多报冲突也不漏冲突）。</details>
+
+<details><summary>3. 为什么提交校验与 batch 应用必须在同一把 DB 锁内？</summary>若先校验、释放锁后再应用，两个事务可能同时看到“无冲突”，随后先后落盘，first-committer-wins 失效。`commit_txn_locked` 在 `DB::run` 的单次 `Mutex<DbInner>` 临界区中完成全部校验和 `apply_locked`，使校验瞬间成为线性化点。</details>
 
 ## 8 误区与扩展
 
-- **误解“快照隔离 = 拷贝整库”**：错。快照只是一个固定的序列号，读时按版本过滤，零拷贝；真正的成本是它钉住压缩 GC 的水位，长事务会保留更多旧版本。
-- **误解“有了 SI 就不会有并发异常”**：错。SI 只检查写写冲突（以及本仓额外的读依赖/行栅栏），不能防写偏斜（A、B 各读对方余额再各自扣款，写集不相交）。需要可串行化时要用谓词锁/SSI 或应用层显式锁/`FOR UPDATE`。
-- **误解“NOWAIT 锁等于没有锁”**：错。NOWAIT 只是拒绝排队等待，拿不到立刻 `LockConflict`；拿到后同样排斥其他事务的 `set/delete/merge/lock`，并在提交、回滚、`Drop` 时释放，用于显式避免死锁与等待风暴。
-- **误解“savepoint 可以跨事务/提交后继续回滚”**：错。书签只存在于当前 `Txn` 的内存中，且 `commit(self)`/`rollback(self)` 消费事务后任何操作都返回 `TxnClosed`；提交后的回滚只能靠新事务覆盖写。
-- **误解“UNIQUE 占位是全局持久锁”**：错。pending unique 声明只在进程内活跃事务间生效，进程崩溃即失；跨进程/提交后的唯一性靠已提交索引条目、FCW 与提交时前缀扫描/约束检查，二者互补。
-- 继续读：结构侧 `../.data-structures/mvcc-txn.md`；用户故事 `../docs/22-事务-快照隔离.md`；SQL 篇 `sql.md`；手记 `../.commit/ab7f6f0-snapshot-txn.md`、`../.commit/a355461-first-committer-wins.md`、`../.commit/8b69c1e-mvcc-complete.md`、`../.commit/9308f35-unique-index.md`、`../.commit/9130462-audit-prune-fix.md`、`../.commit/fbaf754-rust-port.md`、`../.commit/c2c5a15-pr1-rust-parity.md`。
+- **误解“快照隔离 = 拷贝整库”**：快照只是固定序列号与 pin，读时按版本过滤，零拷贝；成本是长事务会推迟旧版本回收。
+- **误解“有了 SI 就没有并发异常”**：默认 `BEGIN` 只防写写冲突与丢失更新，仍允许写偏斜。需要严格可串行化时显式使用 `BEGIN [TRANSACTION] SERIALIZABLE`（乐观读集验证，冲突时 `WriteConflict` 重试）或对读到的行使用 `SELECT ... FOR UPDATE`。
+- **误解“NOWAIT 行锁不是锁”**：NOWAIT 只是不排队，拿不到立即 `LockConflict`；拿到后排斥其他事务对同行键的写与加锁，并在提交/回滚/`Drop` 时释放。
+- **误解“savepoint 可以跨事务或提交后使用”**：书签仅存在于当前 `Txn` 内存中；`commit(self)`/`rollback(self)` 消费事务后一律返回 `TxnClosed`。
+- **误解“UNIQUE pending 是持久锁”**：它只在进程内活跃事务之间生效，崩溃后消失；持久唯一性由已提交索引条目、first-committer-wins 与提交时检查共同保证。
+- **边界**：严格模式是保守 OCC，前缀与区间检查可能对无关并发写误报；执行器直接使用 `Txn` 时需显式 `note_read_key` / `note_read_prefix`。
+
+继续读：[MVCC 事务数据结构](../.data-structures/mvcc-txn.md)、[严格可串行化](strict-serializability.md)、[SQL 执行器](sql.md)、[事务与快照隔离](../docs/22-事务-快照隔离.md)、[设计手记](../.commit/1474731-sql-strict-serializability.md)。

@@ -173,6 +173,10 @@ pub struct Txn {
     rows_written: HashSet<Vec<u8>>,
     /// Keys read or depended on by this transaction.
     read_keys: HashSet<Vec<u8>>,
+    /// User-key prefixes read by a strict-serializable transaction
+    /// (anti-phantom dependency on any key inserted/updated/deleted/range-deleted
+    /// in that prefix after `begin_seq`).
+    read_prefixes: HashSet<Vec<u8>>,
     /// Key prefixes of tables whose entire row set this transaction depends on.
     row_fences: HashSet<Vec<u8>>,
     state: State,
@@ -204,6 +208,7 @@ impl Txn {
             schema_seen: HashMap::new(),
             rows_written: HashSet::new(),
             read_keys: HashSet::new(),
+            read_prefixes: HashSet::new(),
             row_fences: HashSet::new(),
             state: State::Active,
         })
@@ -465,6 +470,18 @@ impl Txn {
         Ok(())
     }
 
+    /// Record a key prefix scanned by a strict-serializable transaction.
+    ///
+    /// At commit, any point write committed after `begin_seq` whose key starts
+    /// with `prefix` conflicts, as does any range deletion committed after
+    /// `begin_seq` (conservative anti-phantom dependency). Empty prefixes are
+    /// valid and fence the entire keyspace.
+    pub fn note_read_prefix(&mut self, prefix: &[u8]) -> Result<()> {
+        self.check_active()?;
+        self.read_prefixes.insert(prefix.to_vec());
+        Ok(())
+    }
+
     fn find_savepoint(&self, name: &[u8]) -> Option<usize> {
         self.sps.iter().position(|sp| sp.name.as_slice() == name)
     }
@@ -552,6 +569,7 @@ impl Txn {
 
         let write_keys: Vec<Vec<u8>> = self.mirror.keys().cloned().collect();
         let read_keys: Vec<Vec<u8>> = self.read_keys.iter().cloned().collect();
+        let read_prefixes: Vec<Vec<u8>> = self.read_prefixes.iter().cloned().collect();
         let fence_prefixes: Vec<Vec<u8>> = self.row_fences.iter().cloned().collect();
 
         let mut schemas = Vec::with_capacity(self.rows_written.len());
@@ -566,12 +584,17 @@ impl Txn {
             });
         }
 
-        let check_range = !write_keys.is_empty();
+        // Strict-serializable read dependencies also need the conservative
+        // global range-delete check (range deletes do not enumerate point keys
+        // in recent_writes).
+        let check_range =
+            !write_keys.is_empty() || !read_keys.is_empty() || !read_prefixes.is_empty();
         Ok(kv::TxnCommitRequest {
             begin_seq: self.begin_seq,
             batch,
             write_keys,
             read_keys,
+            read_prefixes,
             fence_prefixes,
             schemas,
             check_range,
@@ -867,6 +890,46 @@ mod tests {
         assert_eq!(db.get_metrics().pinned_snapshots, 0);
         must_get(&db, b"a", b"1");
         must_get(&db, b"b", b"2");
+    }
+
+    #[test]
+    fn txn_read_prefix_detects_phantom_writes_and_range_deletes() {
+        let db = open_test_db();
+        db.set(b"t/1", b"v1").unwrap();
+
+        // Concurrent point insert into a scanned prefix conflicts at commit.
+        let mut tx = Txn::begin(&db).unwrap();
+        tx.note_read_prefix(b"t/").unwrap();
+        let mut other = Txn::begin(&db).unwrap();
+        other.set(b"t/2", b"v2").unwrap();
+        other.commit().unwrap();
+        assert_eq!(tx.commit(), Err(Error::WriteConflict));
+
+        // Read-only strict-serializable transaction also detects phantoms.
+        let mut ro = Txn::begin(&db).unwrap();
+        ro.note_read_prefix(b"t/").unwrap();
+        db.set(b"t/3", b"v3").unwrap();
+        assert_eq!(ro.commit(), Err(Error::WriteConflict));
+
+        // A concurrent range delete may invalidate any read prefix.
+        let mut tx2 = Txn::begin(&db).unwrap();
+        tx2.note_read_prefix(b"t/").unwrap();
+        let mut rb = db.new_batch();
+        rb.delete_range(b"t/0", b"t0");
+        db.apply(&mut rb).unwrap();
+        assert_eq!(tx2.commit(), Err(Error::WriteConflict));
+
+        // Disjoint prefix does not conflict with a concurrent write.
+        let mut ok = Txn::begin(&db).unwrap();
+        ok.note_read_prefix(b"u/").unwrap();
+        db.set(b"t/4", b"v4").unwrap();
+        ok.commit().unwrap();
+
+        // Empty prefix fences the whole keyspace.
+        let mut all = Txn::begin(&db).unwrap();
+        all.note_read_prefix(b"").unwrap();
+        db.set(b"z", b"1").unwrap();
+        assert_eq!(all.commit(), Err(Error::WriteConflict));
     }
 
     #[test]
@@ -1189,6 +1252,14 @@ mod tests {
         tx.note_read_key(b"rk").unwrap();
         tx.commit().unwrap();
         assert_eq!(db.get_metrics().pinned_snapshots, 0);
+
+        // A missing key read is also a dependency: a concurrent insert conflicts.
+        let mut absent = Txn::begin(&db).unwrap();
+        assert_eq!(absent.get_opt(b"missing").unwrap(), None);
+        absent.note_read_key(b"missing").unwrap();
+        db.set(b"missing", b"v").unwrap();
+        assert_eq!(absent.commit(), Err(Error::WriteConflict));
+        must_get(&db, b"missing", b"v");
     }
 
     #[test]
@@ -1261,6 +1332,7 @@ mod tests {
         assert_eq!(tx.note_row_write(b"T"), Err(Error::TxnClosed));
         assert_eq!(tx.fence_rows(b"T", b"row/"), Err(Error::TxnClosed));
         assert_eq!(tx.note_read_key(b"k"), Err(Error::TxnClosed));
+        assert_eq!(tx.note_read_prefix(b"p/"), Err(Error::TxnClosed));
         assert_eq!(tx.savepoint(b"sp"), Err(Error::TxnClosed));
         assert_eq!(tx.rollback_to(b"sp"), Err(Error::TxnClosed));
         assert_eq!(tx.release_savepoint(b"sp"), Err(Error::TxnClosed));

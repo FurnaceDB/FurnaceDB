@@ -1,6 +1,6 @@
-# 算法地图：18 种机制，一张 FurnaceDB 城市交通图
+# 算法地图：19 种机制，一张 FurnaceDB 城市交通图
 
-> 把“数据库怎么跑起来”拆成 18 条可以单独步行参观的路线：每篇先用生活比喻带路，
+> 把“数据库怎么跑起来”拆成 19 条可以单独步行参观的路线：每篇先用生活比喻带路，
 > 再落到 **Rust 源码**、数据结构图、复杂度与可复现实验。第一次来建议先读 §地图总表
 > 和 §三条路线；每篇结尾都有自测与误区，读完能讲给别人听才算真的读过。
 
@@ -12,7 +12,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 |---|---|---|
 | `furnacedb-kv` | 地基仓库：LSM、WAL、SST、manifest、blob、keyspan、迭代器 | `DB::open/apply/get/new_iter/flush/compact`、`TableReader`、`LazyIterator` |
 | `furnacedb-vec` | 向量度量与 IVF/SQ8 工具箱 | `encode/decode_view`、`Metric`、`train/assign/nearest_lists` |
-| `furnacedb-txn` | 快照隔离事务协调员 | `Txn::begin/get/set/commit/rollback`、`savepoint` |
+| `furnacedb-txn` | 快照隔离与严格可串行化事务协调 | `Txn::begin/get/set/commit/rollback`、`savepoint`、`note_read_key/note_read_prefix` |
 | `furnacedb-sql` | SQL 翻译官 + 执行器 + 查询计划 | `SQL::new/exec/query/exec_script`、`Value`、`ResultSet` |
 | `furnacedb-raft` | 分馆选馆长与抄书网络 | `Node`、`RaftLog`、`Cluster`、`NetNode`、`Client` |
 | `furnacedb-replication` | 多种送货协议与一致性哈希环 | `ChainCluster`、`PBCluster`、`Replication`、`Ring`、`hints` |
@@ -47,6 +47,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | 16 | [vector-search.md](vector-search.md) 近似检索 | 表+距离 ORDER+LIMIT→Top-K；IVF/SQ8 候选窄化 | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/{codec,index}.rs`、`crates/furnacedb-sql/src/select.rs` | 原 Zig `9b26bae/779f1ce`；Rust 位级对拍、SQ8 解码质心回填 `fbaf754` |
 | 17 | [topk-select.md](topk-select.md) 有界堆 | n 行+ORDER BY+LIMIT k→前 k 有序 | O(n log k) 时间、O(k) 堆 | `crates/furnacedb-sql/src/select.rs:top_k_select/less_idx`、`order_compare` | 原 Zig `779f1ce/58cf3b0`；Rust 稳定排序与 NULL/类型序一致 `fbaf754` |
 | 18 | [raft-aux.md](raft-aux.md) 去重准入背压 | 重试→去重应答；超大命令→拒绝；满队→丢旧保新 | 去重/队列查表 O(1)；命令 O(n) 校验 | `crates/furnacedb-raft/src/node.rs:Node::propose/propose_conf_change/dedup`、`net.rs:SendQueue` | 原 Zig `fba38b9/ca2d80d`；Rust 防御式解析 + 有界队列 `fbaf754` |
+| 19 | [strict-serializability.md](strict-serializability.md) 严格可串行化 | `BEGIN SERIALIZABLE`→读键/读前缀登记→提交 OCC 验证 | 登记均摊 O(1)；提交 O(R + P×W + S) | `crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest/commit_txn_locked`、`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan` | Rust 版新增 `1474731` |
 
 ★ 面试与排障高频 8 篇：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法、SI 事务、WAL 恢复。
 
@@ -86,7 +87,7 @@ crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verif
 - **Rust 源码是唯一事实来源**：每篇 §4 用 `crate/路径:符号` 标出类型/方法/不变量，行号不写入正文（避免漂移）。
 - **每篇固定 8 节**：生活比喻 → 为什么 → 怎么做（图/表/代价）→ 源码实现 → 演进 → 动手玩 → 自测（折叠答案）→ 误区与扩展。
 - **证据链**：设计取舍与历史原因查 `../.commit/`（文件名是 `<短hash>-slug.md`）；原始 Zig 故事保留在 `../docs/`，命令以本 README 的 Cargo/CLI 命令为准。
-- **当前验证基线**：全工作区 439 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
+- **当前验证基线**：全工作区 444 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
 - **写文档的约定**：比喻服务于理解，不替代代码；发现文档与符号不符时，以 Rust 源码为准并更新文档。
 
 ## 一页纸速查：把 FurnaceDB 当一个“七层图书馆”
@@ -97,7 +98,7 @@ crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verif
  读取 ← MemTable → L0 → L1..L6（每层二分；Bloom/缓存剪枝） ← Manifest(七层地图)
  恢复 ← CURRENT/MANIFEST + WAL 前缀重放 → 重建黑板 → 继续服务
  分布式 ← Raft(选馆长/抄日志/ReadIndex/快照) + 复制协议(主备/链式/同步) + Ring(格主/搬家/hints)
- 查询 ← SQL(词法→解析→作用域→求值→执行) + 向量 IVF/SQ8 + 快照隔离事务
+ 查询 ← SQL(词法→解析→作用域→求值→执行) + 向量 IVF/SQ8 + 快照隔离/可选严格可串行化事务
 ```
 
 继续读：[数据结构地图](../.data-structures/README.md) · [七层图书馆总览](../docs/00-总览-七层图书馆.md) · [设计手记索引](../.commit/README.md)
