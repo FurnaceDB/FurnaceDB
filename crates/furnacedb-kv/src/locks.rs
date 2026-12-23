@@ -113,6 +113,7 @@ impl LockMode {
 pub enum LockResource {
     Row(Vec<u8>),
     Table(Vec<u8>),
+    TableRow { table: Vec<u8>, key: Vec<u8> },
     Metadata(Vec<u8>),
 }
 
@@ -125,6 +126,14 @@ impl LockResource {
     /// Table-resource key for a table name.
     pub fn table(table: impl Into<Vec<u8>>) -> Self {
         LockResource::Table(table.into())
+    }
+
+    /// Table-scoped row-resource key (used by SQL DML/SELECT locking).
+    pub fn table_row(table: impl Into<Vec<u8>>, key: impl Into<Vec<u8>>) -> Self {
+        LockResource::TableRow {
+            table: table.into(),
+            key: key.into(),
+        }
     }
 
     /// Catalog/metadata-resource key for a metadata object name.

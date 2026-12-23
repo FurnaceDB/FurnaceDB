@@ -545,16 +545,8 @@ impl SQL {
                         SelectLockStrength::Update => furnacedb_kv::LockMode::Exclusive,
                         SelectLockStrength::Share => furnacedb_kv::LockMode::Shared,
                     };
-                    let wait = match lock.spec.wait {
-                        SelectLockWait::NoWait | SelectLockWait::SkipLocked => {
-                            furnacedb_kv::LockWait::NoWait
-                        }
-                        SelectLockWait::Forever => furnacedb_kv::LockWait::Forever,
-                        SelectLockWait::TimeoutMillis(ms) => {
-                            furnacedb_kv::LockWait::Timeout(std::time::Duration::from_millis(ms))
-                        }
-                    };
-                    match t.lock_mode(&kk, mode, wait) {
+                    let wait = crate::parse::kv_lock_wait(lock.spec.wait);
+                    match t.lock_table_row(lock.table.as_bytes(), &kk, mode, wait) {
                         Ok(()) => {}
                         Err(txn::Error::LockConflict)
                             if lock.spec.wait == SelectLockWait::SkipLocked =>

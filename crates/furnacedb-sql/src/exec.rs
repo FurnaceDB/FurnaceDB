@@ -14,8 +14,8 @@ use crate::error::{translate_txn_err, Error, Result};
 use crate::eval::eval_expr;
 use crate::lex::lex;
 use crate::parse::{
-    parse, parse_one, ColType, CreateIndex, CreateTable, CreateVectorIndex, Delete, Insert,
-    Literal, Stmt, Update,
+    kv_lock_wait, parse, parse_one, ColType, CreateIndex, CreateTable, CreateVectorIndex, Delete,
+    Insert, Literal, LockTable, Stmt, TableLockMode, Update,
 };
 use crate::scope::{rescope_alias, Scope};
 use crate::value::{
@@ -308,6 +308,7 @@ impl SQL {
                 self.begin_txn(true)?;
                 Ok(0)
             }
+            Stmt::LockTable(lt) => self.exec_lock_table(lt),
             Stmt::Commit => {
                 self.commit_txn()?;
                 Ok(0)
@@ -469,11 +470,80 @@ impl SQL {
             pk_index,
             indexes: Vec::new(),
         };
+        if self.txn.is_some() {
+            self.lock_ddl_metadata(&ct.name)?;
+        }
         let enc = encode_schema(&schema)?;
         let mut sk = Sink::new();
         sk.set(&k, &enc);
         sk.apply(self)?;
         Ok(0)
+    }
+
+    fn exec_lock_table(&mut self, lt: &LockTable) -> Result<u64> {
+        if self.txn.is_none() {
+            return Err(Error::NoTransaction);
+        }
+        self.load_schema(&lt.table)?;
+        let mode = match lt.mode {
+            TableLockMode::Share => kv::LockMode::Shared,
+            TableLockMode::Exclusive => kv::LockMode::Exclusive,
+        };
+        let wait = kv_lock_wait(lt.wait);
+        let Some(t) = self.txn.as_mut() else {
+            return Err(Error::NoTransaction);
+        };
+        t.lock_table(lt.table.as_bytes(), mode, wait)
+            .map_err(translate_txn_err)?;
+        Ok(0)
+    }
+
+    fn lock_ddl_table(&mut self, table: &str) -> Result<()> {
+        if self.txn.is_none() {
+            return Ok(());
+        }
+        let Some(t) = self.txn.as_mut() else {
+            return Ok(());
+        };
+        t.lock_metadata(
+            table.as_bytes(),
+            kv::LockMode::Exclusive,
+            kv::LockWait::NoWait,
+        )
+        .map_err(translate_txn_err)?;
+        t.lock_table(
+            table.as_bytes(),
+            kv::LockMode::Exclusive,
+            kv::LockWait::NoWait,
+        )
+        .map_err(translate_txn_err)?;
+        Ok(())
+    }
+
+    fn lock_ddl_metadata(&mut self, name: &str) -> Result<()> {
+        let Some(t) = self.txn.as_mut() else {
+            return Ok(());
+        };
+        t.lock_metadata(
+            name.as_bytes(),
+            kv::LockMode::Exclusive,
+            kv::LockWait::NoWait,
+        )
+        .map_err(translate_txn_err)?;
+        Ok(())
+    }
+
+    fn begin_table_write(&mut self, table: &str) -> Result<()> {
+        let Some(t) = self.txn.as_mut() else {
+            return Ok(());
+        };
+        t.lock_table(
+            table.as_bytes(),
+            kv::LockMode::IntentionExclusive,
+            kv::LockWait::NoWait,
+        )
+        .map_err(translate_txn_err)?;
+        Ok(())
     }
 
     fn fence_table_rows(&mut self, table: &str) -> Result<()> {
@@ -492,6 +562,7 @@ impl SQL {
             Err(Error::TableNotFound) if if_exists => return Ok(0),
             Err(e) => return Err(e),
         };
+        self.lock_ddl_table(name)?;
         self.fence_table_rows(name)?;
         let mut sk = Sink::new();
         let ck = catalog_key(name);
@@ -534,6 +605,7 @@ impl SQL {
             return Err(Error::IndexExists);
         }
         let schema = self.load_schema(&ci.table)?;
+        self.lock_ddl_table(&ci.table)?;
         self.fence_table_rows(&ci.table)?;
         for c in &ci.cols {
             if schema.col_index(c).is_none() {
@@ -589,6 +661,7 @@ impl SQL {
             return Err(Error::IndexExists);
         }
         let schema = self.load_schema(&ci.table)?;
+        self.lock_ddl_table(&ci.table)?;
         let Some(ti) = schema.col_index(&ci.col) else {
             return Err(Error::NoSuchColumn);
         };
@@ -710,6 +783,7 @@ impl SQL {
         if !col_set {
             return Err(Error::Corruption);
         }
+        self.lock_ddl_table(&tname)?;
         let built = self.train_vector_index(&schema, name, &col, vd)?;
         let mut sk = Sink::new();
         let vfam = vec_glue::posting_family(&tname, name);
@@ -734,6 +808,7 @@ impl SQL {
             return Err(Error::NoSuchIndex);
         };
         let schema = self.load_schema(&tname)?;
+        self.lock_ddl_table(&tname)?;
         self.fence_table_rows(&tname)?;
         let mut keep: Vec<IndexDef> = Vec::with_capacity(schema.indexes.len());
         let mut found_def = false;
@@ -843,6 +918,7 @@ impl SQL {
 
     fn exec_insert(&mut self, ins: &Insert) -> Result<u64> {
         let schema = self.load_schema(&ins.table)?;
+        self.begin_table_write(&ins.table)?;
         if self.txn.is_some() {
             if let Some(t) = self.txn.as_mut() {
                 t.note_row_write(ins.table.as_bytes())
@@ -913,7 +989,7 @@ impl SQL {
                 vec_writes.push(vp);
             }
         }
-        let mut sk = Sink::new();
+        let mut sk = Sink::for_table(&ins.table);
         for (i, row) in rows.iter().enumerate() {
             let vb = encode_row(row)?;
             sk.set(&pks[i], &vb);
@@ -930,6 +1006,7 @@ impl SQL {
 
     fn exec_update(&mut self, u: &Update) -> Result<u64> {
         let schema = self.load_schema(&u.table)?;
+        self.begin_table_write(&u.table)?;
         if self.txn.is_some() {
             if let Some(t) = self.txn.as_mut() {
                 t.note_row_write(u.table.as_bytes())
@@ -1033,7 +1110,7 @@ impl SQL {
                 vec_dels.push(op_old);
             }
         }
-        let mut sk = Sink::new();
+        let mut sk = Sink::for_table(&u.table);
         for (oi, op) in ops.iter().enumerate() {
             let old_k = row_key(&u.table, &op.old_pk)?;
             let new_k = row_key(&u.table, &op.new_pk)?;
@@ -1077,6 +1154,7 @@ impl SQL {
 
     fn exec_delete(&mut self, d: &Delete) -> Result<u64> {
         let schema = self.load_schema(&d.table)?;
+        self.begin_table_write(&d.table)?;
         if self.txn.is_some() {
             if let Some(t) = self.txn.as_mut() {
                 t.note_row_write(d.table.as_bytes())
@@ -1085,7 +1163,7 @@ impl SQL {
         }
         let alias = d.alias.clone().unwrap_or_else(|| d.table.clone());
         let mut rows = self.scan_table(&schema, None, None)?;
-        let mut sk = Sink::new();
+        let mut sk = Sink::for_table(&d.table);
         let vec_cents = self.load_vector_defs(&schema)?;
         let mut n: u64 = 0;
         for row in rows.iter_mut() {
@@ -1270,12 +1348,23 @@ enum WriteOp {
 /// Buffers writes for the active transaction or a local autocommit batch
 /// applied atomically when the statement finishes.
 struct Sink {
+    table: Option<String>,
     ops: Vec<WriteOp>,
 }
 
 impl Sink {
     fn new() -> Sink {
-        Sink { ops: Vec::new() }
+        Sink {
+            table: None,
+            ops: Vec::new(),
+        }
+    }
+
+    fn for_table(table: &str) -> Sink {
+        Sink {
+            table: Some(table.to_string()),
+            ops: Vec::new(),
+        }
     }
 
     fn set(&mut self, k: &[u8], v: &[u8]) {
@@ -1287,20 +1376,27 @@ impl Sink {
     }
 
     fn apply(self, sql: &mut SQL) -> Result<()> {
+        let Sink { table, ops } = self;
         if let Some(t) = sql.txn.as_mut() {
-            for op in self.ops {
-                match op {
-                    WriteOp::Set(k, v) => t.set(&k, &v).map_err(translate_txn_err)?,
-                    WriteOp::Delete(k) => t.delete(&k).map_err(translate_txn_err)?,
+            for op in ops {
+                match (op, table.as_deref()) {
+                    (WriteOp::Set(k, v), Some(tbl)) => t
+                        .set_in_table(tbl.as_bytes(), &k, &v)
+                        .map_err(translate_txn_err)?,
+                    (WriteOp::Set(k, v), None) => t.set(&k, &v).map_err(translate_txn_err)?,
+                    (WriteOp::Delete(k), Some(tbl)) => t
+                        .delete_in_table(tbl.as_bytes(), &k)
+                        .map_err(translate_txn_err)?,
+                    (WriteOp::Delete(k), None) => t.delete(&k).map_err(translate_txn_err)?,
                 }
             }
             return Ok(());
         }
-        if self.ops.is_empty() {
+        if ops.is_empty() {
             return Ok(());
         }
         let mut batch = sql.db.new_batch();
-        for op in self.ops {
+        for op in ops {
             match op {
                 WriteOp::Set(k, v) => {
                     batch.set(&k, &v);
