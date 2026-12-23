@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::batch::Batch;
 use crate::blob::{append_blob_record, decode_blob_handle, read_blob_record_from_data, BlobHandle};
@@ -28,6 +28,7 @@ use crate::keys::{
 };
 use crate::keyspan::{RangeDelStore, RangeKey, RangeKeyStore};
 use crate::lazy_iter::{LazyIterOptions, LazyIterator};
+use crate::locks::{LockError, LockManager, LockMode, LockPoll, LockResource, LockStats, LockWait};
 use crate::manifest::{load_version, FileMeta, FormatMajorVersion, Version, NUM_LEVELS};
 use crate::memtable::MemTable;
 use crate::merge_iter::{MergeIter, OwnedEntry};
@@ -120,7 +121,7 @@ struct DbInner {
     recent_writes: HashMap<Vec<u8>, SequenceNum>,
     active_txns: Vec<ActiveTxn>,
     next_txn_id: u64,
-    row_locks: HashMap<Vec<u8>, u64>,
+    locks: LockManager,
     pending_unique: HashMap<Vec<u8>, PendingUnique>,
     last_range_seq: SequenceNum,
 
@@ -137,6 +138,7 @@ struct DbInner {
 #[derive(Clone)]
 pub struct DB {
     inner: Arc<Mutex<DbInner>>,
+    lock_cv: Arc<Condvar>,
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +158,13 @@ fn decode_internal_borrowed(enc: &[u8]) -> Result<(&[u8], SequenceNum, Kind)> {
 
 fn io_error(e: &std::io::Error) -> Error {
     Error::from_io(e)
+}
+
+fn map_lock_err(err: LockError) -> Error {
+    match err {
+        LockError::Conflict => Error::LockConflict,
+        LockError::Deadlock => Error::Deadlock,
+    }
 }
 
 fn is_missing_error(e: &Error) -> bool {
@@ -2221,7 +2230,7 @@ impl DbInner {
         self.snapshots.clear();
         self.recent_writes.clear();
         self.active_txns.clear();
-        self.row_locks.clear();
+        self.locks = LockManager::new();
         self.pending_unique.clear();
         self.range_dels = RangeDelStore::default();
         self.range_keys = RangeKeyStore::default();
@@ -2234,6 +2243,14 @@ impl DbInner {
         m.live_sst_files = self.version.num_files() as u64;
         m.live_memtable_bytes = self.mem.as_ref().map_or(0, |mem| mem.approx_size() as u64);
         m.pinned_snapshots = self.snapshots.len() as u64;
+        let ls = self.locks.stats();
+        m.lock_waits = ls.waits;
+        m.lock_timeouts = ls.timeouts;
+        m.lock_deadlocks = ls.deadlocks;
+        m.lock_upgrades = ls.upgrades;
+        m.lock_conflict_rejects = ls.conflict_rejects;
+        m.active_locks = ls.active_locks as u64;
+        m.lock_waiters = ls.waiting_transactions as u64;
         m
     }
 
@@ -2473,7 +2490,7 @@ impl DB {
             recent_writes: HashMap::new(),
             active_txns: Vec::new(),
             next_txn_id: 1,
-            row_locks: HashMap::new(),
+            locks: LockManager::new(),
             pending_unique: HashMap::new(),
             last_range_seq: 0,
             replayed_wals: Vec::new(),
@@ -2603,17 +2620,22 @@ impl DB {
         }
         Ok(DB {
             inner: Arc::new(Mutex::new(inner)),
+            lock_cv: Arc::new(Condvar::new()),
         })
     }
 
     /// 持久化脏状态并释放资源；幂等。
     pub fn close(&self) -> Result<()> {
-        self.run(|g| g.close_locked())
+        let res = self.run(|g| g.close_locked());
+        self.lock_cv.notify_all();
+        res
     }
 
     /// 与 [`DB::close`] 相同，并把持久化失败暴露给调用方。
     pub fn close_with_error(&self) -> Result<()> {
-        self.run(|g| g.close_locked())
+        let res = self.run(|g| g.close_locked());
+        self.lock_cv.notify_all();
+        res
     }
 
     /// 持久化所有脏状态但不关闭数据库。
@@ -2880,40 +2902,143 @@ impl DB {
             if let Some(pos) = g.active_txns.iter().position(|t| t.id == id) {
                 g.active_txns.remove(pos);
             }
-            g.row_locks.retain(|_, holder| *holder != id);
+            g.locks.release_all(id);
             g.remove_pends_of_locked(id);
             g.prune_recent_writes_locked();
         });
+        self.lock_cv.notify_all();
     }
 
-    /// 为 id 获取行锁（fail-fast NOWAIT）。
+    /// 为 id 获取行锁（fail-fast NOWAIT，兼容旧接口）。
     pub fn try_lock(&self, key: &[u8], id: u64) -> Result<()> {
+        let resource = LockResource::row(key.to_vec());
         self.run(|g| {
             g.check_open()?;
-            if let Some(holder) = g.row_locks.get(key).copied() {
-                if holder != id && g.txn_live_locked(holder) {
-                    return Err(Error::LockConflict);
-                }
-            }
-            g.row_locks.insert(key.to_vec(), id);
-            Ok(())
+            g.locks
+                .try_acquire(id, &resource, LockMode::Exclusive)
+                .map_err(map_lock_err)
         })
     }
 
-    /// 返回 key 是否被除 id 之外的活跃事务锁定。
-    pub fn locked_by_other(&self, key: &[u8], id: u64) -> bool {
+    /// Return the current lock mode held by `id` on a row key.
+    pub fn held_lock_mode(&self, key: &[u8], id: u64) -> Option<LockMode> {
+        let resource = LockResource::row(key.to_vec());
         self.run_plain(|g| {
-            if g.closed || g.row_locks.is_empty() {
-                return false;
+            if g.closed {
+                None
+            } else {
+                g.locks.held_mode(id, &resource)
             }
-            let Some(holder) = g.row_locks.get(key).copied() else {
-                return false;
-            };
-            if holder == id {
-                return false;
-            }
-            g.txn_live_locked(holder)
         })
+    }
+
+    /// 返回 key 是否被除 id 之外的活跃事务以不兼容模式锁定。
+    pub fn locked_by_other(&self, key: &[u8], id: u64) -> bool {
+        let resource = LockResource::row(key.to_vec());
+        self.run_plain(|g| {
+            if g.closed {
+                return false;
+            }
+            g.locks
+                .conflicts_with_other(&resource, id, LockMode::Exclusive)
+        })
+    }
+
+    /// Acquire a row lock with an explicit mode and wait policy.
+    pub fn acquire_lock(
+        &self,
+        key: &[u8],
+        txn_id: u64,
+        mode: LockMode,
+        wait: LockWait,
+    ) -> Result<()> {
+        self.acquire_resource_lock(&LockResource::row(key.to_vec()), txn_id, mode, wait)
+    }
+
+    /// Acquire a lock on any lock-manager resource (row/table/metadata).
+    pub fn acquire_resource_lock(
+        &self,
+        resource: &LockResource,
+        txn_id: u64,
+        mode: LockMode,
+        wait: LockWait,
+    ) -> Result<()> {
+        let deadline = match wait {
+            LockWait::Timeout(d) => Some(Instant::now() + d),
+            _ => None,
+        };
+        let blocking = !matches!(wait, LockWait::NoWait);
+        let mut g = self.lock_inner();
+        loop {
+            if let Err(err) = g.check_open() {
+                if blocking {
+                    g.locks.cancel_wait(txn_id, resource);
+                }
+                drop(g);
+                self.lock_cv.notify_all();
+                return Err(err);
+            }
+            if blocking && !g.txn_live_locked(txn_id) {
+                g.locks.cancel_wait(txn_id, resource);
+                drop(g);
+                self.lock_cv.notify_all();
+                return Err(Error::TxnClosed);
+            }
+            if !blocking {
+                let res = g
+                    .locks
+                    .try_acquire(txn_id, resource, mode)
+                    .map_err(map_lock_err);
+                drop(g);
+                if res.is_ok() {
+                    self.lock_cv.notify_all();
+                }
+                return res;
+            }
+            match g.locks.begin_wait(txn_id, resource, mode) {
+                LockPoll::Acquired => {
+                    drop(g);
+                    self.lock_cv.notify_all();
+                    return Ok(());
+                }
+                LockPoll::Deadlock => {
+                    drop(g);
+                    self.lock_cv.notify_all();
+                    return Err(Error::Deadlock);
+                }
+                LockPoll::Waiting => {}
+            }
+            g = match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        g.locks.cancel_wait(txn_id, resource);
+                        g.locks.note_timeout();
+                        drop(g);
+                        self.lock_cv.notify_all();
+                        return Err(Error::LockTimeout);
+                    }
+                    let (mut ng, out) = self
+                        .lock_cv
+                        .wait_timeout(g, d - now)
+                        .unwrap_or_else(|p| p.into_inner());
+                    if out.timed_out() {
+                        ng.locks.cancel_wait(txn_id, resource);
+                        ng.locks.note_timeout();
+                        drop(ng);
+                        self.lock_cv.notify_all();
+                        return Err(Error::LockTimeout);
+                    }
+                    ng
+                }
+                None => self.lock_cv.wait(g).unwrap_or_else(|p| p.into_inner()),
+            };
+        }
+    }
+
+    /// Snapshot of lock manager gauges/counters.
+    pub fn lock_stats(&self) -> LockStats {
+        self.run_plain(|g| g.locks.stats())
     }
 
     /// 在相同唯一前缀被其他活跃事务占用时返回 `Error::LockConflict`。

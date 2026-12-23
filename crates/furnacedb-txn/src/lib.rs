@@ -27,9 +27,13 @@ pub enum Error {
     /// The transaction has already committed or rolled back.
     /// 对应 Go: `ErrTxnClosed`.
     TxnClosed,
-    /// A row lock or pending unique claim is held by another live transaction.
-    /// 对应 Go: `ErrLockConflict`.
+    /// A row/resource lock or pending unique claim is held by another live
+    /// transaction. 对应 Go: `ErrLockConflict`.
     LockConflict,
+    /// Waiting for a lock exceeded the requested timeout.
+    LockTimeout,
+    /// Waiting for a lock would create a deadlock cycle.
+    Deadlock,
     /// A row write was recorded for a table whose schema was never observed via
     /// [`Txn::note_schema`]. 对应 Go: `ErrSchemaUntracked`.
     SchemaUntracked,
@@ -51,6 +55,8 @@ impl fmt::Display for Error {
             Error::WriteConflict => f.write_str("furnacedb: write conflict"),
             Error::TxnClosed => f.write_str("furnacedb: transaction closed"),
             Error::LockConflict => f.write_str("furnacedb: lock conflict"),
+            Error::LockTimeout => f.write_str("furnacedb: lock wait timeout"),
+            Error::Deadlock => f.write_str("furnacedb: deadlock detected"),
             Error::SchemaUntracked => f.write_str("furnacedb: schema untracked"),
             Error::DuplicateSavepoint => f.write_str("furnacedb: duplicate savepoint"),
             Error::NoSuchSavepoint => f.write_str("furnacedb: no such savepoint"),
@@ -232,17 +238,46 @@ impl Txn {
         Ok(())
     }
 
-    /// Acquire a row lock (fail-fast NOWAIT). Returns [`Error::LockConflict`]
-    /// when another live transaction holds the lock.
+    /// Acquire a row lock with an explicit mode and wait policy.
+    ///
+    /// `NoWait` fails immediately with [`Error::LockConflict`]; `Timeout`
+    /// returns [`Error::LockTimeout`] after the deadline; `Forever` blocks
+    /// until granted, cancelled, closed, or a deadlock cycle is detected
+    /// ([`Error::Deadlock`]).
+    pub fn lock_mode(&mut self, key: &[u8], mode: kv::LockMode, wait: kv::LockWait) -> Result<()> {
+        self.check_active()?;
+        self.db
+            .acquire_lock(key, self.id, mode, wait)
+            .map_err(map_kv_lock_error)
+    }
+
+    /// Acquire an exclusive row lock (fail-fast NOWAIT). Returns
+    /// [`Error::LockConflict`] when another live transaction holds an
+    /// incompatible lock.
     ///
     /// 对应 Go: `Txn.Lock`.
     pub fn lock(&mut self, key: &[u8]) -> Result<()> {
-        self.check_active()?;
-        match self.db.try_lock(key, self.id) {
-            Ok(()) => Ok(()),
-            Err(kv::Error::LockConflict) => Err(Error::LockConflict),
-            Err(err) => Err(Error::from(err)),
-        }
+        self.lock_mode(key, kv::LockMode::Exclusive, kv::LockWait::NoWait)
+    }
+
+    /// Return the lock mode currently held by this transaction on `key`.
+    pub fn held_lock_mode(&self, key: &[u8]) -> Option<kv::LockMode> {
+        self.db.held_lock_mode(key, self.id)
+    }
+
+    /// Acquire a shared (S) row lock fail-fast NOWAIT.
+    pub fn lock_shared(&mut self, key: &[u8]) -> Result<()> {
+        self.lock_mode(key, kv::LockMode::Shared, kv::LockWait::NoWait)
+    }
+
+    /// Acquire an exclusive row lock using an explicit wait policy.
+    pub fn lock_exclusive(&mut self, key: &[u8], wait: kv::LockWait) -> Result<()> {
+        self.lock_mode(key, kv::LockMode::Exclusive, wait)
+    }
+
+    /// Acquire a shared row lock using an explicit wait policy.
+    pub fn lock_shared_wait(&mut self, key: &[u8], wait: kv::LockWait) -> Result<()> {
+        self.lock_mode(key, kv::LockMode::Shared, wait)
     }
 
     /// Buffer a SET write. Visible only inside this transaction until commit.
@@ -545,9 +580,7 @@ impl Txn {
         self.check_active()?;
         match self.db.claim_unique(prefix, self.id, self.ops.len()) {
             Ok(()) => Ok(()),
-            Err(kv::Error::LockConflict) => Err(Error::LockConflict),
-            Err(kv::Error::UniqueConflict) => Err(Error::Kv(kv::Error::UniqueConflict)),
-            Err(err) => Err(Error::Kv(err)),
+            Err(err) => Err(map_kv_lock_error(err)),
         }
     }
 
@@ -679,6 +712,16 @@ impl Drop for Txn {
 /// 对应 Go: `Begin`.
 pub fn begin(db: &kv::DB) -> Result<Txn> {
     Txn::begin(db)
+}
+
+fn map_kv_lock_error(err: kv::Error) -> Error {
+    match err {
+        kv::Error::LockConflict => Error::LockConflict,
+        kv::Error::LockTimeout => Error::LockTimeout,
+        kv::Error::Deadlock => Error::Deadlock,
+        kv::Error::UniqueConflict => Error::Kv(kv::Error::UniqueConflict),
+        other => Error::Kv(other),
+    }
 }
 
 fn snapshot_seq(snap: &kv::Snapshot) -> kv::SequenceNum {
@@ -1384,5 +1427,113 @@ mod tests {
             assert_eq!(db.get(b"race").unwrap().as_slice(), expected);
             assert_eq!(db.get_metrics().pinned_snapshots, 0);
         }
+    }
+
+    #[test]
+    fn txn_shared_exclusive_locks_and_upgrade() {
+        let db = open_test_db();
+        let mut t1 = Txn::begin(&db).unwrap();
+        let mut t2 = Txn::begin(&db).unwrap();
+        let mut t3 = Txn::begin(&db).unwrap();
+
+        t1.lock_shared(b"k").unwrap();
+        t2.lock_shared(b"k").unwrap();
+        assert_eq!(t3.lock(b"k"), Err(Error::LockConflict));
+        assert_eq!(t1.lock(b"k"), Err(Error::LockConflict));
+        // Another shared holder conflicts with an implicit X write check.
+        assert_eq!(t1.set(b"k", b"v"), Err(Error::LockConflict));
+
+        t2.rollback();
+        // With the other S holder gone, t1 upgrades S -> X.
+        t1.lock(b"k").unwrap();
+        assert_eq!(t1.held_lock_mode(b"k"), Some(kv::LockMode::Exclusive));
+        assert_eq!(t3.lock_shared(b"k"), Err(Error::LockConflict));
+        t1.lock_shared(b"k").unwrap(); // X already covers S
+        t1.rollback();
+
+        t3.lock_shared(b"k").unwrap();
+        let st = db.lock_stats();
+        assert_eq!(st.active_locks, 1);
+        assert_eq!(st.upgrades, 1);
+        assert_eq!(st.conflict_rejects, 3);
+    }
+
+    #[test]
+    fn txn_lock_wait_wakes_on_release_and_timeout_is_clean() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let db = open_test_db();
+        let mut t1 = Txn::begin(&db).unwrap();
+        t1.lock(b"k").unwrap();
+
+        // Timeout path: no waiter left, exact timeout error and metric.
+        let mut t2 = Txn::begin(&db).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            t2.lock_exclusive(b"k", kv::LockWait::Timeout(Duration::from_millis(30))),
+            Err(Error::LockTimeout)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert_eq!(db.lock_stats().waiting_transactions, 0);
+        assert_eq!(db.lock_stats().timeouts, 1);
+        assert_eq!(db.get_metrics().lock_timeouts, 1);
+
+        // Blocking path: a waiter wakes when the holder rolls back.
+        let handle = db.db.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut t3 = Txn::begin(&handle).unwrap();
+            let res = t3.lock_exclusive(b"k", kv::LockWait::Forever);
+            tx.send(res).unwrap();
+            t3.rollback();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.lock_stats().waiting_transactions != 1 {
+            assert!(Instant::now() < deadline, "waiter was not enqueued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t1.rollback();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        thread.join().unwrap();
+        let st = db.lock_stats();
+        assert_eq!(st.waiting_transactions, 0);
+        assert_eq!(st.active_locks, 0);
+        assert!(st.waits >= 1);
+    }
+
+    #[test]
+    fn txn_lock_deadlock_detected_via_wait_for_graph() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let db = open_test_db();
+        let mut t1 = Txn::begin(&db).unwrap();
+        let mut t2 = Txn::begin(&db).unwrap();
+        t1.lock(b"a").unwrap();
+        t2.lock(b"b").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let res = t2.lock_exclusive(b"a", kv::LockWait::Forever);
+            tx.send(res).unwrap();
+            t2.rollback();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.lock_stats().waiting_transactions != 1 {
+            assert!(Instant::now() < deadline, "t2 did not wait on a");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // T1 waiting on b (held by T2) would form T1 -> T2 -> T1.
+        assert_eq!(
+            t1.lock_exclusive(b"b", kv::LockWait::Forever),
+            Err(Error::Deadlock)
+        );
+        assert_eq!(db.lock_stats().deadlocks, 1);
+        assert_eq!(db.get_metrics().lock_deadlocks, 1);
+        t1.rollback();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        thread.join().unwrap();
+        assert_eq!(db.lock_stats().active_locks, 0);
     }
 }

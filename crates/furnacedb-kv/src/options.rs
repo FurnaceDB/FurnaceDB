@@ -272,6 +272,13 @@ pub struct Metrics {
     pub pinned_snapshots: u64,
     pub vec_index_scans: u64,
     pub vec_candidates: u64,
+    pub lock_waits: u64,
+    pub lock_timeouts: u64,
+    pub lock_deadlocks: u64,
+    pub lock_upgrades: u64,
+    pub lock_conflict_rejects: u64,
+    pub active_locks: u64,
+    pub lock_waiters: u64,
 }
 
 /// Pinned read timestamp; releases automatically on drop if a hook was

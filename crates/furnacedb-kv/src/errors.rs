@@ -34,8 +34,12 @@ pub enum Error {
     CompressionFailed,
     /// Paged scan was given `limit == 0`.
     BadLimit,
-    /// Row lock is held by another active transaction.
+    /// Row or resource lock is held by another active transaction.
     LockConflict,
+    /// Lock wait exceeded its timeout.
+    LockTimeout,
+    /// Waiting for lock would create a deadlock cycle in the wait-for graph.
+    Deadlock,
     /// Unique-index prefix is occupied by another pending transaction.
     UniqueConflict,
     /// Transaction has already committed or rolled back.
@@ -109,6 +113,8 @@ impl fmt::Display for Error {
             Error::CompressionFailed => f.write_str("furnacedb: compression failed"),
             Error::BadLimit => f.write_str("furnacedb: bad limit"),
             Error::LockConflict => f.write_str("furnacedb: lock conflict"),
+            Error::LockTimeout => f.write_str("furnacedb: lock wait timeout"),
+            Error::Deadlock => f.write_str("furnacedb: deadlock detected"),
             Error::UniqueConflict => f.write_str("furnacedb: unique pending conflict"),
             Error::TxnClosed => f.write_str("furnacedb: transaction closed"),
             Error::Unsupported => f.write_str("furnacedb: unsupported"),
