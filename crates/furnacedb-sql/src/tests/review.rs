@@ -529,3 +529,186 @@ fn sql_serializable_read_key_and_missing_reads_conflict() {
     t2.db.set(b"empty-pfx/1", b"v").unwrap();
     expect_exec_err(&mut s2, "COMMIT;", Error::WriteConflict);
 }
+
+#[test]
+fn sql_select_lock_clause_parser() {
+    let lock = |src: &str| -> SelectLock {
+        let parsed = parse(src).unwrap_or_else(|e| panic!("parse({src:?}): {e}"));
+        let Stmt::Select(sel) = parsed.stmt else {
+            panic!("not a SELECT: {src:?}");
+        };
+        assert!(sel.for_update);
+        sel.lock.expect("lock clause")
+    };
+    assert_eq!(
+        lock("SELECT a FROM t FOR UPDATE;"),
+        SelectLock {
+            strength: SelectLockStrength::Update,
+            wait: SelectLockWait::NoWait,
+        }
+    );
+    assert_eq!(
+        lock("SELECT a FROM t FOR SHARE;"),
+        SelectLock {
+            strength: SelectLockStrength::Share,
+            wait: SelectLockWait::NoWait,
+        }
+    );
+    assert_eq!(
+        lock("SELECT a FROM t FOR UPDATE NOWAIT;"),
+        SelectLock {
+            strength: SelectLockStrength::Update,
+            wait: SelectLockWait::NoWait,
+        }
+    );
+    assert_eq!(
+        lock("SELECT a FROM t FOR SHARE SKIP LOCKED;"),
+        SelectLock {
+            strength: SelectLockStrength::Share,
+            wait: SelectLockWait::SkipLocked,
+        }
+    );
+    assert_eq!(
+        lock("SELECT a FROM t FOR UPDATE WAIT 25;"),
+        SelectLock {
+            strength: SelectLockStrength::Update,
+            wait: SelectLockWait::TimeoutMillis(25),
+        }
+    );
+    assert_eq!(
+        lock("SELECT a FROM t FOR SHARE WAIT FOREVER;"),
+        SelectLock {
+            strength: SelectLockStrength::Share,
+            wait: SelectLockWait::Forever,
+        }
+    );
+    let Stmt::Select(plain) = parse("SELECT a FROM t;").unwrap().stmt else {
+        panic!();
+    };
+    assert!(!plain.for_update);
+    assert!(plain.lock.is_none());
+    assert_eq!(
+        parse("SELECT a FROM t FOR DELETE;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+    assert_eq!(
+        parse("SELECT a FROM t FOR UPDATE SKIP;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+    assert_eq!(
+        parse("SELECT a FROM t FOR UPDATE WAIT -1;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+}
+
+#[test]
+fn sql_for_share_shared_locks_and_upgrade() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut setup, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+
+    expect_query_err(
+        &mut s1,
+        "SELECT v FROM t WHERE id = 1 FOR SHARE;",
+        Error::NoTransaction,
+    );
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_query(&mut s1, "SELECT v FROM t WHERE id = 1 FOR SHARE;", &["10"]);
+    // Shared readers coexist.
+    expect_query(&mut s2, "SELECT v FROM t WHERE id = 1 FOR SHARE;", &["10"]);
+    // Upgrading to X fails while the other S holder remains.
+    expect_query_err(
+        &mut s2,
+        "SELECT v FROM t WHERE id = 1 FOR UPDATE;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+
+    // Once the other S holder rolls back, s1 upgrades S->X on write and commits.
+    expect_exec(&mut s1, "UPDATE t SET v = 11 WHERE id = 1;", 1);
+    expect_exec(&mut s1, "COMMIT;", 0);
+
+    // A shared reader now sees the committed value.
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_query(&mut s2, "SELECT v FROM t WHERE id = 1 FOR SHARE;", &["11"]);
+    // Exclusive readers conflict with the shared lock and NOWAIT reports immediately.
+    let mut s3 = SQL::new(t.db.clone());
+    expect_exec(&mut s3, "BEGIN;", 0);
+    expect_query_err(
+        &mut s3,
+        "SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT;",
+        Error::LockConflict,
+    );
+    // A writer also conflicts with the shared lock.
+    expect_exec_err(
+        &mut s3,
+        "UPDATE t SET v = 99 WHERE id = 1;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s3, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_query_err(
+        &mut s3,
+        "SELECT v FROM t WHERE id = 1 FOR SHARE;",
+        Error::NoTransaction,
+    );
+}
+
+#[test]
+fn sql_lock_wait_timeout_and_skip_locked() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(
+        &mut setup,
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);",
+        3,
+    );
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_query(&mut s1, "SELECT v FROM t WHERE id = 1 FOR UPDATE;", &["10"]);
+
+    // WAIT ms times out, leaves no waiter, and maps to SQL LockTimeout.
+    let started = std::time::Instant::now();
+    expect_query_err(
+        &mut s2,
+        "SELECT v FROM t WHERE id = 1 FOR UPDATE WAIT 25;",
+        Error::LockTimeout,
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(15));
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+
+    // SKIP LOCKED omits the locked row and returns the other rows.
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_query(
+        &mut s2,
+        "SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED;",
+        &["2", "3"],
+    );
+    expect_exec(&mut s2, "COMMIT;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_query(&mut setup, "SELECT id FROM t ORDER BY id;", &["1", "2", "3"]);
+
+    // Restrictions apply to FOR SHARE too.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_query_err(
+        &mut s1,
+        "SELECT COUNT(*) FROM t FOR SHARE;",
+        Error::ForUpdateUnsupported,
+    );
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+}
