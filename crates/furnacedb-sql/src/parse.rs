@@ -205,6 +205,35 @@ pub struct OrderItem {
     pub desc: bool,
 }
 
+/// Row-lock strength requested by a `FOR UPDATE` / `FOR SHARE` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectLockStrength {
+    /// Exclusive write lock (`FOR UPDATE`).
+    Update,
+    /// Shared read lock (`FOR SHARE`).
+    Share,
+}
+
+/// Wait policy attached to a `SELECT ... FOR ...` lock clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectLockWait {
+    /// Default fail-fast behavior (`NOWAIT`).
+    NoWait,
+    /// Wait until the lock is granted (`WAIT FOREVER`).
+    Forever,
+    /// Wait up to the given number of milliseconds (`WAIT n`).
+    TimeoutMillis(u64),
+    /// Skip rows whose lock cannot be acquired immediately (`SKIP LOCKED`).
+    SkipLocked,
+}
+
+/// Parsed `FOR UPDATE` / `FOR SHARE` row-lock clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectLock {
+    pub strength: SelectLockStrength,
+    pub wait: SelectLockWait,
+}
+
 /// A full `SELECT` statement (also the source of `INSERT .. SELECT`).
 ///
 /// 对应 Go: `Select`.
@@ -219,7 +248,10 @@ pub struct Select {
     pub order_by: Vec<OrderItem>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// True when any locking clause (`FOR UPDATE` or `FOR SHARE`) is present.
     pub for_update: bool,
+    /// Explicit row-lock clause details.
+    pub lock: Option<SelectLock>,
 }
 
 /// `CREATE TABLE [IF NOT EXISTS] Name (Cols...)`.
@@ -1152,11 +1184,36 @@ impl<'a> Parser<'a> {
         } else if self.eat(TokenKind::KwOffset) {
             offset = Some(self.parse_limit_int()?);
         }
-        let mut for_update = false;
+        let mut lock: Option<SelectLock> = None;
         if self.eat(TokenKind::KwFor) {
-            self.expect(TokenKind::KwUpdate)?;
-            for_update = true;
+            let strength = if self.eat(TokenKind::KwUpdate) {
+                SelectLockStrength::Update
+            } else if self.eat_word("share") {
+                SelectLockStrength::Share
+            } else {
+                return Err(Error::UnexpectedToken);
+            };
+            let wait = if self.eat_word("nowait") {
+                SelectLockWait::NoWait
+            } else if self.eat_word("skip") {
+                if !self.eat_word("locked") {
+                    return Err(Error::UnexpectedToken);
+                }
+                SelectLockWait::SkipLocked
+            } else if self.eat_word("wait") {
+                if self.eat_word("forever") {
+                    SelectLockWait::Forever
+                } else {
+                    let t = self.expect(TokenKind::Integer)?;
+                    let ms = t.span.parse::<u64>().map_err(|_| Error::BadLiteral)?;
+                    SelectLockWait::TimeoutMillis(ms)
+                }
+            } else {
+                SelectLockWait::NoWait
+            };
+            lock = Some(SelectLock { strength, wait });
         }
+        let for_update = lock.is_some();
         Ok(Select {
             distinct,
             items,
@@ -1168,6 +1225,7 @@ impl<'a> Parser<'a> {
             limit,
             offset,
             for_update,
+            lock,
         })
     }
 

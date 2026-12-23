@@ -27,7 +27,7 @@
 | 没有等待图 | 两个事务交叉等锁会永久卡住 | `LockManager::wait_for` + `would_cycle` 深度优先检测 |
 | 锁状态不可观测 | 无法知道等待数、超时数和死锁数 | `LockStats` + `Metrics.lock_*` 累计/实时指标 |
 
-表级/元数据自动加锁与 SQL 锁语法会在后续独立维度中接入；本层先把可复用的锁语义与并发原语打稳。
+表级/元数据自动加锁与范围锁在后续维度接入；SQL 锁子句已接入同一 `LockManager`。
 
 ## 3 怎么做
 
@@ -109,7 +109,8 @@ release_all(txn) / cancel_wait:
 ## 5 在本仓库的演进
 
 - **旧行锁**：`DB.row_locks: HashMap<key, txn_id>` + `try_lock`/`locked_by_other` 只支持排他 NOWAIT，SQL `SELECT ... FOR UPDATE` 通过 `Txn::lock` 使用它，等待只能靠应用重试。
-- **锁管理器 `e0e82de`**：新增独立模块 `furnacedb-kv::locks`，引入六种锁模式、资源层级键、FIFO 等待队列、`Condvar` 超时等待、wait-for 死锁检测、锁生命周期释放与指标；`Txn` 增加共享/阻塞/超时接口，旧 `try_lock`/`Txn::lock` 语义保持不变。后续维度可复用同一锁表实现 SQL 锁语法、表/元数据锁与范围锁。
+- **锁管理器 `e0e82de`**：新增独立模块 `furnacedb-kv::locks`，引入六种锁模式、资源层级键、FIFO 等待队列、`Condvar` 超时等待、wait-for 死锁检测、锁生命周期释放与指标；`Txn` 增加共享/阻塞/超时接口，旧 `try_lock`/`Txn::lock` 语义保持不变。
+- **SQL 锁子句 `84e7d5c`**：`FOR SHARE`/`FOR UPDATE` 接入 S/X 模式与 `NOWAIT`/`WAIT n`/`WAIT FOREVER`/`SKIP LOCKED`；共享锁写入时升级 X。
 
 ## 6 动手玩
 
@@ -123,6 +124,10 @@ cargo test -p furnacedb-kv --lib locks::tests::lock_manager_wait_queue_and_deadl
 cargo test -p furnacedb-txn --lib txn_shared_exclusive_locks_and_upgrade
 cargo test -p furnacedb-txn --lib txn_lock_wait_wakes_on_release_and_timeout_is_clean
 cargo test -p furnacedb-txn --lib txn_lock_deadlock_detected_via_wait_for_graph
+# SQL 锁子句
+cargo test -p furnacedb-sql --lib sql_select_lock_clause_parser
+cargo test -p furnacedb-sql --lib sql_for_share_shared_locks_and_upgrade
+cargo test -p furnacedb-sql --lib sql_lock_wait_timeout_and_skip_locked
 ```
 
 小实验（两个事务等待和死锁）：
@@ -156,5 +161,5 @@ assert_eq!(db.lock_stats().deadlocks, 1);
 
 - **误区“锁冲突一定等于错误”**：默认 `Txn::lock`/`try_lock` 仍是 NOWAIT 保持兼容；需要排队时显式用 `LockWait::Timeout`/`Forever`，超时返回 `LockTimeout`，死锁返回 `Deadlock`。
 - **误区“锁表持久化在磁盘上”**：所有锁与等待队列都是进程内易失状态，进程崩溃/重启自动丢失；锁不是跨进程文件锁，也没有 lease/fencing。
-- **边界**：一个事务同时只发起一次阻塞等待（`Txn` 由单线程独占使用）；`LockResource::Table/Metadata` 已提供数据结构，但表级/元数据自动加锁与 SQL 语法不在本层，由后续独立特性接入。等待队列 fairness 是严格 FIFO；`LockMode::Update` 已支持兼容/升级，SQL 语法同样留待后续维度。
-- **延伸阅读**：[MVCC 事务数据结构](../.data-structures/lock-manager.md)、[快照隔离](txn-si.md)、[设计手记](../.commit/e0e82de-lock-manager-core.md)。
+- **边界**：一个事务同时只发起一次阻塞等待（`Txn` 由单线程独占使用）；`LockResource::Table/Metadata` 已提供数据结构，表级/元数据自动加锁与范围锁在后续维度接入。等待队列 fairness 是严格 FIFO；`LockMode::Update` 已支持兼容/升级，SQL 语法同样留待后续维度。
+- **延伸阅读**：[MVCC 事务数据结构](../.data-structures/lock-manager.md)、[快照隔离](txn-si.md)、[核心设计手记](../.commit/e0e82de-lock-manager-core.md)、[SQL 锁子句手记](../.commit/84e7d5c-sql-lock-clauses.md)。

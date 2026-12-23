@@ -238,6 +238,18 @@ impl Txn {
         Ok(())
     }
 
+    /// If this transaction already holds a weaker lock on `key`, upgrade it
+    /// to X before buffering a write. Transactions without an explicit lock
+    /// keep the historical optimistic-write behavior.
+    fn upgrade_lock_for_write(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(mode) = self.db.held_lock_mode(key, self.id) {
+            if !mode.covers(kv::LockMode::Exclusive) {
+                self.lock_mode(key, kv::LockMode::Exclusive, kv::LockWait::NoWait)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Acquire a row lock with an explicit mode and wait policy.
     ///
     /// `NoWait` fails immediately with [`Error::LockConflict`]; `Timeout`
@@ -287,6 +299,7 @@ impl Txn {
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_active()?;
         self.check_write_lock(key)?;
+        self.upgrade_lock_for_write(key)?;
         self.ops.push(PointOp::Set {
             key: key.to_vec(),
             value: value.to_vec(),
@@ -305,6 +318,7 @@ impl Txn {
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         self.check_active()?;
         self.check_write_lock(key)?;
+        self.upgrade_lock_for_write(key)?;
         self.ops.push(PointOp::Delete { key: key.to_vec() });
         let m = self.mirror_for(key);
         m.base = None;
@@ -321,6 +335,7 @@ impl Txn {
     pub fn merge(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_active()?;
         self.check_write_lock(key)?;
+        self.upgrade_lock_for_write(key)?;
         self.ops.push(PointOp::Merge {
             key: key.to_vec(),
             value: value.to_vec(),
