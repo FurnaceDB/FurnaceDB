@@ -44,8 +44,8 @@ pub use lex::{ascii_equal_fold, decode_blob, lex, unescape_text, Token, TokenKin
 pub use parse::{
     parse, parse_one, AggExpr, AggFunc, BinOp, ColDef, ColType, ColumnRef, CreateIndex,
     CreateTable, CreateVectorIndex, Delete, DropIndex, DropTable, Explain, Expr, FuncCall, Insert,
-    Join, Literal, OrderItem, Parsed, Reindex, Select, SelectItem, SelectLock, SelectLockStrength,
-    SelectLockWait, SetClause, Stmt, TableRef, UnOp, Update,
+    Join, Literal, LockTable, OrderItem, Parsed, Reindex, Select, SelectItem, SelectLock,
+    SelectLockStrength, SelectLockWait, SetClause, Stmt, TableLockMode, TableRef, UnOp, Update,
 };
 pub use scope::{merge_scopes, rescope_alias, resolve_col, Binding, Scope};
 pub use value::{

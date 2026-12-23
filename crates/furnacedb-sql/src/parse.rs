@@ -234,6 +234,32 @@ pub struct SelectLock {
     pub wait: SelectLockWait,
 }
 
+/// Table-level lock strength for `LOCK TABLE ... IN ... MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableLockMode {
+    Share,
+    Exclusive,
+}
+
+/// Parsed `LOCK TABLE name IN {SHARE|EXCLUSIVE} MODE [wait]` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockTable {
+    pub table: String,
+    pub mode: TableLockMode,
+    pub wait: SelectLockWait,
+}
+
+/// Convert an AST wait policy into the KV lock manager wait policy.
+pub(crate) fn kv_lock_wait(wait: SelectLockWait) -> furnacedb_kv::LockWait {
+    match wait {
+        SelectLockWait::NoWait | SelectLockWait::SkipLocked => furnacedb_kv::LockWait::NoWait,
+        SelectLockWait::Forever => furnacedb_kv::LockWait::Forever,
+        SelectLockWait::TimeoutMillis(ms) => {
+            furnacedb_kv::LockWait::Timeout(std::time::Duration::from_millis(ms))
+        }
+    }
+}
+
 /// A full `SELECT` statement (also the source of `INSERT .. SELECT`).
 ///
 /// 对应 Go: `Select`.
@@ -383,6 +409,7 @@ pub enum Stmt {
     BeginSerializable,
     Commit,
     Rollback,
+    LockTable(LockTable),
     Savepoint(String),
     RollbackTo(String),
     ReleaseSp(String),
@@ -472,6 +499,9 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
         let t = self.peek();
+        if t.kind == TokenKind::Ident && !t.quoted && ascii_equal_fold(&t.span, "lock") {
+            return self.parse_lock_table();
+        }
         match t.kind {
             TokenKind::KwCreate => {
                 // CREATE [UNIQUE] INDEX ... vs CREATE TABLE ...
@@ -1193,24 +1223,7 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(Error::UnexpectedToken);
             };
-            let wait = if self.eat_word("nowait") {
-                SelectLockWait::NoWait
-            } else if self.eat_word("skip") {
-                if !self.eat_word("locked") {
-                    return Err(Error::UnexpectedToken);
-                }
-                SelectLockWait::SkipLocked
-            } else if self.eat_word("wait") {
-                if self.eat_word("forever") {
-                    SelectLockWait::Forever
-                } else {
-                    let t = self.expect(TokenKind::Integer)?;
-                    let ms = t.span.parse::<u64>().map_err(|_| Error::BadLiteral)?;
-                    SelectLockWait::TimeoutMillis(ms)
-                }
-            } else {
-                SelectLockWait::NoWait
-            };
+            let wait = self.parse_lock_wait()?;
             lock = Some(SelectLock { strength, wait });
         }
         let for_update = lock.is_some();
@@ -1227,6 +1240,48 @@ impl<'a> Parser<'a> {
             for_update,
             lock,
         })
+    }
+
+    fn parse_lock_wait(&mut self) -> Result<SelectLockWait> {
+        if self.eat_word("nowait") {
+            Ok(SelectLockWait::NoWait)
+        } else if self.eat_word("skip") {
+            if !self.eat_word("locked") {
+                return Err(Error::UnexpectedToken);
+            }
+            Ok(SelectLockWait::SkipLocked)
+        } else if self.eat_word("wait") {
+            if self.eat_word("forever") {
+                Ok(SelectLockWait::Forever)
+            } else {
+                let t = self.expect(TokenKind::Integer)?;
+                let ms = t.span.parse::<u64>().map_err(|_| Error::BadLiteral)?;
+                Ok(SelectLockWait::TimeoutMillis(ms))
+            }
+        } else {
+            Ok(SelectLockWait::NoWait)
+        }
+    }
+
+    fn parse_lock_table(&mut self) -> Result<Stmt> {
+        self.next(); // LOCK
+        if !self.eat(TokenKind::KwTable) {
+            return Err(Error::UnexpectedToken);
+        }
+        let table = self.parse_ident()?;
+        self.eat(TokenKind::KwIn);
+        let mode = if self.eat_word("share") {
+            TableLockMode::Share
+        } else if self.eat_word("exclusive") {
+            TableLockMode::Exclusive
+        } else {
+            return Err(Error::UnexpectedToken);
+        };
+        if !self.eat_word("mode") {
+            return Err(Error::UnexpectedToken);
+        }
+        let wait = self.parse_lock_wait()?;
+        Ok(Stmt::LockTable(LockTable { table, mode, wait }))
     }
 
     fn parse_limit_int(&mut self) -> Result<i64> {
