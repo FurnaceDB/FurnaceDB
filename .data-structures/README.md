@@ -50,7 +50,7 @@
 | 20 | [Raft 持久化](raft-persist.md) | 任期投票/日志/快照/选民表/发送队列（防失忆档案） | 写 O(payload)；查询 O(1) | `crates/furnacedb-raft/src/persist.rs:HardState/Snapshot/save_*/load_*`、`net.rs:SendQueue` | 随 Raft |
 | 21 | [复制状态](replication.md) | 主备/链式/同步回执 + 代际围栏（多仓库送货单） | 写 O(节点数) 消息；围栏 O(1) | `crates/furnacedb-replication/src/{repl_core,chain,primary_backup,replication}.rs` | 随 Raft |
 | 22 | [一致性哈希环](ring.md) | 格号→格主/偏好列表；搬家三段式；hinted handoff | 查格 O(1)；搬家 O(P)；quorum O(1) | `crates/furnacedb-replication/src/ring.rs:Ring/Move/Quorum`、`hints.rs` | 随 Raft |
-| 23 | [锁管理器](lock-manager.md) | 锁模式表 + FIFO 等待队列 + wait-for 死锁图（阅览室桌牌与小票） | 立即获取 O(holders+waiters)；死锁检查 O(V+E) | `crates/furnacedb-kv/src/locks.rs:LockManager/LockMode`、`db.rs:DB::acquire_resource_lock`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode` | 随事务 |
+| 23 | [锁管理器](lock-manager.md) | 锁模式表 + FIFO 等待队列 + wait-for 死锁图（阅览室桌牌与小票） | 立即获取 O(holders+waiters)；死锁检查 O(V+E) | `crates/furnacedb-kv/src/locks.rs:LockManager/LockMode/LockResource`、`db.rs:DB::acquire_resource_lock`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode/lock_table_row/lock_metadata` | 随事务 |
 
 ## 三条学习路线
 
@@ -102,7 +102,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 454 个单元/集成测试全绿。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 458 个单元/集成测试全绿。
 - **设计手记**：`../.commit/` 记录从 Zig 到 Rust 的设计取舍、格式兼容修复与各功能点验证；阅读源码时以当前 Rust 符号为准。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)
