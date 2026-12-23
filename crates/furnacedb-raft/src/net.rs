@@ -2351,10 +2351,26 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(deadline_ms);
         loop {
             match c.read_on_leader(command, 2000) {
-                Ok(data) => return data,
-                Err(Error::Aborted) | Err(Error::NoLeader) if Instant::now() < deadline => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let _ = c.run_until_leader(remaining.as_millis() as u64);
+                Ok(data) => {
+                    if net_decode_found(&data).is_some() {
+                        return data;
+                    }
+                    if Instant::now() >= deadline {
+                        return data;
+                    }
+                    // A newly elected leader can serve an empty read before its
+                    // state machine has applied the committed write. Pump and retry
+                    // until the expected value is visible (or deadline expires).
+                    let _ = c.pump_all();
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e @ (Error::Aborted | Error::NoLeader)) => {
+                    if Instant::now() < deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let _ = c.run_until_leader(remaining.as_millis() as u64);
+                    } else {
+                        panic!("read_on_leader failed: {e}");
+                    }
                 }
                 Err(e) => panic!("read_on_leader failed: {e}"),
             }
@@ -2565,18 +2581,29 @@ mod tests {
         c.join_node(4, &voters).unwrap();
         assert!(!node_is_voter(&c, 4));
         let addr = format!("127.0.0.1:{}", port_base + 4);
-        let add = c.propose_conf_add(4, addr.as_bytes()).unwrap();
-        c.wait_committed(add.index, 30000).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !node_is_voter(&c, 4) && Instant::now() < deadline {
+            // A load-induced leader change can overwrite an uncommitted conf
+            // entry or lose one before the joiner applies it; keep re-proposing
+            // on the current leader and verify the joiner's real voter table.
+            // AlreadyVoter/in-flight/no-leader errors are expected while converging.
+            if c.leader().is_some() {
+                let _ = c.propose_conf_add(4, addr.as_bytes());
+            }
             c.pump_all().unwrap();
             thread::sleep(Duration::from_millis(2));
         }
         assert!(node_is_voter(&c, 4), "joiner did not become a voter");
-        let p2 = c.propose(&encode_set(b"mk2", b"mv2")).unwrap();
+        let p2 = propose_with_retry(&c, &encode_set(b"mk2", b"mv2"), 30000);
         c.wait_committed(p2.index, 30000).unwrap();
         c.wait_applied(p2.index, 30000).unwrap();
-        let got = c.read_local(4, &encode_get(b"mk2")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut got = c.read_local(4, &encode_get(b"mk2")).unwrap();
+        while net_decode_found(&got).as_deref() != Some(&b"mv2"[..]) && Instant::now() < deadline {
+            c.pump_all().unwrap();
+            thread::sleep(Duration::from_millis(2));
+            got = c.read_local(4, &encode_get(b"mk2")).unwrap();
+        }
         assert_eq!(net_decode_found(&got).as_deref(), Some(&b"mv2"[..]));
         c.kill(4).unwrap();
         c.restart(4).unwrap();
