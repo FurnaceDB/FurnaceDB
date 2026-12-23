@@ -45,7 +45,7 @@ ResourceState {
   holders: HashMap<u64, LockMode>,
   waiters: VecDeque<Waiter { txn, mode, _seq }>,
 }
-LockResource = Row(Vec<u8>) | Table(Vec<u8>) | TableRow { table, key } | Metadata(Vec<u8>)
+LockResource = Row(Vec<u8>) | Table(Vec<u8>) | TableRow { table, key } | TableRange { table, start, end } | Metadata(Vec<u8>)
 LockMode = Shared | Update | Exclusive | IntentionShared | IntentionExclusive | SharedIntentionExclusive
 LockWait = NoWait | Timeout(Duration) | Forever
 ```
@@ -67,7 +67,7 @@ commit/rollback/abort:
 ## 4 源码实现
 
 - **`LockMode`**（`locks.rs`）：六种模式；`compatible` 显式相容表；`combine` 把两个模式拆成 `(IS,IX,S,U,X)` 布尔并集再映射回模式，S+IX→SIX、S+X→X、IS+IX→IX；`covers` 复用 `combine` 判断重入/已满足。
-- **`ResourceState` / `LockManager`**（`locks.rs`）：`holders: HashMap<u64, LockMode>` 记录每个活跃事务在此资源上的合并后模式；`waiters: VecDeque<Waiter>` 保存 FIFO 队列；`grants` 在每次 `grant` 时写入、释放时移除；`wait_for` 由 `refresh_wait_for` 根据当前 holders/前驱 waiter 重新生成。`conflicts_with_other` 扫描 holder 判断其他事务是否有与请求模式冲突的锁。
+- **`ResourceState` / `LockManager`**（`locks.rs`）：`holders: HashMap<u64, LockMode>` 记录每个活跃事务在此资源上的合并后模式；`waiters: VecDeque<Waiter>` 保存 FIFO 队列；`grants` 在每次 `grant` 时写入、释放时移除；`wait_for` 由 `refresh_wait_for` 根据当前 holders/前驱 waiter 重新生成。`conflicting_holders` 在精确资源外检查同表 `TableRow` 落在 `TableRange` 内、以及同表 `TableRange` 重叠且模式不兼容的情形。
 - **等待与唤醒**（`DB::acquire_resource_lock`）：先检查 `closed` 及阻塞等待时的事务注册状态；`NoWait` 调 `try_acquire`；阻塞路径循环调用 `begin_wait`，`Waiting` 时用 `Condvar::wait`/`wait_timeout` 释放 DB 锁；超时 `cancel_wait → note_timeout` 后返回 `LockTimeout`；成功或失败后 `notify_all`，让可能的后续队首重新尝试。
 - **释放与清理**（`DB::unregister_txn` → `LockManager::release_all`）：通过 `grants` 找到事务持有锁并移除 holder，`wake_ready` 从队首依次把可授予以 holder 身份授予 waiter；同时扫描并清理该事务残留在任意队列的 waiter，`wait_for.remove`，最后裁剪空资源；`DB::close` 清空管理器并唤醒等待者。
 - **指标与观测**：`LockManager::stats()` 汇总 `active_locks`（grants 总数）、`waiting_transactions`（各队列 waiter 总数）与累计 `waits/timeouts/deadlocks/upgrades/conflict_rejects`；`DB::get_metrics` 投影到 `Metrics.lock_* / active_locks / lock_waiters`，`DB::lock_stats()` 直接返回 `LockStats`。测试用的 `held_mode` / `wait_for_edges` 也都是只读查询。
@@ -83,7 +83,8 @@ commit/rollback/abort:
 - **原实现**：`DbInner.row_locks: HashMap<Vec<u8>, u64>` 仅支持一个独占 holder、NOWAIT 获取；`DB::try_lock`/`locked_by_other` 供 `Txn::lock` 和 SQL `FOR UPDATE` 使用。
 - **`e0e82de` 锁管理器核心**：迁移到 `LockManager`（六模式、资源层级、FIFO 队列、`Condvar` 等待/超时、wait-for 死锁检测、`Metrics.lock_*`）；保留旧接口语义并补齐 Txn 新 API。
 - **`84e7d5c` SQL 锁子句**：`FOR SHARE/UPDATE` 接入 S/X 与等待策略，行锁升级 X。
-- **`8f91474` 表/元数据锁**：新增 `TableRow{table,key}` 与 `Table`/`Metadata` 层级、`LOCK TABLE`、DML 自动表 IX、DDL 表 X+Metadata X；范围锁留待后续维度。
+- **`8f91474` 表/元数据锁**：新增 `TableRow{table,key}` 与 `Table`/`Metadata` 层级、`LOCK TABLE`、DML 自动表 IX、DDL 表 X+Metadata X。
+- **`4bc87dc` 范围/间隙锁**：新增 `TableRange`、`Txn::lock_table_range/lock_table_prefix`、`conflicting_holders` 点↔范围/范围重叠冲突与索引前缀幻影阻止。
 
 ## 6 动手玩
 
@@ -93,6 +94,9 @@ cargo test -p furnacedb-txn --lib txn_shared_exclusive_locks_and_upgrade
 cargo test -p furnacedb-txn --lib txn_lock_wait_wakes_on_release_and_timeout_is_clean
 cargo test -p furnacedb-txn --lib txn_lock_deadlock_detected_via_wait_for_graph
 cargo test -p furnacedb-txn --lib txn_row_locks
+cargo test -p furnacedb-kv --lib locks::tests::lock_manager_table_range_and_point_conflicts
+cargo test -p furnacedb-txn --lib txn_table_range_prefix_locks_conflict_with_rows
+cargo test -p furnacedb-sql --lib sql_index_prefix_range_lock_blocks_phantom_inserts
 ```
 
 也可以直接在测试中查看 `DB::lock_stats()` 的 `active_locks/waiting_transactions/deadlocks/timeouts/upgrades/conflict_rejects`，并用 `DB::held_lock_mode(key, txn_id)` 观察某事务当前持锁模式。
@@ -113,6 +117,6 @@ cargo test -p furnacedb-txn --lib txn_row_locks
 - **误区“锁表是磁盘数据结构”**：不是；`LockManager` 在 `DbInner` 内存中，崩溃即失，也没有 WAL/多进程一致性；它只保护当前 Rust 进程中的 DB 句柄。
 - **误区“阻塞等待会占住整个数据库”**：`Condvar::wait` 会释放 `Mutex<DbInner>`；等待线程睡眠时其他 DB 操作可继续执行，只在被唤醒时重新抢 DB 互斥锁。
 - **误区“有了锁就不需要 MVCC/OCC”**：锁只约束显式/自动申请的资源；提交仍保留 first-committer-wins、范围与 schema 校验。共享锁/更新锁由调用方选择，不会自动取消 MVCC 快照。
-- **边界**：`LockResource` 已预留 Table/Metadata 变体但本层只接入 Row 资源；同一事务不要并行发起多个阻塞等待；没有锁超时全局默认值、锁升级阈值、死锁牺牲者自动中止（死锁请求直接返回 `Error::Deadlock` 由调用方回滚重试）。
+- **边界**：范围锁只在二级索引等值前缀扫描时自动获取；非等值范围/全表扫描仍按行锁与 MVCC 处理；自动提交语句不参与事务级锁；同一事务不要并行发起多个阻塞等待；没有锁超时全局默认值、锁升级阈值、死锁牺牲者自动中止。
 
-继续读：[锁管理算法](../.algorithms/lock-manager.md) · [MVCC 事务](mvcc-txn.md) · [快照隔离算法](../.algorithms/txn-si.md) · [核心设计手记](../.commit/e0e82de-lock-manager-core.md) · [SQL 锁子句手记](../.commit/84e7d5c-sql-lock-clauses.md) · [表/元数据锁手记](../.commit/8f91474-table-metadata-locks.md)。
+继续读：[锁管理算法](../.algorithms/lock-manager.md) · [MVCC 事务](mvcc-txn.md) · [快照隔离算法](../.algorithms/txn-si.md) · [核心设计手记](../.commit/e0e82de-lock-manager-core.md) · [SQL 锁子句手记](../.commit/84e7d5c-sql-lock-clauses.md) · [表/元数据锁手记](../.commit/8f91474-table-metadata-locks.md) · [范围/间隙锁手记](../.commit/4bc87dc-gap-range-locks.md)。

@@ -27,7 +27,7 @@
 | 没有等待图 | 两个事务交叉等锁会永久卡住 | `LockManager::wait_for` + `would_cycle` 深度优先检测 |
 | 锁状态不可观测 | 无法知道等待数、超时数和死锁数 | `LockStats` + `Metrics.lock_*` 累计/实时指标 |
 
-表级/元数据自动加锁与范围锁在后续维度接入；SQL 锁子句、`TableRow` 表意向锁与 `Metadata` 元数据锁已接入同一 `LockManager`。
+SQL 锁子句、`LOCK TABLE`、DML 自动意向锁、DDL 表/元数据锁与索引前缀范围/间隙锁（`TableRange`）全部接入同一 `LockManager`。
 
 ## 3 怎么做
 
@@ -79,6 +79,14 @@ release_all(txn) / cancel_wait:
 
 严格 FIFO 保证不会被后来者插队饿死：一个等待 X 的事务排在队首时，即使后来 S 与当前 holder 相容也要排在它后面，直到队首获授或取消。对应 `LockManager::try_acquire` 在队列非空时直接拒绝插队。
 
+```
+
+资源键与层级：
+
+- `Row(Vec<u8>)`：原始行 key；`TableRow { table, key }`：SQL 表作用域行；`TableRange { table, start, end: Option<Vec<u8>> }`：同表半开区间（前缀转上界）；`Table(Vec<u8>)`：表级 S/X 与意向 IS/IX；`Metadata(Vec<u8>)`：目录/DDL 元数据。
+- 行锁自动取表意向（S/U→IS、X→IX）；显式事务 DML 自动表 IX；`LOCK TABLE` 表 S/X；DDL 表 X + Metadata X。
+- `conflicting_holders` 同时检查精确资源、同表 `TableRow` 落入 `TableRange`、以及同表 `TableRange` 重叠且模式冲突；SQL 二级索引等值 `FOR SHARE/UPDATE` 自动加共享前缀范围锁，阻止幻影插入/搬迁。
+
 ### 3.3 超时、阻塞与死锁
 
 - `LockWait::NoWait`：只调用 `try_acquire`，失败即 `LockConflict`。
@@ -112,6 +120,7 @@ release_all(txn) / cancel_wait:
 - **锁管理器 `e0e82de`**：新增独立模块 `furnacedb-kv::locks`，引入六种锁模式、资源层级键、FIFO 等待队列、`Condvar` 超时等待、wait-for 死锁检测、锁生命周期释放与指标；`Txn` 增加共享/阻塞/超时接口，旧 `try_lock`/`Txn::lock` 语义保持不变。
 - **SQL 锁子句 `84e7d5c`**：`FOR SHARE`/`FOR UPDATE` 接入 S/X 模式与 `NOWAIT`/`WAIT n`/`WAIT FOREVER`/`SKIP LOCKED`；共享锁写入时升级 X。
 - **表/意向/元数据锁 `8f91474`**：新增 `TableRow{table,key}` 资源与 `LOCK TABLE name IN SHARE|EXCLUSIVE MODE`；`Txn::lock_table/lock_metadata/lock_table_row/set_in_table/delete_in_table`；SQL 显式事务 DML 自动表 IX、`FOR ...` 自动表 IS/IX + TableRow、DDL 自动表 X + Metadata X。
+- **范围/间隙锁 `4bc87dc`**：新增 `TableRange` 资源与 `Txn::lock_table_range/lock_table_prefix`；`LockManager::conflicting_holders` 检查跨资源点-范围与范围重叠；索引等值 `FOR SHARE/UPDATE` 自动锁前缀阻止幻影。
 
 ## 6 动手玩
 
@@ -134,6 +143,10 @@ cargo test -p furnacedb-sql --lib sql_lock_table_parser
 cargo test -p furnacedb-sql --lib sql_lock_table_modes_and_hierarchy
 cargo test -p furnacedb-sql --lib sql_lock_table_wait_timeout_and_ddl_locks
 cargo test -p furnacedb-txn --lib txn_table_row_and_metadata_lock_hierarchy
+# 范围/间隙锁
+cargo test -p furnacedb-kv --lib locks::tests::lock_manager_table_range_and_point_conflicts
+cargo test -p furnacedb-txn --lib txn_table_range_prefix_locks_conflict_with_rows
+cargo test -p furnacedb-sql --lib sql_index_prefix_range_lock_blocks_phantom_inserts
 ```
 
 小实验（两个事务等待和死锁）：
@@ -167,5 +180,5 @@ assert_eq!(db.lock_stats().deadlocks, 1);
 
 - **误区“锁冲突一定等于错误”**：默认 `Txn::lock`/`try_lock` 仍是 NOWAIT 保持兼容；需要排队时显式用 `LockWait::Timeout`/`Forever`，超时返回 `LockTimeout`，死锁返回 `Deadlock`。
 - **误区“锁表持久化在磁盘上”**：所有锁与等待队列都是进程内易失状态，进程崩溃/重启自动丢失；锁不是跨进程文件锁，也没有 lease/fencing。
-- **边界**：一个事务同时只发起一次阻塞等待（`Txn` 由单线程独占使用）；`LockResource::Table/Metadata` 已提供数据结构，表级/元数据自动加锁与范围锁在后续维度接入。等待队列 fairness 是严格 FIFO；`LockMode::Update` 已支持兼容/升级，SQL 语法同样留待后续维度。
-- **延伸阅读**：[MVCC 事务数据结构](../.data-structures/lock-manager.md)、[快照隔离](txn-si.md)、[核心设计手记](../.commit/e0e82de-lock-manager-core.md)、[SQL 锁子句手记](../.commit/84e7d5c-sql-lock-clauses.md)、[表/元数据锁手记](../.commit/8f91474-table-metadata-locks.md)。
+- **边界**：一个事务同时只发起一次阻塞等待（`Txn` 由单线程独占使用）；行/表/意向/元数据与范围锁均已接入；自动范围锁只在二级索引等值前缀扫描时获取；自动提交语句仍走单批 MVCC/FCW；跨资源等待依赖 `notify_all` 重试。
+- **延伸阅读**：[MVCC 事务数据结构](../.data-structures/lock-manager.md)、[快照隔离](txn-si.md)、[核心设计手记](../.commit/e0e82de-lock-manager-core.md)、[SQL 锁子句手记](../.commit/84e7d5c-sql-lock-clauses.md)、[表/元数据锁手记](../.commit/8f91474-table-metadata-locks.md)、[范围/间隙锁手记](../.commit/4bc87dc-gap-range-locks.md)。

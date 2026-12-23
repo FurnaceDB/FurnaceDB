@@ -24,8 +24,8 @@ use crate::parse::{
 };
 use crate::scope::{merge_scopes, resolve_col, Binding, Scope};
 use crate::value::{
-    decode_schema, render_literal, row_key, Column, OutType, ResultSet, TableSchema, Value,
-    CATALOG_PFX,
+    decode_schema, index_prefix, render_literal, row_key, Column, OutType, ResultSet, TableSchema,
+    Value, CATALOG_PFX,
 };
 use crate::vec_glue::{self, Quant};
 
@@ -47,6 +47,9 @@ struct BoundTable {
     schema: Option<TableSchema>,
     view_cols: Vec<String>,
     rows: Vec<Scope>,
+    /// Index-prefix gap range to lock for `SELECT ... FOR ...` when an
+    /// equality-index seek was planned.
+    lock_range: Option<Vec<u8>>,
 }
 
 /// Index equality-seek plan chosen for a single-table WHERE clause.
@@ -103,6 +106,7 @@ struct LockTarget {
     table: String,
     pk: i32,
     spec: SelectLock,
+    range_prefix: Option<Vec<u8>>,
 }
 
 impl SQL {
@@ -145,6 +149,7 @@ impl SQL {
                 schema: None,
                 view_cols: CATALOG_VIEW_COLS.iter().map(|s| s.to_string()).collect(),
                 rows,
+                lock_range: None,
             });
             return Ok(());
         }
@@ -158,6 +163,7 @@ impl SQL {
                 schema: None,
                 view_cols: INDEXES_VIEW_COLS.iter().map(|s| s.to_string()).collect(),
                 rows,
+                lock_range: None,
             });
             return Ok(());
         }
@@ -172,6 +178,13 @@ impl SQL {
                 vuse = self.plan_vector_use(&schema, &new_alias, vs)?;
             }
         }
+        let lock_range = match (vsel, use_idx.as_ref()) {
+            (Some(sel), Some(u)) if sel.lock.is_some() || sel.for_update => {
+                let def = schema.indexes.get(u.def_index).ok_or(Error::Corruption)?;
+                Some(index_prefix(&schema.name, def, &u.prefix)?)
+            }
+            _ => None,
+        };
         let mut rows = self.scan_table(&schema, use_idx.as_ref(), vuse.as_ref())?;
         for row in rows.iter_mut() {
             for b in row.bindings.iter_mut() {
@@ -214,6 +227,7 @@ impl SQL {
             schema: Some(schema),
             view_cols: Vec::new(),
             rows,
+            lock_range,
         });
         Ok(())
     }
@@ -528,12 +542,42 @@ impl SQL {
                 table: schema.name.clone(),
                 pk: schema.pk_index,
                 spec,
+                range_prefix: bt.lock_range.clone(),
             });
         }
         if !need_agg {
+            let mut skip_range = false;
+            if let Some(lock) = &lock {
+                if let Some(pfx) = &lock.range_prefix {
+                    let wait = crate::parse::kv_lock_wait(lock.spec.wait);
+                    let Some(t) = self.txn.as_mut() else {
+                        return Err(Error::Corruption);
+                    };
+                    // Gap/predicate lock: shared range over the scanned index
+                    // prefix, conflicting with writes/inserts whose index key
+                    // falls inside this range.
+                    match t.lock_table_prefix(
+                        lock.table.as_bytes(),
+                        pfx,
+                        furnacedb_kv::LockMode::Shared,
+                        wait,
+                    ) {
+                        Ok(()) => {}
+                        Err(txn::Error::LockConflict)
+                            if lock.spec.wait == SelectLockWait::SkipLocked =>
+                        {
+                            skip_range = true;
+                        }
+                        Err(err) => return Err(translate_txn_err(err)),
+                    }
+                }
+            }
             let mut wrows: Vec<WorkRow> = Vec::with_capacity(rows.len());
             for scope in &rows {
                 if let Some(lock) = &lock {
+                    if skip_range {
+                        continue;
+                    }
                     if lock.pk < 0 || lock.pk as usize >= scope.bindings.len() {
                         return Err(Error::Corruption);
                     }
