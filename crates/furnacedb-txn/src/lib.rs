@@ -360,6 +360,54 @@ impl Txn {
             .map_err(map_kv_lock_error)
     }
 
+    /// Acquire a half-open table key-range lock `[start, end)` (`end == None` is
+    /// unbounded). Automatically takes the matching table intention lock.
+    pub fn lock_table_range(
+        &mut self,
+        table: &[u8],
+        start: &[u8],
+        end: Option<&[u8]>,
+        mode: kv::LockMode,
+        wait: kv::LockWait,
+    ) -> Result<()> {
+        self.check_active()?;
+        if let Some(end) = end {
+            if start >= end {
+                return Err(Error::Kv(kv::Error::EmptyRange));
+            }
+        }
+        let intent = match mode {
+            kv::LockMode::Shared | kv::LockMode::Update => kv::LockMode::IntentionShared,
+            kv::LockMode::Exclusive => kv::LockMode::IntentionExclusive,
+            other => other,
+        };
+        self.db
+            .acquire_resource_lock(
+                &kv::LockResource::table(table.to_vec()),
+                self.id,
+                intent,
+                wait,
+            )
+            .map_err(map_kv_lock_error)?;
+        let resource =
+            kv::LockResource::table_range(table.to_vec(), start.to_vec(), end.map(|e| e.to_vec()));
+        self.db
+            .acquire_resource_lock(&resource, self.id, mode, wait)
+            .map_err(map_kv_lock_error)
+    }
+
+    /// Acquire a prefix-range lock for keys in `table` starting with `prefix`.
+    pub fn lock_table_prefix(
+        &mut self,
+        table: &[u8],
+        prefix: &[u8],
+        mode: kv::LockMode,
+        wait: kv::LockWait,
+    ) -> Result<()> {
+        let end = kv::prefix_successor(prefix);
+        self.lock_table_range(table, prefix, end.as_deref(), mode, wait)
+    }
+
     /// Return the lock mode held by this transaction on a table-scoped row.
     pub fn held_table_row_lock_mode(&self, table: &[u8], key: &[u8]) -> Option<kv::LockMode> {
         self.db.held_table_row_lock_mode(table, key, self.id)
@@ -1627,6 +1675,60 @@ mod tests {
         assert_eq!(st.waiting_transactions, 0);
         assert_eq!(st.active_locks, 0);
         assert!(st.waits >= 1);
+    }
+
+    #[test]
+    fn txn_table_range_prefix_locks_conflict_with_rows() {
+        use std::time::{Duration, Instant};
+        let db = open_test_db();
+        let mut t1 = Txn::begin(&db).unwrap();
+        t1.lock_table_prefix(b"t", b"p/", kv::LockMode::Shared, kv::LockWait::NoWait)
+            .unwrap();
+        let mut t2 = Txn::begin(&db).unwrap();
+        assert_eq!(
+            t2.lock_table_row(b"t", b"p/a", kv::LockMode::Exclusive, kv::LockWait::NoWait),
+            Err(Error::LockConflict)
+        );
+        t2.rollback();
+        let mut t3 = Txn::begin(&db).unwrap();
+        t3.lock_table_row(b"t", b"q/a", kv::LockMode::Exclusive, kv::LockWait::NoWait)
+            .unwrap();
+        let mut t4 = Txn::begin(&db).unwrap();
+        assert_eq!(
+            t4.lock_table_prefix(
+                b"t",
+                b"p/sub/",
+                kv::LockMode::Exclusive,
+                kv::LockWait::NoWait
+            ),
+            Err(Error::LockConflict)
+        );
+        t4.rollback();
+        t1.rollback();
+
+        let mut t5 = Txn::begin(&db).unwrap();
+        t5.lock_table_row(b"t", b"p/a", kv::LockMode::Exclusive, kv::LockWait::NoWait)
+            .unwrap();
+        let mut t6 = Txn::begin(&db).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            t6.lock_table_prefix(
+                b"t",
+                b"p/",
+                kv::LockMode::Shared,
+                kv::LockWait::Timeout(Duration::from_millis(25))
+            ),
+            Err(Error::LockTimeout)
+        );
+        assert!(started.elapsed() >= Duration::from_millis(15));
+        t3.rollback();
+        t5.rollback();
+        t6.rollback();
+        // Once the conflicting row X is gone, the range S lock succeeds.
+        let mut t7 = Txn::begin(&db).unwrap();
+        t7.lock_table_prefix(b"t", b"p/", kv::LockMode::Shared, kv::LockWait::NoWait)
+            .unwrap();
+        t7.rollback();
     }
 
     #[test]
