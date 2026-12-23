@@ -701,7 +701,11 @@ fn sql_lock_wait_timeout_and_skip_locked() {
     );
     expect_exec(&mut s2, "COMMIT;", 0);
     expect_exec(&mut s1, "ROLLBACK;", 0);
-    expect_query(&mut setup, "SELECT id FROM t ORDER BY id;", &["1", "2", "3"]);
+    expect_query(
+        &mut setup,
+        "SELECT id FROM t ORDER BY id;",
+        &["1", "2", "3"],
+    );
 
     // Restrictions apply to FOR SHARE too.
     expect_exec(&mut s1, "BEGIN;", 0);
