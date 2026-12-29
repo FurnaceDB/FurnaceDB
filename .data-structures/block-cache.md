@@ -38,7 +38,7 @@
         ▼
   TableReader::get_chain(...)（需要时解压/解码数据块，不缓存解码块）
 
-Blob 大值读取（db.rs:resolve_value_locked）：
+Blob 大值读取（db/read.rs:resolve_value_locked；未开 block cache 时流式读单条记录）：
   BlockCache.lookup("blob-{n}") ──hit──► 整份 BLOB-n.blob 镜像 ──► 解析 BlobHandle 记录
         │ miss
         ▼
@@ -85,7 +85,7 @@ impl BlockCache {
 - **容量边界与 0 容量特例**：若 `capacity_bytes > 0` 且单条 `value.len() > capacity_bytes`，`insert` 直接返回不缓存（防止一个大值清空整个缓存）；若 `capacity_bytes == 0`，这个“超大拒绝”判断被跳过，但驱逐循环条件 `used_bytes + key + value > 0` 恒真，于是每次插入都会把旧条目全赶走，最终任何时刻最多保留 **1** 条最新记录——这正是测试 `block_cache_zero_capacity_stays_bounded` 锁定的语义（Go 修复项 `TestBlockCacheZeroCapacityStaysBounded` 的移植）。`lookup` 返回借用切片 `Option<&[u8]>`，DB 调用方先 `.to_vec()` 复制出来再使用，避免与后续 `insert` 的可变借用冲突；`remove` 不存在时 no-op，存在时删除并调整 `clock_hand`（大于 0 则减 1）与索引。
 - **`FileCache`**（`crates/furnacedb-kv/src/filecache.rs`）：公开字段 `capacity`、`order: Vec<u64>`、`readers: HashMap<u64, Arc<TableReader>>`、`hits`、`misses`。`new(0)` 将容量规范化为 32；`lookup(&mut self, file_num) -> Option<&Arc<TableReader>>` 命中递增 `hits` 返回引用，否则递增 `misses` 返回 `None`，**不改变 `order`**（严格 FIFO）；`insert` 若 file_num 已存在只替换 value（`Entry::Occupied`），否则 `while self.readers.len() >= self.capacity && !self.order.is_empty()` 从 `order.remove(0)` 弹出最旧文件号并从 map 删除，再插入新 reader 并 `order.push(file_num)`；`evict(file_num)` 同时删除 map 项与 order 中位置；`clear/len/is_empty` 为辅助操作。注意 `FileCache` 自身维护的 `hits/misses` 字段在 DB 路径里并不直接读取——`get_cached_reader_locked` 在调用 `file_cache.lookup` 前后另记自己的 `Metrics`，两套计数不要混淆。
 - **DB 接线（`db.rs`）**：`get_cached_reader_locked` 先查 `FileCache`；未中则当 `block_cache_capacity > 0` 时用键 `format!("sst-{file_num}")` 查 `BlockCache`，命中记 `block_cache_hits` 并把字节 `.to_vec()` 出来，未中记 `block_cache_misses` 后 `fs::read(sst_path)` 并把**整个文件镜像**插入 `BlockCache`；然后 `Arc::new(TableReader::open(data)?)` 放进 `FileCache` 返回。也就是说 DB 点查路径用的是**内存背衬** `TableReader`（整表字节已经读进内存），而迭代器路径 `build_lazy_iter_locked` 用 `open_file_table_for_iter_locked` 直接 `TableReader::open_file(path)`，不经过这两个缓存。`block_cache_capacity == 0` 时 DB 完全跳过 BlockCache 的 lookup/insert/remove 分支（`self.block_cache` 虽构造为 `Some(BlockCache::new(0))` 但不再使用），读路径也就没有 block cache 命中记录。
-- **Blob 镜像与失效**：`resolve_value_locked` 遇到 `decode_blob_handle(value)` 命中的值，使用 `blob_cache_key(h.file_num)`（`blob-{n}`）查/插 `BlockCache`，命中时复制整份 blob 文件字节到 `resolve_from_blob_image_locked` 解析；`read_blob_record_from_data` 后校验记录长度等于 `h.len`、记录 key 等于请求 key，否则返回 `Corruption`（fail-closed）。`evict_caches_locked(file_num)` 在 leveled 压缩删除输入表时同时 `file_cache.evict` 与 `block_cache.remove("sst-{n}")`；FIFO/Universal 淘汰、`gc_blobs_locked` 删除 BLOB 文件时也会移除对应键。`free_resources_locked`（close 时）重置 `FileCache` 并把 `block_cache = None`。
+- **Blob 镜像与失效**：`resolve_value_locked` 遇到 `decode_blob_handle(value)` 命中的值，使用 `blob_cache_key(h.file_num)`（`blob-{n}`）查/插 `BlockCache`，命中时复制整份 blob 文件字节到 `resolve_from_blob_image_locked` 解析；`read_blob_record_from_data` / `read_blob_record` 后校验记录长度等于 `h.len`、记录 key 等于请求 key、`rec.seq` 等于内部键 seq，否则返回 `Corruption`（fail-closed）。`evict_caches_locked(file_num)` 在 leveled 压缩删除输入表时同时 `file_cache.evict` 与 `block_cache.remove("sst-{n}")`；FIFO/Universal 淘汰、`gc_blobs_locked` 删除 BLOB 文件时也会移除对应键。`free_resources_locked`（close 时）重置 `FileCache` 并把 `block_cache = None`。
 - **所有权与并发**：`BlockCache` 与 `FileCache` 都是普通 `Clone + Default` 结构，自身不含锁，由 `DB { inner: Arc<Mutex<DbInner>> }` 串行保护；缓存值全是 owned `Vec<u8>` 或 `Arc<TableReader>`，驱逐/替换不会让借出的引用悬垂（`lookup` 的借用受 `&mut self` 约束，DB 复制后才继续改缓存）。`TableReader` 内部 `Arc<TableReaderInner>` 与 `TableReader::reopen` 的 Linux `/proc/self/fd` 回退保证旧 SST 被压缩删除后，独立的懒迭代器/克隆仍能按原 inode 读取——这发生在迭代器自己持有的 file-backed reader 上，不依赖 FileCache。
 - **与旧实现差异**：Zig/Go 版的 `BlockCache` 同样缓存“原始表字节 `sst-{n}` 与 blob 整镜像”而非解码块（`c64527f` 明确声明解码块不缓存）；Rust 版把 key/value 都改成 `Vec<u8>` owned，`lookup` 增加 `remove` 联动索引修正，capacity=0 保留“最多一条”的防无界语义；`FileCache` 从存放裸指针/自管 `TableReader` 改为 `Arc<TableReader>`，不再需要手动 `deinit` 旧 reader。历史文档若写“BlockCache 按 `(file, offset)` 缓存解码块”，那只是曾经暂缓的设想，不是当前实现。
 
@@ -96,7 +96,7 @@ impl BlockCache {
 - **`870ba01`**：blob 整镜像进 BlockCache、`cached_data_bytes/smallest/largest` 表统计缓存、WAL 尾追加、`dirty` 脏关跟踪；迭代器按 span 剪枝文件。
 - **`c8c1320`**：修复迭代器借用缓存条目导致的 use-after-free（即时代替借用为拷贝），并把 `materialize_range_del` 改为有界扫描；Rust 版对应测试是 `db_iterator_survives_cache_eviction`（`file_cache_capacity=2` 下逐条断言 10 张表）。
 - **`c64527f`**：按需读块落地并重申“解码块（scratch）不缓存”，`BlockCache` 继续只存原始 SST/blob 镜像；同期的 `9130462`（事务 `recent_writes` 两阶段剪枝）与 `ab92fea`（paranoid 接线、文件名收口）不改变缓存语义。
-- **Rust 移植 `fbaf754`**：`util.rs:BlockCache` 与 `filecache.rs:FileCache` 重写为 owned `Vec<u8>`/`Arc<TableReader>`，`BlockCache::insert` 保留零容量最多一条的行为，`DB` 用 `Arc<Mutex<DbInner>>` 统一保护，`get_cached_reader_locked`/`evict_caches_locked`/`resolve_value_locked`/`gc_blobs_locked` 构成完整接线；`Options` 默认值 8 MiB / 32。
+- **Rust 移植 `fbaf754`**：`util.rs:BlockCache` 与 `filecache.rs:FileCache` 重写为 owned `Vec<u8>`/`Arc<TableReader>`，`BlockCache::insert` 保留零容量最多一条的行为，正容量按 `key.len()+value.len()` 严格限容（超限不插入/替换时移除旧项）；`FileCache::default()` 与 `new(0)` 一样使用默认容量 32，`DB` 用 `Arc<Mutex<DbInner>>` 统一保护，`get_cached_reader_locked`/`evict_caches_locked`/`resolve_value_locked`/`gc_blobs_locked` 构成完整接线；`Options` 默认值 8 MiB / 32。
 - **`c2c5a15`（PR #1 Rust 补齐）**：懒迭代器改用独立 file-backed `TableReader` 并能安全 `reopen`（Linux `/proc/self/fd`），避免快照克隆依赖被压缩删除的目录项或共享 FileCache 句柄；`80484c8` 合并 PR #1。
 
 ## 6 动手玩

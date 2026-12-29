@@ -20,7 +20,7 @@
 |---|---|---|
 | varint 没有十字节上限 | 十个 `0x80` 继续移位可触发 panic（真 bug 1） | `104d6f2` 修 `decodeUvarint`，第 10 字节延续/末字节 >1 即 `Overflow` |
 | `TableReader::open` 失败不清理部分状态 | 脏 SST 让打开半途返回却泄漏内存（真 bug 2） | `104d6f2` 修清理；Rust `Arc`/`Vec` ownership 自然无泄漏，仍保留失败路径测试 |
-| 压缩长度直接按声明分配 | 恶意 preamble 声称数 GB 触发 OOM-killer | `f74f507`/`5e1dbca` 历史加 1 GiB 上限；Rust Snappy/LZ4/Zstd 同样封顶 |
+| 压缩长度直接按声明分配 | 恶意 preamble 声称数 GB 触发 OOM-killer | `f74f507`/`5e1dbca` 历史加 1 GiB 上限；Rust Snappy/LZ4/Zstd 同样封顶（`6286c5d` 收紧到 64 MiB） |
 | 只测合法输入与正常路径 | 上线后一条脏 SQL/坏块就能打崩进程 | `496680d` 起 SQL hostile、`46b5dbf` 向量 hostile、`4db914b` WAL 全偏移截断；Rust 分 crate 移植电池 |
 | 解析用裸切片/`unwrap` | 越界或坏枚举在库代码里 panic | `f74f507` `checkedSlice` 收口；Rust `fbaf754` 清掉非测试路径所有 `unwrap/expect/panic!` |
 
@@ -37,7 +37,7 @@
 3. 尾赃/随机垃圾：
      append 随机字节 或 生成随机输入；严格格式必须拒绝，WAL 只保留完整前缀
 4. 恶意长度/计数/标签：
-     u32::MAX 计数、11 字节 varint、声明输出 >1 GiB、未知版本/tag/ctype/kind
+     u32::MAX 计数、11 字节 varint、声明输出 >64 MiB、未知版本/tag/ctype/kind
      → 在分配前快速返回 Overflow/TooLarge/Corruption/UnsupportedCompression
 ```
 

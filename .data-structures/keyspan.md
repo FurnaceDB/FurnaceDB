@@ -38,14 +38,14 @@
 | `RangeDelStore::covers/count` | 线性扫 `spans` 判任一覆盖 / 计数 | O(spans)；空 store 返回 false |
 | `RangeKey { start,end,suffix,value,seq,kind: RangeKeyKind }` | 区间属性记录 | `kind` 为 `SET(1)/UNSET(2)/DEL(3)` |
 | `RangeKeyStore::range_key_set/unset/delete` | 追加对应 kind 的记录 | `start >= end` 返回 `Error::EmptyRange`；返回 `Result<()>` |
-| `RangeKeyStore::lookup(key, snapshot)` | 找最新覆盖且可见的 SET | 只看 `RangeKeyKind::SET`；无则 `None`；O(spans) |
+| `RangeKeyStore::lookup(key, snapshot)` | 找最新覆盖且可见且未被更新的 UNSET（同 suffix）或 DEL 抑制的 SET | 按 seq 降序检查 SET，检查更高 seq 的 UNSET/DEL；无则 `None`；O(spans) |
 
-不变量：所有区间均为左闭右开；`cover` 必须满足 `seq <= snapshot`；`RangeDelStore` 只接受合法/空区间，`RangeKeyStore` 拒绝空区间；`lookup` 只在 SET 里挑最大 `seq`（并列保留先遇到者），UNSET/DEL 的遮蔽语义留给上层协议解读；跨度以追加为主，不做自动碎片合并，因此过滤/判定复杂度是 O(spans)。
+不变量：所有区间均为左闭右开；`cover` 必须满足 `seq <= snapshot`；`RangeDelStore` 只接受合法/空区间，`RangeKeyStore` 拒绝空区间；`lookup` 返回最新可见 SET，但更新的可见 UNSET（同 suffix）或 DEL（任意 suffix）会抑制旧 SET；跨度以追加为主，不做自动碎片合并，因此过滤/判定复杂度是 O(spans)。
 
 ## 4 源码实现
 
 - **跨度与覆盖判定**（`crates/furnacedb-kv/src/keyspan.rs:RangeDel/RangeKey`）：`covers(&self, user_key, snapshot) -> bool` 先用 `self.seq > snapshot` 拒绝未来版本，再用 `compare_user`（当前 Rust 版是字节序 `a.cmp(b)`）比较 `user_key < start` 与 `user_key >= end`，两者都不是才返回 `true`。因为 Rust 用 `Vec<u8>` 拥有数据，克隆/传递不会悬垂；`RangeKeyKind` 是 `Copy` newtype，常量 `SET/UNSET/DEL` 对应 `1/2/3`。
-- **两个 Store**（`keyspan.rs:RangeDelStore/RangeKeyStore`）：都是把 `spans` 放在 `Vec` 上的线性表，`#[derive(Default)]` 可直接造空 store；`RangeDelStore::add` 用 `compare_user(start, end).is_ge()` 把空/反向区间静默丢掉，保持调用方批量幂等；`RangeKeyStore` 的三个写方法统一先查 `EmptyRange` 再 push，保证一旦返回 `Err` 不会留下半条记录；`lookup` 遍历 `SET`、`covers`，用 `is_none_or(|b| r.seq > b.seq)` 选最大 seq 并返回 owned `Option<RangeKey>`。
+- **两个 Store**（`keyspan.rs:RangeDelStore/RangeKeyStore`）：都是把 `spans` 放在 `Vec` 上的线性表，`#[derive(Default)]` 可直接造空 store；`RangeDelStore::add` 用 `compare_user(start, end).is_ge()` 把空/反向区间静默丢掉，保持调用方批量幂等；`RangeKeyStore` 的三个写方法统一先查 `EmptyRange` 再 push，保证一旦返回 `Err` 不会留下半条记录；`lookup` 过滤出 `covers` 的可见记录，把 SET 按 seq 降序检查；若存在更高 seq 的可见 DEL 或同 suffix 的 UNSET 则跳过该 SET，返回第一个未被抑制的 SET（owned `Option<RangeKey>`）。
 - **批载体**（`crates/furnacedb-kv/src/batch.rs:RangeDelOp/RangeKeyOp`、`Batch::delete_range/range_key_set/range_key_unset/range_key_delete`）：这些 builder 只把操作 push 进 `range_dels/range_keys`，与点操作同属一个 `Batch`，随 WAL 编码一起原子提交；`Batch::decode` 会校验区间键的 `kind` 必须在 `1..=3`，并在解码点操作后用 `checked_slice` 逐段读长度。
 - **提交路径**（`crates/furnacedb-kv/src/db/write.rs:DbInner::apply_locked`）：先 `check_writable()`、空批短路；对所有 `range_keys` 做 `kind in 1..=3 && start < end` 预校验，失败在写 WAL 前返回 `Error::EmptyRange`（测试 `invalid_range_key_does_not_poison_wal`）。写出 WAL 后：点操作占 `base..base+point_len`；`range_dels` 从 `rseq = base + point_len` 起逐条赋 seq，调用 `self.range_dels.add(&start, &end, rseq)?`（空区间被 Store 忽略），再调用 `materialize_range_del(&start, &end, rseq, new_last)`；`range_keys` 接着逐条赋 seq 写入对应 store。最后统一推进 `last_seq`、metrics，并调用 `self.txns.record_commit(b, base)` 更新 `TxnTracker.recent_writes` 与 `last_range_seq`（存在区间操作会抬高范围冲突 fence）；存在区间操作时同时置 `keyspans_dirty = true`，为后续删 WAL 前的侧车落盘做标记。
 - **区间删物化**（`db/write.rs:DbInner::materialize_range_del`）：如果 `start >= end` 立即返回；否则用 `IterOptions { lower: start, upper: end, snapshot: new_last }` 构造懒迭代器（带 blob resolver），把 `[start, end)` 内当前可见的 user key 收集到 `to_del`，对每个 key 在活跃 memtable 里 `put(rseq, Kind::DEL, key, &[])`。注意它只删区间删发生那一刻**已存在**的可见键；之后新写入的同区间 key 有更高 seq，会正常存活，旧快照因 `seq` 门仍看到旧值。
@@ -119,8 +119,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 1. 为什么区间要用左闭右开 `[start, end)`？
    <details><summary>答案</summary>这样 `[b,d)` 与 `[d,f)` 可以无缝拼接，边界 key `d` 不会被左边误盖；`covers` 只需判断 `key >= start && key < end`，物化扫描的 `lower/upper` 也能直接交给迭代器，不需要额外 +1 或包含端点的特判。</details>
 
-2. `RangeKeyStore::lookup` 为什么只看 `SET`？`UNSET/DEL` 怎么处理？
-   <details><summary>答案</summary>当前 Store 只负责回答“某 key 在某快照下最新可见的 SET 属性值”，因此过滤 `kind == SET` 并挑最大 `seq`；`UNSET/DEL` 记录仍会被保存并带 seq，但遮蔽/删除语义由上层协议与迭代器自行决议，Store 不越权解释。若只想要“最新一条无论 kind”，应扩展 `lookup` 的语义并补测试，而不是直接改表示。</details>
+2. `RangeKeyStore::lookup` 如何同时处理 SET/UNSET/DEL？
+   <details><summary>答案</summary>`lookup` 先在可见覆盖记录里找 SET，按 seq 从新到旧检查：更新的 DEL 覆盖整个 range 使所有更老 SET 失效；更新的同 suffix UNSET 只使该 suffix 的更老 SET 失效；返回第一个仍活跃的 SET。不同 suffix 的 SET 互相独立，但 API 返回最新仍活跃的一条。</details>
 
 3. 为什么 `DB::open` 重放 WAL 后还要再 `materialize_range_del`？不补会怎样？
    <details><summary>答案</summary>因为区间删的 eager 点删产物当时只写进了 memtable，WAL 里持久化的是 `RangeDelOp` 本身；如果在物化前崩溃或日志只重放到 memtable，重开时被删的 key 会从旧 SST/memtable 重新冒出来（原 Zig 版真实发生过，见 `.commit/f74f507-security-hardening.md`）。Rust 版在 `DB::open` 收集 `ReplaySpan` 并按原 seq 对当前可见键补写 `Kind::DEL`，同时保留旧快照可见性。</details>

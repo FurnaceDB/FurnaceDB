@@ -63,7 +63,7 @@ pub fn compare_encoded_strict(a_enc: &[u8], b_enc: &[u8]) -> Result<Ordering>;
 ```
 
 - **编码与解码**：`pack_trailer` 先对 seq 做 56 位掩码再左移 8 位，`unpack_trailer` 右移取回 seq、低 8 位强制转回 `Kind(u8)`，所以**未知 kind 不会被吞掉**。`encode_trailer` 把 trailer 写成小端 8 字节；`InternalKey::encode` 输出 `user_key ++ trailer`，`decode` 复制出 owned 结构，`decode_internal_parts` 则直接借用输入切片（`decode_internal_borrowed` 在 `db.rs` 另有同类快捷版）。输入短于 8 字节返回 `Err(Error::Corruption)`，`get_u64_le` 越界也转成 `Corruption`，库路径不 panic。
-- **两种比较**：`compare_internal_key` 与 `compare_encoded_strict` 按“user 升序、seq 降序、kind 数值降序”返回 `Ordering`；`compare_encoded` 是**宽容版**——任一侧解码失败时按固定方向排（`a` 坏排前、仅 `b` 坏排后）以兼容旧排序路径。需要判定输入是否合法的位置（`MergeIter` 堆比较、`BlockIterator` 二分、SSTable builder 排序检查）用 `compare_encoded_strict`，坏键会得到 `Err(Error::Corruption)`。
+- **两种比较**：`compare_internal_key` 与 `compare_encoded_strict` 按“user 升序、seq 降序、kind 数值降序”返回 `Ordering`；`compare_encoded` 是**宽容版**——任一侧解码失败时按固定方向排（坏键排在任何合法键前，两个坏键按原始字节比较，保持全序/反对称）；`6286c5d` 修正了两个坏键互相都返回 `Less` 的问题。需要判定输入是否合法的位置（`MergeIter` 堆比较、`BlockIterator` 二分、SSTable builder 排序检查）用 `compare_encoded_strict`，坏键会得到 `Err(Error::Corruption)`。
 - **可见性**：`InternalKey::visible(&self, snapshot) -> bool` 就是 `self.seq <= snapshot`；快照是 plain `u64`，`IterOptions::snapshot: Option<SequenceNum>` 里 `None` 表示“取最新”（DB 构建懒迭代器时解析成 `last_seq`，eager 迭代器解析成 `MAX_SEQUENCE_NUM`；`Some(0)` 是合法的固定快照）。
 - **`Chain` 的所有权与语义**：Rust 版 `Chain` 把 `merges`、`base` 都存成 owned `Vec<u8>`，`MemTable::get_chain`/`TableReader::get_chain` 返回 `Result<Option<Chain>>`。`has_base` 单独存在，用来区分“没见到 SET”与“见到一个空值 SET”（空值也是有效值）。`merges` 按新→旧追加；`deleted=true` 表示遇到点墓碑终结；`terminated=false` 表示只攒到配料、尚未见到 SET/DEL，调用方必须继续向更旧层找。`Default` 全空即“本层无贡献”。
 - **与 tombstone 的边界**：`Kind::is_tombstone()` 只覆盖 `DEL | SINGLE_DEL | DELETE_SIZED`；`RANGE_DEL` 是 kind 空间中的保留值，实际区间删除走 `Batch::range_dels` + `crates/furnacedb-kv/src/keyspan.rs:RangeDelStore`，不在点查链里当普通墓碑。`MemTable::put` 对含 `RANGE_DEL` 在内的墓碑 kind 强制把值清空，读链遇到未知/非终结 kind 会继续下探并用 `seq - 1` 收窄时间窗口。
@@ -87,7 +87,7 @@ cargo test -p furnacedb-kv --lib keys::tests::internal_key_order_and_strict_comp
 cargo test -p furnacedb-kv --lib keys::tests::trailer_roundtrip_preserves_unknown_kind
 ```
 
-看第一条测试里 `foo@3 < foo@1 < bar?` 的断言：同 user 时 `seq=3` 排在 `seq=1` 前面；`compare_encoded(b"short", &b)` 宽容排前，而 `compare_encoded_strict` 报 `Corruption`。
+看第一条测试里 `foo@3 < foo@1 < bar?` 的断言：同 user 时 `seq=3` 排在 `seq=1` 前面；`compare_encoded(b"short", &b)` 宽容排前（两个坏键按原始字节定序），而 `compare_encoded_strict` 报 `Corruption`。
 
 实验 2——可见性与版本链：
 

@@ -47,7 +47,7 @@ type 枚举 WalRecordType (#[repr(u8)])：
 | `WalWriter.block_offset` | `pub usize` | 当前块内已写偏移，用于算 `leftover/avail` |
 | `WalWriter.synced_len` | `pub usize` | `buf` 中已落盘的前缀长度 |
 | `WalWriter::add_record` | `pub fn(&mut self, payload: &[u8])` | 只追加到 `buf`，不分片错误、不返回 `Result` |
-| `WalWriter::sync` | `pub fn(&mut self, path: impl AsRef<Path>) -> Result<()>` | 尾写 + `sync_all`；尺寸不符则全量重写修复 |
+| `WalWriter::sync` | `pub fn(&mut self, path: impl AsRef<Path>) -> Result<()>` | 尾写 + `sync_all`；尺寸不符（含无新字节时被外部截断/缺文件）则 tmp+fsync+rename 全量重写修复 |
 | `WalWriter::reset` | `pub fn(&mut self)` | 清空 `buf`、归零 `block_offset`/`synced_len` |
 | `read_records` | `pub fn(data: &[u8]) -> Vec<Vec<u8>>` | 容错重组逻辑记录，坏/截断即停并返回已完整前缀 |
 | `read_file_records` | `pub fn(path) -> Result<Vec<Vec<u8>>>` | 缺失文件返回 `Ok(vec![])`，其他 I/O 错返回 `Err` |
@@ -58,7 +58,7 @@ type 枚举 WalRecordType (#[repr(u8)])：
 | 操作 | 代价 | 说明 |
 |---|---|---|
 | `add_record` | O(payload 长度) | 内存切帧，每片算一次 CRC32C；每 32KB 至多一次 7B header + 补零 |
-| `sync` | O(未落盘 tail) 写 + fsync；异常时 O(全部 buf) 重写 | `buf.len() == synced_len` 时直接返回；不重复 fsync |
+| `sync` | O(未落盘 tail) 写 + fsync；异常时 O(全部 buf) 原子重写 | 无新字节且磁盘长度匹配时直接返回；不创建空 WAL 文件；外部截断即使无新字节也会修复 |
 | `read_records` | O(文件字节数) | 一遍扫描，坏 CRC/截断立即 `break`，返回之前完整记录 |
 | 空间 | O(写入量) | 由 flush 后的 `remove_flushed_wals_locked` 与轮转回收 |
 
@@ -80,8 +80,8 @@ pub fn read_file_records(path: impl AsRef<Path>) -> Result<Vec<Vec<u8>>>;
 ```
 
 - **帧格式与 CRC**：`emit(typ, payload)` 先算 `crc32c(&[typ as u8], 0)` 再对 payload 链式算 `crc32c(payload, crc)`，用 `mask_crc` 旋转加常数掩盖后写 4 字节 LE，再写 `payload.len() as u16` LE 与 type 字节，最后追加 payload；`block_offset += 7 + payload.len()`。`add_record` 不碰文件：空 payload 的 `while !remaining.is_empty()` 一次都不进（不产生记录）；否则循环取 `leftover = WAL_BLOCK_SIZE - block_offset`，若 `leftover < WAL_HEADER_SIZE` 就向 `buf` 补 `leftover` 个 0 并重置 `block_offset = 0`；计算本片容量 `avail = 32768 - block_offset - 7`，取 `frag_len = min(avail, remaining.len())`，按“是否首片/是否尾片”选 `Full/First/Middle/Last` 发出，剩余切片继续。
-- **`sync` 的增量与修复两条路**：`sync` 先比较 `buf.len() == synced_len`，相等直接 `Ok(())`。否则以 `OpenOptions::new().write(true).open(path)` 打开（`NotFound` 时用 `create(true).write(true).truncate(false)` 创建），读 metadata：若 `meta.len() != synced_len as u64`（文件被外部截断、写过垃圾或上一次半落），标记 `repaired = true` 并放弃尾写，`drop(f)` 后用 `std::fs::write(path, &self.buf)` 全量覆盖并重新 `open(write)` + `sync_all()`；否则 `seek(SeekFrom::Start(synced_len))` + `write_all(&buf[synced_len..])` + `sync_all()`。成功后更新 `synced_len = buf.len()`。所有 I/O 错经 `Error::from_io` 映射成保留 `ErrorKind` 的 `Error::Io`，没有裸 `unwrap`。`reset` 清空缓冲，供 `DB::rotate_memtable_locked` 切新日志号后复用同一个 `WalWriter` 对象。
-- **读侧的容错语义**：`read_records` 是纯函数，返回 `Vec<Vec<u8>>`（不是 `Result`）。主循环条件 `off + WAL_HEADER_SIZE <= data.len()`；若当前块剩余不足 7 字节，直接跳到下一块边界 `off += 32KiB - block_off`；读 header 用 `get_u32_le/get_u16_le` 越界返回 `None` 即 `break`；`typ == 0 && length == 0` 视为零填充跳到下一块；若剩余字节不足 `7 + length` 则 `break`（撕裂尾）；`typ > 4` 时按 `length` 合法前提下跳过该条（不拼进结果）；CRC 重算不匹配立即 `break`。`Full` 直接产出记录；`First` 清空 `cur` 置 `in_fragment=true`；`Middle` 仅在 `in_fragment` 时续拼；`Last` 在 `in_fragment` 时拼接并产出；`Zero` 忽略。因为遇坏即停，结果永远是文件中“从头开始连续完整的逻辑记录前缀”。`read_file_records` 读到 `NotFound` 返回 `Ok(Vec::new())`，其余 I/O 错返回 `Err`。
+- **`sync` 的增量与修复两条路**：`sync` 先看路径 metadata：无新字节且文件不存在（且 `synced_len==0`）直接返回、不创建空文件；无新字节但文件长度不等于 `synced_len`（外部截断/垃圾）也走重写修复。有未落盘字节时若文件长度不等于 `synced_len` 则写同目录临时文件 + fsync + rename（并尽量 fsync 目录）；否则 `seek(synced_len)` 尾写并 `sync_all`。成功后更新 `synced_len = buf.len()`。所有 I/O 错经 `Error::from_io` 映射成保留 `ErrorKind` 的 `Error::Io`，没有裸 `unwrap`。`reset` 清空缓冲，供 `DB::rotate_memtable_locked` 切新日志号后复用同一个 `WalWriter` 对象。
+- **读侧的容错语义**：`read_records` 是纯函数，返回 `Vec<Vec<u8>>`（不是 `Result`）。主循环条件 `off + WAL_HEADER_SIZE <= data.len()`；若当前块剩余不足 7 字节，直接跳到下一块边界 `off += 32KiB - block_off`；读 header 用 `get_u32_le/get_u16_le` 越界返回 `None` 即 `break`；`typ == 0 && length == 0` 视为零填充跳到下一块；若剩余字节不足 `7 + length` 则 `break`（撕裂尾）；先校验 CRC 不匹配立即 `break`；CRC 合法但 `typ > 4` 也立即 `break`（不再跳过未知类型去重同步后续垃圾/伪造帧）。`Full` 直接产出记录；`First` 清空 `cur` 置 `in_fragment=true`；`Middle` 仅在 `in_fragment` 时续拼；`Last` 在 `in_fragment` 时拼接并产出；`Zero` 忽略。因为遇坏即停，结果永远是文件中“从头开始连续完整的逻辑记录前缀”。`read_file_records` 读到 `NotFound` 返回 `Ok(Vec::new())`，其余 I/O 错返回 `Err`。
 - **DB 写路径接线（`db/write.rs`、`db/open.rs`）**：`apply_locked(&mut Batch, WriteOptions)` 先 `check_writable()`（只读/关闭返回 `ReadOnly`/`Closed`），空 batch 直接返回；先校验 `range_keys` 的 kind 与 `start < end`（非法区间返回 `Corruption`/`EmptyRange`，避免把坏 batch 写进日志后再失败——即 `invalid_range_key_does_not_poison_wal` 测的语义）；然后 `dirty = true`、`base = last_seq + 1`、`b.seq = base`、`enc = b.encode()`；若非 `disable_wal` 则 `log.add_record(&enc)`，`wopts.sync` 为真时 `sync_wal_locked()`（拼出 `wal_path(wal_dir(), wal_num)` 调 `log.sync`）；更新 `metrics.wal_bytes/log_data_bytes`；接着 `mem.apply_batch(b, base)`、处理 range-dels/range-keys、`last_seq = new_last`、记录事务冲突索引、`maybe_rotate_and_flush_locked()`。`rotate_memtable_locked` 分配新 `log_num`、把旧 MemTable 推入 `immutables`、`log.reset()`、对新 WAL 调 `sync_wal_locked()` 物化空文件并持久化 manifest；flush 删除旧 WAL 前先通过 `persist_keyspans_if_dirty_locked` 落稳区间侧车，避免只存在于 WAL 的区间键随日志删除而丢失。
 - **恢复路径（`DB::open`）**：打开时按 `wal_dir()`（`Options::wal_dir` 非空用它，否则用 DB 目录）扫描编号 `1..upper`（`upper = next_file + 4`，`next_file < 4` 时取 8）的 `.log` 文件，`read_file_records` 返错或为空就跳过；对每条逻辑记录 `Batch::decode(payload)`，解码失败就 `continue`（坏 batch 不拖垮整个库）；若 `batch.seq == 0` 用 `replayed_max + 1` 兜底；点操作按 `base + idx` 写入 `replay_mem`，同时重建 `inner.range_dels`/`range_keys` 并记录 `ReplaySpan` 供后续 `materialize_range_del`；更新 `next_file` 至少大于最大 WAL 编号，记录 `replayed_wals`。若存在活日志，把重放结果作为 `inner.mem` 并分配新的 `wal_num`，flush 该重放 MemTable 后 `remove_flushed_wals_locked` 会一并删除 `replayed_wals` 中的旧文件；没有活日志则创建空 MemTable 和新 WAL 编号并持久化 manifest。
 - **所有权与与旧实现差异**：`WalWriter` 只拥有内存 `Vec<u8>`，不长期持有 `File`，每次 `sync(path)` 临时打开/创建并同步，`Drop` 自动释放缓冲；`DB` 中由 `Mutex<DbInner>` 保护 `log` 与 `wal_num`。Zig 原版 `readRecords` 返回错误联合与 `ArrayList`，Rust 版 `read_records` 无分配失败/错误分支可恢复，直接返回已完整前缀；`sync` 保留 `synced_len` 增量尾写与尺寸不符时的全量重写修复；`read_file_records` 把缺失文件当空日志是 Rust 版的显式约定。WAL 物理格式与 Zig 真值向量 `testdata/zigvec/wal.bin` 逐字节兼容。
@@ -165,7 +165,7 @@ assert_eq!(read_records(&w.buf[..cut]), vec![b"hello".to_vec()]);
    <details><summary>答案</summary>剩余 `< WAL_HEADER_SIZE(7)` 放不下任何记录头，`add_record` 用 0 填满这 5 字节并把 `block_offset` 重置为 0，下一条记录从下一块开头写。`read_records` 发现当前块剩余 `< 7` 字节直接 `off += 32KiB - block_off` 跳到下一块；若恰好在块首读到全零 header（type=0 且 length=0）也跳到下一块。</details>
 
 3. `synced_len` 的作用是什么？`sync` 什么时候走全量重写？
-   <details><summary>答案</summary>它记录 `buf` 中已经落盘的前缀长度，正常 `sync` 只 `seek(synced_len)` 写 `buf[synced_len..]` 并 `sync_all`。如果打开文件后发现 `metadata.len() != synced_len`（外部截断、半截写、文件被改动），说明磁盘状态与内存前缀假设不一致，就改用 `std::fs::write(path, &buf)` 全量覆盖并再次 fsync，然后更新 `synced_len`。</details>
+   <details><summary>答案</summary>它记录 `buf` 中已经落盘的前缀长度，正常 `sync` 只 `seek(synced_len)` 写 `buf[synced_len..]` 并 `sync_all`。如果打开文件后发现 `metadata.len() != synced_len`（外部截断、半截写、文件被改动），说明磁盘状态与内存前缀假设不一致，就改用同目录临时文件写入 + fsync + rename 原子重写并更新 `synced_len`；即使没有新字节，外部截断也会被检测修复，但仍不会凭空创建空 WAL。</details>
 
 4. 读到一条 CRC 错误的记录后，为什么不再继续尝试后面的字节？`read_records` 为什么返回 `Vec` 而不是 `Result`？
    <details><summary>答案</summary>WAL 是“前缀有效”的日志：坏记录可能是撕裂尾、位翻转或对齐错位，继续往后解析无法区分“后面的有效记录”与“碰巧通过 CRC 的垃圾”，会破坏原子 batch 语义；直接停止只返回之前完整记录最安全。`read_records` 对字节输入没有外部可恢复错误（越界读用 checked getter 变 `None` 然后 break），分配失败由 Rust OOM 处理，因此返回纯 `Vec<Vec<u8>>`；真正区分文件 I/O 错误由 `read_file_records -> Result` 负责。</details>
