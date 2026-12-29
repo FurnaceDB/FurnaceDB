@@ -22,7 +22,7 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 
 | Crate | 职责 |
 |---|---|
-| `furnacedb-kv` | LSM 存储内核、WAL、SSTable、Manifest、Blob、迭代器、事务提交与冲突索引 |
+| `furnacedb-kv` | LSM 存储内核、WAL、SSTable、Manifest、Blob、迭代器、事务提交与冲突索引（`DB` 实现按职责拆在 `src/db/`） |
 | `furnacedb-vec` | 向量编码、距离度量、SQ8 量化与 IVF 索引算法 |
 | `furnacedb-txn` | 快照隔离事务与严格可串行化读集 |
 | `furnacedb-sql` | SQL 词法、语法、求值、执行、查询计划与目录/索引维护 |
@@ -47,7 +47,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 ```
 
 - `FURNACE_SEED=N` 可覆盖 metamorphic、hostile 与 Raft 混沌测试的随机种子。
-- 当前工作区共 **461 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
+- 当前工作区共 **464 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
 
 ## 命令行
 
@@ -128,6 +128,7 @@ COMMIT;               -- 读依赖被并发修改时返回 WriteConflict 并回�
 
 ## 文档
 
+- [架构分层与职责边界](docs/26-架构分层与职责边界.md)
 - [新人图解：数据结构与算法全景](docs/25-新人图解-数据结构与算法全景.md)
 - [算法地图](.algorithms/README.md) · [数据结构地图](.data-structures/README.md)
 - [文档索引](docs/README.md) · [设计手记索引](.commit/README.md)

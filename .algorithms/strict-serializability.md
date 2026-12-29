@@ -2,7 +2,7 @@
 
 > 一句话：SQL 事务可用 `BEGIN [TRANSACTION] SERIALIZABLE` 显式开启严格可串行化；事务在 `s_get` / `s_scan` 时登记精确读键和读前缀，`COMMIT` 在 `DB::commit_txn_locked` 的同一把锁内验证写集、读依赖、区间删除与 schema，冲突返回 `WriteConflict` 并回滚，全部通过才原子应用写批。
 >
-> 源码锚点：`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan`、`crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest/commit_txn_locked/recent_writes`。符号名为准，行号会漂移。
+> 源码锚点：`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan`、`crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest`、`crates/furnacedb-kv/src/db/txn.rs:commit_txn_locked/TxnTracker.recent_writes`。符号名为准，行号会漂移。
 
 ## 1 生活比喻
 
@@ -146,12 +146,12 @@ DB::commit_txn_locked(req):          // 持有 Arc<Mutex<DbInner>> 的同一把�
   `check_range = !write_keys.is_empty() || !read_keys.is_empty() || !read_prefixes.is_empty()`。
 - `rollback_to` 只截断点操作、恢复 `mirror` 并撤销之后的 pending unique 占位；行锁、`schema_seen`、`rows_written`、`read_keys`、`read_prefixes`、`row_fences` 故意不撤回，保持超集 fail-safe。
 
-### 4.3 KV 层（`crates/furnacedb-kv/src/db.rs`）
+### 4.3 KV 层（`crates/furnacedb-kv/src/db.rs` + `db/txn.rs`）
 
 - `TxnCommitRequest` 新增 `read_prefixes: Vec<Vec<u8>>`。
-- `commit_txn_locked` 在同一把 DB 锁内依次执行：写键点写冲突检查 → 区间冲突检查（写集或读依赖非空时比较 `last_range_seq > begin_seq`）→ `read_keys` 点冲突检查 → `read_prefixes` 与 `fence_prefixes` 串联的前缀检查 → schema 字节比对 → `apply_locked`。
-- 前缀检查遍历 `recent_writes`，只要存在 `seq > begin_seq` 且 `key.starts_with(prefix)` 即冲突；冲突计数统一累加到 `metrics.write_conflicts`。
-- `record_commit_locked` / `prune_recent_writes_locked` 语义不变：活跃事务存在时记录提交点写的 `key -> seq`，有区间操作时抬高 `last_range_seq`，并按最老活跃 `begin_seq` 裁剪。
+- `commit_txn_locked`（`db/txn.rs`）在同一把 DB 锁内依次执行：写键点写冲突检查 → 区间冲突检查（写集或读依赖非空时比较 `TxnTracker.last_range_seq > begin_seq`）→ `read_keys` 点冲突检查 → `read_prefixes` 与 `fence_prefixes` 串联的前缀检查 → schema 字节比对 → `apply_locked`。
+- 前缀检查遍历 `TxnTracker.recent_writes`，只要存在 `seq > begin_seq` 且 `key.starts_with(prefix)` 即冲突；冲突计数统一累加到 `metrics.write_conflicts`。
+- `TxnTracker::record_commit` / `prune_recent_writes` 语义不变：活跃事务存在时记录提交点写的 `key -> seq`，有区间操作时抬高 `last_range_seq`，并按最老活跃 `begin_seq` 裁剪。
 
 ### 4.4 数据流
 
@@ -175,6 +175,7 @@ COMMIT ──► build_commit_request ──► DB::commit_txn_locked（单锁�
 ## 5 在本仓库的演进
 
 - **既有快照隔离**：`ab7f6f0` 建立快照、草稿镜像与 SQL 事务控制；`a355461` 引入 first-committer-wins、`recent_writes`、`last_range_seq` 与 oldest-snapshot GC；`8b69c1e` 补齐行锁、schema 冲突和 savepoint；`9308f35` 加入 UNIQUE pending 占位；Rust 移植 `fbaf754` 用 `TxnCommitRequest` 将校验与 `apply_locked` 合并到单把锁内。`note_read_key` 原本用于向量质心 `REINDEX` 冲突检测。
+- **KV 分层 `85366eb`**：`recent_writes`/`last_range_seq`/活跃事务/唯一占位统一迁入 `db/txn.rs:TxnTracker`，`commit_txn_locked` 前缀/点/区间检查逻辑原样保留。
 - **严格可串行化 `1474731`**：借鉴 VeloxDB 的严格可串行化一致性目标，在默认 SI 之上新增显式 `BEGIN [TRANSACTION] SERIALIZABLE`、`Txn::read_prefixes` / `note_read_prefix`、`TxnCommitRequest.read_prefixes`，并将读集与读前缀接入单锁提交验证。默认 `BEGIN` 的隔离语义、性能路径和存储编码保持不变。
 
 ## 6 动手玩

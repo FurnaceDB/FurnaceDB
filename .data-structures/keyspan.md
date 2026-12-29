@@ -1,6 +1,6 @@
 # 大橡皮与荧光笔：区间墓碑和区间键 Keyspan
 
-> 一句话：它用 `[start, end)` 区间同时表达“一整段擦掉”（`RangeDel`）与“给一整段贴属性”（`RangeKey`）；Rust 源码在 `crates/furnacedb-kv/src/keyspan.rs`（`RangeDel/RangeKey/RangeDelStore/RangeKeyStore`）与 `crates/furnacedb-kv/src/batch.rs`（`RangeDelOp/RangeKeyOp`），执行接线在 `crates/furnacedb-kv/src/db.rs`（`DB::delete_range/range_key_*`、`apply_locked/materialize_range_del/load_keyspans`），行号漂移，以符号名为准。
+> 一句话：它用 `[start, end)` 区间同时表达“一整段擦掉”（`RangeDel`）与“给一整段贴属性”（`RangeKey`）；Rust 源码在 `crates/furnacedb-kv/src/keyspan.rs`（`RangeDel/RangeKey/RangeDelStore/RangeKeyStore`）与 `crates/furnacedb-kv/src/batch.rs`（`RangeDelOp/RangeKeyOp`），执行接线在 `crates/furnacedb-kv/src/db/{write,keyspans}.rs`（`DB::delete_range/range_key_*`、`apply_locked/materialize_range_del/persist_keyspans_locked/load_keyspans`），启动重放在 `db/open.rs:DB::open`，行号漂移，以符号名为准。
 
 ## 1 生活比喻
 
@@ -26,7 +26,7 @@
            [=== RangeDel [b,d) seq=10 ===)        // 覆盖 b、c；不覆盖 d
   [========== RangeKey SET [a,f) suffix=@v1 value=x seq=5 ==========)
 
-持久化格式（sync_all/close 时写 sidecar）：
+持久化格式（sidecar 用 .tmp + fsync + rename 原子替换；flush 删除 WAL 前也会落稳）：
   RANGEDELS: count u32LE ++ {start_len uvarint,start,end_len,end,seq u64LE}...
   RANGEKEYS: count u32LE ++ {kind u8,start,end,suffix,value(仅kind=1),seq}...
 ```
@@ -47,10 +47,11 @@
 - **跨度与覆盖判定**（`crates/furnacedb-kv/src/keyspan.rs:RangeDel/RangeKey`）：`covers(&self, user_key, snapshot) -> bool` 先用 `self.seq > snapshot` 拒绝未来版本，再用 `compare_user`（当前 Rust 版是字节序 `a.cmp(b)`）比较 `user_key < start` 与 `user_key >= end`，两者都不是才返回 `true`。因为 Rust 用 `Vec<u8>` 拥有数据，克隆/传递不会悬垂；`RangeKeyKind` 是 `Copy` newtype，常量 `SET/UNSET/DEL` 对应 `1/2/3`。
 - **两个 Store**（`keyspan.rs:RangeDelStore/RangeKeyStore`）：都是把 `spans` 放在 `Vec` 上的线性表，`#[derive(Default)]` 可直接造空 store；`RangeDelStore::add` 用 `compare_user(start, end).is_ge()` 把空/反向区间静默丢掉，保持调用方批量幂等；`RangeKeyStore` 的三个写方法统一先查 `EmptyRange` 再 push，保证一旦返回 `Err` 不会留下半条记录；`lookup` 遍历 `SET`、`covers`，用 `is_none_or(|b| r.seq > b.seq)` 选最大 seq 并返回 owned `Option<RangeKey>`。
 - **批载体**（`crates/furnacedb-kv/src/batch.rs:RangeDelOp/RangeKeyOp`、`Batch::delete_range/range_key_set/range_key_unset/range_key_delete`）：这些 builder 只把操作 push 进 `range_dels/range_keys`，与点操作同属一个 `Batch`，随 WAL 编码一起原子提交；`Batch::decode` 会校验区间键的 `kind` 必须在 `1..=3`，并在解码点操作后用 `checked_slice` 逐段读长度。
-- **提交路径**（`crates/furnacedb-kv/src/db.rs:DB::apply_locked`）：先 `check_writable()`、空批短路；对所有 `range_keys` 做 `kind in 1..=3 && start < end` 预校验，失败在写 WAL 前返回 `Error::EmptyRange`（测试 `invalid_range_key_does_not_poison_wal`）。写出 WAL 后：点操作占 `base..base+point_len`；`range_dels` 从 `rseq = base + point_len` 起逐条赋 seq，调用 `self.range_dels.add(&start, &end, rseq)?`（空区间被 Store 忽略），再调用 `materialize_range_del(&start, &end, rseq, new_last)`；`range_keys` 接着逐条赋 seq 写入对应 store。最后统一推进 `last_seq`、metrics 并进入 `record_commit_locked`（存在区间操作会抬高 `last_range_seq`，成为事务范围冲突 fence 的来源）。
-- **区间删物化**（`db.rs:DbInner::materialize_range_del`）：如果 `start >= end` 立即返回；否则用 `IterOptions { lower: start, upper: end, snapshot: new_last }` 构造懒迭代器（带 blob resolver），把 `[start, end)` 内当前可见的 user key 收集到 `to_del`，对每个 key 在活跃 memtable 里 `put(rseq, Kind::DEL, key, &[])`。注意它只删区间删发生那一刻**已存在**的可见键；之后新写入的同区间 key 有更高 seq，会正常存活，旧快照因 `seq` 门仍看到旧值。
-- **持久化与恢复**（`db.rs:persist_keyspans_locked/load_keyspans/DB::open`）：`sync_all_locked` 与 `close_locked`（仅 `dirty && !read_only`）写出 `RANGEDELS`、`RANGEKEYS` 两个 sidecar；`DB::open` 先重放 WAL 中的 `Batch` 进内存 store（收集 `range_dels` 的 `ReplaySpan` 并重放 `range_keys`），再调 `load_keyspans` 读取 `RANGEDELS`/`RANGEKEYS` sidecar，最后按原 `seq` 对 WAL 收集的 span 再调 `materialize_range_del`；区间键重放时若遇到不合法的空区间仅忽略该条（测试 `wal_replay_tolerates_invalid_empty_range_key`），不会因为一条坏记录毒化整库。`range_key_lookup(key, snapshot)` 在 `DB::run_plain` 中持锁查询，`snapshot=None` 使用当前 `last_seq`。
-- **所有权与错误语义**：`RangeDelStore/RangeKeyStore` 的跨度均拥有自己的 `Vec<u8>`；DB API 返回 `Result<()>` / `Option<RangeKey>`，写路径错误统一走 `kv::Error::{EmptyRange,Corruption,ReadOnly,Closed}`，不会 panic；`Batch::delete_range` 的区间删由 Store 忽略空范围，而区间键写 API 返回 `EmptyRange`（测试 `delete_range_empty_end_is_noop_and_survives_reopen` 也覆盖空区间删的 noop 语义）。
+- **提交路径**（`crates/furnacedb-kv/src/db/write.rs:DbInner::apply_locked`）：先 `check_writable()`、空批短路；对所有 `range_keys` 做 `kind in 1..=3 && start < end` 预校验，失败在写 WAL 前返回 `Error::EmptyRange`（测试 `invalid_range_key_does_not_poison_wal`）。写出 WAL 后：点操作占 `base..base+point_len`；`range_dels` 从 `rseq = base + point_len` 起逐条赋 seq，调用 `self.range_dels.add(&start, &end, rseq)?`（空区间被 Store 忽略），再调用 `materialize_range_del(&start, &end, rseq, new_last)`；`range_keys` 接着逐条赋 seq 写入对应 store。最后统一推进 `last_seq`、metrics，并调用 `self.txns.record_commit(b, base)` 更新 `TxnTracker.recent_writes` 与 `last_range_seq`（存在区间操作会抬高范围冲突 fence）；存在区间操作时同时置 `keyspans_dirty = true`，为后续删 WAL 前的侧车落盘做标记。
+- **区间删物化**（`db/write.rs:DbInner::materialize_range_del`）：如果 `start >= end` 立即返回；否则用 `IterOptions { lower: start, upper: end, snapshot: new_last }` 构造懒迭代器（带 blob resolver），把 `[start, end)` 内当前可见的 user key 收集到 `to_del`，对每个 key 在活跃 memtable 里 `put(rseq, Kind::DEL, key, &[])`。注意它只删区间删发生那一刻**已存在**的可见键；之后新写入的同区间 key 有更高 seq，会正常存活，旧快照因 `seq` 门仍看到旧值。
+- **持久化与恢复**（`db/keyspans.rs:DbInner::persist_keyspans_locked/load_keyspans`、`db/flush.rs:remove_flushed_wals_locked`、`db/open.rs:DB::open`）：持久化走 `write_atomic`（`.tmp` + fsync + rename）。`sync_all_locked`/`close_locked`（仅 `dirty && !read_only`）写两份 sidecar；更关键的是 `flush_immutables_locked` 在删除旧 WAL 前调用 `persist_keyspans_if_dirty_locked`，因为 `RANGEKEYS` 不进入 SST，若等 close 才落盘，flush 已把 WAL 清理掉后崩溃就会永久丢失区间键。`DB::open` 先重放 WAL 中的 `Batch`（点写进 replay MemTable、range del/range key 进内存 store 并收集 `ReplaySpan`），再调用 `load_keyspans`：文件不存在视为空；存在但短于头、记录截断、非法 kind、反向区间或尾随垃圾一律返回 `Error::Corruption` 并使打开失败（不再静默跳过损坏侧车）。加载合并后按原 `seq` 对 WAL 收集的 span 调用 `materialize_range_del`；WAL 里的非法空区间仍按原语义忽略（测试 `wal_replay_tolerates_invalid_empty_range_key`）。`range_key_lookup(key, snapshot)` 在 `DB::run_plain` 中持锁查询，`snapshot=None` 使用当前 `last_seq`。
+- **checkpoint 失败语义**（`db/maintenance.rs:DbInner::checkpoint_locked`）：可写库先 flush 并把脏侧车落稳，再复制活 SST、活 Blob、两份侧车和 manifest；扫描活表/读取活 Blob 出错或活 Blob 缺失会直接返回 `Error::Corruption`/I/O 错误，而不是 `continue` 生成一个缺少大值/区间元数据的“成功”备份。
+- **所有权与错误语义**：`RangeDelStore/RangeKeyStore` 的跨度均拥有自己的 `Vec<u8>`；DB API 返回 `Result<()>` / `Option<RangeKey>`，写路径错误统一走 `kv::Error::{EmptyRange,Corruption,ReadOnly,Closed}`，不会 panic；`Batch::delete_range` 的区间删由 Store 忽略空范围，而区间键写 API 返回 `EmptyRange`（测试 `delete_range_empty_end_is_noop_and_survives_reopen` 也覆盖空区间删的 noop 语义）。新增回归：`db_range_key_survives_wal_removal_without_close`（flush 删 WAL 后不 close 直接重开仍能查到区间键）、`db_corrupt_keyspan_sidecars_fail_open_loudly`（截断/尾随垃圾/空文件均报 `Corruption`）、`db_checkpoint_fails_when_live_blob_missing`（缺活 Blob 时 checkpoint 失败）。
 
 ## 5 在本仓库的演进
 
@@ -58,6 +59,7 @@
 - **补齐语义与加固**：`.commit/e4c6e03-delete-sized-caches.md` 记录 `RangeDel`/`RangeKey` 接口与批量路径继续补齐；`.commit/f74f507-security-hardening.md` 记录 `deleteRange` 重启复活问题：早期 eager 点删只进内存、WAL 重放不补物化，修法是 open 时收集 span 并按原 seq 重放物化，同时 `Batch.decode` 收敛到 `checked_slice`。原始 Zig 提交已不在当前浅历史，注释与手记保留设计经过。
 - **Rust 完整移植 `fbaf754`**：将 `keyspan` 写成 `crates/furnacedb-kv/src/keyspan.rs`，所有跨度改为 owned `Vec<u8>`；把 `RangeKeyKind` 做成 `Copy` newtype 并提供 `SET/UNSET/DEL` 常量；`DB` 侧接线 `RangeDelStore/RangeKeyStore`、`apply_locked` 的区间预校验与 `materialize_range_del`、`load_keyspans/persist_keyspans_locked`、`DB::range_key_lookup`；`RangeDel` 的 `covers` 与 `RangeKey::covers` 全部保持 `seq <= snapshot` 条件。Rust 测试把 `keyspan_stores`、`db_delete_range_and_range_keys`、`db_delete_range_reopen_after_flush`、`db_delete_range_survives_reopen_without_flush`、`invalid_range_key_does_not_poison_wal` 等行为钉死（见 `.commit/fbaf754-rust-port.md` 的验证矩阵）。
 - **相关后续**：PR #1 的 Rust 补齐 `c2c5a15` 让懒迭代器与安全 reopen 在旧 SST 被压缩删除后仍可读，区间删物化使用的 `build_lazy_iter_locked` 也受益于该迭代器路径；`5e6ecd3` 的 `KvStore` 分页/扫描缝与 `db978fd` 的 ring 分页搬家在存储缝合层复用（详见 `storage-seam.md` 与 `ring.md`）。
+- **架构分层 `85366eb`**：`db.rs` 按职责拆为 `src/db/` 子模块，区间侧车逻辑集中到 `keyspans.rs`，事务字段收拢进 `TxnTracker`；同一提交修复了“flush 删 WAL 前未落侧车”和“损坏侧车静默跳过”的问题，并补上对应的 3 个回归测试。
 
 ## 6 动手玩
 
@@ -70,6 +72,9 @@ cargo test -p furnacedb-kv --lib delete_range_empty_end_is_noop_and_survives_reo
 cargo test -p furnacedb-kv --lib invalid_range_key_does_not_poison_wal
 cargo test -p furnacedb-kv --lib batch_set_and_delete_range_hides_same_batch_set
 cargo test -p furnacedb-kv --lib wal_replay_tolerates_invalid_empty_range_key
+cargo test -p furnacedb-kv --lib db_range_key_survives_wal_removal_without_close
+cargo test -p furnacedb-kv --lib db_corrupt_keyspan_sidecars_fail_open_loudly
+cargo test -p furnacedb-kv --lib db_checkpoint_fails_when_live_blob_missing
 ```
 
 小实验：直接验证右开区间与快照门，再通过 DB 观察物化与重开恢复：

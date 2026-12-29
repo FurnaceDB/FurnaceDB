@@ -19,6 +19,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | `furnacedb-cli` | 13 个动词的终端驾驶舱 | `furnacedb put/get/scan/compact/checkpoint/ingest/verify/dump/bench/vecbench/check/sql` |
 
 > 新读者也可先读 [`../docs/25-新人图解-数据结构与算法全景.md`](../docs/25-新人图解-数据结构与算法全景.md)
+> 与 [`../docs/26-架构分层与职责边界.md`](../docs/26-架构分层与职责边界.md)（crate 依赖与 `src/db/` 模块地图）
 > 建立全局直觉，再回来按本目录地图逐篇深入。
 >
 > 本目录文章的主源码路径统一写成 `crate/...:符号`（例如
@@ -29,8 +30,8 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 
 | # | 篇（★ = 面试/排障高频） | 一句话（输入→输出） | 复杂度或代价 | 核心 Rust 源码（符号为准） | 关键演进 / 提交 |
 |---|---|---|---|---|---|
-| 1 | ★ [lsm-path.md](lsm-path.md) 城市大脑 | put/get→持久有序 KV；kill-9→前缀恢复 | 写 O(log n)+WAL；读 O(层×log块)；恢复 O(WAL) | `crates/furnacedb-kv/src/db.rs:DB::open/apply/get/flush`、`memtable.rs`、`wal.rs`、`compact` | 原 Zig `68f5aed`；Rust 移植 `fbaf754`；无 panic 与关闭语义收紧 |
-| 2 | ★ [compaction.md](compaction.md) 闭馆理架 | L0 乱书→L1–L6 有序书；range/universal/FIFO/并行子压缩 | 归并 O(n log n)；流式 FileRoller 控制峰值内存 | `compaction.rs:FileRoller/BuildOptions/build_chunk_files`、`db.rs:scan_compaction_survivors/compact_level_streaming_locked` | 原 Zig `e4c6e03/723bf33`；Rust 流式扫描+失败清暂存 `fbaf754` |
+| 1 | ★ [lsm-path.md](lsm-path.md) 城市大脑 | put/get→持久有序 KV；kill-9→前缀恢复 | 写 O(log n)+WAL；读 O(层×log块)；恢复 O(WAL) | `crates/furnacedb-kv/src/db/open.rs:DB::open、db/write.rs:DB::apply、db/read.rs:DB::get、db/flush.rs:DB::flush`、`memtable.rs`、`wal.rs`、`compact` | 原 Zig `68f5aed`；Rust 移植 `fbaf754`；无 panic 与关闭语义收紧 |
+| 2 | ★ [compaction.md](compaction.md) 闭馆理架 | L0 乱书→L1–L6 有序书；range/universal/FIFO/并行子压缩 | 归并 O(n log n)；流式 FileRoller 控制峰值内存 | `compaction.rs:FileRoller/BuildOptions/build_chunk_files`、`db/compact.rs:scan_compaction_survivors/compact_level_streaming_locked` | 原 Zig `e4c6e03/723bf33`；Rust 流式扫描+失败清暂存 `fbaf754` |
 | 3 | ★ [wal-recovery.md](wal-recovery.md) 黑匣子 | 写操作→32KB 分块 CRC 帧；崩溃→只重放完整前缀 | 恢复 O(WAL 大小)；每次 sync 一次 fsync | `crates/furnacedb-kv/src/wal.rs:WalWriter/read_records/read_file_records`、`db.rs:DB::open` | 原 Zig `f74f507`；Rust `fbaf754` + `scripts/crash-loop.sh` 10/10 |
 | 4 | [ondemand-read.md](ondemand-read.md) 按页抽书 | 点查→footer/filter/index 定位，只解当前块；懒扫描按块归并 | 点查 O(log块+log块内)；内存 O(当前块) | `table_reader.rs:TableReader/BlockIterator`、`lazy_iter.rs:LazyIterator`、`merge_iter.rs:MergeIter` | 原 Zig `c64527f` + PR #1；Rust 移植 `fbaf754`；/proc/self/fd 重开 `c2c5a15` |
 | 5 | ★ [prefix-coding.md](prefix-coding.md) 省纸术 | 有序 key→shared/non_shared/varint 前缀压缩 | 顺序解码 O(块字节)；块内对解码 keys 二分 O(log m)（restart 表保留格式兼容，不直接跳读） | `crates/furnacedb-kv/src/sstable.rs:TableBuilder/decode_block`、`util.rs:append_uvarint/decode_uvarint` | 原 Zig `104d6f2/f74f507`；Rust 数学边界防溢出、hostile 拒绝 |
@@ -48,7 +49,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | 17 | [topk-select.md](topk-select.md) 有界堆 | n 行+ORDER BY+LIMIT k→前 k 有序 | O(n log k) 时间、O(k) 堆 | `crates/furnacedb-sql/src/select.rs:top_k_select/less_idx`、`order_compare` | 原 Zig `779f1ce/58cf3b0`；Rust 稳定排序与 NULL/类型序一致 `fbaf754` |
 | 18 | [raft-aux.md](raft-aux.md) 去重准入背压 | 重试→去重应答；超大命令→拒绝；满队→丢旧保新 | 去重/队列查表 O(1)；命令 O(n) 校验 | `crates/furnacedb-raft/src/node.rs:Node::propose/propose_conf_change/dedup`、`net.rs:SendQueue` | 原 Zig `fba38b9/ca2d80d`；Rust 防御式解析 + 有界队列 `fbaf754` |
 | 19 | [strict-serializability.md](strict-serializability.md) 严格可串行化 | `BEGIN SERIALIZABLE`→读键/读前缀登记→提交 OCC 验证 | 登记均摊 O(1)；提交 O(R + P×W + S) | `crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest/commit_txn_locked`、`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan` | Rust 版新增 `1474731` |
-| 20 | [lock-manager.md](lock-manager.md) 锁管理器 | 资源+事务→锁模式授予/等待/超时/死锁检测 | 立即获取 O(holders+waiters)；等待 O(V+E) 图检测 | `crates/furnacedb-kv/src/locks.rs:LockMode/LockManager`、`db.rs:DB::acquire_resource_lock`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode` | Rust 锁核心 `e0e82de`；SQL 锁子句 `84e7d5c`；表/元数据锁 `8f91474`；范围/间隙锁 `4bc87dc` |
+| 20 | [lock-manager.md](lock-manager.md) 锁管理器 | 资源+事务→锁模式授予/等待/超时/死锁检测 | 立即获取 O(holders+waiters)；等待 O(V+E) 图检测 | `crates/furnacedb-kv/src/locks.rs:LockMode/LockManager`、`db/txn.rs:DB::acquire_resource_lock/TxnTracker`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode` | Rust 锁核心 `e0e82de`；SQL 锁子句 `84e7d5c`；表/元数据锁 `8f91474`；范围/间隙锁 `4bc87dc`；事务簿记收口 `85366eb` |
 
 ★ 面试与排障高频 8 篇：LSM 全路径、compaction、前缀编码、CRC、Raft、混沌方法、SI 事务、WAL 恢复。
 
@@ -88,7 +89,7 @@ crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verif
 - **Rust 源码是唯一事实来源**：每篇 §4 用 `crate/路径:符号` 标出类型/方法/不变量，行号不写入正文（避免漂移）。
 - **每篇固定 8 节**：生活比喻 → 为什么 → 怎么做（图/表/代价）→ 源码实现 → 演进 → 动手玩 → 自测（折叠答案）→ 误区与扩展。
 - **证据链**：设计取舍与历史原因查 `../.commit/`（文件名是 `<短hash>-slug.md`）；原始 Zig 故事保留在 `../docs/`，命令以本 README 的 Cargo/CLI 命令为准。
-- **当前验证基线**：全工作区 461 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
+- **当前验证基线**：全工作区 464 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
 - **写文档的约定**：比喻服务于理解，不替代代码；发现文档与符号不符时，以 Rust 源码为准并更新文档。
 
 ## 一页纸速查：把 FurnaceDB 当一个“七层图书馆”

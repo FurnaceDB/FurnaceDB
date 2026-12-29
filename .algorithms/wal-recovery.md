@@ -1,6 +1,6 @@
 # WAL 重放与撕裂截断：飞机黑匣子与只认前缀的账本（wal-recovery）
 
-> 一句话：解决“kill-9 后哪些写算数”——像飞机黑匣子：每笔账装入 32 KiB 分块的标准帧、封口盖 CRC 火漆，坏帧即停只认前缀，重开时按编号重放；源码锚点 `crates/furnacedb-kv/src/wal.rs:WalWriter/read_records/read_file_records`、`crates/furnacedb-kv/src/db.rs:DB::open/apply_locked` 与 `scripts/crash-loop.sh`。行号会漂移，以符号名为准。
+> 一句话：解决“kill-9 后哪些写算数”——像飞机黑匣子：每笔账装入 32 KiB 分块的标准帧、封口盖 CRC 火漆，坏帧即停只认前缀，重开时按编号重放；源码锚点 `crates/furnacedb-kv/src/wal.rs:WalWriter/read_records/read_file_records`、`crates/furnacedb-kv/src/db/open.rs:DB::open + db/write.rs:apply_locked` 与 `scripts/crash-loop.sh`。行号会漂移，以符号名为准。
 
 ## 1 生活比喻
 
@@ -83,7 +83,7 @@ DB::open(dir, opts)
   - `WalWriter { buf: Vec<u8>, block_offset: usize, synced_len: usize }`：`new/default` 建空缓冲；`bytes_buffered` 可观测缓冲量；私有 `emit` 计算 CRC 并追加头+载荷；`add_record` 处理跨块切分、块尾补零与类型判定；`sync(path)` 只在 `buf.len() != synced_len` 时动作，文件大小不符时走整文件重写兜底，最后更新 `synced_len`；`reset` 清缓冲与偏移，供 `rotate_memtable_locked` 切换新 WAL。
   - `read_records(data: &[u8]) -> Vec<Vec<u8>>`：不返回 `Result`，设计上把截断当正常恢复路径。用 `get_u32_le`/`get_u16_le` 取头；`typ_int == 0 && length == 0` 跳到下一块；`data.len() - off < 7 + length` 或 CRC 不匹配立即 `break`；`typ_int > 4` 跳过该帧；重组 `Full` 与 `First/Middle/Last`，孤立 `Middle/Last` 忽略。`read_file_records` 读取文件，`NotFound` 视为空，其他 IO 错误返回 `Err(Error::Io)`。
   - `zig_vector_wal` 对照 `testdata/zigvec/wal.bin` 验证逐字节兼容；`hostile_wal_every_truncation_prefix` 对每个字节切口断言输出是记录前缀；`hostile_wal_records_bounded` 用 `FURNACE_SEED` 驱动的确定性变异跑 300 轮。
-- `crates/furnacedb-kv/src/db.rs`：`apply_locked` 在写 MemTable 前调用 `self.log.add_record(&enc)`，`wopts.sync` 为真时 `sync_wal_locked` 调 `WalWriter::sync`；`rotate_memtable_locked` 分配新 `log_num`、把旧表推入 `immutables`、`log.reset()`、同步新 WAL 并持久化 manifest；`flush_immutables_locked` 成功落盘并登记 L0 后调用 `remove_flushed_wals_locked` 清除对应 `.log`。`DB::open` 负责日志扫描、`Batch::decode`、重放回放表、range_del 物化、`load_keyspans` 与 manifest 持久化；`persist_manifest_locked` 写 `MANIFEST.tmp`、`fsync_path`、`fs::rename`、再写 `CURRENT`（没有目录 fsync）。
+- `crates/furnacedb-kv/src/db/{write,flush,open,keyspans}.rs`：`apply_locked`（`db/write.rs`）在写 MemTable 前调用 `self.log.add_record(&enc)`，`wopts.sync` 为真时 `sync_wal_locked` 调 `WalWriter::sync`；`rotate_memtable_locked` 分配新 `log_num`、把旧表推入 `immutables`、`log.reset()`、同步新 WAL 并持久化 manifest；`flush_immutables_locked`（`db/flush.rs`）成功落盘并登记 L0 后，先由 `remove_flushed_wals_locked` 调用 `persist_keyspans_if_dirty_locked` 把 `RANGEDELS/RANGEKEYS` 侧车原子落稳，再清除对应 `.log`（否则只存在于 WAL 的区间键会随日志删除丢失）。`DB::open`（`db/open.rs`）负责日志扫描、`Batch::decode`、重放回放表、严格 `load_keyspans`、range_del 物化与 manifest 持久化；`persist_manifest_locked` 写 `MANIFEST.tmp`、`fsync_path`、`fs::rename`、再写 `CURRENT`（没有目录 fsync）。
 - 错误与所有权：`Batch::decode` 对截断/非法 kind/超界计数返回 `Error::Corruption`，重放循环选择跳过坏批次，但 manifest 损坏会让 `DB::open` 直接失败；WAL `sync`/文件读返回 `Result`，错误经 `Error::from_io` 保留 `ErrorKind`。payload 均是 owned `Vec<u8>`，`WalWriter` 由 `DbInner` 持有，无手工释放。
 - 崩溃脚本 `scripts/crash-loop.sh`：建 40 批×50 行（`v = id*7`）顺序 `INSERT`，随机时刻对后台进程组 `kill -9 -- -$WPID`，轮询 `kill -0 -- -$WPID` 直到整组退出，再跑 `verify` 与 SQL `SELECT`，用 `awk` 断言“批次 full×k 后 empty×(n-k)”且无 `PARTIAL`/`HOLE`、无撕裂值。
 
@@ -91,6 +91,7 @@ DB::open(dir, opts)
 
 - 历史 Zig 阶段：`68f5aed` 首提交建立 32 KiB 分块 WAL 与恢复重放；`870ba01` 加 `synced_len` 增量同步、避免每次全量重写；`f74f507` 安全大扫除补 `checkedSlice` 边界检查、WAL/blob fsync、manifest 临时文件原子替换；`4db914b` 新增 `scripts/crash-loop.sh`、WAL 全偏移截断 sweep 与 blob GC 重跑。详见 `../.commit/68f5aed-lsm-foundation.md`、`../.commit/870ba01-perf-caches-pruning.md`、`../.commit/f74f507-security-hardening.md`、`../.commit/4db914b-crash-evidence.md`。
 - Rust 完整移植 `fbaf754`：用 `Vec<u8>`/`Result` 重写 `wal.rs`，保持与 `testdata/zigvec/wal.bin` 逐字节一致；`DB::open` 继承旧日志清理与 range-del 补偿（避免重放旧 WAL 让 merge 操作数复活，见 `stale_wal_replay_does_not_resurrect_merge_operands`），并让 `Buffer` 增量 sync 在外部截断时整文件重写；新增 `db_corrupt_wal_tail_and_corrupt_sst_do_not_panic`。
+- 架构分层 `85366eb`：DB 启动/写/flush/侧车拆到 `src/db/` 子模块，修复区间侧车在 flush 删 WAL 前未落盘的问题，并让损坏侧车在 `DB::open` 直接返回 `Corruption`（回归 `db_range_key_survives_wal_removal_without_close`、`db_corrupt_keyspan_sidecars_fail_open_loudly`）。
 - 后续修复 `c2c5a15`：补齐懒迭代/快照克隆 parity；`6a0ad94` 稳定墙钟回环网络测试；`807fb27` 在 crash-loop 中等待 SIGKILL 进程组完全消失后再 `verify`，修复高负载 CI 上 `MANIFEST.tmp`/`CURRENT` 与残留写进程竞争导致的偶发 `ENOENT`（详见 `../.commit/807fb27-raft-removal-and-crash-wait.md`）。
 
 ## 6 动手玩

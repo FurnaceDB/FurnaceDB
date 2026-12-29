@@ -42,7 +42,7 @@
 | 12 | [Blob](blob.md) | 大值分离 + GC（大件行李托运） | 读写 O(value) | `crates/furnacedb-kv/src/blob.rs:BlobHandle/read_blob_record_from_data` | 第 3 批 |
 | 13 | [区间跨度](keyspan.md) | 区间删除 + 区间键（片区拆迁令） | 覆盖查 O(spans)；提交 O(span) | `crates/furnacedb-kv/src/keyspan.rs:RangeDelStore/RangeKeyStore` | 第 3 批 |
 | 14 | [块属性与比较器](blockprop.md) | 整表剪枝 + 可插拔键序（表目录标签） | 剪枝 O(1)；比较 O(key) | `crates/furnacedb-kv/src/blockprop.rs:TableProperties/Filter/PrefixFilter`、`comparer.rs:Comparer` | 第 2 批 |
-| 15 | [存储缝合层](storage-seam.md) | VFS + 文件名 + 配置事件 + 窄接口分页 | 分页 O(页)；查表 O(1) | `vfs.rs:Vfs/MemFs`、`filenames.rs:FileType`、`options.rs:Options`、`kvstore.rs:KvStore/MemStore`、`db.rs:DbStore` | 第 1 批 |
+| 15 | [存储缝合层](storage-seam.md) | VFS + 文件名 + 配置事件 + 窄接口分页 | 分页 O(页)；查表 O(1) | `vfs.rs:Vfs/MemFs`、`filenames.rs:FileType`、`options.rs:Options`、`kvstore.rs:KvStore/MemStore`、`db/store.rs:DbStore` | 第 1 批 |
 | 16 | [二级索引](secondary-index.md) | 等值直达 + 唯一占位（图书馆检索卡） | 点查 O(log n)；维护 O(索引数) | `crates/furnacedb-sql/src/value.rs:IndexDef`、`exec.rs` 唯一索引逻辑 | 第 4 批 |
 | 17 | [MVCC 事务](mvcc-txn.md) | 快照隔离 + first-committer-wins + 严格可串行化读集（平行时空账本） | 提交 O(写集/读集/前缀×活跃写/范围)；回滚 O(写集) | `crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn`、`crates/furnacedb-sql/src/exec.rs:SQL::s_get/s_scan` | 第 4 批 |
 | 18 | [向量索引](vector-index.md) | 向量编码 + 距离 + IVF/SQ8（指纹分堆） | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/codec.rs`、`index.rs:train/assign/nearest_lists` | 第 5 批 |
@@ -50,7 +50,7 @@
 | 20 | [Raft 持久化](raft-persist.md) | 任期投票/日志/快照/选民表/发送队列（防失忆档案） | 写 O(payload)；查询 O(1) | `crates/furnacedb-raft/src/persist.rs:HardState/Snapshot/save_*/load_*`、`net.rs:SendQueue` | 随 Raft |
 | 21 | [复制状态](replication.md) | 主备/链式/同步回执 + 代际围栏（多仓库送货单） | 写 O(节点数) 消息；围栏 O(1) | `crates/furnacedb-replication/src/{repl_core,chain,primary_backup,replication}.rs` | 随 Raft |
 | 22 | [一致性哈希环](ring.md) | 格号→格主/偏好列表；搬家三段式；hinted handoff | 查格 O(1)；搬家 O(P)；quorum O(1) | `crates/furnacedb-replication/src/ring.rs:Ring/Move/Quorum`、`hints.rs` | 随 Raft |
-| 23 | [锁管理器](lock-manager.md) | 锁模式表 + FIFO 等待队列 + wait-for 死锁图（阅览室桌牌与小票） | 立即获取 O(holders+waiters)；死锁检查 O(V+E) | `crates/furnacedb-kv/src/locks.rs:LockManager/LockMode/LockResource`、`db.rs:DB::acquire_resource_lock`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode/lock_table_row/lock_metadata/lock_table_range` | 随事务 |
+| 23 | [锁管理器](lock-manager.md) | 锁模式表 + FIFO 等待队列 + wait-for 死锁图（阅览室桌牌与小票） | 立即获取 O(holders+waiters)；死锁检查 O(V+E) | `crates/furnacedb-kv/src/locks.rs:LockManager/LockMode/LockResource`、`db/txn.rs:DB::acquire_resource_lock`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode/lock_table_row/lock_metadata/lock_table_range` | 随事务 |
 
 ## 三条学习路线
 
@@ -102,7 +102,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 461 个单元/集成测试全绿。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 464 个单元/集成测试全绿。
 - **设计手记**：`../.commit/` 记录从 Zig 到 Rust 的设计取舍、格式兼容修复与各功能点验证；阅读源码时以当前 Rust 符号为准。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)

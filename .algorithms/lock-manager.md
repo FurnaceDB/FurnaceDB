@@ -2,7 +2,7 @@
 
 > 一句话：把“谁能锁、能并存哪些锁、拿不到时排队还是立刻失败、等成环时怎么发现”收进一个纯内存锁表：`LockMode` 管兼容矩阵，`LockWait` 管 NOWAIT/超时/永久等待，`LockManager` 管持有者、FIFO 等待队列与 wait-for 死锁检测；`DB` 用 `Mutex + Condvar` 提供阻塞原语，`Txn` 在提交/回滚/`Drop` 时统一释放。
 >
-> 源码锚点：`crates/furnacedb-kv/src/locks.rs:LockMode/LockResource/LockWait/LockManager/LockStats`、`crates/furnacedb-kv/src/db.rs:DB::acquire_resource_lock/try_lock/locked_by_other/unregister_txn`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode/lock_shared/lock_exclusive/lock_shared_wait`。符号名为准。
+> 源码锚点：`crates/furnacedb-kv/src/locks.rs:LockMode/LockResource/LockWait/LockManager/LockStats`、`crates/furnacedb-kv/src/db/txn.rs:DB::acquire_resource_lock/try_lock/locked_by_other/unregister_txn`（`TxnTracker` 持有 `LockManager`）、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode/lock_shared/lock_exclusive/lock_shared_wait`。符号名为准。
 
 ## 1 生活比喻
 
@@ -110,7 +110,7 @@ release_all(txn) / cancel_wait:
 - **`LockMode`**（`locks.rs`）：`compatible` 显式匹配六种模式的相容对；`combine` 把模式拆成 `(IS, IX, S, U, X)` 五布尔位做并集再映射回模式，统一支持重入/升级；`covers` 复用 `combine`。
 - **`LockResource`**：`Row(Vec<u8>)`、`Table(Vec<u8>)`、`Metadata(Vec<u8>)` 三个命名空间，避免行键与表名/目录名冲突；构造函数 `LockResource::row/table/metadata`。
 - **`LockManager`**（`locks.rs`）：`resources: HashMap<LockResource, ResourceState>` 保存每个资源的 `holders` 与 `waiters`；`grants: HashMap<u64, HashMap<LockResource, LockMode>>` 让释放事务时无需扫描全部资源；`wait_for: HashMap<u64, Vec<u64>>` 保存等待图。`refresh_wait_for` 在入队/授予/取消后重算每个 waiter 的直接阻塞者，保证死锁检测所见图与当前队列/持有者一致。
-- **数据库集成**（`crates/furnacedb-kv/src/db.rs`）：`DbInner` 持有 `locks: LockManager`；`DB { inner: Arc<Mutex<DbInner>>, lock_cv: Arc<Condvar> }`。`DB::acquire_resource_lock(resource, txn_id, mode, wait)` 在 `Mutex` 内尝试/入队，阻塞时通过 `lock_cv.wait/wait_timeout` 释放 DB 锁等待；`DB::unregister_txn` 调用 `release_all` 并 `notify_all`。旧 API `try_lock`/`locked_by_other` 通过 `LockMode::Exclusive` 保持兼容。`Metrics` 增加 `lock_waits/lock_timeouts/lock_deadlocks/lock_upgrades/lock_conflict_rejects/active_locks/lock_waiters`，`DB::lock_stats()` 返回实时快照。
+- **数据库集成**（`crates/furnacedb-kv/src/db/txn.rs`）：`DbInner` 持有 `txns: TxnTracker`，事务簿记（活跃事务、近期写、唯一占位、`LockManager`）统一收口；`DB { inner: Arc<Mutex<DbInner>>, lock_cv: Arc<Condvar> }`。`DB::acquire_resource_lock(resource, txn_id, mode, wait)` 在 `Mutex` 内尝试/入队，阻塞时通过 `lock_cv.wait/wait_timeout` 释放 DB 锁等待；`DB::unregister_txn` 通过 `TxnTracker::unregister` 调用 `locks.release_all`、清 `pending_unique`、裁剪冲突索引并 `notify_all`。旧 API `try_lock`/`locked_by_other` 通过 `LockMode::Exclusive` 保持兼容。`Metrics` 增加 `lock_waits/lock_timeouts/lock_deadlocks/lock_upgrades/lock_conflict_rejects/active_locks/lock_waiters`，`DB::lock_stats()` 返回实时快照。
 - **事务集成**（`crates/furnacedb-txn/src/lib.rs`）：`Txn::lock` 保持 NOWAIT 排他锁；新增 `lock_mode(key, mode, wait)`、`lock_shared`（S NOWAIT）、`lock_exclusive`/`lock_shared_wait`（显式等待策略）、`held_lock_mode`；`check_write_lock` 仍通过 `DB::locked_by_other` 检查其他事务的兼容冲突，错误映射增加 `LockTimeout`/`Deadlock`。
 - **错误与指标**：`kv::Error::{LockTimeout,Deadlock}`、`txn::Error::{LockTimeout,Deadlock}`、`Metrics.lock_*`；冲突拒绝、等待、超时、死锁、升级都分别累计。
 

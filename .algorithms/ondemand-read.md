@@ -1,6 +1,6 @@
 # 按需读块与块游标：只翻要查的那一页（on-demand read）
 
-> 一句话：解决“打开 SSTable 就全量解码太贵”——像查大百科只读目录/索引和需要的那一页，块游标一次只把一页摊在桌上；源码锚点 `crates/furnacedb-kv/src/table_reader.rs:TableReader/BlockIterator/TableIterator`、`lazy_iter.rs:LazyIterator`、`merge_iter.rs:MergeIter`、`db.rs:DB::get_at_locked/build_lazy_iter_locked`。行号会漂移，以符号名为准。
+> 一句话：解决“打开 SSTable 就全量解码太贵”——像查大百科只读目录/索引和需要的那一页，块游标一次只把一页摊在桌上；源码锚点 `crates/furnacedb-kv/src/table_reader.rs:TableReader/BlockIterator/TableIterator`、`lazy_iter.rs:LazyIterator`、`merge_iter.rs:MergeIter`、`db/read.rs:DbInner::get_at_locked/build_lazy_iter_locked`。行号会漂移，以符号名为准。
 
 ## 1 生活比喻
 
@@ -81,7 +81,7 @@ build_lazy_iter_locked(IterOptions)
   - `get_chain` 先在 Bloom 预检，再二分 index；块内对解码后的 `blk.keys` 二分找 `user_key`，处理 `SET/MERGE/DEL/SINGLE_DEL/DELETE_SIZED` 与未知 kind（降 seq 继续）；支持空 SET 值（`base=[]` 且 `has_base=true` 与“无 base”区分）；`get` 用默认 merger 结算，`is_shadowed` 是墓碑语义的对偶检查。
   - `ensure_entries` 在 `Mutex<EntriesState>` 内逐块解码，失败时 `rollback` 截断到进入前长度并清 `num_entries`；成功后缓存首尾用户键。`entries/stats/new_iterator` 都先 `ensure_entries`；`TableIterator` 是 eager 全量游标，`block_iterator()` 返回惰性 `BlockIterator`。
   - `BlockIterator` 字段 `reader: TableReader, block_idx, block: Option<DecodedBlock>, pos, valid_flag`：`load_block` 一次只解一块；`seek_ge`/`seek_lt` 用 index 二分后读块，再在块内用 `compare_encoded_strict` 做下界二分；`next`/`prev` 到块边界才加载相邻块；所有移动返回 `Result`，坏块通过 `Result` 上抛而不是 panic。
-- `crates/furnacedb-kv/src/db.rs`：点查走 `get_cached_reader_locked`，它先查 `FileCache`（按 `file_num`，容量 0 回退 32），再查 `BlockCache` 是否缓存整张 SST 文件镜像；未命中则 `fs::read` 整个 SST 并插入 `BlockCache` 后 `TableReader::open(data)`（内存背衬）。迭代器路径 `open_file_table_for_iter_locked` 用 `TableReader::open_file`（文件背衬），`build_lazy_iter_locked` 构造 `LazyIterator` 并只加入与 bounds/prefix 相交且通过属性过滤的表。压缩/校验/`sstables` 统计也走各自 reader；`DB::check_levels` 调 `read_all_entries`（内部 `ensure_entries`）。
+- `crates/furnacedb-kv/src/db/read.rs`：点查走 `get_cached_reader_locked`，它先查 `FileCache`（按 `file_num`，容量 0 回退 32），再查 `BlockCache` 是否缓存整张 SST 文件镜像；未命中则 `fs::read` 整个 SST 并插入 `BlockCache` 后 `TableReader::open(data)`（内存背衬）。迭代器路径 `open_file_table_for_iter_locked` 用 `TableReader::open_file`（文件背衬），`build_lazy_iter_locked` 构造 `LazyIterator` 并只加入与 bounds/prefix 相交且通过属性过滤的表。压缩/校验/`sstables` 统计也走各自 reader；`DB::check_levels` 调 `read_all_entries`（内部 `ensure_entries`）。
 - `crates/furnacedb-kv/src/lazy_iter.rs` 与 `merge_iter.rs`：`MergeSource::{Owned,Table}`；`OwnedCursor` 与 `TableCursor` 都提供 `seek_to_first/last/ge/lt/next/prev/try_clone`；`TableCursor::try_clone` 调 `reader.reopen()` 并重新 `seek_ge` 到当前位置；`MergeIter` 选最小内部键并推进该源；`LazyIterator` 字段含 `snapshot/merger/resolver/lower/upper/prefix/prefix_hi/cur_key/cur_value/err: Option<Error>`，内部 I/O 或坏块错误写入 `err` 并经 `DbIterator::err()` 暴露（不 panic），`clone_iter()` 做独立游标克隆。`DB::new_external_iter` 则把外部 SST 读成 eager `BorrowedEntry` 并解析 blob。
 - 错误/所有权：`open`/`get`/`get_chain`/`ensure_entries`/`BlockIterator` 移动与迭代器移动都返回 `Result<T>`；`TableReader` 用 `Arc` 共享，文件句柄是标准库 `File`（RAII 关闭；位置读无锁并发），内存表拥有 `Vec<u8>`，没有手工 `free` 与裸指针。
 
