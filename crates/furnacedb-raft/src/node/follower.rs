@@ -99,9 +99,9 @@ impl Node {
                 let first_index = a.base_index.saturating_add(1);
                 let change = self.log.splice(first_index, &a.entries)?;
                 if change.changed {
-                    // Persist every rewritten entry, not just newly appended
-                    // ones: a conflicting suffix inside the old tail must hit
-                    // disk too.
+                    // Persist every rewritten entry plus tombstones for the
+                    // truncated old tail in ONE apply batch, so a crash cannot
+                    // expose a half-rewritten log.
                     let base = self.log.base_index;
                     let offset = change
                         .cut_at
@@ -110,16 +110,20 @@ impl Node {
                         .ok_or(Error::Corruption)?;
                     let start = usize::try_from(offset).map_err(|_| Error::Corruption)?;
                     let suffix = self.log.entries.get(start..).ok_or(Error::Corruption)?;
-                    write_log_entries(self.store.as_ref(), suffix)?;
-                    if change.new_last < change.old_last {
-                        let from = change.new_last.checked_add(1).ok_or(Error::Overflow)?;
-                        delete_log_range(self.store.as_ref(), from, change.old_last)?;
-                    }
+                    let delete_from = change.new_last.checked_add(1).ok_or(Error::Overflow)?;
+                    replace_log_suffix(self.store.as_ref(), suffix, delete_from, change.old_last)?;
                 }
+                // Acknowledge only the prefix covered by this RPC, not any
+                // pre-existing stale suffix the follower may still hold.
+                let matched = a
+                    .base_index
+                    .checked_add(a.entries.len() as u64)
+                    .ok_or(Error::Overflow)?
+                    .min(self.log.last_index());
                 self.send(
                     env.from,
                     Message::AppendResponse(AppendResponseMessage {
-                        match_index: self.log.last_index(),
+                        match_index: matched,
                         reject_index: 0,
                     }),
                 );
@@ -166,43 +170,66 @@ impl Node {
                         new_voters.entry(v.id).or_insert_with(|| v.addr.clone());
                     }
                 }
+                let old_base = self.log.base_index;
+                let old_last = self.log.last_index();
+                // Validate/install the opaque state image before changing any
+                // Raft metadata; FurnaceStateMachine validates before touching
+                // storage and installs all keys atomically.
+                self.sm.install_snapshot(&s.data)?;
+                let stored_voters: Vec<Voter> = new_voters
+                    .iter()
+                    .map(|(id, addr)| Voter {
+                        id: *id,
+                        addr: addr.clone(),
+                    })
+                    .collect();
+                let stored_voters = {
+                    let mut v = stored_voters;
+                    v.sort_by_key(|v| v.id);
+                    v
+                };
                 let snap = Snapshot {
                     last_index: s.last_index,
                     last_term: s.last_term,
                     data: s.data.clone(),
-                    voters: Vec::new(),
-                    voters_index: 0,
+                    voters: if adopt_voters {
+                        stored_voters.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    voters_index: if adopt_voters { s.voters_index } else { 0 },
                 };
-                save_snapshot(self.store.as_ref(), &snap)?;
-                let old_base = self.log.base_index;
-                let old_last = self.log.last_index();
-                // Reset the in-memory log around the snapshot base. The
-                // snapshot discards every old suffix entry, so persisted log
-                // rows above the snapshot base must go too: deleting only
-                // old_base+1..s.last_index would leave stale rows beyond
-                // s.last_index on disk, and a later restart would load them
-                // as phantom entries (or fail recovery with Corruption when
-                // their terms regress below the snapshot term).
+                let commit_update = if self.log.commit_index < s.last_index {
+                    Some((s.last_index, s.last_term))
+                } else {
+                    None
+                };
+                let delete_from = old_base.checked_add(1).ok_or(Error::Overflow)?;
+                let clear_to = old_last.max(s.last_index);
+                save_snapshot_state(
+                    self.store.as_ref(),
+                    &snap,
+                    commit_update,
+                    if adopt_voters {
+                        Some((s.voters_index, &stored_voters))
+                    } else {
+                        None
+                    },
+                    Some((delete_from, clear_to)),
+                )?;
+                // Only mutate in-memory Raft state after both the state image
+                // and the metadata batch are durable.
                 self.log.entries.clear();
                 self.log.base_index = s.last_index;
                 self.log.base_term = s.last_term;
-                if self.log.commit_index < s.last_index {
-                    self.log.commit_index = s.last_index;
-                    save_commit(self.store.as_ref(), s.last_index, s.last_term)?;
+                if let Some((index, _)) = commit_update {
+                    self.log.commit_index = index;
                 }
-                let from = old_base.checked_add(1).ok_or(Error::Overflow)?;
-                let clear_to = old_last.max(s.last_index);
-                delete_log_range(self.store.as_ref(), from, clear_to)?;
-                self.sm.install_snapshot(&s.data)?;
                 self.applied_index = s.last_index;
-                // Adopt the snapshot's membership iff it is live and at least
-                // as new as ours.
                 if adopt_voters {
                     self.voter_addrs = new_voters;
                     self.rebuild_peers();
                     self.voters_index = s.voters_index;
-                    let voters = self.voters();
-                    save_voters(self.store.as_ref(), self.voters_index, &voters)?;
                 }
                 self.metrics.snapshots_installed += 1;
                 self.send(
@@ -213,14 +240,17 @@ impl Node {
             }
             Message::ClientRequest(c) => self.on_client_request(c.reply_to, c.id, &c.request),
             Message::ClientResponse(c) => {
-                // Complete only requests we actually forwarded.
-                let had = if let RoleState::Follower(f) = &mut self.role {
-                    f.forwarded.remove(&c.id).is_some()
-                } else {
-                    false
+                // Complete only requests we actually forwarded to the current
+                // leader; a response from any other node must not inject or
+                // terminate local client work.
+                let forwarded = match &mut self.role {
+                    RoleState::Follower(f) if f.leader != 0 && f.leader == env.from => {
+                        f.forwarded.remove(&c.id)
+                    }
+                    _ => None,
                 };
-                if had {
-                    self.complete_client(LOCAL_CLIENT, c.id, c.response.clone());
+                if let Some(req) = forwarded {
+                    self.complete_client(req.reply_to, c.id, c.response.clone());
                 }
                 Ok(())
             }

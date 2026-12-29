@@ -126,6 +126,9 @@ impl Node {
             l.pending_writes.insert(idx, PendingWrite { reply_to, id });
         }
         if let Err(e) = self.advance_commit() {
+            if let RoleState::Leader(l) = &mut self.role {
+                l.pending_writes.remove(&idx);
+            }
             self.dedup_cancel(id);
             return Err(e);
         }
@@ -141,12 +144,23 @@ impl Node {
             DedupOutcome::Fresh => {}
             DedupOutcome::InFlight => return Err(Error::RequestInFlight),
             DedupOutcome::Done(r) => {
+                if r.kind != ResponseKind::Read {
+                    return Err(Error::RequestIdReused);
+                }
                 self.respond(reply_to, id, r);
                 return Ok(());
             }
         }
+        let next_seq = match &self.role {
+            RoleState::Leader(l) => l.read_seq.checked_add(1),
+            _ => return Err(Error::NotLeader),
+        };
         let seq = if let RoleState::Leader(l) = &mut self.role {
-            l.read_seq = l.read_seq.checked_add(1).ok_or(Error::Overflow)?;
+            let Some(next) = next_seq else {
+                self.dedup_cancel(id);
+                return Err(Error::Overflow);
+            };
+            l.read_seq = next;
             let seq = l.read_seq;
             l.pending_reads.push(PendingRead {
                 seq,
@@ -211,12 +225,17 @@ impl Node {
                 // presumed in flight and dropped; after the window it is
                 // forwarded again.
                 let window = i64::from(self.config.client_timeout_ms);
-                let within_window = match &self.role {
-                    RoleState::Follower(f) => f
-                        .forwarded
-                        .get(&id)
-                        .map(|&sent_ms| self.now_ms.saturating_sub(sent_ms) < window)
-                        .unwrap_or(false),
+                let within_window = match &mut self.role {
+                    RoleState::Follower(f) => match f.forwarded.get(&id) {
+                        Some(req) if self.now_ms.saturating_sub(req.sent_ms) < window => true,
+                        Some(_) => {
+                            // Expired forward: allow a fresh attempt under the
+                            // same request id (leader dedup still applies).
+                            f.forwarded.remove(&id);
+                            false
+                        }
+                        None => false,
+                    },
                     _ => false,
                 };
                 if within_window {
@@ -233,7 +252,13 @@ impl Node {
                     }),
                 );
                 if let RoleState::Follower(f) = &mut self.role {
-                    f.forwarded.insert(id, self.now_ms);
+                    f.forwarded.insert(
+                        id,
+                        ForwardedRequest {
+                            sent_ms: self.now_ms,
+                            reply_to,
+                        },
+                    );
                 }
                 Ok(())
             }
@@ -258,19 +283,23 @@ impl Node {
         id: RequestId,
         request: &Request,
     ) -> Result<()> {
+        let abort = |node: &mut Self, id: RequestId| {
+            node.dedup_cancel(id);
+            node.respond(reply_to, id, Response::from_error(ClientError::Abort));
+        };
         match request.kind {
             RequestKind::Write => match self.propose(&request.command, reply_to, id) {
                 Ok(_) => Ok(()),
-                Err(Error::RequestInFlight) => {
-                    self.respond(reply_to, id, Response::from_error(ClientError::Abort));
+                Err(e) if is_client_admission_error(&e) => {
+                    abort(self, id);
                     Ok(())
                 }
                 Err(e) => Err(e),
             },
             RequestKind::Read => match self.client_read(&request.command, reply_to, id) {
                 Ok(()) => Ok(()),
-                Err(Error::RequestInFlight) => {
-                    self.respond(reply_to, id, Response::from_error(ClientError::Abort));
+                Err(e) if is_client_admission_error(&e) => {
+                    abort(self, id);
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -287,4 +316,15 @@ impl Node {
             }
         }
     }
+}
+
+fn is_client_admission_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::RequestInFlight
+            | Error::RequestIdReused
+            | Error::CommandTooLarge
+            | Error::ReservedCommand
+            | Error::TooManyPendingRequests
+    )
 }

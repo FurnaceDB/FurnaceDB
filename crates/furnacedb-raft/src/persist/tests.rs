@@ -271,3 +271,27 @@ fn log_value_preserves_noop_and_empty_command_legacy_bytes() {
     };
     assert_eq!(encode_log_value(&both), Err(Error::Corruption));
 }
+
+#[test]
+fn load_hard_state_rejects_invalid_vote_flag_and_zero_id() {
+    let store = furnacedb_kv::MemStore::new();
+    let key = meta_key("hs");
+    let mut bad_flag = [0u8; 17];
+    bad_flag[8] = 2;
+    store
+        .apply(&[furnacedb_kv::Write {
+            key: key.clone(),
+            value: Some(bad_flag.to_vec()),
+        }])
+        .unwrap();
+    assert_eq!(load_hard_state(&store), Err(Error::Corruption));
+    let mut zero_vote = [0u8; 17];
+    zero_vote[8] = 1;
+    store
+        .apply(&[furnacedb_kv::Write {
+            key,
+            value: Some(zero_vote.to_vec()),
+        }])
+        .unwrap();
+    assert_eq!(load_hard_state(&store), Err(Error::Corruption));
+}

@@ -473,17 +473,14 @@ impl Cluster {
             let mut outcome = Outcome::Pending;
             let mut out = Vec::new();
             for nid in self.sorted_node_ids() {
-                if !self.is_up(nid) {
+                if !self.is_up(nid) || !matches!(outcome, Outcome::Pending) {
                     continue;
                 }
-                let resps = match self.nodes.get_mut(&nid) {
-                    Some(nd) => nd.take_responses(),
+                let resp = match self.nodes.get_mut(&nid) {
+                    Some(nd) => nd.take_response_for(id),
                     None => continue,
                 };
-                for r in resps {
-                    if !matches!(outcome, Outcome::Pending) || r.id != id {
-                        continue;
-                    }
+                if let Some(r) = resp {
                     if r.response.kind == ResponseKind::Read {
                         out = r.response.data.clone();
                         outcome = Outcome::Ok;

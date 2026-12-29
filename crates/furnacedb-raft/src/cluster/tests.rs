@@ -118,9 +118,17 @@ fn cluster_single_node_elects_and_serves() {
         .unwrap();
     c.tick_n(5).unwrap();
     let resps = c.take_responses(lid);
-    assert_eq!(resps.len(), 1);
-    assert_eq!(resps[0].response.kind, ResponseKind::Status);
-    assert_eq!(resps[0].response.status.leader, lid);
+    // The earlier proposal response remains queued; read_on_leader must not
+    // steal unrelated responses.
+    assert!(resps
+        .iter()
+        .any(|r| r.id == p.index || r.response.kind == ResponseKind::Write));
+    let status = resps
+        .iter()
+        .find(|r| r.id == 999)
+        .expect("status response for id 999");
+    assert_eq!(status.response.kind, ResponseKind::Status);
+    assert_eq!(status.response.status.leader, lid);
     let m = c.raft_metrics();
     assert_eq!(m.elections_won, 1);
     assert!(m.elections_started >= 1);

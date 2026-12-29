@@ -19,14 +19,18 @@ impl Node {
                 self.on_follower_message(env)
             }
             Message::HeartbeatResponse(h) => {
+                // Follower echoes the heartbeat's last_index; clamp to the
+                // leader's own log so a forged/overflowing ack cannot invent
+                // replicated entries.
+                let ack = h.match_index.min(self.log.last_index());
                 let updated = if let RoleState::Leader(l) = &mut self.role {
                     if let Some(prog) = l.progress.get_mut(&env.from) {
                         if h.read_seq > prog.read_ack {
                             prog.read_ack = h.read_seq;
                         }
-                        if h.match_index > prog.match_index {
-                            prog.match_index = h.match_index;
-                            if let Some(next) = h.match_index.checked_add(1) {
+                        if ack > prog.match_index {
+                            prog.match_index = ack;
+                            if let Some(next) = ack.checked_add(1) {
                                 if prog.next_index < next {
                                     prog.next_index = next;
                                 }
@@ -50,17 +54,25 @@ impl Node {
                 self.replicate_to(env.from)
             }
             Message::AppendResponse(r) => {
-                let last_plus_one = self.log.last_index().checked_add(1).unwrap_or(Index::MAX);
+                let last_index = self.log.last_index();
+                let last_plus_one = last_index.checked_add(1).unwrap_or(Index::MAX);
                 let mut progressed = false;
                 let mut did_reject = false;
+                let mut acked = false;
                 if let RoleState::Leader(l) = &mut self.role {
                     if let Some(prog) = l.progress.get_mut(&env.from) {
                         progressed = true;
-                        if r.match_index > 0 {
-                            if r.match_index > prog.match_index {
-                                prog.match_index = r.match_index;
+                        // The peer can only have verified entries up to the
+                        // last index we optimistically bumped next_index to
+                        // (minus one) and never beyond our own log tail.
+                        let sent_limit = prog.next_index.saturating_sub(1).min(last_index);
+                        let ack = r.match_index.min(sent_limit);
+                        if ack > 0 {
+                            acked = true;
+                            if ack > prog.match_index {
+                                prog.match_index = ack;
                             }
-                            if let Some(next) = r.match_index.checked_add(1) {
+                            if let Some(next) = ack.checked_add(1) {
                                 if prog.next_index < next {
                                     prog.next_index = next;
                                 }
@@ -74,7 +86,10 @@ impl Node {
                 if !progressed {
                     return Ok(());
                 }
-                if r.match_index > 0 {
+                if acked {
+                    // Even a forged huge index may only have advanced
+                    // progress up to sent_limit; advance_commit recomputes
+                    // from the clamped progress map.
                     self.advance_commit()?;
                     if !self.is_leader() {
                         return Ok(()); // applied our own removal

@@ -172,6 +172,111 @@ pub fn parse_log_index(key: &[u8]) -> Option<Index> {
     Some(v)
 }
 
+fn encode_snapshot_value(snap: &Snapshot) -> Result<Vec<u8>> {
+    let data_len = u64::try_from(snap.data.len()).map_err(|_| Error::Overflow)?;
+    let venc = encode_voters(&snap.voters)?;
+    let mut buf = Vec::with_capacity(24 + snap.data.len() + venc.len() + 8);
+    buf.extend_from_slice(&snap.last_index.to_le_bytes());
+    buf.extend_from_slice(&snap.last_term.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&snap.data);
+    buf.extend_from_slice(&venc);
+    buf.extend_from_slice(&snap.voters_index.to_le_bytes());
+    Ok(buf)
+}
+
+fn encode_commit_value(index: Index, term: Term) -> [u8; 16] {
+    let mut v = [0u8; 16];
+    v[0..8].copy_from_slice(&index.to_le_bytes());
+    v[8..16].copy_from_slice(&term.to_le_bytes());
+    v
+}
+
+fn encode_voters_value(voters_index: Index, voters: &[Voter]) -> Result<Vec<u8>> {
+    let enc = encode_voters(voters)?;
+    let mut buf = Vec::with_capacity(8 + enc.len());
+    buf.extend_from_slice(&voters_index.to_le_bytes());
+    buf.extend_from_slice(&enc);
+    Ok(buf)
+}
+
+fn push_log_deletes(
+    writes: &mut Vec<Write>,
+    store: &dyn KvStore,
+    from: Index,
+    to: Index,
+) -> Result<()> {
+    if to < from {
+        return Ok(());
+    }
+    let log_prefix = meta_key("log/");
+    let kvs = store.scan(&log_prefix).map_err(Error::from)?;
+    for kv in kvs {
+        let idx = parse_log_index(&kv.key).ok_or(Error::Corruption)?;
+        if idx >= from && idx <= to {
+            writes.push(Write {
+                key: kv.key,
+                value: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Persist a rewritten log suffix and delete the old tail in one atomic write
+/// batch. `delete_from..=delete_to` may be empty when `delete_from > delete_to`.
+pub fn replace_log_suffix(
+    store: &dyn KvStore,
+    entries: &[Entry],
+    delete_from: Index,
+    delete_to: Index,
+) -> Result<()> {
+    let mut writes = Vec::with_capacity(entries.len());
+    for e in entries {
+        writes.push(Write {
+            key: log_key(e.index),
+            value: Some(encode_log_value(e)?),
+        });
+    }
+    push_log_deletes(&mut writes, store, delete_from, delete_to)?;
+    if writes.is_empty() {
+        return Ok(());
+    }
+    store.apply(&writes).map_err(Error::from)
+}
+
+/// Persist snapshot metadata, optional commit point, optional voter set and
+/// log-tail deletion in one atomic write batch.
+pub fn save_snapshot_state(
+    store: &dyn KvStore,
+    snap: &Snapshot,
+    commit: Option<(Index, Term)>,
+    voters: Option<(Index, &[Voter])>,
+    delete_log: Option<(Index, Index)>,
+) -> Result<()> {
+    let mut writes = Vec::new();
+    writes.push(Write {
+        key: meta_key("snap"),
+        value: Some(encode_snapshot_value(snap)?),
+    });
+    if let Some((index, term)) = commit {
+        writes.push(Write {
+            key: meta_key("commit"),
+            value: Some(encode_commit_value(index, term).to_vec()),
+        });
+    }
+    if let Some((index, voters)) = voters {
+        writes.push(Write {
+            key: meta_key("voters"),
+            value: Some(encode_voters_value(index, voters)?),
+        });
+    }
+    if let Some((from, to)) = delete_log {
+        push_log_deletes(&mut writes, store, from, to)?;
+    }
+    store.apply(&writes).map_err(Error::from)
+}
+
 /// Persist term + vote.
 pub fn save_hard_state(store: &dyn KvStore, term: Term, voted_for: Option<NodeId>) -> Result<()> {
     let k = meta_key("hs");
@@ -200,10 +305,16 @@ pub fn load_hard_state(store: &dyn KvStore) -> Result<HardState> {
         return Err(Error::Corruption);
     }
     let term = read_u64_le(&v, 0)?;
-    let voted_for = if v[8] == 1 {
-        Some(read_u64_le(&v, 9)?)
-    } else {
-        None
+    let voted_for = match v[8] {
+        0 => None,
+        1 => {
+            let id = read_u64_le(&v, 9)?;
+            if id == 0 {
+                return Err(Error::Corruption);
+            }
+            Some(id)
+        }
+        _ => return Err(Error::Corruption),
     };
     Ok(HardState { term, voted_for })
 }

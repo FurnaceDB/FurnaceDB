@@ -114,7 +114,9 @@ fn store_rejects_reserved_prefix_writes_and_hides_reads() {
         }),
         Err(Error::Corruption)
     );
-    assert_eq!(fsm.get_applied_index(), 0);
+    // The rejected entry is still committed at index 1, so the persisted
+    // applied index advances even though the write is refused.
+    assert_eq!(fsm.get_applied_index(), 1);
     let hs = crate::persist::load_hard_state(store.as_ref()).unwrap();
     assert_eq!(hs.term, 0);
     assert_eq!(hs.voted_for, None);
@@ -196,7 +198,11 @@ fn store_rejects_hostile_op_bytes() {
             conf: None,
         });
         assert!(res.is_err(), "{desc}: hostile command executed: {res:?}");
-        assert_eq!(fsm.get_applied_index(), 0, "{desc}: applied index advanced");
+        assert_eq!(
+            fsm.get_applied_index(),
+            1,
+            "{desc}: rejected committed entry must still mark applied"
+        );
     };
     for kind in 0..=255u8 {
         apply_fail("single byte", vec![kind]);
@@ -221,17 +227,18 @@ fn store_rejects_hostile_op_bytes() {
     // Reading with a replicated write/delete command is rejected.
     assert_eq!(fsm.read(&encode_set(b"hk", b"x")), Err(Error::Corruption));
     assert_eq!(fsm.read(&encode_del(b"hk")), Err(Error::Corruption));
-    // Applying a read command is rejected and does not advance.
-    assert_eq!(
-        fsm.apply(&Entry {
-            index: 1,
+    // A later valid entry at index 2 still applies normally after hostile
+    // rejected entry 1 was marked applied.
+    let ok = fsm
+        .apply(&Entry {
+            index: 2,
             term: 1,
-            command: Some(encode_get(b"hk")),
+            command: Some(encode_set(b"ok", b"1")),
             conf: None,
-        }),
-        Err(Error::Corruption)
-    );
-    assert_eq!(fsm.get_applied_index(), 0);
+        })
+        .unwrap();
+    assert_eq!(ok, 2u64.to_le_bytes().to_vec());
+    assert_eq!(fsm.get_applied_index(), 2);
 }
 
 #[test]

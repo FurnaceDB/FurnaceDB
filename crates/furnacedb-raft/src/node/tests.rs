@@ -420,7 +420,8 @@ fn open_node_restores_commit_and_replays_applied() {
 #[test]
 fn append_base_index_zero_rejected_on_compacted_follower() {
     let store = mem();
-    let (mut node, _fsm) = open_test_node(2, &[], Config::default(), store.clone(), 9, 0).unwrap();
+    let (mut node, _fsm) =
+        open_test_node(2, &[1, 3], Config::default(), store.clone(), 9, 0).unwrap();
     // Simulate a snapshot-compacted follower (base 10, term 1) receiving
     // a hostile/legacy leader Append with BaseIndex=0 and entry 11.
     node.term = 1;
@@ -1062,6 +1063,11 @@ fn node_read_index_waits_for_quorum_and_serves_read() {
     let cfg = Config::for_tests();
     let (mut node, fsm) = open_test_node(1, &[2, 3], cfg, store.clone(), 1, 0).unwrap();
     force_leader_with(&mut node, &[2, 3], 1);
+    // ReadIndex requires a committed entry from the leader's current term.
+    node.append_and_replicate(None).unwrap();
+    node.log.commit(1).unwrap();
+    node.apply_committed().unwrap();
+    let _ = node.take_outbox();
     node.client_read(&encode_get(b"k"), LOCAL_CLIENT, 9)
         .unwrap();
     let out = node.take_outbox();
@@ -1084,8 +1090,8 @@ fn node_read_index_waits_for_quorum_and_serves_read() {
     assert_eq!(resps[0].response.kind, ResponseKind::Read);
     assert_eq!(resps[0].response.data, vec![0]);
     assert_eq!(node.metrics.reads_served, 1);
-    // The read result came from the FSM, not replicated writes.
-    assert_eq!(fsm.get_applied_index(), 0);
+    // Only the current-term noop was applied; the read does not replicate.
+    assert_eq!(fsm.get_applied_index(), 1);
     node.close();
 }
 
@@ -1392,7 +1398,9 @@ fn node_installs_follower_snapshot_and_adopts_voters() {
     let saved_snap = load_snapshot(store.as_ref()).unwrap().unwrap();
     assert_eq!(saved_snap.last_index, 5);
     assert_eq!(saved_snap.data, img);
-    assert!(saved_snap.voters.is_empty());
+    let snap_ids: Vec<NodeId> = saved_snap.voters.iter().map(|v| v.id).collect();
+    assert_eq!(snap_ids, vec![1, 2, 4]);
+    assert_eq!(saved_snap.voters_index, 5);
     let saved_voters = load_voters(store.as_ref()).unwrap().unwrap();
     assert_eq!(saved_voters.voters_index, 5);
     let saved_ids: Vec<NodeId> = saved_voters.voters.iter().map(|v| v.id).collect();
@@ -1545,4 +1553,294 @@ fn leader_heartbeat_tick_broadcasts() {
     }
     assert_eq!(node.metrics.heartbeats_sent, 2);
     node.close();
+}
+
+#[test]
+fn non_voter_leader_claim_and_vote_are_ignored() {
+    let store = mem();
+    let (mut node, _) = open_test_node(2, &[1, 3], Config::for_tests(), store, 1, 0).unwrap();
+    // A rogue Append from a non-voter with a higher term must not depose or
+    // advance the node.
+    node.on_message(&Envelope {
+        from: 99,
+        to: 2,
+        term: 5,
+        message: Message::Append(AppendMessage {
+            base_index: 0,
+            base_term: 0,
+            entries: Vec::new(),
+        }),
+    })
+    .unwrap();
+    assert_eq!(node.term, 0);
+    assert_eq!(node.role_tag(), RoleTag::Follower);
+    assert!(node.take_outbox().is_empty());
+
+    // A candidate must not count a CampaignResponse from a non-voter.
+    node.term = 1;
+    let mut votes = HashSet::new();
+    votes.insert(node.id);
+    node.role = RoleState::Candidate(CandidateState {
+        votes,
+        election_deadline_ms: node.now_ms + 1000,
+    });
+    node.on_message(&Envelope {
+        from: 99,
+        to: 2,
+        term: 1,
+        message: Message::CampaignResponse(CampaignResponseMessage { vote: true }),
+    })
+    .unwrap();
+    match &node.role {
+        RoleState::Candidate(c) => assert_eq!(c.votes.len(), 1),
+        other => panic!("non-voter vote changed role: {other:?}"),
+    }
+}
+
+#[test]
+fn fresh_leader_waits_for_current_term_commit_before_serving_readindex() {
+    let store = mem();
+    let (mut node, _) = open_test_node(1, &[2, 3], Config::for_tests(), store, 1, 0).unwrap();
+    force_leader_with(&mut node, &[2, 3], 1);
+    node.client_read(&encode_get(b"k"), LOCAL_CLIENT, 9)
+        .unwrap();
+    let _ = node.take_outbox();
+    // Quorum acks arrive, but no entry from term 1 is committed yet. A fresh
+    // leader must not serve the read from an older-term/snapshot commit.
+    node.on_message(&Envelope {
+        from: 2,
+        to: 1,
+        term: 1,
+        message: Message::ReadResponse(ReadResponseMessage { seq: 1 }),
+    })
+    .unwrap();
+    assert!(node.take_responses().is_empty());
+    // Commit the term-1 noop, then another ack serves the queued read.
+    node.append_and_replicate(None).unwrap();
+    node.log.commit(1).unwrap();
+    node.apply_committed().unwrap();
+    let _ = node.take_outbox();
+    node.on_message(&Envelope {
+        from: 2,
+        to: 1,
+        term: 1,
+        message: Message::ReadResponse(ReadResponseMessage { seq: 1 }),
+    })
+    .unwrap();
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].id, 9);
+    assert_eq!(resps[0].response.kind, ResponseKind::Read);
+}
+
+#[test]
+fn follower_reports_only_append_prefix_match_not_stale_suffix() {
+    let store = mem();
+    let (mut node, _) = open_test_node(2, &[1, 3], Config::for_tests(), store, 1, 0).unwrap();
+    node.term = 1;
+    node.log.append(1, Some(b"one".to_vec())).unwrap();
+    node.log.append(1, Some(b"two".to_vec())).unwrap();
+    // Empty probe at base 0 verifies only index 0, not the follower's suffix.
+    node.on_message(&Envelope {
+        from: 1,
+        to: 2,
+        term: 1,
+        message: Message::Append(AppendMessage {
+            base_index: 0,
+            base_term: 0,
+            entries: Vec::new(),
+        }),
+    })
+    .unwrap();
+    let out = node.take_outbox();
+    let Message::AppendResponse(resp) = &out[0].message else {
+        panic!("want append response");
+    };
+    assert_eq!(resp.match_index, 0);
+    // Sending entry 1 only must echo match_index 1 even though entry 2 is
+    // still present locally.
+    node.on_message(&Envelope {
+        from: 1,
+        to: 2,
+        term: 1,
+        message: Message::Append(AppendMessage {
+            base_index: 0,
+            base_term: 0,
+            entries: vec![Entry {
+                index: 1,
+                term: 1,
+                command: Some(b"one".to_vec()),
+                conf: None,
+            }],
+        }),
+    })
+    .unwrap();
+    let out = node.take_outbox();
+    let Message::AppendResponse(resp) = &out[0].message else {
+        panic!("want append response");
+    };
+    assert_eq!(resp.match_index, 1);
+}
+
+#[test]
+fn leader_clamps_forged_ack_to_sent_log_tail() {
+    let store = mem();
+    let (mut node, _) = open_test_node(1, &[2, 3], Config::for_tests(), store, 1, 0).unwrap();
+    force_leader_with(&mut node, &[2, 3], 1);
+    node.append_and_replicate(None).unwrap();
+    let _ = node.take_outbox();
+    node.on_message(&Envelope {
+        from: 2,
+        to: 1,
+        term: 1,
+        message: Message::AppendResponse(AppendResponseMessage {
+            match_index: u64::MAX,
+            reject_index: 0,
+        }),
+    })
+    .unwrap();
+    let progress = match &node.role {
+        RoleState::Leader(l) => l.progress.get(&2).expect("peer progress"),
+        _ => panic!("leader stepped down"),
+    };
+    assert_eq!(progress.match_index, node.log.last_index());
+    assert!(progress.next_index <= node.log.last_index().saturating_add(1));
+}
+
+#[test]
+fn config_validation_rejects_zero_and_wedging_knobs() {
+    let bads = [
+        Config {
+            max_append_entries: 0,
+            ..Config::default()
+        },
+        Config {
+            heartbeat_interval_ms: 0,
+            ..Config::default()
+        },
+        Config {
+            tick_ms: 0,
+            ..Config::default()
+        },
+        Config {
+            send_queue_items: 0,
+            ..Config::default()
+        },
+        Config {
+            send_queue_bytes: 0,
+            ..Config::default()
+        },
+        Config {
+            election_timeout_min_ms: 0,
+            ..Config::default()
+        },
+    ];
+    for bad in bads {
+        assert_eq!(bad.validate(), Err(Error::InvalidConfig));
+    }
+    assert_eq!(
+        Node::open(
+            0,
+            &[2],
+            Config::default(),
+            Arc::new(FurnaceStateMachine::new(Arc::new(MemStore::new())).unwrap()),
+            Arc::new(MemStore::new()),
+            1,
+            0,
+        )
+        .err(),
+        Some(Error::InvalidNode)
+    );
+}
+
+#[test]
+fn client_read_rejects_cached_write_response_for_same_id() {
+    let store = mem();
+    let (mut node, _) = open_test_node(1, &[], Config::for_tests(), store, 1, 0).unwrap();
+    force_leader_with(&mut node, &[], 1);
+    node.propose(&encode_set(b"k", b"v"), LOCAL_CLIENT, 5)
+        .unwrap();
+    let _ = node.take_responses();
+    assert_eq!(
+        node.client_read(&encode_get(b"k"), LOCAL_CLIENT, 5),
+        Err(Error::RequestIdReused)
+    );
+}
+
+#[test]
+fn remote_client_admission_error_returns_abort_without_failing_tick() {
+    let store = mem();
+    let (mut node, _) = open_test_node(1, &[2, 3], Config::for_tests(), store, 1, 0).unwrap();
+    force_leader_with(&mut node, &[2, 3], 1);
+    let too_big = vec![1u8; node.config.max_command_bytes + 1];
+    node.on_message(&Envelope {
+        from: 2,
+        to: 1,
+        term: 0,
+        message: Message::ClientRequest(ClientRequestMessage {
+            reply_to: 2,
+            id: 10,
+            request: Request {
+                kind: RequestKind::Write,
+                command: too_big,
+            },
+        }),
+    })
+    .unwrap();
+    assert!(!node.dedup.map.contains_key(&10));
+    let out = node.take_outbox();
+    let Some(env) = out.first() else {
+        panic!("expected abort response envelope");
+    };
+    match &env.message {
+        Message::ClientResponse(r) => {
+            assert_eq!(r.reply_to, 2);
+            assert_eq!(r.id, 10);
+            assert_eq!(r.response.kind, ResponseKind::Err);
+            assert_eq!(r.response.err, ClientError::Abort);
+        }
+        m => panic!("unexpected reply {m:?}"),
+    }
+}
+
+#[test]
+fn follower_aborts_forwarded_request_to_original_reply_to() {
+    let store = mem();
+    let (mut node, _) = open_test_node(2, &[1, 3], Config::for_tests(), store, 1, 0).unwrap();
+    let mut forwarded = HashMap::new();
+    forwarded.insert(
+        7,
+        ForwardedRequest {
+            sent_ms: 0,
+            reply_to: 77,
+        },
+    );
+    node.role = RoleState::Follower(FollowerState {
+        leader: 1,
+        election_deadline_ms: node.now_ms + 1000,
+        forwarded,
+    });
+    // Response from a non-leader is ignored and leaves the forward pending.
+    node.on_message(&Envelope {
+        from: 99,
+        to: 2,
+        term: 1,
+        message: Message::ClientResponse(ClientResponseMessage {
+            reply_to: 2,
+            id: 7,
+            response: Response::read(b"spoof".to_vec()),
+        }),
+    })
+    .unwrap();
+    assert!(node.take_outbox().is_empty());
+    // Step-down aborts the pending forward to its original reply_to (77).
+    node.step_down_same_term();
+    let out = node.take_outbox();
+    let Message::ClientResponse(r) = &out[0].message else {
+        panic!("want abort response");
+    };
+    assert_eq!(r.reply_to, 77);
+    assert_eq!(r.id, 7);
+    assert_eq!(r.response.kind, ResponseKind::Err);
+    assert_eq!(r.response.err, ClientError::Abort);
 }

@@ -174,16 +174,16 @@ impl RaftLog {
             if existing.term != incoming.term {
                 break;
             }
-            if idx <= self.commit_index {
-                // Committed entries must be identical, never replaced.
-                let a = existing.command.as_deref().unwrap_or(&[]);
-                let b = incoming.command.as_deref().unwrap_or(&[]);
-                if a != b || existing.conf.is_some() != incoming.conf.is_some() {
+            // Entries with the same term/index must also have identical
+            // payload; otherwise a same-term conflict is either a fatal
+            // committed mutation or an uncommitted tail that must be
+            // overwritten rather than silently kept.
+            let identical = existing.command == incoming.command && existing.conf == incoming.conf;
+            if !identical {
+                if idx <= self.commit_index {
                     return Err(Error::Corruption);
                 }
-                if existing.conf != incoming.conf {
-                    return Err(Error::Corruption);
-                }
+                break;
             }
             start += 1;
         }
@@ -229,11 +229,22 @@ impl RaftLog {
     /// Drop entries through `last_index` (inclusive) after a snapshot. The
     /// snapshot's own index/term become the new base.
     pub fn compact(&mut self, last_index: Index, last_term: Term) -> Result<()> {
-        if last_index < self.base_index {
+        if last_index < self.base_index || last_index > self.commit_index {
             return Err(Error::Corruption);
         }
         if last_index > self.last_index() {
             return Err(Error::Corruption);
+        }
+        let expected_term = if last_index == self.base_index {
+            self.base_term
+        } else {
+            self.get(last_index).ok_or(Error::Corruption)?.term
+        };
+        if expected_term != last_term {
+            return Err(Error::Corruption);
+        }
+        if last_index == self.base_index {
+            return Ok(());
         }
         let mut n = 0usize;
         while n < self.entries.len() && self.entries[n].index <= last_index {
@@ -242,9 +253,6 @@ impl RaftLog {
         self.entries.drain(..n);
         self.base_index = last_index;
         self.base_term = last_term;
-        if self.commit_index < last_index {
-            self.commit_index = last_index;
-        }
         Ok(())
     }
 }
