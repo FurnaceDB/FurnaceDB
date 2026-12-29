@@ -138,6 +138,10 @@ pub enum Error {
     UnexpectedAggregate,
     /// Generic SQL parse/syntax error message (bad SQL wrapper).
     Parse(String),
+    /// Expression/statement nesting exceeded the recursive-descent safety
+    /// limit. Returned by the parser and expression evaluator instead of
+    /// overflowing the stack on hostile input.
+    NestingTooDeep,
     /// Base lexer error with a custom message.
     Lex(String),
     /// Missing closing quote on a text/TEXT blob literal.
@@ -175,6 +179,7 @@ impl Error {
         matches!(
             self,
             Error::Parse(_)
+                | Error::NestingTooDeep
                 | Error::Lex(_)
                 | Error::UnterminatedString
                 | Error::UnterminatedQuotedIdent
@@ -266,6 +271,7 @@ impl fmt::Display for Error {
             Error::UnexpectedStar => f.write_str("sql: unexpected star"),
             Error::UnexpectedAggregate => f.write_str("sql: unexpected aggregate"),
             Error::Parse(msg) => write!(f, "sql: parse error: {msg}"),
+            Error::NestingTooDeep => f.write_str("sql: nesting too deep"),
             Error::Lex(msg) => write!(f, "sql: lex error: {msg}"),
             Error::UnterminatedString => f.write_str("sql: lex error: unterminated string"),
             Error::UnterminatedQuotedIdent => {

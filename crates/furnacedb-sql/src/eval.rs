@@ -14,6 +14,12 @@ use crate::scope::{resolve_col, Scope};
 use crate::value::{value_from_literal, Value};
 use crate::vec_glue::{self, Metric};
 
+/// Maximum expression tree depth evaluated before returning
+/// [`Error::NestingTooDeep`]. The parser bound (32 logical nesting levels) is
+/// stricter than this tree-node bound, while direct API callers constructing
+/// a deep AST are still protected from stack overflow.
+pub(crate) const MAX_EVAL_DEPTH: usize = 128;
+
 fn int_result(x: i64) -> Value {
     Value::Integer(x)
 }
@@ -48,12 +54,19 @@ pub fn to_bool(v: &Value) -> Result<Option<bool>> {
 ///
 /// 对应 Go: `EvalExpr`.
 pub fn eval_expr(e: &Expr, scope: &Scope) -> Result<Value> {
+    eval_expr_at(e, scope, 0)
+}
+
+fn eval_expr_at(e: &Expr, scope: &Scope, depth: usize) -> Result<Value> {
+    if depth >= MAX_EVAL_DEPTH {
+        return Err(Error::NestingTooDeep);
+    }
     match e {
         Expr::Literal(lit) => Ok(value_from_literal(lit)),
         Expr::Column(c) => resolve_col(scope, c.table.as_deref(), &c.name),
         Expr::Star | Expr::TableStar(_) => Err(Error::UnexpectedStar),
         Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, scope)?;
+            let v = eval_expr_at(expr, scope, depth + 1)?;
             match op {
                 UnOp::Not => {
                     let b = to_bool(&v)?;
@@ -77,19 +90,19 @@ pub fn eval_expr(e: &Expr, scope: &Scope) -> Result<Value> {
                 },
             }
         }
-        Expr::Binary { op, left, right } => eval_binary(*op, left, right, scope),
+        Expr::Binary { op, left, right } => eval_binary_at(*op, left, right, scope, depth),
         Expr::IsNull(inner) => {
-            let v = eval_expr(inner, scope)?;
+            let v = eval_expr_at(inner, scope, depth + 1)?;
             Ok(int_result(if v.is_null() { 1 } else { 0 }))
         }
         Expr::IsNotNull(inner) => {
-            let v = eval_expr(inner, scope)?;
+            let v = eval_expr_at(inner, scope, depth + 1)?;
             Ok(int_result(if v.is_null() { 0 } else { 1 }))
         }
         Expr::Between { expr, lo, hi, not } => {
-            let v = eval_expr(expr, scope)?;
-            let lo = eval_expr(lo, scope)?;
-            let hi = eval_expr(hi, scope)?;
+            let v = eval_expr_at(expr, scope, depth + 1)?;
+            let lo = eval_expr_at(lo, scope, depth + 1)?;
+            let hi = eval_expr_at(hi, scope, depth + 1)?;
             let ge = cmp_values(&v, &lo, BinOp::Gte)?;
             let le = cmp_values(&v, &hi, BinOp::Lte)?;
             let r = and3(ge, le);
@@ -98,8 +111,8 @@ pub fn eval_expr(e: &Expr, scope: &Scope) -> Result<Value> {
                 Some(b) => Ok(int_result(if b != *not { 1 } else { 0 })),
             }
         }
-        Expr::InList { expr, list, not } => eval_in(expr, list, *not, scope),
-        Expr::Func(f) => eval_func(&f.name, &f.args, scope),
+        Expr::InList { expr, list, not } => eval_in_at(expr, list, *not, scope, depth),
+        Expr::Func(f) => eval_func_at(&f.name, &f.args, scope, depth),
         Expr::Agg(_) => Err(Error::UnexpectedAggregate),
     }
 }
@@ -141,9 +154,16 @@ pub fn or3(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 ///
 /// 对应 Go: `EvalBinary`.
 pub fn eval_binary(op: BinOp, l: &Expr, r: &Expr, scope: &Scope) -> Result<Value> {
+    eval_binary_at(op, l, r, scope, 0)
+}
+
+fn eval_binary_at(op: BinOp, l: &Expr, r: &Expr, scope: &Scope, depth: usize) -> Result<Value> {
+    if depth >= MAX_EVAL_DEPTH {
+        return Err(Error::NestingTooDeep);
+    }
     if op == BinOp::And || op == BinOp::Or {
-        let lv = eval_expr(l, scope)?;
-        let rv = eval_expr(r, scope)?;
+        let lv = eval_expr_at(l, scope, depth + 1)?;
+        let rv = eval_expr_at(r, scope, depth + 1)?;
         let lb = to_bool(&lv)?;
         let rb = to_bool(&rv)?;
         let out = if op == BinOp::And {
@@ -157,8 +177,8 @@ pub fn eval_binary(op: BinOp, l: &Expr, r: &Expr, scope: &Scope) -> Result<Value
             Some(false) => int_result(0),
         });
     }
-    let lv = eval_expr(l, scope)?;
-    let rv = eval_expr(r, scope)?;
+    let lv = eval_expr_at(l, scope, depth + 1)?;
+    let rv = eval_expr_at(r, scope, depth + 1)?;
     match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => eval_arith(op, &lv, &rv),
         BinOp::Concat => {
@@ -455,10 +475,17 @@ pub fn like_match(s: &[u8], pat: &[u8]) -> bool {
 ///
 /// 对应 Go: `EvalIn`.
 pub fn eval_in(e: &Expr, list: &[Expr], not: bool, scope: &Scope) -> Result<Value> {
-    let v = eval_expr(e, scope)?;
+    eval_in_at(e, list, not, scope, 0)
+}
+
+fn eval_in_at(e: &Expr, list: &[Expr], not: bool, scope: &Scope, depth: usize) -> Result<Value> {
+    if depth >= MAX_EVAL_DEPTH {
+        return Err(Error::NestingTooDeep);
+    }
+    let v = eval_expr_at(e, scope, depth + 1)?;
     let mut null_seen = v.is_null();
     for item in list {
-        let iv = eval_expr(item, scope)?;
+        let iv = eval_expr_at(item, scope, depth + 1)?;
         if iv.is_null() {
             null_seen = true;
             continue;
@@ -484,9 +511,16 @@ pub fn eval_in(e: &Expr, list: &[Expr], not: bool, scope: &Scope) -> Result<Valu
 ///
 /// 对应 Go: `EvalFunc`.
 pub fn eval_func(name: &str, args: &[Expr], scope: &Scope) -> Result<Value> {
+    eval_func_at(name, args, scope, 0)
+}
+
+fn eval_func_at(name: &str, args: &[Expr], scope: &Scope, depth: usize) -> Result<Value> {
+    if depth >= MAX_EVAL_DEPTH {
+        return Err(Error::NestingTooDeep);
+    }
     let mut items = Vec::with_capacity(args.len());
     for a in args {
-        items.push(eval_expr(a, scope)?);
+        items.push(eval_expr_at(a, scope, depth + 1)?);
     }
     eval_scalar_func(name, &items)
 }
