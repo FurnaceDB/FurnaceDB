@@ -6,7 +6,7 @@
 
 想象一座热门剧场，入口有三道岗，头顶还挂着一只钟：
 
-- **存根台账（去重）**：同一张票（`RequestId`）只能进一次。检票员翻台账：没见过就撕副券、把人放进场并记“进行中”（`in_flight`）；正在场里就告诉他“稍等，别重复进”（回 abort）；已经散场（`done`）就把上次的存根复印一份给他。**出错/中止的票不盖章**——把 abort 也记成完成，等于永久拉黑这张票，重试永远进不来。
+- **存根台账（去重）**：同一张票（`RequestId`）只能进一次。检票员翻台账：没见过就撕副券、把人放进场并记“进行中”（`in_flight`）；正在场里就告诉他“稍等，别重复进”（回 abort）；已经散场（`done`）就把上次的存根复印一份给他。**出错/中止的票不盖章**——把 abort 也记成完成，等于永久拉黑这张票，重试永远进不来。反过来，**未拿到新槽位的准入拒绝/角色拒绝**只回 abort，绝不取消别人正在用的 `in_flight` 或已完成的 `done` 槽位（否则同号重试会绕过原请求或丢掉可重放回执）。
 - **身高与违禁品闸门（准入）**：单条命令超过 `max_command_bytes`（默认 8 MiB）直接拒收；首字节是 `0xFF` 也拒收，因为持久化层把 `0xFF` 当作“成员变更日志行”的魔数，用户命令若带这个头，重启后会被误读成人事令。
 - **有界行李转盘（发送队列）**：每个对端一条独立转盘（`SendQueue`，默认 1024 件 / 64 MiB）。转盘满时丢**最老**的、留最新的——Raft 的 Append/心跳本就会重发，丢旧包只是多一轮；慢收件人最多把自己的转盘撑爆，不会让前台停在原地等它。
 - **挂钟（墙钟定时）**：所有选举/心跳超时都是毫秒死线，对照 `tick(now_ms)` 传入的时间；沙盘传逻辑毫秒保证可复现，真网传 `wall_now_ms()`。拍数会被机器快慢扭曲，墙上时钟不会（只要 pump 按契约足够勤）。
@@ -30,7 +30,7 @@
    ├─ Fresh      : 插入 in_flight ──> 追加/复制 ──> complete_client
    │                                                ├─ 成功: dedup_finish(done, 回执)
    │                                                └─ 出错/中止: dedup_cancel(删条目)
-   ├─ InFlight   : 返回 RequestInFlight；客户端端口映射成 Abort（可重试）
+   ├─ InFlight   : 返回 RequestInFlight；客户端端口映射成 Abort（可重试，保留原槽位）
    └─ Done(resp) : 克隆缓存回执直接重放（写返回原 index / 读直接回结果）
 
 写入口 append_and_replicate(Some(cmd))
@@ -61,7 +61,7 @@ tick(now_ms): 先 drain inbox 处理消息，再跑角色计时器
 
 ## 4 源码实现
 
-去重逻辑集中在 `Node` 的私有 `DedupCache { map, order, capacity }`，状态机入口在 `propose`、`client_read`、`client_status`、`propose_conf_change` 与 `serve_client_request`（Status 也走 dedup，写入 `ResponseKind::Status` 并校验缓存类型，避免同 id 混用）。`complete_client` 是统一出口：先按 `ResponseKind::Err` 决定 `dedup_cancel` 还是 `dedup_finish`，再 `respond`。所有权上缓存存的是拥有的 `Response`（含 `Vec<u8>` 数据），重放时 clone；所有操作返回 `Result`，无裸锁无全局状态。
+去重逻辑集中在 `Node` 的私有 `DedupCache { map, order, capacity }`，状态机入口在 `propose`、`client_read`、`client_status`、`propose_conf_change` 与 `serve_client_request`（Status 也走 dedup，写入 `ResponseKind::Status` 并校验缓存类型，避免同 id 混用）。`complete_client` 是已拥有槽位的统一完成出口：先按 `ResponseKind::Err` 决定 `dedup_cancel` 还是 `dedup_finish`，再 `respond`；未拿到槽位的拒绝走 `reject_client`，只回 Abort 不碰缓存。所有权上缓存存的是拥有的 `Response`（含 `Vec<u8>` 数据），重放时 clone；所有操作返回 `Result`，无裸锁无全局状态。
 
 ```rust
 enum DedupOutcome { Fresh, InFlight, Done(Response) }
@@ -74,7 +74,7 @@ pub fn pop(&self) -> Option<Vec<u8>>;
 pub fn close(&self);
 ```
 
-- **去重的三个出口**：`Fresh` 必须先落 `in_flight`，之后无论同步拒绝还是异步完成都要 resolve——`dedup_cancel` 删 `map` 与 `order`，`dedup_finish` 只改槽位并保存回执。`propose`/`propose_conf_change` 在追加或 `advance_commit` 失败时清 pending write 并 `dedup_cancel`；`abort_pending` 发出的 Abort 经 `complete_client` 不缓存。follower 的 `forwarded: HashMap<RequestId, i64>` 只做窗口中继，窗口为 `client_timeout_ms`，不在 follower 侧缓存结果。
+- **去重的三个出口**：`Fresh` 必须先落 `in_flight`，之后无论同步拒绝还是异步完成都要 resolve——`dedup_cancel` 删 `map` 与 `order`，`dedup_finish` 只改槽位并保存回执。`propose`/`propose_conf_change` 在追加或 `advance_commit` 失败时清 pending write 并 `dedup_cancel`；`abort_pending` 发出的 Abort 经 `complete_client` 释放自己拥有的槽位且不缓存；`serve_client_request` 的准入错误（`RequestInFlight`/`RequestIdReused`/`TooManyPendingRequests`/`CommandTooLarge`/`ReservedCommand`）、candidate/无主 follower 拒绝、以及 `abort_client` 都走 `reject_client`，只发 Abort，保留既有槽位。follower 的 `forwarded: HashMap<RequestId, i64>` 只做窗口中继，窗口为 `client_timeout_ms`，不在 follower 侧缓存结果。
 - **准入的精确落点**：`append_and_replicate` 同时服务本地写、转发写、以及单节点测试入口，所以把闸门放在这里不会漏转发路径。返回值是 `Error::CommandTooLarge` / `Error::ReservedCommand`；`RESERVED_CMD_BYTE` 定义在 `types.rs`，与 `persist::CONF_MAGIC` 一致。`replicate_to` 先按 count 截出候选区间，再累计 `ENTRY_OVERHEAD + command.len()`，第一条无条件发送避免单条超预算时永远卡住；`next_index` 更新为实际发送后的 `idx`，拒绝响应再把进度回退或跳到 `reject_index`。
 - **发送队列与线程**：`SendQueue` 内部是 `Mutex<QueueState { items: VecDeque<Vec<u8>>, bytes, closed }>` + `Condvar`，`push` 在 `closed` 时返回 1（调用方计入丢弃且输入立即释放），超限时从队头挤掉旧包直到满足条数/字节上限且至少保留一件。`sender_loop` 是单个 peer 出站流的唯一写者；失败时 `replace_stream` 只清掉“确实是自己写坏的那个 `Arc<TcpStream>`”，避免误伤并发重拨的新连接。`NetShared::send` 负责编码与入队；`NetNode::pump` 只做收件、tick、成员同步、发件入队与客户端应答投递，永不直接写 socket。
 - **拨号不锁表**：`dial_loop` 先在短读锁内拍下到期候选（`(id, Arc<Peer>, addr)`），释放锁后逐个调用 `dial_fn`；连接成功后再回头确认 peer 仍在表里且未被关闭，再用指针相等防止旧连接覆盖新连接。单测 `dialer_does_not_hold_peers_lock_while_dialing` 用阻塞 dialer 证明 `has_peer` 立即返回。
@@ -85,6 +85,7 @@ pub fn close(&self);
 
 - **Zig 参考实现**：`fba38b9` 把单条上限、`0xFF` 保留头、Append 字节预算与 open 清理落地；`62ab5c5` 把 tick 计数换成 `tick(now_ms)` 墙钟死线并修 `waitApplied` 多数门；`984b230` 拆出 per-peer 队列与 sender 线程；`3b8f473` 让 conf 条目复用同一套写入口与传输同步；`ca2d80d` 补齐客户端端口与去重/重试闭环。
 - **Rust 移植 `fbaf754`**：`DedupCache` 改为拥有 `Response` 的 `HashMap + Vec`，`SendQueue` 用 `Mutex + Condvar`，`Peer`/`NetShared` 以 `Arc` 共享并在 `NetNode::stop/close` 与 `Drop` 中收干净；配置校验集中在 `Config::validate`，错误从裸错误码统一为 typed `Error`。
+- **去重槽位保持 `b458b05`**：修复 `serve_client_request` 在准入拒绝时误 `dedup_cancel` 的 bug（在途请求的同号重试会把原槽位删掉，导致后续重试可重复追加、已完成请求的缓存被清后同号跨 kind 重做）；同时让 candidate/无主 follower 与 `abort_client` 只 `reject_client` 不触碰缓存。
 - **移植后修复**：`6a0ad94`解决墙钟回环测试继承了沙盘 40–80ms 选举钟的问题，并加 `propose_with_retry`/`read_on_leader_with_retry` 只重试临时 `NoLeader/Aborted`；`807fb27` 在 `on_message` 忽略非本地选民发来的 `Campaign`、投票时再检查候选人 membership，避免被移除节点靠高 term 扰动集群。
 
 ## 6 动手玩
@@ -94,6 +95,9 @@ pub fn close(&self);
 cargo test -p furnacedb-raft --lib node_dedup_inflight_capacity_and_abort_not_cached
 # 单节点读写去重 + 准入
 cargo test -p furnacedb-raft --lib node_single_node_write_read_dedup_and_admission
+# 准入/角色拒绝保留 in-flight/done 槽位
+cargo test -p furnacedb-raft --lib admission_rejections_preserve_inflight_and_cached_dedup_slots
+cargo test -p furnacedb-raft --lib role_and_manual_aborts_preserve_completed_dedup_results
 # 准入拒绝与精确上限
 cargo test -p furnacedb-raft --lib cluster_rejects_oversized_and_reserved_commands
 cargo test -p furnacedb-raft --lib cluster_admits_exactly_at_cap_commands
