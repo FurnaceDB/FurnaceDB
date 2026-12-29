@@ -33,9 +33,10 @@ Batch::encode
        emit: crc = crc32c(type, 0) → crc32c(payload, crc) → mask_crc
        写 [masked_crc u32 LE][len u16 LE][type u8][payload]
   → 需要持久化时 WalWriter::sync(path)
-       无新字节 → 直接返回
-       文件不存在 → 创建；元数据长度 == synced_len → 从同步点尾写并 sync_all
-       长度不符（外部截断/撕裂）→ 用内存完整 buf 重写并 sync_all
+       无新字节且文件不存在/长度匹配 → 返回（不创建空 WAL）
+       无新字节但文件长度不符 → tmp+fsync+rename 原子重写修复
+       有未落盘字节且长度匹配 → 从同步点尾写并 sync_all
+       长度不符（外部截断/撕裂）→ tmp+fsync+rename 全量重写并 sync_all
   → DB::apply_locked 再更新 MemTable 与序列号
 ```
 
@@ -80,8 +81,8 @@ DB::open(dir, opts)
 
 - `crates/furnacedb-kv/src/wal.rs`：
   - 常量 `WAL_BLOCK_SIZE = 32 * 1024`、`WAL_HEADER_SIZE = 7`；`WalRecordType { Zero, Full, First, Middle, Last }` 带 `from_u8`。
-  - `WalWriter { buf: Vec<u8>, block_offset: usize, synced_len: usize }`：`new/default` 建空缓冲；`bytes_buffered` 可观测缓冲量；私有 `emit` 计算 CRC 并追加头+载荷；`add_record` 处理跨块切分、块尾补零与类型判定；`sync(path)` 只在 `buf.len() != synced_len` 时动作，文件大小不符时走整文件重写兜底，最后更新 `synced_len`；`reset` 清缓冲与偏移，供 `rotate_memtable_locked` 切换新 WAL。
-  - `read_records(data: &[u8]) -> Vec<Vec<u8>>`：不返回 `Result`，设计上把截断当正常恢复路径。用 `get_u32_le`/`get_u16_le` 取头；`typ_int == 0 && length == 0` 跳到下一块；`data.len() - off < 7 + length` 或 CRC 不匹配立即 `break`；`typ_int > 4` 跳过该帧；重组 `Full` 与 `First/Middle/Last`，孤立 `Middle/Last` 忽略。`read_file_records` 读取文件，`NotFound` 视为空，其他 IO 错误返回 `Err(Error::Io)`。
+  - `WalWriter { buf: Vec<u8>, block_offset: usize, synced_len: usize }`：`new/default` 建空缓冲；`bytes_buffered` 可观测缓冲量；私有 `emit` 计算 CRC 并追加头+载荷；`add_record` 处理跨块切分、块尾补零与类型判定；`sync(path)` 无新字节且文件长度匹配时直接返回；无新字节但文件被外部截断/缺失时也走临时文件原子重写修复；长度不符统一 tmp+fsync+rename 重写，最后更新 `synced_len`；`reset` 清缓冲与偏移，供 `rotate_memtable_locked` 切换新 WAL。
+  - `read_records(data: &[u8]) -> Vec<Vec<u8>>`：不返回 `Result`，设计上把截断当正常恢复路径。用 `get_u32_le`/`get_u16_le` 取头；`typ_int == 0 && length == 0` 跳到下一块；`data.len() - off < 7 + length` 或 CRC 不匹配立即 `break`；CRC 合法但 `typ_int > 4` 也立即 `break`（不再跳过未知类型）；重组 `Full` 与 `First/Middle/Last`，孤立 `Middle/Last` 忽略。`read_file_records` 读取文件，`NotFound` 视为空，其他 IO 错误返回 `Err(Error::Io)`。
   - `zig_vector_wal` 对照 `testdata/zigvec/wal.bin` 验证逐字节兼容；`hostile_wal_every_truncation_prefix` 对每个字节切口断言输出是记录前缀；`hostile_wal_records_bounded` 用 `FURNACE_SEED` 驱动的确定性变异跑 300 轮。
 - `crates/furnacedb-kv/src/db/{write,flush,open,keyspans}.rs`：`apply_locked`（`db/write.rs`）在写 MemTable 前调用 `self.log.add_record(&enc)`，`wopts.sync` 为真时 `sync_wal_locked` 调 `WalWriter::sync`；`rotate_memtable_locked` 分配新 `log_num`、把旧表推入 `immutables`、`log.reset()`、同步新 WAL 并持久化 manifest；`flush_immutables_locked`（`db/flush.rs`）成功落盘并登记 L0 后，先由 `remove_flushed_wals_locked` 调用 `persist_keyspans_if_dirty_locked` 把 `RANGEDELS/RANGEKEYS` 侧车原子落稳，再清除对应 `.log`（否则只存在于 WAL 的区间键会随日志删除丢失）。`DB::open`（`db/open.rs`）负责日志扫描、`Batch::decode`、重放回放表、严格 `load_keyspans`、range_del 物化与 manifest 持久化；`persist_manifest_locked` 写 `MANIFEST.tmp`、`fsync_path`、`fs::rename`、再写 `CURRENT`（没有目录 fsync）。
 - 错误与所有权：`Batch::decode` 对截断/非法 kind/超界计数返回 `Error::Corruption`，重放循环选择跳过坏批次，但 manifest 损坏会让 `DB::open` 直接失败；WAL `sync`/文件读返回 `Result`，错误经 `Error::from_io` 保留 `ErrorKind`。payload 均是 owned `Vec<u8>`，`WalWriter` 由 `DbInner` 持有，无手工释放。
@@ -160,7 +161,7 @@ fn main() {
 ## 8 误区与扩展
 
 - **误解“CRC 对不上就跳过那一帧继续往后读”。** 纠正：WAL 遇到 CRC 失败或长度越界会立即 `break`，只返回前面的完整记录；`Zero` 填充类型只是块尾对齐，不是数据记录。
-- **误解“未知帧类型也必须立刻停”。** 纠正：当前 Rust `read_records` 对 `type > 4` 的帧按长度跳过（长度本身仍做边界检查），真正截断恢复依赖的是校验与边界；而 `Batch::decode` 对非法 kind 返回 `Corruption`，重放时跳过坏批次。
+- **误解“未知帧类型可以跳过继续读”。** 纠正：`6286c5d` 起 `read_records` 先校验 CRC 不匹配立即停；即使 CRC 合法，`type > 4` 也立即停止（跳过未知帧会重同步进垃圾/伪造数据）。`Batch::decode` 对非法 kind 返回 `Corruption`，重放时跳过坏批次。
 - **误解“WAL 越大越安全”。** 纠正：WAL 越大重启越慢；flush 落盘并持久化 manifest 后 `remove_flushed_wals_locked` 会删除已重放旧日志，靠定期 flush/轮转控制恢复时间。
 - **误解“crash-loop 通过 = 数据全在”。** 纠正：脚本证明的是“任意 kill 点后能干净重开 + 批次前缀性 + 值函数无撕裂”，即已确认前缀不丢且不出现半批/空洞；未 fsync 的尾部丢失是允许的，真正的数据保全仍要靠 `sync=true`、副本与备份。
 

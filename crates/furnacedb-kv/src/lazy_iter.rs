@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use crate::blob::decode_blob_handle;
+use crate::blob::decode_blob_handle_strict;
 use crate::errors::{Error, Result};
 use crate::iterator::TableFilterFn;
 use crate::keys::{
@@ -21,10 +21,10 @@ use crate::merger::{Merger, DEFAULT_MERGER};
 use crate::table_reader::TableReader;
 
 /// Callback resolving blob handles to values (provided by the DB).
-pub type ResolveFunc = Arc<dyn Fn(&[u8], &[u8]) -> Result<Vec<u8>> + Send + Sync>;
+pub type ResolveFunc = Arc<dyn Fn(&[u8], &[u8], SequenceNum) -> Result<Vec<u8>> + Send + Sync>;
 
 /// Lazy iterator construction options.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LazyIterOptions {
     pub snapshot: SequenceNum,
     pub merger: Option<Merger>,
@@ -32,6 +32,19 @@ pub struct LazyIterOptions {
     pub upper: Option<Vec<u8>>,
     pub prefix: Option<Vec<u8>>,
     pub table_filter: Option<TableFilterFn>,
+}
+
+impl Default for LazyIterOptions {
+    fn default() -> Self {
+        LazyIterOptions {
+            snapshot: MAX_SEQUENCE_NUM,
+            merger: None,
+            lower: None,
+            upper: None,
+            prefix: None,
+            table_filter: None,
+        }
+    }
 }
 
 fn prefix_successor(pfx: &[u8]) -> Option<Vec<u8>> {
@@ -169,12 +182,12 @@ impl LazyIterator {
         res
     }
 
-    fn resolve_value(&self, user_key: &[u8], raw: &[u8]) -> Result<Vec<u8>> {
-        if decode_blob_handle(raw).is_none() {
+    fn resolve_value(&self, user_key: &[u8], raw: &[u8], seq: SequenceNum) -> Result<Vec<u8>> {
+        if decode_blob_handle_strict(raw)?.is_none() {
             return Ok(raw.to_vec());
         }
         match &self.resolver {
-            Some(r) => r(user_key, raw),
+            Some(r) => r(user_key, raw, seq),
             None => Err(Error::Corruption),
         }
     }
@@ -212,16 +225,12 @@ impl LazyIterator {
             if !terminated && seq <= self.snapshot {
                 match kind {
                     Kind::SET => {
-                        let base = self.resolve_value(user_key, &raw)?;
-                        let out = self.merger.assemble(Some(&base), &merges)?;
-                        result = Some(match out {
-                            Some(v) => v,
-                            None => base,
-                        });
+                        let base = self.resolve_value(user_key, &raw, seq)?;
+                        result = self.merger.assemble(Some(&base), &merges)?;
                         terminated = true;
                     }
                     Kind::MERGE => {
-                        let mv = self.resolve_value(user_key, &raw)?;
+                        let mv = self.resolve_value(user_key, &raw, seq)?;
                         merges.push(mv);
                     }
                     Kind::DEL | Kind::SINGLE_DEL | Kind::DELETE_SIZED => {
@@ -847,5 +856,60 @@ mod tests {
         assert!(l.seek_to_first().is_err());
         assert_eq!(l.err(), Some(&Error::Corruption));
         assert!(!l.valid());
+    }
+
+    #[test]
+    fn lazy_iterator_honors_merger_none_hiding_key() {
+        fn hide_all(
+            base: Option<&[u8]>,
+            merges: &[Vec<u8>],
+        ) -> crate::errors::Result<Option<Vec<u8>>> {
+            if merges.is_empty() {
+                Ok(base.map(|b| b.to_vec()))
+            } else {
+                Ok(None)
+            }
+        }
+        let mut l = LazyIterator::new(
+            LazyIterOptions {
+                snapshot: MAX_SEQUENCE_NUM,
+                merger: Some(Merger {
+                    name: "hide",
+                    assemble: hide_all,
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+        l.add_owned_entries(vec![
+            OwnedEntry {
+                enc_key: encode_key(b"a", 3, K::MERGE),
+                value: b"m".to_vec(),
+            },
+            OwnedEntry {
+                enc_key: encode_key(b"a", 2, K::SET),
+                value: b"base".to_vec(),
+            },
+            OwnedEntry {
+                enc_key: encode_key(b"b", 1, K::SET),
+                value: b"keep".to_vec(),
+            },
+        ]);
+        l.seek_to_first().unwrap();
+        assert!(l.valid());
+        assert_eq!(l.key(), b"b");
+        assert_eq!(l.value(), b"keep");
+        l.next().unwrap();
+        assert!(!l.valid());
+    }
+
+    #[test]
+    fn default_options_see_latest_snapshot() {
+        assert_eq!(LazyIterOptions::default().snapshot, MAX_SEQUENCE_NUM);
+        let mut l = LazyIterator::new(LazyIterOptions::default(), None);
+        l.add_owned_entries(mk_entries(vec![entry("k", 7, K::SET, "v7")]));
+        l.seek_to_first().unwrap();
+        assert!(l.valid());
+        assert_eq!(l.value(), b"v7");
     }
 }

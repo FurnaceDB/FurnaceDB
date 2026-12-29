@@ -11,7 +11,7 @@
 use crate::errors::{Error, Result};
 use crate::util::append_uvarint;
 
-const ZSTD_MAX_DECODE_BYTES: u64 = 1 << 30;
+const ZSTD_MAX_DECODE_BYTES: u64 = 64 << 20;
 
 /// Zstd codec availability (always true when built with the `zstd` crate).
 pub fn zstd_available() -> bool {

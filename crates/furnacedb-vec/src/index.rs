@@ -78,7 +78,19 @@ impl SplitMix64 {
     }
 }
 
-/// Returns the `c/<table>/<iname>` centroids-image key.
+fn append_escaped_component(out: &mut Vec<u8>, value: &str) {
+    // Escape '%' and '/' so (table, index) pairs cannot collide through a
+    // separator embedded in either name; plain names keep their old bytes.
+    for &b in value.as_bytes() {
+        match b {
+            b'%' => out.extend_from_slice(b"%25"),
+            b'/' => out.extend_from_slice(b"%2F"),
+            _ => out.push(b),
+        }
+    }
+}
+
+/// Returns the `c/<table>/<iname>` centroids-image key (names escaped).
 ///
 /// 对应 Zig: `vec_index.zig::centroidsKey`;
 /// 对应 Go: `vec_index.go CentroidsKey`
@@ -86,9 +98,9 @@ pub fn centroids_key(table: &str, iname: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(VEC_PFX.len() + 2 + table.len() + 1 + iname.len());
     out.extend_from_slice(VEC_PFX);
     out.extend_from_slice(b"c/");
-    out.extend_from_slice(table.as_bytes());
+    append_escaped_component(&mut out, table);
     out.push(b'/');
-    out.extend_from_slice(iname.as_bytes());
+    append_escaped_component(&mut out, iname);
     out
 }
 
@@ -100,9 +112,9 @@ pub fn posting_family(table: &str, iname: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(VEC_PFX.len() + 2 + table.len() + 1 + iname.len() + 1);
     out.extend_from_slice(VEC_PFX);
     out.extend_from_slice(b"p/");
-    out.extend_from_slice(table.as_bytes());
+    append_escaped_component(&mut out, table);
     out.push(b'/');
-    out.extend_from_slice(iname.as_bytes());
+    append_escaped_component(&mut out, iname);
     out.push(b'/');
     out
 }
@@ -484,7 +496,11 @@ pub fn train(metric: Metric, dims: u16, vecs: &[Vec<u8>], lists: u32) -> Result<
         }
         let mut row = Vec::with_capacity(dims_usize);
         for i in 0..dims_usize {
-            row.push(d.at(i));
+            let x = d.at(i);
+            if !x.is_finite() {
+                return Err(Error::NonFinite);
+            }
+            row.push(x);
         }
         rows.push(row);
     }
@@ -574,6 +590,9 @@ pub fn train(metric: Metric, dims: u16, vecs: &[Vec<u8>], lists: u32) -> Result<
         if moved == 0 {
             break;
         }
+    }
+    if cents.iter().any(|row| row.iter().any(|x| !x.is_finite())) {
+        return Err(Error::NonFinite);
     }
     Ok(cents)
 }

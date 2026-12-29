@@ -8,13 +8,19 @@ use std::sync::Arc;
 use crate::table_reader::TableReader;
 
 /// Bounded FIFO cache of [`TableReader`] handles.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FileCache {
     pub capacity: usize,
     pub order: Vec<u64>,
     pub readers: HashMap<u64, Arc<TableReader>>,
     pub hits: u64,
     pub misses: u64,
+}
+
+impl Default for FileCache {
+    fn default() -> Self {
+        FileCache::new(0)
+    }
 }
 
 impl FileCache {
@@ -111,5 +117,6 @@ mod tests {
         fc.clear();
         assert!(fc.is_empty());
         assert_eq!(FileCache::new(0).capacity, 32);
+        assert_eq!(FileCache::default().capacity, 32);
     }
 }

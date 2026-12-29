@@ -101,7 +101,7 @@ impl MemTable {
             }
         }
         self.track_seq(seq);
-        self.entry_count += 1;
+        self.entry_count = self.count();
     }
 
     /// Insert a SET record.
@@ -144,19 +144,18 @@ impl MemTable {
     pub fn get_chain(&self, key: &[u8], snapshot: SequenceNum) -> Result<Option<Chain>> {
         let mut chain = Chain::default();
         let mut cur_seq = snapshot;
-        for _ in 0..(1024 * 1024) {
-            let Some(e) = self.get_hit(key, cur_seq) else {
-                break;
-            };
+        while let Some(e) = self.get_hit(key, cur_seq) {
             match e.kind {
                 Kind::SET => {
                     chain.base = e.value;
+                    chain.base_seq = e.seq;
                     chain.has_base = true;
                     chain.terminated = true;
                     break;
                 }
                 Kind::MERGE => {
                     chain.merges.push(e.value);
+                    chain.merge_seqs.push(e.seq);
                     if e.seq == 0 {
                         break;
                     }
@@ -317,6 +316,21 @@ mod tests {
         m4.set(1, b"e", b"");
         let ev = m4.get(b"e", 99).unwrap();
         assert!(ev.is_empty());
+
+        // Entries at MAX_SEQUENCE_NUM with kind > SET must not be skipped by
+        // the per-key seek key.
+        for backend in [MemtableBackend::SkipList, MemtableBackend::RbTree] {
+            let mut m5 = MemTable::new(5, backend);
+            m5.put(MAX_SEQUENCE_NUM, Kind::MERGE, b"k", b"m");
+            let hit = m5.get_hit(b"k", MAX_SEQUENCE_NUM).unwrap();
+            assert_eq!(hit.kind, Kind::MERGE);
+            let chain = m5.get_chain(b"k", MAX_SEQUENCE_NUM).unwrap().unwrap();
+            assert_eq!(chain.merge_seqs, vec![MAX_SEQUENCE_NUM]);
+            let mut m6 = MemTable::new(6, backend);
+            m6.put(MAX_SEQUENCE_NUM, Kind::DEL, b"k", b"");
+            assert_eq!(m6.get_hit(b"k", MAX_SEQUENCE_NUM).unwrap().kind, Kind::DEL);
+            assert!(m6.is_shadowed(b"k", MAX_SEQUENCE_NUM));
+        }
     }
 
     #[test]

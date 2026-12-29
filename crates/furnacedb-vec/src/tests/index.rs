@@ -548,6 +548,16 @@ fn train_validation_and_edge_cases() {
         train(Metric::L2, 2, &vecs, 1).unwrap_err(),
         Error::Corruption
     );
+    // Structurally valid bytes carrying NaN/Inf must not poison centroids.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut raw = must_encode(&[0.0, 0.0]);
+        raw[2..6].copy_from_slice(&bad.to_bits().to_le_bytes());
+        assert_eq!(
+            train(Metric::L2, 2, &[raw.clone()], 1).unwrap_err(),
+            Error::NonFinite,
+            "train input {bad}"
+        );
+    }
 
     // single_list_is_mean
     let vecs = vec![
@@ -990,4 +1000,17 @@ fn hostile_centroid_images_never_panic() {
             }
         }
     }
+}
+
+#[test]
+fn names_with_slash_or_percent_do_not_collide() {
+    assert_ne!(centroids_key("a/b", "c"), centroids_key("a", "b/c"));
+    assert_ne!(posting_family("a/b", "c"), posting_family("a", "b/c"));
+    assert_ne!(posting_prefix("a/b", "c", 1), posting_prefix("a", "b/c", 1));
+    assert_ne!(centroids_key("a%2Fb", "c"), centroids_key("a/b", "c"));
+    // Plain names keep legacy bytes (fixture-compatible).
+    assert_eq!(
+        centroids_key("docs", "iv"),
+        b"\x00__vec__/c/docs/iv".to_vec()
+    );
 }

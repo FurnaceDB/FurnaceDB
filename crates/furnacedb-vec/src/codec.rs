@@ -630,6 +630,12 @@ pub fn sq8_decode_view(buf: &[u8]) -> Result<Sq8Decoded<'_>> {
     if !lo.is_finite() || !span.is_finite() || span < 0.0 {
         return Err(Error::Corruption);
     }
+    // The maximum decoded value is lo + span; reject finite headers whose
+    // dequantized range overflows float32 to infinity.
+    let hi = (lo as f64) + (span as f64);
+    if !(hi as f32).is_finite() {
+        return Err(Error::Corruption);
+    }
     Ok(Sq8Decoded {
         dims,
         lo,

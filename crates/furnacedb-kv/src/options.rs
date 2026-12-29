@@ -239,6 +239,11 @@ impl Options {
             || self.block_size == 0
             || self.target_file_size == 0
             || self.subcompaction_concurrency == 0
+            || self.l0_compaction_threshold == 0
+            || self.l0_stop_writes_threshold == 0
+            || self.l0_compaction_threshold > self.l0_stop_writes_threshold
+            || self.fifo_max_files == 0
+            || self.fifo_max_bytes == 0
         {
             return Err(Error::InvalidOptions);
         }
@@ -285,7 +290,7 @@ pub struct Metrics {
 /// attached, or explicitly via `DB::release_snapshot`.
 pub struct Snapshot {
     pub seq: SequenceNum,
-    pub closed: bool,
+    closed: bool,
     release_hook: Option<Arc<dyn Fn(SequenceNum) + Send + Sync>>,
 }
 
@@ -311,6 +316,11 @@ impl Snapshot {
     /// Sequence number pinned by this snapshot.
     pub fn seq(&self) -> SequenceNum {
         self.seq
+    }
+
+    /// Whether the release hook has already run.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Release early (idempotent): marks closed and invokes the hook once.
@@ -435,6 +445,27 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(o.validate(), Err(Error::InvalidOptions));
+        for o in [
+            Options {
+                l0_compaction_threshold: 0,
+                ..Options::default()
+            },
+            Options {
+                l0_compaction_threshold: 12,
+                l0_stop_writes_threshold: 4,
+                ..Options::default()
+            },
+            Options {
+                fifo_max_files: 0,
+                ..Options::default()
+            },
+            Options {
+                fifo_max_bytes: 0,
+                ..Options::default()
+            },
+        ] {
+            assert_eq!(o.validate(), Err(Error::InvalidOptions));
+        }
     }
 
     #[test]

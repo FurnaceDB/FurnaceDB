@@ -447,6 +447,7 @@ fn db_iterator_survives_cache_eviction() {
     let mut opts = Options::for_tests();
     opts.file_cache_capacity = 2;
     opts.l0_compaction_threshold = 100;
+    opts.l0_stop_writes_threshold = 200;
     opts.target_file_size = 512;
     let db = open_in(&dir, opts);
     for i in 0..10u8 {
@@ -1186,6 +1187,7 @@ fn streaming_compaction_failure_leaves_version_and_disk_clean() {
     opts.block_size = 64;
     opts.target_file_size = 150;
     opts.l0_compaction_threshold = 100;
+    opts.l0_stop_writes_threshold = 200;
     let db = open_in(&dir, opts);
     let v = vec![b'v'; 90];
     for i in 0..24 {
@@ -1212,6 +1214,7 @@ fn lazy_iter_surfaces_data_block_corruption_via_err() {
     let mut opts = Options::for_tests();
     opts.block_size = 64;
     opts.l0_compaction_threshold = 100;
+    opts.l0_stop_writes_threshold = 200;
     let db = open_in(&dir, opts);
     let v = vec![b'z'; 64];
     for i in 0..20 {
@@ -1240,6 +1243,7 @@ fn lazy_iterator_forward_backward_seek_clone_parity() {
     let mut opts = Options::for_tests();
     opts.blob_threshold_bytes = 16;
     opts.l0_compaction_threshold = 100;
+    opts.l0_stop_writes_threshold = 200;
     opts.target_file_size = 512;
     opts.block_size = 96;
     let db = open_in(&dir, opts);

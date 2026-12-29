@@ -206,23 +206,34 @@ fn parse_header(data: Option<&[u8]>, file: Option<&File>, total: usize) -> Resul
         return Err(Error::Corruption);
     }
     let blen = blen64 as usize;
-    if !range_in(fdata.len(), 4, blen, 1) {
+    if 4 + blen + 1 != fdata.len() {
         return Err(Error::Corruption);
     }
     let filter_bits = fdata[4..4 + blen].to_vec();
     let filter_probes = fdata[4 + blen];
+    if filter_probes == 0 {
+        return Err(Error::Corruption);
+    }
     if !range_in(total, ioff, ilen, 5) {
         return Err(Error::Corruption);
     }
     let iraw = read_range_copy(data, file, total, ioff, ilen + 5).map_err(|_| Error::Corruption)?;
     let idata = verify_block(&iraw)?;
     let idx = decode_block(&idata).map_err(|_| Error::Corruption)?;
+    if idx.keys.len() != idx.values.len() {
+        return Err(Error::Corruption);
+    }
     let mut index = Vec::new();
     for (i, key) in idx.keys.iter().enumerate() {
-        if i >= idx.values.len() {
+        let (dh, used) = decode_block_handle(&idx.values[i]).map_err(|_| Error::Corruption)?;
+        if used != idx.values[i].len() {
             return Err(Error::Corruption);
         }
-        let (dh, _) = decode_block_handle(&idx.values[i]).map_err(|_| Error::Corruption)?;
+        let off = usize::try_from(dh.offset).map_err(|_| Error::Corruption)?;
+        let size = usize::try_from(dh.size).map_err(|_| Error::Corruption)?;
+        if !range_in(total, off, size, 5) {
+            return Err(Error::Corruption);
+        }
         index.push(IndexEntry {
             last_key: key.clone(),
             handle: dh,
@@ -358,14 +369,24 @@ impl TableReader {
         if !range_in(self.file_len(), hoff, hlen, 5) {
             return Err(Error::Corruption);
         }
-        if let Some(data) = &self.inner.data {
+        let bdata = if let Some(data) = &self.inner.data {
             let braw = &data[hoff..hoff + hlen + 5];
-            let bdata = verify_block(braw)?;
-            return decode_block(&bdata);
+            verify_block(braw)?
+        } else {
+            let braw = self.read_range_copy(hoff, hlen + 5)?;
+            verify_block(&braw)?
+        };
+        let blk = decode_block(&bdata)?;
+        if blk.keys.last() != Some(&self.inner.index[block_idx].last_key) {
+            return Err(Error::Corruption);
         }
-        let braw = self.read_range_copy(hoff, hlen + 5)?;
-        let bdata = verify_block(&braw)?;
-        decode_block(&bdata)
+        if block_idx > 0 {
+            let prev_last = &self.inner.index[block_idx - 1].last_key;
+            if compare_encoded_strict(&blk.keys[0], prev_last)?.is_lt() {
+                return Err(Error::Corruption);
+            }
+        }
+        Ok(blk)
     }
 
     /// Decode the whole table once (stats/check/legacy iterators).
@@ -544,12 +565,14 @@ impl TableReader {
                 match kind {
                     Kind::SET => {
                         chain.base = blk.values[idx].clone();
+                        chain.base_seq = seq;
                         chain.has_base = true;
                         chain.terminated = true;
                         return Ok(Some(chain));
                     }
                     Kind::MERGE => {
                         chain.merges.push(blk.values[idx].clone());
+                        chain.merge_seqs.push(seq);
                         if seq == 0 {
                             chain.terminated = true;
                             return Ok(Some(chain));
@@ -887,6 +910,9 @@ impl BlockIterator {
 
     /// Current encoded internal key (empty slice when invalid).
     pub fn key(&self) -> &[u8] {
+        if !self.valid_flag {
+            return &[];
+        }
         match &self.block {
             Some(b) if self.pos < b.keys.len() => &b.keys[self.pos],
             _ => &[],
@@ -895,6 +921,9 @@ impl BlockIterator {
 
     /// Current value (empty slice when invalid).
     pub fn value(&self) -> &[u8] {
+        if !self.valid_flag {
+            return &[];
+        }
         match &self.block {
             Some(b) if self.pos < b.values.len() => &b.values[self.pos],
             _ => &[],
@@ -1366,5 +1395,34 @@ mod tests {
             assert_eq!(r.get(b"b", u64::MAX).unwrap(), b"b2,m3");
             assert_eq!(r.get(b"c", u64::MAX), Err(Error::NotFound));
         }
+    }
+
+    #[test]
+    fn block_iterator_clears_key_and_value_when_invalid() {
+        let data = build_sample_table(32, Compression::None);
+        let r = open_table_reader(&data).unwrap();
+        let mut it = r.block_iterator();
+        it.seek_to_first().unwrap();
+        assert!(it.valid());
+        assert!(!it.key().is_empty());
+        let mut n = 0;
+        while it.valid() {
+            n += 1;
+            it.next().unwrap();
+        }
+        assert_eq!(n, 6);
+        assert!(!it.valid());
+        assert!(it.key().is_empty());
+        assert!(it.value().is_empty());
+        it.seek_to_first().unwrap();
+        it.prev().unwrap();
+        assert!(!it.valid());
+        assert!(it.key().is_empty());
+        assert!(it.value().is_empty());
+        let beyond = encode_key(b"zz", 1, Kind::SET);
+        it.seek_ge(&beyond).unwrap();
+        assert!(!it.valid());
+        assert!(it.key().is_empty());
+        assert!(it.value().is_empty());
     }
 }

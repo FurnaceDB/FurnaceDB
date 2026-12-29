@@ -7,7 +7,7 @@
 
 use crate::compression::{compress_level, decompress, Compression};
 use crate::errors::{Error, Result};
-use crate::keys::{compare_encoded, decode_internal_parts};
+use crate::keys::{compare_encoded_strict, decode_internal_parts};
 use crate::util::{append_uvarint, crc32c, decode_uvarint, get_u32_le, mask_crc, wyhash_with_seed};
 
 /// Default target block size.
@@ -131,7 +131,9 @@ pub fn decode_block(block_data: &[u8]) -> Result<DecodedBlock> {
     let mut out = DecodedBlock::default();
     let mut pos = 0usize;
     let mut last_key: Vec<u8> = Vec::new();
+    let mut entry_starts: Vec<usize> = Vec::new();
     while pos < restarts_off {
+        entry_starts.push(pos);
         let (s, sn) = decode_uvarint(&block_data[pos..]).map_err(|_| Error::Corruption)?;
         pos += sn;
         if pos > restarts_off {
@@ -166,9 +168,42 @@ pub fn decode_block(block_data: &[u8]) -> Result<DecodedBlock> {
         pos += non_shared;
         let val = block_data[pos..pos + vlen].to_vec();
         pos += vlen;
+        if !out.keys.is_empty()
+            && compare_encoded_strict(last_key.as_slice(), key.as_slice())
+                .map_err(|_| Error::Corruption)?
+                .is_gt()
+        {
+            return Err(Error::Corruption);
+        }
         out.keys.push(key.clone());
         out.values.push(val);
         last_key = key;
+    }
+    if pos != restarts_off {
+        return Err(Error::Corruption);
+    }
+    let count = num_restarts as usize;
+    let mut prev_restart: Option<usize> = None;
+    for i in 0..count {
+        let at = restarts_off + i * 4;
+        let off = get_u32_le(block_data, at).ok_or(Error::Corruption)? as usize;
+        if off >= restarts_off {
+            return Err(Error::Corruption);
+        }
+        if out.keys.is_empty() || entry_starts.binary_search(&off).is_err() {
+            return Err(Error::Corruption);
+        }
+        if let Some(prev) = prev_restart {
+            if off <= prev {
+                return Err(Error::Corruption);
+            }
+        } else if off != 0 {
+            return Err(Error::Corruption);
+        }
+        prev_restart = Some(off);
+    }
+    if !out.keys.is_empty() && count == 0 {
+        return Err(Error::Corruption);
     }
     Ok(out)
 }
@@ -279,12 +314,16 @@ impl TableBuilder {
     }
 
     /// Append one entry; keys must arrive in internal-key order.
+    ///
+    /// All validation happens before builder state is mutated, so a rejected
+    /// entry leaves the builder usable for valid subsequent entries.
     pub fn add(&mut self, enc_key: &[u8], value: &[u8]) -> Result<()> {
         if self.finished {
             return Err(Error::Corruption);
         }
+        let (user_key, _, _) = decode_internal_parts(enc_key)?;
         if let Some(last) = &self.last_added {
-            if compare_encoded(last, enc_key).is_gt() {
+            if compare_encoded_strict(last, enc_key)?.is_gt() {
                 return Err(Error::InvalidOrder);
             }
         }
@@ -295,7 +334,6 @@ impl TableBuilder {
         self.last_added = Some(enc_key.to_vec());
         self.block_last = Some(enc_key.to_vec());
         self.encode_entry(enc_key, value);
-        let (user_key, _, _) = decode_internal_parts(enc_key)?;
         self.filter_add(user_key);
         self.num_entries += 1;
         if self.block_buf.len() >= self.block_size {
@@ -493,6 +531,19 @@ mod tests {
         c = crc32c(&[9u8], c);
         raw[1..5].copy_from_slice(&mask_crc(c).to_le_bytes());
         assert_eq!(verify_block(&raw), Err(Error::UnsupportedCompression));
+    }
+
+    #[test]
+    fn failed_add_does_not_poison_builder() {
+        let mut b = TableBuilder::new(128);
+        b.add(&encode_key(b"b", 1, Kind::SET), b"vb").unwrap();
+        assert_eq!(b.add(b"bad", b"v"), Err(Error::Corruption));
+        b.add(&encode_key(b"c", 1, Kind::SET), b"vc").unwrap();
+        let img = b.finish().unwrap();
+        let r = crate::table_reader::open_table_reader(&img).unwrap();
+        assert_eq!(r.get(b"b", u64::MAX).unwrap(), b"vb");
+        assert_eq!(r.get(b"c", u64::MAX).unwrap(), b"vc");
+        assert_eq!(r.get(b"bad", u64::MAX), Err(Error::NotFound));
     }
 
     #[test]

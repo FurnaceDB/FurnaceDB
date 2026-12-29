@@ -35,7 +35,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | 3 | ★ [wal-recovery.md](wal-recovery.md) 黑匣子 | 写操作→32KB 分块 CRC 帧；崩溃→只重放完整前缀 | 恢复 O(WAL 大小)；每次 sync 一次 fsync | `crates/furnacedb-kv/src/wal.rs:WalWriter/read_records/read_file_records`、`db.rs:DB::open` | 原 Zig `f74f507`；Rust `fbaf754` + `scripts/crash-loop.sh` 10/10 |
 | 4 | [ondemand-read.md](ondemand-read.md) 按页抽书 | 点查→footer/filter/index 定位，只解当前块；懒扫描按块归并 | 点查 O(log块+log块内)；内存 O(当前块) | `table_reader.rs:TableReader/BlockIterator`、`lazy_iter.rs:LazyIterator`、`merge_iter.rs:MergeIter` | 原 Zig `c64527f` + PR #1；Rust 移植 `fbaf754`；/proc/self/fd 重开 `c2c5a15` |
 | 5 | ★ [prefix-coding.md](prefix-coding.md) 省纸术 | 有序 key→shared/non_shared/varint 前缀压缩 | 顺序解码 O(块字节)；块内对解码 keys 二分 O(log m)（restart 表保留格式兼容，不直接跳读） | `crates/furnacedb-kv/src/sstable.rs:TableBuilder/decode_block`、`util.rs:append_uvarint/decode_uvarint` | 原 Zig `104d6f2/f74f507`；Rust 数学边界防溢出、hostile 拒绝 |
-| 6 | [compression.md](compression.md) 打包术 | 块/大值→更小字节块 | Snappy 快、LZ4 均衡、Zstd 更瘪；解压封顶 1GB | `compression.rs`、`snappy.rs`、`lz4.rs`、`zstd.rs` | 原 Zig `5e1dbca`；Rust 用 `zstd` crate（标准 frame）+ 纯 Rust 其余；`fbaf754` |
+| 6 | [compression.md](compression.md) 打包术 | 块/大值→更小字节块 | Snappy 快、LZ4 均衡、Zstd 更瘪；解压封顶 64MiB | `compression.rs`、`snappy.rs`、`lz4.rs`、`zstd.rs` | 原 Zig `5e1dbca`；Rust 用 `zstd` crate（标准 frame）+ 纯 Rust 其余；`fbaf754`；`6286c5d` 解压上限收紧到 64MiB |
 | 7 | ★ [crc.md](crc.md) 火漆印 | 字节→masked CRC32C；篡改→`Corruption` | O(n) 位运算，常数小 | `crates/furnacedb-kv/src/util.rs:crc32c/mask_crc/checked_slice`、`wal.rs`、`sstable.rs` | 原 Zig `f74f507`；Rust `get_*_le` 越界返回 `None` |
 | 8 | ★ [raft.md](raft.md) 选馆长抄书 | 命令→多数派任期日志提交；单步成员变更；ReadIndex 线性读 | 写 1 个多数派往返；读 ReadIndex；心跳 30ms（测试可调） | `raft/node.rs:Node`、`log.rs:RaftLog`、`cluster.rs:Cluster`、`net.rs:NetNode/NetCluster` | 原 Zig `6dddbe5`→`ca2d80d`；Rust `fbaf754`；快照后缀清理、移除节点 Campaign 忽略 `807fb27` |
 | 9 | ★ [chaos.md](chaos.md) 导演排练 | seed+kill/isolate/heal→确定性收敛+metrics | 秒级到分钟级；种子矩阵 1..6 | `crates/furnacedb-raft/src/cluster.rs:cluster_chaos_converges_with_metrics`、`crates/furnacedb-kv/src/util.rs:test_seed` | 原 Zig `d5c22dd`；Rust 种子矩阵修正 harness `fbaf754`；`FURNACE_SEED=1..6` |
@@ -89,7 +89,7 @@ crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verif
 - **Rust 源码是唯一事实来源**：每篇 §4 用 `crate/路径:符号` 标出类型/方法/不变量，行号不写入正文（避免漂移）。
 - **每篇固定 8 节**：生活比喻 → 为什么 → 怎么做（图/表/代价）→ 源码实现 → 演进 → 动手玩 → 自测（折叠答案）→ 误区与扩展。
 - **证据链**：设计取舍与历史原因查 `../.commit/`（文件名是 `<短hash>-slug.md`）；原始 Zig 故事保留在 `../docs/`，命令以本 README 的 Cargo/CLI 命令为准。
-- **当前验证基线**：全工作区 500 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
+- **当前验证基线**：全工作区 511 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
 - **写文档的约定**：比喻服务于理解，不替代代码；发现文档与符号不符时，以 Rust 源码为准并更新文档。
 
 ## 一页纸速查：把 FurnaceDB 当一个“七层图书馆”

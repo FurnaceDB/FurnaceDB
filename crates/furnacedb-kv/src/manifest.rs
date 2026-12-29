@@ -289,6 +289,7 @@ impl Version {
         last_seq: SequenceNum,
         fmt_ver: FormatMajorVersion,
     ) {
+        let start = dst.len();
         dst.extend_from_slice(&next_file.to_le_bytes());
         dst.extend_from_slice(&last_seq.to_le_bytes());
         dst.extend_from_slice(&fmt_ver.as_u64().to_le_bytes());
@@ -307,11 +308,12 @@ impl Version {
                 dst.extend_from_slice(&f.largest_enc);
             }
         }
-        let c = mask_crc(crc32c(dst, 0));
+        let c = mask_crc(crc32c(&dst[start..], 0));
         dst.extend_from_slice(&c.to_le_bytes());
     }
 
-    /// Persist `MANIFEST` and `CURRENT` under `dirname`.
+    /// Persist `MANIFEST` and `CURRENT` under `dirname` with temp+fsync+rename
+    /// so a crash cannot leave a partially written manifest.
     pub fn persist(
         &self,
         dirname: impl AsRef<Path>,
@@ -320,11 +322,33 @@ impl Version {
     ) -> Result<()> {
         let dir = dirname.as_ref();
         let buf = self.encode(next_file, last_seq);
-        let manifest_path = dir.join("MANIFEST");
-        std::fs::write(&manifest_path, &buf).map_err(|e| Error::from_io(&e))?;
-        std::fs::write(dir.join("CURRENT"), b"MANIFEST\n").map_err(|e| Error::from_io(&e))?;
+        write_atomic_file(dir, "MANIFEST", &buf)?;
+        write_atomic_file(dir, "CURRENT", b"MANIFEST\n")?;
         Ok(())
     }
+}
+
+fn write_atomic_file(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{id}", std::process::id()));
+    let res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| Error::from_io(&e))?;
+        f.write_all(data).map_err(|e| Error::from_io(&e))?;
+        f.sync_all().map_err(|e| Error::from_io(&e))?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(name)).map_err(|e| Error::from_io(&e))?;
+        if let Ok(dirf) = std::fs::File::open(dir) {
+            let _ = dirf.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Result of [`decode_version`]: version plus watermarks.
@@ -413,12 +437,31 @@ pub fn decode_version(data: &[u8]) -> Result<DecodedVersion> {
     })
 }
 
-/// Read `dirname/MANIFEST`; returns `Ok(None)` when the file does not exist.
+/// Read `CURRENT` + `MANIFEST`; returns `Ok(None)` only when neither exists.
+/// A missing manifest while `CURRENT` exists, or a corrupt/mismatched
+/// `CURRENT`, is [`Error::Corruption`].
 pub fn load_version(dirname: impl AsRef<Path>) -> Result<Option<DecodedVersion>> {
-    let path = dirname.as_ref().join("MANIFEST");
+    let dir = dirname.as_ref();
+    let current_path = dir.join("CURRENT");
+    let had_current = match std::fs::read(&current_path) {
+        Ok(data) => {
+            if data != b"MANIFEST\n" {
+                return Err(Error::Corruption);
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(Error::from_io(&e)),
+    };
+    let path = dir.join("MANIFEST");
     let data = match std::fs::read(&path) {
         Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if had_current {
+                return Err(Error::Corruption);
+            }
+            return Ok(None);
+        }
         Err(e) => return Err(Error::from_io(&e)),
     };
     decode_version(&data).map(Some)
@@ -550,6 +593,17 @@ mod tests {
         let mut extra = buf.clone();
         extra.extend_from_slice(b"x");
         assert!(decode_version(&extra).is_err());
+        // encode_into CRC covers only the appended snapshot.
+        let mut prefixed = b"prefix".to_vec();
+        v.encode_into(&mut prefixed, 2, 3, FormatMajorVersion::FlushableIngest);
+        assert_eq!(decode_version(&prefixed[6..]).unwrap().next_file, 2);
+        // CURRENT points to MANIFEST; missing manifest with CURRENT is corrupt.
+        let dir = test_dir("manifest-current");
+        std::fs::write(dir.join("CURRENT"), b"MANIFEST\n").unwrap();
+        assert_eq!(load_version(&dir), Err(Error::Corruption));
+        std::fs::write(dir.join("CURRENT"), b"OTHER\n").unwrap();
+        assert_eq!(load_version(&dir), Err(Error::Corruption));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 2. **原子批量应用**：`apply_batch` 把 `Batch` 的点操作按 `base_seq + i` 顺序插入，保证同一批次内每个操作都有确定 seq。
 3. **可切换索引后端**：默认 `MemtableBackend::SkipList`；`Options::memtable_backend` 可切 `MemtableBackend::RbTree`，通过同一组公开方法和统一迭代器保持契约一致。
 
-它不是跨层读取的终点：生产点查在 `db/read.rs:get_at_locked` 里拿 `MemTable::get_chain` 的结果继续向 immutables、L0…L6 折叠，直到某一层给出终结。MemTable 自己只负责“我这一层看到了什么”。
+它不是跨层读取的终点：生产点查在 `db/read.rs:get_at_locked` 里拿 `MemTable::get_chain`（不再用 1,048,576 次迭代的静默截断上限，seq 严格递减天然有界；返回的 `Chain` 携带 `base_seq/merge_seqs`；`entry_count` 与后端 `len()` 同步；每键 seek 使用 `Kind(0xff)` 以覆盖 `MAX_SEQUENCE_NUM` 上 kind 大于 SET 的条目） 的结果继续向 immutables、L0…L6 折叠，直到某一层给出终结。MemTable 自己只负责“我这一层看到了什么”。
 
 ## 3 长什么样
 

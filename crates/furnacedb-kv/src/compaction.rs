@@ -220,11 +220,13 @@ pub fn chunk_bounds(owned: &[Entry], kept: &[usize], parts: usize) -> Vec<usize>
             }
             pos += 1;
         }
-        if pos < kept.len() {
+        if pos < kept.len() && bounds.last() != Some(&pos) {
             bounds.push(pos);
         }
     }
-    bounds.push(kept.len());
+    if bounds.last() != Some(&kept.len()) {
+        bounds.push(kept.len());
+    }
     bounds
 }
 
@@ -424,5 +426,28 @@ mod tests {
         let a = crate::zstd::zstd_encode_level(&data, 0).unwrap();
         let b = crate::zstd::zstd_encode_level(&data, 1).unwrap();
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod chunk_bounds_tests {
+    use super::*;
+    use crate::keys::{encode_key, Kind};
+
+    #[test]
+    fn chunk_bounds_never_duplicates_after_snap() {
+        let mut owned = Vec::new();
+        for (k, seq) in [("a", 6), ("a", 5), ("a", 4), ("a", 3), ("b", 2), ("c", 1)] {
+            owned.push(Entry {
+                enc: encode_key(k.as_bytes(), seq, Kind::SET),
+                val: vec![1],
+            });
+        }
+        let kept: Vec<usize> = (0..owned.len()).collect();
+        let bounds = chunk_bounds(&owned, &kept, 3);
+        assert_eq!(bounds, vec![0, 4, 6]);
+        for pair in bounds.windows(2) {
+            assert!(pair[0] < pair[1], "empty/duplicate chunk: {bounds:?}");
+        }
     }
 }
