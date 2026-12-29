@@ -9,7 +9,7 @@
 //! message  := tag:u8 body
 //! ```
 //!
-//! Tags 1..=12 mirror the [`Message`] variants in declaration order; scalars
+//! Tags 1..=12 mirror the [`crate::Message`] variants in declaration order; scalars
 //! are fixed `u64`, blobs are uvarint length + bytes, enums are single bytes.
 //! Unknown version/tag/kind fails closed with [`Error::Corruption`]; trailing
 //! bytes after one envelope are also corruption because framing is the

@@ -8,15 +8,15 @@
 //! changes keep existing owners where possible, hand orphaned partitions to
 //! the least-loaded members and rebalance toward the canonical balance with
 //! deterministic tie-breaks. All mutating entry points validate inputs and
-//! return [`Error`] instead of panicking on hostile shapes.
+//! return [`crate::Error`] instead of panicking on hostile shapes.
 //!
 //! The public surface stays in this file as re-exports; behavior is split by
 //! responsibility:
-//! - [`placement`]: ring shape, stable claims, coverage and preference lists;
-//! - [`quorum`]: `N/R/W` validation, ack checks and prefix policies;
-//! - [`handoff`]: bounded collection, atomic apply/verify/delete, paged
+//! - `placement.rs`: ring shape, stable claims, coverage and preference lists;
+//! - `quorum.rs`: `N/R/W` validation, ack checks and prefix policies;
+//! - `handoff.rs`: bounded collection, atomic apply/verify/delete, paged
 //!   migration and reserved-key enforcement;
-//! - [`anti_entropy`]: single-pass streaming partition digests.
+//! - `anti_entropy.rs`: single-pass streaming partition digests.
 //!
 //! 对应 Zig: src/replication/ring.zig
 //! 对应 Go: replication/ring.go
