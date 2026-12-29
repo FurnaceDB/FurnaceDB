@@ -6,11 +6,17 @@
 //! [`ServerConfig`] and [`Client`] / [`ClientConfig`].
 //!
 //! # Layering
-//! - `wire`: fixed-size bounded frame header + payload I/O;
-//! - `protocol`: operation/status codes and strict payload codecs;
-//! - `server`: accept loop, connection cap, timeouts, auth, KV/SQL dispatch;
-//! - `client`: synchronous request/response API with strict response checks;
-//! - `config` / `error`: validated redacting configs and typed errors.
+//! - `limits`: single source of protocol version, defaults and hard bounds;
+//! - `wire`: fixed 20-byte frame header + bounded payload I/O;
+//! - `protocol` (`op` / `codec` / `kv` / `sql`): operation/status codes and
+//!   strict payload codecs shared by both sides;
+//! - `server` (`accept` / `connection` / `dispatch` / `auth` / `response` /
+//!   `scan`): admission loop, connection state machine, auth gate, response
+//!   sizing and KV/SQL handlers;
+//! - `client` (`transport` / `response`): synchronous request/response API
+//!   with fail-closed reply decoding;
+//! - `config` (`server` / `client` / `validate`): validated redacting configs;
+//! - `error`: typed public errors and remote status categories.
 //!
 //! # Security defaults
 //! - Non-loopback binds require an authentication token; loopback may run
@@ -26,27 +32,16 @@
 mod client;
 mod config;
 mod error;
+mod limits;
 mod protocol;
 mod server;
 mod wire;
 
-#[cfg(test)]
-mod tests;
-
 pub use client::{Client, ScanPage};
-pub use config::{
-    ClientConfig, ServerConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, MAX_CONNECTIONS_LIMIT,
-};
+pub use config::{ClientConfig, ServerConfig};
 pub use error::{Error, Result, ServerErrorKind};
+pub use limits::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, MAX_CONNECTIONS_LIMIT,
+    MAX_FRAME_BYTES_LIMIT, MAX_SCAN_LIMIT, MAX_TOKEN_BYTES, PROTOCOL_VERSION,
+};
 pub use server::{Server, ServerHandle};
-
-/// Protocol version byte carried by every frame.
-pub const PROTOCOL_VERSION: u8 = 1;
-/// Default maximum request/response body size.
-pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-/// Hard cap on configured frame body size.
-pub const MAX_FRAME_BYTES_LIMIT: usize = 64 * 1024 * 1024;
-/// Maximum number of entries returned by one scan request.
-pub const MAX_SCAN_LIMIT: u32 = 4096;
-/// Maximum authentication token length.
-pub const MAX_TOKEN_BYTES: usize = 4096;

@@ -1,23 +1,35 @@
 //! Synchronous TCP client for the FurnaceDB request/response protocol.
 //!
-//! Each `Client` owns one connection and one SQL session (transactions and
+//! Each [`Client`] owns one connection and one SQL session (transactions and
 //! savepoints persist across requests until the client disconnects). Requests
 //! are sequential; every response must echo the request id or the connection
 //! is closed fail-closed.
+//!
+//! # Layering
+//! - `transport.rs`: TCP connect/configure, request ids, frame exchange and
+//!   fail-closed connection shutdown;
+//! - `response.rs`: status/body decoding helpers and remote-error mapping;
+//! - `tests.rs`: malformed-reply connection-close regression;
+//! - `client.rs`: public [`Client`] operations and [`ScanPage`].
 
-use std::io;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+mod response;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use std::net::ToSocketAddrs;
 
 use furnacedb_kv::Kv;
 use furnacedb_sql::ResultSet;
 
+use self::response::{decode_count_reply, expect_ok_empty, remote_error, require_ok};
+use self::transport::Transport;
 use crate::config::ClientConfig;
-use crate::error::{Error, Result, ServerErrorKind};
+use crate::error::{Error, Result};
+use crate::limits::{MAX_SCAN_LIMIT, MAX_TOKEN_BYTES};
 use crate::protocol::{
-    decode_error_body, decode_result_set, decode_scan_page, decode_u64_body, encode_put_body,
-    encode_scan_body, Op, Status, MAX_SCAN_LIMIT, MAX_TOKEN_BYTES,
+    decode_result_set, decode_scan_page, encode_put_body, encode_scan_body, Op, Status,
 };
-use crate::wire;
 
 /// One bounded scan result page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,47 +42,20 @@ pub struct ScanPage {
 
 /// A connected database client; see the crate docs for usage.
 pub struct Client {
-    stream: Option<TcpStream>,
-    config: ClientConfig,
-    next_id: u64,
+    transport: Transport,
 }
 
 impl Client {
     /// Connect to `addr`, validate config and authenticate if configured.
     pub fn connect(addr: impl ToSocketAddrs, config: ClientConfig) -> Result<Self> {
         config.validate()?;
-        let addrs: Vec<_> = addr.to_socket_addrs().map_err(Error::Io)?.collect();
-        if addrs.is_empty() {
-            return Err(Error::InvalidInput(
-                "address resolved to no endpoints".into(),
-            ));
-        }
-        let mut last_err = None;
-        let mut stream = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, config.connect_timeout) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let stream = match stream {
-            Some(s) => s,
-            None => {
-                return Err(Error::Io(
-                    last_err.unwrap_or_else(|| io::Error::other("connect failed")),
-                ))
-            }
-        };
-        configure_stream(&stream, &config)?;
-        let mut client = Client {
-            stream: Some(stream),
-            config,
-            next_id: 1,
-        };
-        if let Some(token) = client.config.auth_token.clone() {
+        let mut config = config;
+        // Consume the token once for auto-AUTH so the connected client does
+        // not keep the secret in memory after the handshake.
+        let token = config.auth_token.take();
+        let transport = Transport::connect(addr, &config)?;
+        let mut client = Client { transport };
+        if let Some(token) = token {
             client.auth(&token)?;
         }
         Ok(client)
@@ -88,37 +73,40 @@ impl Client {
                 "auth token length must be in 1..={MAX_TOKEN_BYTES}"
             )));
         }
-        let (status, body) = self.request(Op::Auth, token.to_vec())?;
-        expect_ok_empty(status, &body)
+        self.request(Op::Auth, token.to_vec(), |status, body| {
+            expect_ok_empty(status, &body)
+        })
     }
 
     /// Health check; allowed before authentication.
     pub fn ping(&mut self) -> Result<()> {
-        let (status, body) = self.request(Op::Ping, Vec::new())?;
-        expect_ok_empty(status, &body)
+        self.request(Op::Ping, Vec::new(), |status, body| {
+            expect_ok_empty(status, &body)
+        })
     }
 
     /// Read a key; returns `Ok(None)` when the server reports `NotFound`.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let (status, body) = self.request(Op::KvGet, key.to_vec())?;
-        match status {
+        self.request(Op::KvGet, key.to_vec(), |status, body| match status {
             Status::Ok => Ok(Some(body)),
             Status::NotFound => Ok(None),
             other => Err(remote_error(other, &body)),
-        }
+        })
     }
 
     /// Set a key to a value (including empty values).
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let body = encode_put_body(key, value);
-        let (status, resp) = self.request(Op::KvPut, body)?;
-        expect_ok_empty(status, &resp)
+        self.request(Op::KvPut, body, |status, response| {
+            expect_ok_empty(status, &response)
+        })
     }
 
     /// Delete a key (idempotent on the KV engine).
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        let (status, body) = self.request(Op::KvDelete, key.to_vec())?;
-        expect_ok_empty(status, &body)
+        self.request(Op::KvDelete, key.to_vec(), |status, body| {
+            expect_ok_empty(status, &body)
+        })
     }
 
     /// Scan keys with `prefix`, returning at most `limit` entries.
@@ -134,12 +122,11 @@ impl Client {
             )));
         }
         let body = encode_scan_body(prefix, limit)?;
-        let (status, resp) = self.request(Op::KvScan, body)?;
-        if status != Status::Ok {
-            return Err(remote_error(status, &resp));
-        }
-        let (entries, has_more) = decode_scan_page(&resp, limit)?;
-        Ok(ScanPage { entries, has_more })
+        self.request(Op::KvScan, body, |status, response| {
+            require_ok(status, &response)?;
+            let (entries, has_more) = decode_scan_page(&response, limit)?;
+            Ok(ScanPage { entries, has_more })
+        })
     }
 
     /// Execute one mutating/SQL statement, returning affected rows.
@@ -154,104 +141,37 @@ impl Client {
 
     /// Execute a SELECT/EXPLAIN query and return its typed result set.
     pub fn query(&mut self, sql: &str) -> Result<ResultSet> {
-        let (status, body) = self.request(Op::SqlQuery, sql.as_bytes().to_vec())?;
-        if status != Status::Ok {
-            return Err(remote_error(status, &body));
-        }
-        decode_result_set(&body)
+        self.request(Op::SqlQuery, sql.as_bytes().to_vec(), |status, body| {
+            require_ok(status, &body)?;
+            decode_result_set(&body)
+        })
     }
 
     fn sql_count(&mut self, op: Op, sql: &str) -> Result<u64> {
-        let (status, body) = self.request(op, sql.as_bytes().to_vec())?;
-        if status != Status::Ok {
-            return Err(remote_error(status, &body));
-        }
-        decode_u64_body(&body)
+        self.request(op, sql.as_bytes().to_vec(), decode_count_reply)
     }
 
     /// Close the connection explicitly; dropping the client also closes it.
-    pub fn close(mut self) -> Result<()> {
-        if let Some(stream) = self.stream.take() {
-            stream.shutdown(Shutdown::Both).map_err(Error::Io)?;
+    pub fn close(self) -> Result<()> {
+        self.transport.close()
+    }
+
+    /// Send one request and decode its reply. A protocol violation in the
+    /// reply closes the connection before returning the error.
+    fn request<T>(
+        &mut self,
+        op: Op,
+        body: Vec<u8>,
+        decode: impl FnOnce(Status, Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
+        let (status, body) = self.transport.request(op, body)?;
+        let decoded = decode(status, body);
+        if matches!(
+            &decoded,
+            Err(error) if matches!(error, Error::Protocol(_) | Error::FrameTooLarge)
+        ) {
+            self.transport.close_now();
         }
-        Ok(())
+        decoded
     }
-
-    fn request(&mut self, op: Op, body: Vec<u8>) -> Result<(Status, Vec<u8>)> {
-        let id = self.next_id;
-        let Some(next) = self.next_id.checked_add(1) else {
-            self.stream = None;
-            return Err(Error::Protocol("request id space exhausted".into()));
-        };
-        self.next_id = next;
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(Error::Protocol("connection is closed".into()));
-        };
-        let result = exchange(stream, op, id, &body, self.config.max_frame_bytes);
-        if result.is_err() {
-            // Any I/O, framing or protocol error desynchronizes the stream;
-            // never reuse it for a later request.
-            if let Some(stream) = self.stream.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
-        result
-    }
-}
-
-fn configure_stream(stream: &TcpStream, config: &ClientConfig) -> Result<()> {
-    stream.set_nodelay(true).map_err(Error::Io)?;
-    stream
-        .set_read_timeout(Some(config.io_timeout))
-        .map_err(Error::Io)?;
-    stream
-        .set_write_timeout(Some(config.io_timeout))
-        .map_err(Error::Io)?;
-    Ok(())
-}
-
-fn exchange(
-    stream: &mut TcpStream,
-    op: Op,
-    id: u64,
-    body: &[u8],
-    max_frame_bytes: usize,
-) -> Result<(Status, Vec<u8>)> {
-    wire::write_frame(
-        stream,
-        wire::REQUEST_MAGIC,
-        op.as_u8(),
-        id,
-        body,
-        max_frame_bytes,
-    )?;
-    let frame = wire::read_frame(stream, wire::RESPONSE_MAGIC, max_frame_bytes)?
-        .ok_or_else(|| Error::Protocol("server closed connection before responding".into()))?;
-    if frame.request_id != id {
-        return Err(Error::Protocol(format!(
-            "response id {} does not match request id {id}",
-            frame.request_id
-        )));
-    }
-    let status = Status::from_u8(frame.code)?;
-    Ok((status, frame.body))
-}
-
-fn expect_ok_empty(status: Status, body: &[u8]) -> Result<()> {
-    if status != Status::Ok {
-        return Err(remote_error(status, body));
-    }
-    if !body.is_empty() {
-        return Err(Error::Protocol(
-            "unexpected payload in empty response".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn remote_error(status: Status, body: &[u8]) -> Error {
-    let message =
-        decode_error_body(body).unwrap_or_else(|_| "malformed server error payload".into());
-    let kind = status.kind().unwrap_or(ServerErrorKind::Internal);
-    Error::Server { kind, message }
 }

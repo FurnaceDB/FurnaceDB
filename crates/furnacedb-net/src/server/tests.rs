@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,8 +10,8 @@ use std::time::Duration;
 use furnacedb_kv::{Options, DB};
 use furnacedb_sql::{OutType, Value};
 
+use super::Server;
 use crate::config::{ClientConfig, ServerConfig};
-use crate::server::Server;
 use crate::{Client, Error, ServerErrorKind, ServerHandle};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -36,52 +36,6 @@ fn start_default(label: &str) -> (String, ServerHandle, DB, PathBuf) {
     let handle = server.spawn().expect("spawn");
     let addr = handle.local_addr().to_string();
     (addr, handle, db, dir)
-}
-
-#[test]
-fn config_validation_and_debug_redaction() {
-    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let cfg = ServerConfig::new(loopback).with_auth_token(b"secret".to_vec());
-    assert!(!format!("{cfg:?}").contains("secret"));
-    assert!(format!("{cfg:?}").contains("redacted"));
-
-    let public: SocketAddr = "0.0.0.0:7070".parse().unwrap();
-    let bad = ServerConfig::new(public);
-    let dir = temp_dir("cfg");
-    let db = DB::open(&dir, Options::for_tests()).unwrap();
-    assert!(matches!(
-        Server::bind(db.clone(), bad).err(),
-        Some(Error::InvalidConfig(_))
-    ));
-    assert!(Server::bind(
-        db.clone(),
-        ServerConfig::new(loopback).with_max_connections(0)
-    )
-    .is_err());
-    assert!(Server::bind(
-        db.clone(),
-        ServerConfig::new(loopback).with_max_frame_bytes(0)
-    )
-    .is_err());
-    assert!(Server::bind(
-        db.clone(),
-        ServerConfig::new(loopback).with_auth_token(Vec::new())
-    )
-    .is_err());
-    assert!(Server::bind(
-        db.clone(),
-        ServerConfig::new(public).with_auth_token(b"token".to_vec())
-    )
-    .is_ok());
-
-    let ccfg = ClientConfig::new().with_auth_token(b"secret".to_vec());
-    assert!(!format!("{ccfg:?}").contains("secret"));
-    assert!(matches!(
-        Client::connect("127.0.0.1:1", ClientConfig::new().with_max_frame_bytes(0)),
-        Err(Error::InvalidConfig(_))
-    ));
-    let _ = db.close();
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -199,6 +153,15 @@ fn auth_required_and_redacted_config() {
         })
     ));
 
+    // Five failed attempts on one connection close it after the last reply.
+    let mut brute = Client::connect(&addr, ClientConfig::new()).unwrap();
+    for _ in 0..5 {
+        let err = brute.auth(b"wrong").unwrap_err();
+        assert_eq!(err.server_kind(), Some(ServerErrorKind::AuthFailed));
+    }
+    assert!(brute.ping().is_err());
+    let _ = brute.close();
+
     let mut good = Client::connect(
         &addr,
         ClientConfig::new().with_auth_token(b"s3cret".to_vec()),
@@ -269,8 +232,27 @@ fn hostile_frames_and_bad_payloads_are_rejected() {
     assert!(matches!(c.ping(), Err(Error::Protocol(_))));
     let mut c2 = Client::connect(addr.to_string(), ClientConfig::new()).unwrap();
     c2.ping().unwrap();
+    c2.put(b"big", &[7u8; 64]).unwrap();
     c2.close().unwrap();
     handle.shutdown().unwrap();
+
+    // Tiny frame limit: successful reads that cannot fit become TooLarge,
+    // and error replies are clipped to UTF-8-safe payloads without killing
+    // the connection.
+    let tiny_cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap()).with_max_frame_bytes(8);
+    let tiny_handle = Server::bind(db.clone(), tiny_cfg).unwrap().spawn().unwrap();
+    let tiny_addr = tiny_handle.local_addr().to_string();
+    let mut tiny = Client::connect(&tiny_addr, ClientConfig::new()).unwrap();
+    tiny.ping().unwrap();
+    let err = tiny.get(b"big").unwrap_err();
+    assert_eq!(err.server_kind(), Some(ServerErrorKind::TooLarge));
+    assert!(tiny.ping().is_ok());
+    let err = tiny.exec("BAD;").unwrap_err();
+    assert_eq!(err.server_kind(), Some(ServerErrorKind::Sql));
+    assert!(tiny.ping().is_ok());
+    tiny.close().unwrap();
+    tiny_handle.shutdown().unwrap();
+
     let _ = db.close();
     let _ = fs::remove_dir_all(dir);
 }
@@ -331,6 +313,21 @@ fn connection_cap_and_loopback_security() {
     let mut buf = [0u8; 1];
     assert_eq!(second.read(&mut buf).unwrap_or(0), 0);
     first.close().unwrap();
+    // Closing the first client makes its worker exit and releases the slot;
+    // retry briefly because worker teardown is asynchronous.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut reconnected = None;
+    while std::time::Instant::now() < deadline {
+        if let Ok(mut candidate) = Client::connect(addr.to_string(), ClientConfig::new()) {
+            if candidate.ping().is_ok() {
+                reconnected = Some(candidate);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reconnected = reconnected.expect("connection slot should be released after close");
+    reconnected.close().unwrap();
     handle.shutdown().unwrap();
     let _ = db.close();
     let _ = fs::remove_dir_all(dir);
