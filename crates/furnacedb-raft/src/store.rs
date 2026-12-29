@@ -227,9 +227,22 @@ impl FurnaceStateMachine {
     }
 
     /// Apply one committed entry (noop or set/del op), persisting the applied
-    /// index atomically with the write.
+    /// index atomically with the write. Rejected/hostile commands still
+    /// advance and persist the applied index (the entry was committed), then
+    /// return their error so the leader can abort the requesting client.
     pub fn apply(&self, entry: &Entry) -> Result<Vec<u8>> {
+        let res = self.apply_checked(entry);
+        if res.is_err() {
+            self.set_applied(entry.index)?;
+        }
+        res
+    }
+
+    fn apply_checked(&self, entry: &Entry) -> Result<Vec<u8>> {
         entry.validate()?;
+        if entry.index <= self.get_applied_index() {
+            return Err(Error::Corruption);
+        }
         let Some(cmd) = &entry.command else {
             // Noop (leader-election marker or conf entry filtered by Node):
             // just advance the applied index.
@@ -274,6 +287,9 @@ impl FurnaceStateMachine {
     }
 
     fn set_applied(&self, index: Index) -> Result<()> {
+        if index <= self.get_applied_index() {
+            return Ok(());
+        }
         let ak = applied_key();
         self.store.apply(&[Write {
             key: ak,

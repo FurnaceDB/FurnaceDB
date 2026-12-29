@@ -11,19 +11,30 @@ impl Node {
         if index <= self.voters_index {
             return Ok(());
         }
+        // Build and persist the new voter set BEFORE mutating in-memory
+        // membership/index, so a storage error leaves memory and disk
+        // consistent and a retry does not hit the monotonicity guard.
+        let mut new_voter_addrs = self.voter_addrs.clone();
         match cf.op {
             ConfOp::Add => {
-                self.voter_addrs.insert(cf.node, cf.addr.clone());
+                new_voter_addrs.insert(cf.node, cf.addr.clone());
             }
             ConfOp::Remove => {
-                self.voter_addrs.remove(&cf.node);
+                new_voter_addrs.remove(&cf.node);
             }
         }
+        let mut voters: Vec<Voter> = new_voter_addrs
+            .iter()
+            .map(|(&id, addr)| Voter {
+                id,
+                addr: addr.clone(),
+            })
+            .collect();
+        voters.sort_by_key(|v| v.id);
+        save_voters(self.store.as_ref(), index, &voters)?;
+        self.voter_addrs = new_voter_addrs;
         self.rebuild_peers();
         self.voters_index = index;
-        // Persist BEFORE fixing leader tracking.
-        let voters = self.voters();
-        save_voters(self.store.as_ref(), index, &voters)?;
         // Candidate votes were cast under the old config: drop them all.
         if let RoleState::Candidate(c) = &mut self.role {
             c.votes.clear();

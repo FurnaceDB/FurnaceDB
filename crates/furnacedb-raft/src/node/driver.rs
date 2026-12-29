@@ -17,7 +17,7 @@ impl Node {
         seed: u64,
         now_ms: i64,
     ) -> Result<Node> {
-        if peers.contains(&id) {
+        if id == 0 || peers.contains(&id) || peers.contains(&0) {
             return Err(Error::InvalidNode);
         }
         config.validate()?;
@@ -219,6 +219,14 @@ impl Node {
         std::mem::take(&mut self.responses)
     }
 
+    /// Remove and return the first completed response for `id`, leaving other
+    /// callers' pending responses queued. Used by linearizable-read helpers so
+    /// they do not steal unrelated client traffic.
+    pub fn take_response_for(&mut self, id: RequestId) -> Option<ClientResponse> {
+        let pos = self.responses.iter().position(|r| r.id == id)?;
+        Some(self.responses.remove(pos))
+    }
+
     /// Deliver one remote envelope into the inbox.
     pub fn receive(&mut self, env: Envelope) {
         self.inbox.push(env);
@@ -288,15 +296,20 @@ impl Node {
             Message::ClientRequest(_) | Message::ClientResponse(_)
         );
         if !is_client {
-            // Ignore election campaigns from senders not in our current voter
-            // configuration. A node removed by a committed conf change may
-            // keep its old voter table and campaign with a higher term until
-            // the operator stops it; letting that message depose the live
-            // leader or earn votes would disrupt the cluster. (Non-campaign
-            // RPCs keep normal handling so legacy/direct append tests and
-            // client relays are unaffected; removed nodes cannot lead.)
-            let is_campaign = matches!(&env.message, Message::Campaign(_));
-            if is_campaign && env.from != self.id && !self.voter_addrs.contains_key(&env.from) {
+            // Election and leader-claim RPCs are only accepted from members
+            // of the current voter configuration. A removed or rogue node
+            // must not be able to depose a live leader, overwrite the log,
+            // or vote/be counted in a candidate's quorum.
+            let from_is_voter = self.voter_addrs.contains_key(&env.from);
+            let is_election = matches!(
+                &env.message,
+                Message::Campaign(_) | Message::CampaignResponse(_)
+            );
+            let is_leader_claim = matches!(
+                &env.message,
+                Message::Heartbeat(_) | Message::Append(_) | Message::Snapshot(_)
+            );
+            if (is_election || is_leader_claim) && env.from != self.id && !from_is_voter {
                 return Ok(());
             }
             if env.term < self.term {
@@ -345,8 +358,12 @@ impl Node {
     pub(super) fn abort_pending(&mut self) {
         let work = match &mut self.role {
             RoleState::Follower(f) => {
-                let mut ids: Vec<RequestId> = f.forwarded.keys().copied().collect();
-                ids.sort_unstable();
+                let mut ids: Vec<(RequestId, NodeId)> = f
+                    .forwarded
+                    .iter()
+                    .map(|(&id, req)| (id, req.reply_to))
+                    .collect();
+                ids.sort_unstable_by_key(|&(id, _)| id);
                 f.forwarded.clear();
                 AbortWork::Follower(ids)
             }
@@ -369,12 +386,8 @@ impl Node {
         match work {
             AbortWork::None => {}
             AbortWork::Follower(ids) => {
-                for id in ids {
-                    self.complete_client(
-                        LOCAL_CLIENT,
-                        id,
-                        Response::from_error(ClientError::Abort),
-                    );
+                for (id, reply_to) in ids {
+                    self.complete_client(reply_to, id, Response::from_error(ClientError::Abort));
                     self.metrics.client_aborts += 1;
                 }
             }

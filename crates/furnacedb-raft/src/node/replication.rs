@@ -225,7 +225,16 @@ impl Node {
                 } else {
                     None
                 };
-                self.apply_conf_change(next, &conf)?;
+                if let Err(err) = self.apply_conf_change(next, &conf) {
+                    // Persistence failed before membership mutated; restore the
+                    // pending client write so a retry can complete it.
+                    if let Some(pw) = own {
+                        if let RoleState::Leader(l) = &mut self.role {
+                            l.pending_writes.insert(next, pw);
+                        }
+                    }
+                    return Err(err);
+                }
                 self.applied_index = next;
                 self.metrics.entries_applied += 1;
                 if let Some(pw) = own {
@@ -303,13 +312,17 @@ impl Node {
                 kept.push(r);
                 continue;
             }
-            // Only serve when the commit belongs to this term and is applied.
-            let commit_term = if self.log.commit_index == 0 {
-                self.term
-            } else if let Some(e) = self.log.get(self.log.commit_index) {
-                e.term
+            // Only serve when a committed entry from the current term is
+            // applied. If commit_index is the compacted snapshot base, use
+            // base_term; never fall back to self.term (a fresh leader must
+            // commit its own noop before serving ReadIndex reads).
+            let commit_term = if self.log.commit_index == self.log.base_index {
+                self.log.base_term
             } else {
-                self.term
+                self.log
+                    .get(self.log.commit_index)
+                    .map(|e| e.term)
+                    .unwrap_or(0)
             };
             if commit_term != self.term || self.applied_index < self.log.commit_index {
                 kept.push(r);

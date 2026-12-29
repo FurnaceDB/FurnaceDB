@@ -271,3 +271,45 @@ fn log_compact_advances_base() {
     assert_eq!(log.compact(1, 1), Err(Error::Corruption));
     assert_eq!(log.compact(9, 2), Err(Error::Corruption));
 }
+
+#[test]
+fn log_splice_replaces_same_term_uncommitted_payload() {
+    let mut log = RaftLog::new();
+    log.append(1, Some(b"a".to_vec())).unwrap();
+    log.append(1, Some(b"old".to_vec())).unwrap();
+    let replacement = Entry {
+        index: 2,
+        term: 1,
+        command: Some(b"new".to_vec()),
+        conf: None,
+    };
+    let change = log.splice(2, &[replacement]).unwrap();
+    assert!(change.changed);
+    assert_eq!(
+        log.get(2).and_then(|e| e.command.as_deref()),
+        Some(&b"new"[..])
+    );
+    // Committed same-term payload mutation is still rejected.
+    log.commit(2).unwrap();
+    let bad = Entry {
+        index: 2,
+        term: 1,
+        command: Some(b"other".to_vec()),
+        conf: None,
+    };
+    assert_eq!(log.splice(2, &[bad]), Err(Error::Corruption));
+}
+
+#[test]
+fn log_compact_requires_matching_committed_term() {
+    let mut log = RaftLog::new();
+    log.append(1, Some(b"a".to_vec())).unwrap();
+    log.append(2, Some(b"b".to_vec())).unwrap();
+    // Uncommitted entry cannot be compacted.
+    assert_eq!(log.compact(1, 1), Err(Error::Corruption));
+    log.commit(1).unwrap();
+    // Wrong term for the target index is rejected.
+    assert_eq!(log.compact(1, 2), Err(Error::Corruption));
+    log.compact(1, 1).unwrap();
+    assert_eq!((log.base_index, log.base_term), (1, 1));
+}

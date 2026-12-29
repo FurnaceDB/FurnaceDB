@@ -17,8 +17,8 @@ use crate::message::{
 };
 use crate::persist::{
     delete_log_range, load_commit, load_hard_state, load_log_entries, load_snapshot, load_voters,
-    save_commit, save_hard_state, save_snapshot, save_voters, write_log_entries, write_log_entry,
-    Snapshot,
+    replace_log_suffix, save_commit, save_hard_state, save_snapshot, save_snapshot_state,
+    save_voters, write_log_entry, Snapshot,
 };
 use crate::store::StateMachine;
 use crate::types::{
@@ -98,22 +98,26 @@ impl Default for Config {
 impl Config {
     /// Validate operator-facing timing and size knobs strictly.
     pub fn validate(&self) -> Result<()> {
-        if self.election_timeout_max_ms <= self.election_timeout_min_ms {
+        if self.election_timeout_min_ms == 0
+            || self.election_timeout_max_ms <= self.election_timeout_min_ms
+        {
             return Err(Error::InvalidConfig);
         }
-        if (self.election_timeout_min_ms as u64) < 3u64 * (self.heartbeat_interval_ms as u64) {
+        if self.heartbeat_interval_ms == 0 || self.tick_ms == 0 || self.max_append_entries == 0 {
+            return Err(Error::InvalidConfig);
+        }
+        if (self.election_timeout_min_ms as u64)
+            < 3u64.saturating_mul(self.heartbeat_interval_ms as u64)
+        {
             return Err(Error::InvalidConfig);
         }
         if self.max_append_bytes < self.max_command_bytes {
             return Err(Error::InvalidConfig);
         }
-        if self.snapshot_retry_ms == 0 {
+        if self.snapshot_retry_ms == 0 || self.dedup_capacity == 0 || self.client_timeout_ms == 0 {
             return Err(Error::InvalidConfig);
         }
-        if self.dedup_capacity == 0 {
-            return Err(Error::InvalidConfig);
-        }
-        if self.client_timeout_ms == 0 {
+        if self.send_queue_items == 0 || self.send_queue_bytes == 0 {
             return Err(Error::InvalidConfig);
         }
         Ok(())
@@ -205,12 +209,18 @@ impl RaftMetrics {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ForwardedRequest {
+    pub(super) sent_ms: i64,
+    pub(super) reply_to: NodeId,
+}
+
 #[derive(Debug)]
 struct FollowerState {
     /// Known leader ID (0 = unknown).
     leader: NodeId,
     election_deadline_ms: i64,
-    forwarded: HashMap<RequestId, i64>,
+    forwarded: HashMap<RequestId, ForwardedRequest>,
 }
 
 impl FollowerState {
@@ -315,7 +325,7 @@ enum DedupOutcome {
 
 enum AbortWork {
     None,
-    Follower(Vec<RequestId>),
+    Follower(Vec<(RequestId, NodeId)>),
     Leader(Vec<PendingWrite>, Vec<PendingRead>),
 }
 

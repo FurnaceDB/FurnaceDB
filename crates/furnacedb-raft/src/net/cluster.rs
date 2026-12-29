@@ -491,14 +491,14 @@ impl NetCluster {
                 let mut outcome = Outcome::Pending;
                 let mut out = Vec::new();
                 for nid in NetClusterInner::sorted_ids_locked(&st) {
-                    let resps = match st.nodes.get_mut(&nid) {
-                        Some(n) => n.node.take_responses(),
+                    if !matches!(outcome, Outcome::Pending) {
+                        break;
+                    }
+                    let resp = match st.nodes.get_mut(&nid) {
+                        Some(n) => n.node.take_response_for(id),
                         None => continue,
                     };
-                    for r in resps {
-                        if !matches!(outcome, Outcome::Pending) || r.id != id {
-                            continue;
-                        }
+                    if let Some(r) = resp {
                         if r.response.kind == ResponseKind::Read {
                             out = r.response.data.clone();
                             outcome = Outcome::Ok;

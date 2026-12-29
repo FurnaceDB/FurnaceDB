@@ -125,9 +125,12 @@ impl Node {
                 if !r.vote {
                     return Ok(());
                 }
+                // One vote per voter, from the current configuration only.
+                if !self.voter_addrs.contains_key(&env.from) {
+                    return Ok(());
+                }
                 let inserted = if let RoleState::Candidate(c) = &mut self.role {
-                    c.votes.insert(env.from);
-                    true
+                    c.votes.insert(env.from)
                 } else {
                     false
                 };
