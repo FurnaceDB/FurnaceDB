@@ -23,12 +23,12 @@ pub enum Error {
     /// Waiting for a lock would create a deadlock cycle.
     Deadlock,
     /// A row write was recorded for a table whose schema was never observed via
-    /// [`Txn::note_schema`]. 对应 Go: `ErrSchemaUntracked`.
+    /// [`crate::Txn::note_schema`]. 对应 Go: `ErrSchemaUntracked`.
     SchemaUntracked,
-    /// [`Txn::savepoint`] was called with a name that already exists.
+    /// [`crate::Txn::savepoint`] was called with a name that already exists.
     /// 对应 Go: `ErrDuplicateSavepoint`.
     DuplicateSavepoint,
-    /// [`Txn::rollback_to`] or [`Txn::release_savepoint`] referenced an unknown
+    /// [`crate::Txn::rollback_to`] or [`crate::Txn::release_savepoint`] referenced an unknown
     /// savepoint. 对应 Go: `ErrNoSuchSavepoint`.
     NoSuchSavepoint,
     /// Internal transaction invariant violation. 对应 Go: `ErrInternal`.

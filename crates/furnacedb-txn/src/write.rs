@@ -11,7 +11,7 @@ impl Txn {
 
     /// Buffer a SET write. Visible only inside this transaction until commit.
     ///
-    /// Fails with [`Error::LockConflict`] if another live transaction holds the
+    /// Fails with [`crate::Error::LockConflict`] if another live transaction holds the
     /// row lock for `key`. 对应 Go: `Txn.Set`.
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_active()?;
@@ -30,7 +30,7 @@ impl Txn {
 
     /// Buffer a point deletion tombstone.
     ///
-    /// Fails with [`Error::LockConflict`] if another live transaction holds the
+    /// Fails with [`crate::Error::LockConflict`] if another live transaction holds the
     /// row lock for `key`. 对应 Go: `Txn.Delete`.
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         self.check_active()?;
@@ -47,7 +47,7 @@ impl Txn {
     /// Buffer a MERGE operand. Merges fold over the snapshot base (or the
     /// buffered SET base) newest-first when read or scanned.
     ///
-    /// Fails with [`Error::LockConflict`] if another live transaction holds the
+    /// Fails with [`crate::Error::LockConflict`] if another live transaction holds the
     /// row lock for `key`. 对应 Go: `Txn.Merge`.
     pub fn merge(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_active()?;
