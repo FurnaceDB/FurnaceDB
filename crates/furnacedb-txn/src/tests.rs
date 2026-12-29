@@ -943,3 +943,70 @@ fn txn_savepoint_rollback_keeps_claims_registered_before_it() {
     t2.rollback();
     t1.rollback();
 }
+
+#[test]
+fn txn_raw_and_table_scoped_locks_conflict_both_directions() {
+    let db = open_test_db();
+    let mut t1 = Txn::begin(&db).unwrap();
+    t1.lock_table_row(b"t", b"rk", kv::LockMode::Shared, kv::LockWait::NoWait)
+        .unwrap();
+    let mut t2 = Txn::begin(&db).unwrap();
+    assert_eq!(t2.set(b"rk", b"v"), Err(Error::LockConflict));
+    t2.rollback();
+    t1.rollback();
+
+    let mut t3 = Txn::begin(&db).unwrap();
+    t3.lock_table_range(
+        b"t",
+        b"r",
+        Some(b"s"),
+        kv::LockMode::Shared,
+        kv::LockWait::NoWait,
+    )
+    .unwrap();
+    let mut t4 = Txn::begin(&db).unwrap();
+    assert_eq!(t4.set(b"rk", b"v"), Err(Error::LockConflict));
+    t4.rollback();
+    t3.rollback();
+
+    let mut t5 = Txn::begin(&db).unwrap();
+    t5.lock_shared(b"rk").unwrap();
+    let mut t6 = Txn::begin(&db).unwrap();
+    assert_eq!(
+        t6.lock_table_row(b"t", b"rk", kv::LockMode::Exclusive, kv::LockWait::NoWait),
+        Err(Error::LockConflict)
+    );
+    t6.rollback();
+    t5.rollback();
+}
+
+#[test]
+fn txn_writes_upgrade_cross_namespace_locks_before_buffering() {
+    let db = open_test_db();
+    // Raw write upgrades a held table-row S lock to X.
+    let mut t1 = Txn::begin(&db).unwrap();
+    t1.lock_table_row(b"t", b"rk", kv::LockMode::Shared, kv::LockWait::NoWait)
+        .unwrap();
+    t1.set(b"rk", b"v").unwrap();
+    assert_eq!(
+        t1.held_table_row_lock_mode(b"t", b"rk"),
+        Some(kv::LockMode::Exclusive)
+    );
+    let mut t2 = Txn::begin(&db).unwrap();
+    assert_eq!(
+        t2.lock_table_row(b"t", b"rk", kv::LockMode::Shared, kv::LockWait::NoWait),
+        Err(Error::LockConflict)
+    );
+    t2.rollback();
+    t1.rollback();
+
+    // In-table write upgrades a held raw row S lock to X.
+    let mut t3 = Txn::begin(&db).unwrap();
+    t3.lock_shared(b"rk").unwrap();
+    t3.set_in_table(b"t", b"rk", b"v").unwrap();
+    assert_eq!(t3.held_lock_mode(b"rk"), Some(kv::LockMode::Exclusive));
+    let mut t4 = Txn::begin(&db).unwrap();
+    assert_eq!(t4.lock_shared(b"rk"), Err(Error::LockConflict));
+    t4.rollback();
+    t3.rollback();
+}

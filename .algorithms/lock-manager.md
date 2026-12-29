@@ -44,7 +44,7 @@ SQL 锁子句、`LOCK TABLE`、DML 自动意向锁、DDL 表/元数据锁与索�
 | IX (`IntentionExclusive`) | 准备在子节点加 X | IS、IX |
 | SIX (`SharedIntentionExclusive`) | S + IX | 仅 IS |
 
-`LockMode::combine` 把同一 owner 的多次请求合并为能覆盖二者的最弱模式（S+IX→SIX、S+X→X、IS+IX→IX 等）；`covers` 用 `self.combine(wanted)==self` 判断已经持有的锁是否已满足新请求。这样重入和锁升级都走同一条路径，并累计 `upgrades`。
+`LockMode::combine` 把同一 owner 的多次请求合并为能覆盖二者的最弱模式（S+IX→SIX、S+X→X、IS+IX→IX 等）；无法用既有模式表示 `U+IX`（或 `SIX+U`）时保守提升为 `Exclusive`，避免丢掉 IX 让 `covers` 谎称已满足请求；`covers` 用 `self.combine(wanted)==self` 判断已经持有的锁是否已满足新请求（因此 `Update.covers(IntentionExclusive)` 为 false）。这样重入和锁升级都走同一条路径，并累计 `upgrades`。
 
 ### 3.2 资源与等待状态机
 
@@ -77,7 +77,7 @@ release_all(txn) / cancel_wait:
   -> 唤醒所有 DB 等待线程重试 -> 清理过期 wait_for
 ```
 
-严格 FIFO 保证不会被后来者插队饿死：一个等待 X 的事务排在队首时，即使后来 S 与当前 holder 相容也要排在它后面，直到队首获授或取消。对应 `LockManager::try_acquire` 在队列非空时直接拒绝插队。
+严格 FIFO 保证不会被后来者插队饿死：一个等待 X 的事务排在队首时，即使后来 S 与当前 holder 相容也要排在它后面，直到队首获授或取消。`try_acquire` 在队列非空（不含自己的旧 waiter）时拒绝插队；成功授予时会移除同一事务在该资源上的旧 waiter 避免遗留幽灵等待。`begin_wait` 对已入队事务修改请求模式时也会重新计算 blockers 并做环检测，升级若闭合 wait-for 环则返回 `Deadlock` 并移除该 waiter。
 
 ```
 
@@ -85,7 +85,7 @@ release_all(txn) / cancel_wait:
 
 - `Row(Vec<u8>)`：原始行 key；`TableRow { table, key }`：SQL 表作用域行；`TableRange { table, start, end: Option<Vec<u8>> }`：同表半开区间（前缀转上界）；`Table(Vec<u8>)`：表级 S/X 与意向 IS/IX；`Metadata(Vec<u8>)`：目录/DDL 元数据。
 - 行锁自动取表意向（S/U→IS、X→IX）；显式事务 DML 自动表 IX；`LOCK TABLE` 表 S/X；DDL 表 X + Metadata X。
-- `conflicting_holders` 同时检查精确资源、同表 `TableRow` 落入 `TableRange`、以及同表 `TableRange` 重叠且模式冲突；SQL 二级索引等值 `FOR SHARE/UPDATE` 自动加共享前缀范围锁，阻止幻影插入/搬迁。
+- `conflicting_holders` 同时检查精确资源、同表 `TableRow` 落入 `TableRange`、以及同表 `TableRange` 重叠且模式冲突；原始 `Row(key)` 与所有表的 `TableRow{table,key}`、`TableRange`（包含该 key）共享冲突平面（raw 无表上下文，保守全表匹配），因此 raw 写不会绕过表锁、表作用域锁也不会绕过 raw 锁。`Txn::upgrade_lock_for_write` / `upgrade_table_write_locks` 在写前把同事务持有的 raw/TableRow/TableRange 弱锁升级为 X。SQL 二级索引等值 `FOR SHARE/UPDATE` 自动加共享前缀范围锁，阻止幻影插入/搬迁。
 
 ### 3.3 超时、阻塞与死锁
 
@@ -110,7 +110,7 @@ release_all(txn) / cancel_wait:
 - **`LockMode`**（`locks.rs`）：`compatible` 显式匹配六种模式的相容对；`combine` 把模式拆成 `(IS, IX, S, U, X)` 五布尔位做并集再映射回模式，统一支持重入/升级；`covers` 复用 `combine`。
 - **`LockResource`**：`Row(Vec<u8>)`、`Table(Vec<u8>)`、`Metadata(Vec<u8>)` 三个命名空间，避免行键与表名/目录名冲突；构造函数 `LockResource::row/table/metadata`。
 - **`LockManager`**（`locks.rs`）：`resources: HashMap<LockResource, ResourceState>` 保存每个资源的 `holders` 与 `waiters`；`grants: HashMap<u64, HashMap<LockResource, LockMode>>` 让释放事务时无需扫描全部资源；`wait_for: HashMap<u64, Vec<u64>>` 保存等待图。`refresh_wait_for` 在入队/授予/取消后重算每个 waiter 的直接阻塞者，保证死锁检测所见图与当前队列/持有者一致。
-- **数据库集成**（`crates/furnacedb-kv/src/db/txn.rs`）：`DbInner` 持有 `txns: TxnTracker`，事务簿记（活跃事务、近期写、唯一占位、`LockManager`）统一收口；`DB { inner: Arc<Mutex<DbInner>>, lock_cv: Arc<Condvar> }`。`DB::acquire_resource_lock(resource, txn_id, mode, wait)` 在 `Mutex` 内尝试/入队，阻塞时通过 `lock_cv.wait/wait_timeout` 释放 DB 锁等待；`DB::unregister_txn` 通过 `TxnTracker::unregister` 调用 `locks.release_all`、清 `pending_unique`、裁剪冲突索引并 `notify_all`。旧 API `try_lock`/`locked_by_other` 通过 `LockMode::Exclusive` 保持兼容。`Metrics` 增加 `lock_waits/lock_timeouts/lock_deadlocks/lock_upgrades/lock_conflict_rejects/active_locks/lock_waiters`，`DB::lock_stats()` 返回实时快照。
+- **数据库集成**（`crates/furnacedb-kv/src/db/txn.rs`）：`DbInner` 持有 `txns: TxnTracker`，事务簿记（活跃事务、近期写、唯一占位、`LockManager`）统一收口；`DB { inner: Arc<Mutex<DbInner>>, lock_cv: Arc<Condvar> }`。`DB::acquire_resource_lock(resource, txn_id, mode, wait)` 在 `Mutex` 内尝试/入队，阻塞时通过 `lock_cv.wait/wait_timeout` 释放 DB 锁等待；`DB::unregister_txn` 通过 `TxnTracker::unregister` 调用 `locks.release_all`、清 `pending_unique`、裁剪冲突索引并 `notify_all`。旧 API `try_lock`/`locked_by_other` 通过 `LockMode::Exclusive` 保持兼容；`DB::held_locks(txn)` 暴露排序后的持锁表，供事务层做跨命名空间升级。`Metrics` 增加 `lock_waits/lock_timeouts/lock_deadlocks/lock_upgrades/lock_conflict_rejects/active_locks/lock_waiters`，`DB::lock_stats()` 返回实时快照。
 - **事务集成**（`crates/furnacedb-txn/src/lib.rs`）：`Txn::lock` 保持 NOWAIT 排他锁；新增 `lock_mode(key, mode, wait)`、`lock_shared`（S NOWAIT）、`lock_exclusive`/`lock_shared_wait`（显式等待策略）、`held_lock_mode`；`check_write_lock` 仍通过 `DB::locked_by_other` 检查其他事务的兼容冲突，错误映射增加 `LockTimeout`/`Deadlock`。
 - **错误与指标**：`kv::Error::{LockTimeout,Deadlock}`、`txn::Error::{LockTimeout,Deadlock}`、`Metrics.lock_*`；冲突拒绝、等待、超时、死锁、升级都分别累计。
 
@@ -168,7 +168,7 @@ assert_eq!(db.lock_stats().deadlocks, 1);
 ## 7 自测 3 问
 
 1. **问：为什么 S 和 U 相容，而 U 和 U 不相容？**
-   <details><summary>答案</summary>更新锁代表“已经读过、准备升级为写锁”。读者（S）与一个更新者（U）可以共存；两个事务同时持 U 时各自都想升级 X，会形成升级死锁/竞争，因此 U 与 U、IX、SIX、X 冲突。U 只是中间态，升级结果由 `combine` 决定。</details>
+   <details><summary>答案</summary>更新锁代表“已经读过、准备升级为写锁”。读者（S）与一个更新者（U）可以共存；两个事务同时持 U 时各自都想升级 X，会形成升级死锁/竞争，因此 U 与 U、IX、SIX、X 冲突。U 只是中间态，升级结果由 `combine` 决定；U 与 IX 同时需要时无既有模式可无损表示，保守合并成 X（Exclusive），绝不会丢掉 IX 造成冲突检查漏判。</details>
 
 2. **问：等待中的事务怎么不会阻塞整个数据库？**
    <details><summary>答案</summary>`Condvar::wait/wait_timeout` 在睡眠时原子释放底层 `Mutex<DbInner>`，其他读写/提交仍可拿锁；只有该资源释放或超时/关闭时线程被唤醒，重新获取 DB 锁检查队列并授予。等待事务本身不持有 DB 互斥锁。</details>
