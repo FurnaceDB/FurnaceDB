@@ -8,7 +8,7 @@
 
 - **主备门面（`Replication`，骑在 Raft 上）**：总店（primary）接单，发票（`Receipt`）只开给“已提交且触达可达节点”的单子；分店（secondary）可抄黑板。要最新鲜问总店（`read` 走 ReadIndex），赶时间看分店（`read_stale`，接受滞后但用 `lag(id)` 标出落后几单）。总店倒了，`failover` 杀旧主、让 Raft 选新主并等沉降；拿过发票的奶一单不丢。
 - **链式接力（`ChainCluster`，自有磁盘副本）**：订单从队头（head）一路传到队尾（tail），每家都落一笔，**尾店盖章才算收据**；读最新直接问尾店，因为尾店见过全序。中间任何一家掉线，整条链停写（`NodeDown`），直到 `reconfigure` 摘掉坏节点并换新代际；坏节点修好 `rejoin` 回尾店补课。
-- **共享账本上的同步主备（`PBCluster`，自有 3 个副本）**：主店先把单子记进公共账本并自己应用，再同步抄给活着的分店；`AckPolicy::All` 要三份全到，`AckPolicy::Majority` 要 2/3。主店倒了，`failover` 先换工牌代际，再选 `applied` 最高的分店接班。
+- **共享账本上的同步主备（`PBCluster`，自有 3 个副本）**：主店先验策略/把活节点追平公共账本，再把单子记进账本并自己应用，随后同步抄给活着的分店；`AckPolicy::All` 要三份全到且三个句柄都在，`AckPolicy::Majority` 要 2/3 且预检至少有主+1 活备份。主店倒了，`failover` 先预检代际与候选、追平所有活节点、再换代围栏并选 `applied` 最高的分店接班；应用失败的分店会被隔离，后续写前先按 journal 追平。
 - **代际工牌（epoch）**：每张订单在进账本时盖上当前代际章（`Op.epoch`），每个副本把自己的代际落盘。旧代际的僵尸骑手（分区愈合后回来的旧主）送来同序号但低代际的单子一律拒收（`StaleEpoch`），绝不静默合并分叉；新一代际的订单则和写入原子采纳。换代只能操作员显式给更大数，重复或回退直接报 `EpochRegression`——这是复制层的“工牌”，不是 Raft 的 term。
 
 ## 2 为什么需要它
@@ -18,9 +18,9 @@
 | 只有 Raft | 小集群/弱一致场景付出不必要的选举与多数派代价 | `680e19e` Raft 门面；`998307f` 链式与同步主备 |
 | 不分级读 | 所有读都走多数派，或分店黑板的旧值冒充最新 | `Replication::read/read_stale/lag` |
 | 回执不诚实 | 故障后客户端以为写成功，实际丢失 | `aab5739` 混沌断言 + `Receipt` 只在提交并应用后签发 |
-| 先记账后验活 | 失败写留下序号空洞，后续 `OutOfOrder` | `998307f`：chain `check_live` / PB `check_policy` 前移到 journal 之前 |
+| 先记账后验活 | 失败写留下序号空洞，后续 `OutOfOrder` | `998307f` 前移存活门；`17945f4` 加策略/代际预检、写前 `catch_up`、部分失败隔离与首副本失败回滚，避免永久卡死 |
 | 无代际围栏 | 僵尸旧主同 seq 分叉写静默覆盖已确认值 | `dd23013`：`Op.epoch` + `apply_op` 校验 + `StaleEpoch` |
-| 控制键可写 | 用户 key 覆盖 `epoch/applied` 元数据 | Rust 全路径 `is_reserved_key` 拒绝，`apply_op` 再兜底 |
+| 控制键可写/可读 | 用户 key 覆盖元数据，或读接口泄漏控制状态 | Rust 全路径 `is_reserved_key`：写入口拒绝，`read_local` 隐藏，高层读入口返回 `ReservedKey`，`apply_op` 再兜底 |
 | rejoin 顺序重复 | 节点杀后未 reconfigure 即重连，`order` 出现两次导致二次 apply | Rust `ChainCluster::rejoin` 先移除旧位置再挂尾 |
 | failover 先杀后查 | 缺状态接口时先杀了主才发现无法等沉降 | Rust `Replication::failover` 先做 status 预检 |
 
@@ -35,23 +35,29 @@
   4. 与 applied seq 同一 apply batch 写用户键/墓碑 + epoch（如需）
 
 主备门面: write 验 reserved -> propose(encode_set) -> wait_committed -> wait_applied -> Receipt
-          read  -> ReadIndex 问主 -> decode 0/1+uvarint+value；read_stale 直接本地读
+          read/read_stale 拒绝 reserved；read_stale 先判存在再 read_local
+          wait_synced 先看当前 applied（max_rounds=0 也可成功），每 tick 后再看一次
           failover -> 先查 status 可用 -> kill(old) -> run_until_leader -> tick_n -> wait_applied
 
-链式: check_live(全链活) -> journal.append(stamp epoch) -> 逐跳 apply_op -> tail 确认 -> Receipt
-      read 读 tail；read_stale 读任一活节点
-      kill 保留磁盘；reconfigure(new_epoch) 换代+剔除 down；rejoin 挂尾并 replay 后缀
+链式: check_live(全链活) -> ensure_all_caught_up(journal) -> journal.append(stamp epoch)
+      -> 逐跳 apply_op（失败隔离该节点；0 个副本应用则 pop 末条）-> tail 确认 -> Receipt
+      read 去 tail；read_stale 去任一活节点；kill 保留磁盘；读保留键返回 ReservedKey
+      reconfigure(new_epoch) -> 校验 epoch/kept 非空 -> catch_up kept -> bump epoch -> write_epoch
+      rejoin 挂尾并 replay 后缀 + 对齐当前 journal epoch；reopen 持久副本状态报 UnsupportedReopen
 
-同步主备: check_policy(主活；All 还要求无 down) -> journal.append -> 主 apply -> 活备份按 id 升序 apply
-          acked >= need(All=3, Majority=2) 才返回 BackupReceipt
-          failover(new_epoch) -> 换代+fence 活节点 -> 选 applied 最大的活备份
+同步主备: check_policy(主活；All 要求 3 个句柄都在；Majority 要求主+>=1 活备份)
+          -> ensure_live_caught_up -> journal.append -> 主 apply -> 活备份按 id 升序 apply
+          acked >= need(All=3, Majority=2) 才返回 BackupReceipt；失败节点隔离
+          read 读 live primary；read_stale 任意活节点；两者拒绝保留键
+          failover(new_epoch) -> 预检 epoch/候选/活节点代际 -> catch_up 全活节点
+          -> 选 applied 最大活备份 -> bump epoch + fence 活节点；失败不改状态
 ```
 
 | 协议 | 写代价 | 读 | 故障转移 | 适用边界 |
 |---|---|---|---|---|
 | Raft 门面 `Replication` | 多数派提交 + 等待可达节点全部 apply | 主 ReadIndex / 分店 stale + `lag` | 自动选主 + 预检 + 沉降 | 需要分区容忍与强一致 |
-| 链式 `ChainCluster` | O(链长) 次 apply，尾确认 | 尾读最新 / 任意 stale | `reconfigure(new_epoch)` 摘除；`rejoin` 挂尾 | 顺序流水线、fail-stop |
-| 同步主备 `PBCluster` | 主 + 活备份应用；All 等三份 / Majority 等两份 | 主读 / 任意 stale | `failover(new_epoch)` 选 applied 最高备份 | 固定 3 副本、无分区模型 |
+| 链式 `ChainCluster` | O(链长) 次 apply + 写前追平，尾确认 | 尾读最新 / 任意 stale | `reconfigure(new_epoch)` 摘除；`rejoin` 挂尾追平；失败重开报错 | 顺序流水线、fail-stop |
+| 同步主备 `PBCluster` | 预检/追平后主 + 活备份应用；All 三份 / Majority 两份 | 主读 / 任意 stale | `failover(new_epoch)` 先追平再选 applied 最高备份 | 固定 3 副本、无分区模型；重开报错 |
 | 共享账本 | `Journal` 内存全序 + 持久 applied/epoch 元数据 | 按 applied 位点局部读 | 靠重放 suffix 收敛 | 三种协议共用的底座 |
 
 ## 4 源码实现
@@ -71,11 +77,11 @@ pub fn reconfigure(&mut self, new_epoch: u64) -> Result<()>;
 pub fn failover(&mut self, new_epoch: u64) -> Result<NodeId>;
 ```
 
-- **`crates/furnacedb-replication/src/repl_core.rs` 底座**：`APPLIED_PREFIX = b"\x00__repl__/"`，`is_reserved_key` 判断首字节为 0；`Journal { ops: Vec<Op>, epoch }` 从 1 起步，`append_set/append_del` 深拷贝 key/value 并盖当前 epoch；`OpKind` 用 `#[repr(transparent)] struct OpKind(pub u8)` 保留未知字节，`apply_op` 遇到未知 kind 返回 `Corruption`。`write_epoch(0)` 报 `InvalidEpoch`，小于已存值报 `EpochRegression`，相等是 no-op；`read_applied/read_epoch` 对长度非 8 字节的元数据报 `Corruption`。`replay` 从 `from_seq+1` 按序调用 `apply_op`；`read_local` 对 `APPLIED_PREFIX` 下的键返回 `None`。`Protocol::parse` 对未知名字 fail-open 回 Raft，`try_parse` 才严格。
-- **Raft 门面 `crates/furnacedb-replication/src/replication.rs:Replication`**：`Replication { cluster, status_override: Option<Arc<dyn ClusterStatus>>, disable_status }`，`status()` 返回 `None` 时 `lag` 返回 `None`、`wait_synced` 返回 `StatusUnavailable`，绝不假装同步。`write/delete` 先拒绝控制键，再调 `Cluster::propose`（`NoLeader/Timeout` 经 `map_cluster_err` 映射），等待 `wait_committed` 与 `wait_applied`（`WRITE_WAIT_ROUNDS = 200`）；`Receipt { index, primary }` 只在两步完成后签发。`failover` 的顺序是：取当前 leader -> **检查 `status().is_some()`**（不满足返回 `StatusUnavailable` 且不杀任何人）-> `kill(old)` -> `run_until_leader` -> 再 tick 若干轮 -> 对 `max_applied_index` `wait_applied`。回归测试 `test_failover_requires_status_before_killing_primary` 用 `without_status()` 证明原 leader 还在。
-- **链式 `crates/furnacedb-replication/src/chain.rs:ChainCluster`**：`ChainCluster::open(n)` 建 `n` 个真实 `kv::DB`，`order` 为活链；`write/delete` 先 `is_reserved_key` 再 `check_live`（空链 `EmptyChain`，任何成员 down `NodeDown`），然后 `journal.append_*`，最后按 `order` 对每个 DB `apply_op`，成功才返回 `ChainReceipt { seq, tail }`。顺序保证不变量：沿链 `applied_index` 非增、尾节点 `applied == journal.last_seq()`。`reconfigure(new_epoch)` 先 `journal.bump_epoch`，再对活节点 `write_epoch`，最后把 down 成员从 `order` 摘掉（空链报 `EmptyChain`）；`rejoin(id)` 打开旧目录、`rejoin_replay` 检查磁盘代际不高于当前 journal（否则 `EpochRegression` 并关闭移除句柄），`replay` 后**先过滤 `order` 中旧位置再把 id 推到尾部**，避免重复节点对后续 op 二次 apply 触发 `OutOfOrder`。失败 rejoin 会移除 DB 句柄但保留“非 down”语义（与 Zig 参考实现一致）。
-- **同步主备 `crates/furnacedb-replication/src/primary_backup.rs:PBCluster`**：固定 3 副本（1..=3，初始 `primary = 1`），`AckPolicy` 默认 `All`。`check_policy` 先确认 `live_primary() != 0`，`All` 下任何 down 成员都返回 `NodeDown`；`write/delete` 在 journal 追加后 `replicate`：主 DB 先 `apply_op`，再按 id 升序对 `live_backups()` 应用，统计 `acked` 与 `need`（All=3 / Majority=2），不足返回 `NoQuorum`。`failover(new_epoch)` 先换代并 fence 全部活节点，再在非当前 primary 的活备份里选 `applied_index` 最大者（并列取最小 id），无候选返回 `NoCandidate`；`rejoin` 与 chain 同理检查未来代际盘并重放。注意 majority 只剩主时写会返回 `NoQuorum`，但主已记录并应用该 op，后续备份 rejoin 会重放收敛——测试 `test_pb_majority_write_without_backup_leaves_no_quorum_receipt` 明确锁住这一诚实行为。
-- **控制键与恢复安全**：`fix_tests.rs` 覆盖了 `apply_op` 在写入任何键之前拒绝控制键（包括 `epoch`、`applied`、hint 前缀）且不改 applied/epoch；chain 与 PB 在进 journal 前拒绝控制键（`journal.last_seq()` 不变）；门面 `Replication::write/delete` 同样拒绝。`chain.rs`/`primary_backup.rs` 均有 `kill` 保留磁盘、`rejoin` 重放缺失后缀、拒绝未来代际盘的测试。
+- **`crates/furnacedb-replication/src/repl_core.rs` 底座**：`APPLIED_PREFIX = b"\x00__repl__/"`，`is_reserved_key` 判断首字节为 0；`Journal { ops: Vec<Op>, epoch }` 从 1 起步，`append_set/append_del` 深拷贝 key/value 并盖当前 epoch；`OpKind` 用 `#[repr(transparent)] struct OpKind(pub u8)` 保留未知字节，`apply_op` 遇到未知 kind 返回 `Corruption`。`write_epoch(0)` 报 `InvalidEpoch`，小于已存值报 `EpochRegression`，相等是 no-op；`read_applied/read_epoch` 对长度非 8 字节的元数据报 `Corruption`。`apply_op`/`write_epoch` 的读-改-写由进程内 `store_ops_lock` 串行化，共享同一 `KvStore` 的并发写不会互相覆盖 applied/epoch；逻辑写仍各自单批 `KvStore::apply`。`replay(store,journal,from)` 先检查 `from <= journal.last_seq()`（否则 `Corruption`）再逐条 `apply_op`；`catch_up` 额外校验磁盘代际不高于 journal 并补齐到尾部；内部 `pop_if_last` 只在首副本失败且无人应用时回滚末条。`read_local` 对任意 `is_reserved_key`（首字节 0）返回 `None`，不只是 `APPLIED_PREFIX`。`Protocol::parse` 对未知名字 fail-open 回 Raft，`try_parse` 才严格。
+- **Raft 门面 `crates/furnacedb-replication/src/replication.rs:Replication`**：`Replication { cluster, status_override: Option<Arc<dyn ClusterStatus>>, disable_status }`，`status()` 返回 `None` 时 `lag` 返回 `None`、`wait_synced` 返回 `StatusUnavailable`，绝不假装同步。`write/delete` 先拒绝控制键，再调 `Cluster::propose`（`NoLeader/Timeout` 经 `map_cluster_err` 映射），等待 `wait_committed` 与 `wait_applied`（`WRITE_WAIT_ROUNDS = 200`）；`Receipt { index, primary }` 只在两步完成后签发。`read`/`read_stale` 同样先拒绝控制键，避免通过 Raft 读探针观察控制空间。`wait_synced` 先检查当前 applied（`max_rounds=0` 已同步也能成功），每轮 `tick` 后再检查，不白耗最后一轮。`failover` 的顺序是：取当前 leader -> **检查 `status().is_some()`**（不满足返回 `StatusUnavailable` 且不杀任何人）-> `kill(old)` -> `run_until_leader` -> 再 tick 若干轮 -> 对 `max_applied_index` `wait_applied`。回归测试 `test_failover_requires_status_before_killing_primary` 用 `without_status()` 证明原 leader 还在。
+- **链式 `crates/furnacedb-replication/src/chain.rs:ChainCluster`**：`ChainCluster::open(n)` 先确认打开的副本没有持久 applied/epoch 状态（journal 不持久化，检测到则 `UnsupportedReopen`，而不是之后首写才 `OutOfOrder`）。`write/delete` 先 `is_reserved_key`，再 `check_live`（空链 `EmptyChain`，任何成员 down/缺句柄 `NodeDown`），再 `ensure_all_caught_up` 把可能因上次部分失败落后的活节点按 journal 补齐（`applied > last_seq` 报 `Corruption`、磁盘代际超前报 `EpochRegression`），之后才 `journal.append_*` 并按 `order` `apply_op`。`propagate` 中任何节点 apply 失败会隔离该节点（关句柄+记 `down`）并返回错误；若 0 个节点已应用则用 `Journal::pop_if_last` 回滚末条（无痕拒绝），已有节点应用时保留 journal 供后续 `catch_up`/`rejoin` 重放，避免序号空洞永久卡死。`read/read_stale` 拒绝保留键。`reconfigure(new_epoch)` 先校验 epoch 严格递增、过滤出 `!down && dbs 存在` 的 kept（空则清空 `order` 并返回 `EmptyChain`，**不 bump epoch/write_epoch**），对 kept `catch_up` 后才 `bump_epoch` 并写代际；`rejoin(id)` 打开旧目录、`rejoin_replay` 检查磁盘代际不高于当前 journal（否则 `EpochRegression` 并关闭移除句柄），`replay` 补齐后写当前 journal epoch，再**先过滤 `order` 中旧位置再把 id 推到尾部**。失败 rejoin 仍移除 DB 句柄且保持“非 down”（与 Zig 参考实现一致；下游存活检查看句柄存在）。
+- **同步主备 `crates/furnacedb-replication/src/primary_backup.rs:PBCluster`**：固定 3 副本（1..=3，初始 `primary = 1`），`AckPolicy` 默认 `All`。`check_policy` 先确认 `live_primary() != 0`；`All` 还要求 3 个节点都不在 `down` 且 `dbs` 句柄都在（否则 `NodeDown`，覆盖失败 rejoin 留下的无句柄状态），`Majority` 预检主+活备份至少 2 个（否则直接 `NoQuorum`，**不记账、不改主**）。`write/delete` 在策略通过后先 `ensure_live_caught_up`，再追加 journal 并 `replicate`：主 DB 先 `apply_op`，再按 id 升序把 op 提交给所有活备份（某个备份失败不提前中止），统计 `acked`（All=3 / Majority=2）；失败节点被隔离（关句柄+down），`acked` 不足返回首个应用错误或 `NoQuorum`。主 apply 失败且尚无任何副本应用时回滚末条 journal；已有副本应用则保留 journal 供 `catch_up`/`rejoin` 收敛。`failover(new_epoch)` 顺序改为：校验 epoch 严格递增 -> 收集非 primary 的活备份候选（无则 `NoCandidate`，**状态不变**）-> 预检所有活节点磁盘代际不超前 journal -> 对所有活节点 `catch_up` 到 journal 尾 -> 再选 applied 最大候选（并列最小 id）-> `bump_epoch` 并给活节点 `write_epoch` -> 切 primary。`rejoin` 重放后缀后把节点代际对齐当前 journal epoch。测试 `test_pb_majority_write_without_backup_leaves_no_quorum_receipt` 锁住“只剩主时预检拒绝且无痕”，`test_pb_failover_replays_journal_before_promotion` 锁住追平后接班。
+- **控制键与恢复安全**：`fix_tests.rs` 覆盖了 `apply_op` 在写入任何键之前拒绝控制键（包括 `epoch`、`applied`、hint 前缀）且不改 applied/epoch；chain/PB/门面写入口在进 journal 前拒绝控制键；门面与链式/PB 读入口也拒绝控制键（`ReservedKey`），`read_local` 对所有首字节 0 的键返回 `None`。`chain.rs`/`primary_backup.rs` 均有 `kill` 保留磁盘、`rejoin` 重放缺失后缀、拒绝未来代际盘的测试；`17945f4` 新增部分传播追平、失败重开 `UnsupportedReopen`、隔离与 failover 预检/追平、All 缺句柄阻断等回归。
 
 ## 5 在本仓库的演进
 
@@ -136,5 +142,5 @@ assert_eq!(read_epoch(&store).unwrap(), 2);
 - **误解“主备 = 最终一致，所以确认过的写也能丢”**：错。回执是承诺：只要返回 `Receipt`，failover 后必须可读。允许丢的只有“未确认、可能已提交也可能未提交”的模糊写，客户端应带同一 id 重试。
 - **误解“链式节点越多越可靠”**：错。链长增加写延迟与任一环节故障面；链式靠显式 `reconfigure`/`rejoin` 恢复，不靠拉长链提高可用性。
 - **误解“epoch 就是 Raft term”**：错。term 由共识层自动推进并驱动选举；epoch 是复制协议里**操作员显式指定**的世代号，用于围栏僵尸旧主，不参与选主。跨代 rejoin 靠 `apply_op` 原子采纳更高 epoch 收敛，而不是靠协商。
-- **误解“PBCluster Majority 写失败就完全没发生”**：错。当只剩主活时主可能已应用且进了 journal 才返回 `NoQuorum`，之后备份 rejoin 会通过 replay 收敛；没有 `BackupReceipt` 只表示未达确认门槛，客户端不能据此假定键未被写过。
+- **误解“PBCluster 写失败就完全没发生”**：不要一概而论。确定性拒绝（只剩主时的 `NoQuorum`、All 有节点 down/缺句柄的 `NodeDown`、预检失败）现在发生在记账前，确实无痕；但若主已 apply、复制到部分备份后某个备份应用失败而 ack 不足，journal 会保留该 op 并把失败节点隔离，之后 rejoin/追平会把它补齐。没有 `BackupReceipt` 只表示未达确认门槛；遇到 I/O 类不确定失败时客户端仍不能假定键绝未被写过。
 - 继续读：Ring 控制面 `ring-vnode.md`；结构侧 `../.data-structures/replication.md`、`../.data-structures/ring.md`；用户故事 `../docs/18-主从复制-一主多从.md`、`../docs/19-多种复制算法-怎么选.md`；手记 `../.commit/680e19e-primary-backup.md`、`../.commit/998307f-multi-protocols.md`、`../.commit/aab5739-replication-chaos.md`、`../.commit/dd23013-repl-epoch-fencing.md`、`../.commit/fbaf754-rust-port.md`。
