@@ -908,3 +908,38 @@ fn txn_lock_deadlock_detected_via_wait_for_graph() {
     thread.join().unwrap();
     assert_eq!(db.lock_stats().active_locks, 0);
 }
+
+#[test]
+fn txn_rollback_to_discards_later_savepoints_and_their_mirror() {
+    let db = open_test_db();
+    let mut tx = Txn::begin(&db).unwrap();
+    tx.savepoint(b"sp1").unwrap();
+    tx.set(b"b", b"from-sp1").unwrap();
+    tx.savepoint(b"sp2").unwrap();
+    tx.set(b"c", b"from-sp2").unwrap();
+    tx.rollback_to(b"sp1").unwrap();
+    // sp2 was created after sp1 and must disappear together with its mirror.
+    assert_eq!(tx.rollback_to(b"sp2"), Err(Error::NoSuchSavepoint));
+    assert_eq!(tx.get(b"b"), Err(Error::Kv(kv::Error::NotFound)));
+    assert_eq!(tx.get(b"c"), Err(Error::Kv(kv::Error::NotFound)));
+    tx.commit().unwrap();
+    expect_not_found(&db, b"b");
+    expect_not_found(&db, b"c");
+}
+
+#[test]
+fn txn_savepoint_rollback_keeps_claims_registered_before_it() {
+    let db = open_test_db();
+    let mut t1 = Txn::begin(&db).unwrap();
+    t1.set(b"a", b"1").unwrap(); // ops.len() == 1
+    t1.register_unique(b"before").unwrap();
+    t1.savepoint(b"sp").unwrap(); // old bug: batch_len == claim cursor
+    t1.register_unique(b"after").unwrap();
+    t1.rollback_to(b"sp").unwrap();
+
+    let mut t2 = Txn::begin(&db).unwrap();
+    assert_eq!(t2.register_unique(b"before"), Err(Error::LockConflict));
+    assert!(t2.register_unique(b"after").is_ok());
+    t2.rollback();
+    t1.rollback();
+}

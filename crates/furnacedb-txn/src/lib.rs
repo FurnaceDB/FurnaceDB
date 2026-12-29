@@ -98,6 +98,10 @@ struct Savepoint {
     name: Vec<u8>,
     batch_len: usize,
     mirror: HashMap<Vec<u8>, MirrorOp>,
+    /// Monotonic unique-claim cursor at savepoint creation. Rolling back
+    /// removes claims registered at/after this cursor without touching claims
+    /// that already existed before the savepoint.
+    unique_cursor: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +133,8 @@ pub struct Txn {
     mirror: HashMap<Vec<u8>, MirrorOp>,
     /// Savepoints in creation order.
     sps: Vec<Savepoint>,
+    /// Next cursor assigned to a successful unique-index claim.
+    next_unique_cursor: usize,
     /// First schema observation per table.
     schema_seen: HashMap<Vec<u8>, SeenSchema>,
     /// Tables that received row writes (schema checks at commit).

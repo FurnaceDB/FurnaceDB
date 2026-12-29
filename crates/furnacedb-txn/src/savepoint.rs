@@ -22,6 +22,7 @@ impl Txn {
             name: name.to_vec(),
             batch_len: self.ops.len(),
             mirror: self.mirror.clone(),
+            unique_cursor: self.next_unique_cursor,
         });
         Ok(())
     }
@@ -42,8 +43,14 @@ impl Txn {
         if self.ops.len() > sp.batch_len {
             self.ops.truncate(sp.batch_len);
         }
-        self.db.truncate_unique_pending(self.id, sp.batch_len);
+        // Claims registered after this savepoint carry cursors >= its cursor;
+        // claims made earlier keep their smaller cursors even if `ops.len()`
+        // happens to equal `batch_len` at savepoint creation.
+        self.db.truncate_unique_pending(self.id, sp.unique_cursor);
         self.mirror = sp.mirror;
+        // Savepoints created after the target are no longer valid rollback
+        // points once the transaction rewinds past them.
+        self.sps.truncate(idx + 1);
         Ok(())
     }
 
@@ -66,8 +73,13 @@ impl Txn {
     /// 对应 Go: `Txn.RegisterUnique`.
     pub fn register_unique(&mut self, prefix: &[u8]) -> Result<()> {
         self.check_active()?;
-        match self.db.claim_unique(prefix, self.id, self.ops.len()) {
-            Ok(()) => Ok(()),
+        let cursor = self.next_unique_cursor;
+        let next = cursor.checked_add(1).ok_or(Error::Internal)?;
+        match self.db.claim_unique(prefix, self.id, cursor) {
+            Ok(()) => {
+                self.next_unique_cursor = next;
+                Ok(())
+            }
             Err(err) => Err(map_kv_lock_error(err)),
         }
     }
