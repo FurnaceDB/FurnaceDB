@@ -1984,3 +1984,139 @@ fn node_open_validates_restored_indices_and_snapshot_voters() {
         Some(Error::Corruption)
     );
 }
+
+#[test]
+fn admission_rejections_preserve_inflight_and_cached_dedup_slots() {
+    let store = mem();
+    let (mut node, fsm) = open_test_node(1, &[2, 3], Config::for_tests(), store, 1, 0).unwrap();
+    force_leader_with(&mut node, &[2, 3], 1);
+    let idx = node
+        .propose(&encode_set(b"k", b"v"), LOCAL_CLIENT, 7)
+        .unwrap();
+    let last = node.log.last_index();
+    assert!(matches!(
+        node.dedup.map.get(&7),
+        Some(slot) if !slot.done
+    ));
+
+    // Duplicate requests while the original write is still in flight: both
+    // same-kind and cross-kind retries answer Abort without canceling the
+    // original slot or appending another command.
+    for req in [
+        Request {
+            kind: RequestKind::Write,
+            command: encode_set(b"k", b"other"),
+        },
+        Request {
+            kind: RequestKind::Status,
+            command: Vec::new(),
+        },
+    ] {
+        node.local_client_request(7, &req).unwrap();
+        let resps = node.take_responses();
+        assert_eq!(resps.len(), 1);
+        assert_eq!(resps[0].id, 7);
+        assert_eq!(resps[0].response.kind, ResponseKind::Err);
+        assert_eq!(resps[0].response.err, ClientError::Abort);
+        assert!(matches!(node.dedup.map.get(&7), Some(slot) if !slot.done));
+        assert_eq!(node.log.last_index(), last);
+        assert!(matches!(
+            &node.role,
+            RoleState::Leader(l) if l.pending_writes.contains_key(&idx)
+        ));
+    }
+
+    // The original write still commits once and completes with its index.
+    node.log.commit(idx).unwrap();
+    node.apply_committed().unwrap();
+    assert_eq!(fsm.get_applied_index(), idx);
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].id, 7);
+    assert_eq!(resps[0].response.kind, ResponseKind::Write);
+    assert_eq!(
+        Index::from_le_bytes(resps[0].response.data[..8].try_into().unwrap()),
+        idx
+    );
+
+    // Once done, a cross-kind retry is rejected without erasing the cached
+    // Write result; a same-kind retry still replays it with no new entry.
+    node.local_client_request(
+        7,
+        &Request {
+            kind: RequestKind::Read,
+            command: encode_get(b"k"),
+        },
+    )
+    .unwrap();
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].response.kind, ResponseKind::Err);
+    assert_eq!(resps[0].response.err, ClientError::Abort);
+    assert!(matches!(node.dedup.map.get(&7), Some(slot) if slot.done));
+
+    node.local_client_request(
+        7,
+        &Request {
+            kind: RequestKind::Write,
+            command: encode_set(b"k", b"ignored"),
+        },
+    )
+    .unwrap();
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].response.kind, ResponseKind::Write);
+    assert_eq!(
+        Index::from_le_bytes(resps[0].response.data[..8].try_into().unwrap()),
+        idx
+    );
+    assert_eq!(node.log.last_index(), last);
+    node.close();
+}
+
+#[test]
+fn role_and_manual_aborts_preserve_completed_dedup_results() {
+    let store = mem();
+    let (mut node, _fsm) = open_test_node(1, &[], Config::for_tests(), store, 1, 0).unwrap();
+    force_leader_with(&mut node, &[], 1);
+    let idx = node
+        .propose(&encode_set(b"k", b"v"), LOCAL_CLIENT, 3)
+        .unwrap();
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].response.kind, ResponseKind::Write);
+    let last = node.log.last_index();
+
+    // Leaderless follower rejects without dropping the completed slot.
+    node.step_down(2).unwrap();
+    node.local_client_request(
+        3,
+        &Request {
+            kind: RequestKind::Write,
+            command: encode_set(b"k", b"ignored"),
+        },
+    )
+    .unwrap();
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].response.err, ClientError::Abort);
+
+    // Manual pump-side abort is equally non-destructive.
+    node.abort_client(3);
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].response.err, ClientError::Abort);
+
+    // Re-electing this node still serves the cached Write result and appends
+    // nothing for a retry with the same id.
+    force_leader_with(&mut node, &[], 3);
+    let idx2 = node
+        .propose(&encode_set(b"k", b"ignored"), LOCAL_CLIENT, 3)
+        .unwrap();
+    assert_eq!(idx2, idx);
+    let resps = node.take_responses();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].response.kind, ResponseKind::Write);
+    assert_eq!(node.log.last_index(), last);
+    node.close();
+}
