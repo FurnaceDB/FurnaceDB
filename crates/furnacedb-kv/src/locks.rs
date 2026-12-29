@@ -113,8 +113,32 @@ impl LockMode {
 pub enum LockResource {
     Row(Vec<u8>),
     Table(Vec<u8>),
-    TableRow { table: Vec<u8>, key: Vec<u8> },
+    TableRow {
+        table: Vec<u8>,
+        key: Vec<u8>,
+    },
+    /// Half-open key range `[start, end)` within one table; `end == None`
+    /// means unbounded above. Used for gap/next-key/predicate locks.
+    TableRange {
+        table: Vec<u8>,
+        start: Vec<u8>,
+        end: Option<Vec<u8>>,
+    },
     Metadata(Vec<u8>),
+}
+
+/// Lexicographic upper bound for all keys starting with `prefix`: increment
+/// the last non-0xFF byte. `None` means the prefix is unbounded (e.g. empty or
+/// all 0xFF bytes).
+pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last != 0xFF {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
 }
 
 impl LockResource {
@@ -134,6 +158,24 @@ impl LockResource {
             table: table.into(),
             key: key.into(),
         }
+    }
+
+    /// Half-open table-scoped key range `[start, end)`.
+    pub fn table_range(
+        table: impl Into<Vec<u8>>,
+        start: impl Into<Vec<u8>>,
+        end: Option<Vec<u8>>,
+    ) -> Self {
+        LockResource::TableRange {
+            table: table.into(),
+            start: start.into(),
+            end,
+        }
+    }
+
+    /// Prefix range for all keys starting with `prefix` in `table`.
+    pub fn table_prefix(table: impl Into<Vec<u8>>, prefix: &[u8]) -> Self {
+        LockResource::table_range(table, prefix, prefix_successor(prefix))
     }
 
     /// Catalog/metadata-resource key for a metadata object name.
@@ -227,21 +269,75 @@ impl LockManager {
         self.grants.get(&txn).and_then(|m| m.get(resource).copied())
     }
 
-    /// True when a holder other than `txn` has a mode incompatible with
-    /// `wanted` on `resource`.
+    /// True when another transaction holds an incompatible lock that
+    /// conflicts with `wanted` on `resource`, including overlapping/containing
+    /// TableRow and TableRange resources in the same table.
     pub fn conflicts_with_other(
         &self,
         resource: &LockResource,
         txn: u64,
         wanted: LockMode,
     ) -> bool {
-        let Some(state) = self.resources.get(resource) else {
-            return false;
-        };
-        state
-            .holders
-            .iter()
-            .any(|(holder, mode)| *holder != txn && !wanted.compatible(*mode))
+        !self.conflicting_holders(txn, resource, wanted).is_empty()
+    }
+
+    fn conflicting_holders(&self, txn: u64, resource: &LockResource, mode: LockMode) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        if let Some(state) = self.resources.get(resource) {
+            for (holder, held) in state.holders.iter() {
+                if *holder != txn && !mode.compatible(*held) {
+                    out.push(*holder);
+                }
+            }
+        }
+        match resource {
+            LockResource::TableRow { table, key } => {
+                for (res, state) in self.resources.iter() {
+                    let LockResource::TableRange {
+                        table: rt,
+                        start,
+                        end,
+                    } = res
+                    else {
+                        continue;
+                    };
+                    if rt == table && range_contains(start, end, key) {
+                        for (holder, held) in state.holders.iter() {
+                            if *holder != txn && !mode.compatible(*held) {
+                                out.push(*holder);
+                            }
+                        }
+                    }
+                }
+            }
+            LockResource::TableRange { table, start, end } => {
+                for (res, state) in self.resources.iter() {
+                    let other_touches = match res {
+                        LockResource::TableRow { table: rt, key } => {
+                            rt == table && range_contains(start, end, key)
+                        }
+                        LockResource::TableRange {
+                            table: rt,
+                            start: rs,
+                            end: re,
+                        } => rt == table && ranges_overlap(start, end, rs, re),
+                        _ => false,
+                    };
+                    if !other_touches {
+                        continue;
+                    }
+                    for (holder, held) in state.holders.iter() {
+                        if *holder != txn && !mode.compatible(*held) {
+                            out.push(*holder);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Try to acquire `mode` immediately. Existing reservations/waiters ahead
@@ -257,10 +353,7 @@ impl LockManager {
                 return Ok(());
             }
         }
-        let holders_ok = match self.resources.get(resource) {
-            Some(state) => holders_compatible(&state.holders, txn, mode),
-            None => true,
-        };
+        let holders_ok = self.conflicting_holders(txn, resource, mode).is_empty();
         let queue_busy = match self.resources.get(resource) {
             Some(state) => state.waiters.iter().any(|w| w.txn != txn),
             None => false,
@@ -285,10 +378,7 @@ impl LockManager {
             .resources
             .get(resource)
             .and_then(|s| s.waiters.iter().position(|w| w.txn == txn));
-        let holders_ok = match self.resources.get(resource) {
-            Some(state) => holders_compatible(&state.holders, txn, mode),
-            None => true,
-        };
+        let holders_ok = self.conflicting_holders(txn, resource, mode).is_empty();
         let can_grant = match existing_pos {
             Some(pos) => pos == 0 && holders_ok,
             None => {
@@ -454,22 +544,16 @@ impl LockManager {
         mode: LockMode,
         at_pos: Option<usize>,
     ) -> Vec<u64> {
-        let Some(state) = self.resources.get(resource) else {
-            return Vec::new();
-        };
-        let mut blockers: Vec<u64> = state
-            .holders
-            .iter()
-            .filter(|(holder, held)| **holder != txn && !mode.compatible(**held))
-            .map(|(holder, _)| *holder)
-            .collect();
-        let predecessor = match at_pos {
-            Some(pos) => pos.checked_sub(1).and_then(|i| state.waiters.get(i)),
-            None => state.waiters.back(),
-        };
-        if let Some(prev) = predecessor {
-            if prev.txn != txn {
-                blockers.push(prev.txn);
+        let mut blockers = self.conflicting_holders(txn, resource, mode);
+        if let Some(state) = self.resources.get(resource) {
+            let predecessor = match at_pos {
+                Some(pos) => pos.checked_sub(1).and_then(|i| state.waiters.get(i)),
+                None => state.waiters.back(),
+            };
+            if let Some(prev) = predecessor {
+                if prev.txn != txn {
+                    blockers.push(prev.txn);
+                }
             }
         }
         blockers.sort_unstable();
@@ -505,9 +589,8 @@ impl LockManager {
                 break;
             };
             let compatible = self
-                .resources
-                .get(resource)
-                .is_some_and(|s| holders_compatible(&s.holders, front.txn, front.mode));
+                .conflicting_holders(front.txn, resource, front.mode)
+                .is_empty();
             if !compatible {
                 break;
             }
@@ -540,10 +623,19 @@ impl LockManager {
     }
 }
 
-fn holders_compatible(holders: &HashMap<u64, LockMode>, txn: u64, mode: LockMode) -> bool {
-    holders
-        .iter()
-        .all(|(holder, held)| *holder == txn || mode.compatible(*held))
+fn range_contains(start: &[u8], end: &Option<Vec<u8>>, key: &[u8]) -> bool {
+    key >= start && end.as_deref().is_none_or(|e| key < e)
+}
+
+fn ranges_overlap(
+    a_start: &[u8],
+    a_end: &Option<Vec<u8>>,
+    b_start: &[u8],
+    b_end: &Option<Vec<u8>>,
+) -> bool {
+    let a_before_b_end = b_end.as_deref().is_none_or(|be| a_start < be);
+    let b_before_a_end = a_end.as_deref().is_none_or(|ae| b_start < ae);
+    a_before_b_end && b_before_a_end
 }
 
 #[cfg(test)]
@@ -619,6 +711,39 @@ mod tests {
         assert_eq!(lm.held_mode(2, &a), Some(LockMode::Exclusive));
         assert_eq!(lm.held_mode(2, &b), Some(LockMode::Exclusive));
         assert_eq!(lm.stats().waiting_transactions, 0);
+    }
+
+    #[test]
+    fn lock_manager_table_range_and_point_conflicts() {
+        let mut lm = LockManager::new();
+        let table = LockResource::table(b"t");
+        let prefix = LockResource::table_prefix(b"t", b"p/");
+        let row_in = LockResource::table_row(b"t", b"p/a");
+        let row_out = LockResource::table_row(b"t", b"q/a");
+        lm.try_acquire(1, &table, LockMode::IntentionShared)
+            .unwrap();
+        lm.try_acquire(1, &prefix, LockMode::Shared).unwrap();
+        assert!(lm.conflicts_with_other(&row_in, 2, LockMode::Exclusive));
+        assert!(!lm.conflicts_with_other(&row_out, 2, LockMode::Exclusive));
+        assert!(lm.conflicts_with_other(
+            &LockResource::table_range(b"t", b"p/sub/", Some(b"p/sub0".to_vec())),
+            2,
+            LockMode::Exclusive
+        ));
+        assert!(!lm.conflicts_with_other(
+            &LockResource::table_range(b"t", b"r/", Some(b"s/".to_vec())),
+            2,
+            LockMode::Exclusive
+        ));
+        // Point X held first also conflicts with a later range S request.
+        lm.try_acquire(2, &row_out, LockMode::Exclusive).unwrap();
+        let range_all = LockResource::table_range(b"t", b"", None);
+        assert_eq!(
+            lm.try_acquire(3, &range_all, LockMode::Shared),
+            Err(LockError::Conflict)
+        );
+        assert_eq!(prefix_successor(b"p/"), Some(b"p0".to_vec()));
+        assert_eq!(prefix_successor(&[0xff, 0xff]), None);
     }
 
     #[test]

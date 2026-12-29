@@ -926,3 +926,62 @@ fn sql_lock_table_wait_timeout_and_ddl_locks() {
     expect_exec(&mut s1, "ROLLBACK;", 0);
     expect_query_err(&mut setup, "SELECT * FROM meta_new;", Error::TableNotFound);
 }
+
+#[test]
+fn sql_index_prefix_range_lock_blocks_phantom_inserts() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER);",
+        0,
+    );
+    expect_exec(
+        &mut setup,
+        "INSERT INTO t VALUES (1, 10, 100), (2, 20, 200);",
+        2,
+    );
+    expect_exec(&mut setup, "CREATE INDEX ig ON t (grp);", 0);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_query(
+        &mut s1,
+        "SELECT id FROM t WHERE grp = 10 FOR UPDATE;",
+        &["1"],
+    );
+    // A phantom insert into the locked index prefix conflicts with the gap lock.
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t VALUES (3, 10, 300);",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    // Inserting into another group outside the range lock succeeds.
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec(&mut s2, "INSERT INTO t VALUES (4, 20, 400);", 1);
+    expect_exec(&mut s2, "COMMIT;", 0);
+    // Moving an existing row into the locked group also conflicts.
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s2,
+        "UPDATE t SET grp = 10 WHERE id = 2;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_query(
+        &mut setup,
+        "SELECT id FROM t ORDER BY id;",
+        &["1", "2", "4"],
+    );
+
+    // After release, the phantom insert into the previously locked prefix works.
+    expect_exec(&mut setup, "INSERT INTO t VALUES (5, 10, 500);", 1);
+    expect_query(
+        &mut setup,
+        "SELECT id FROM t ORDER BY id;",
+        &["1", "2", "4", "5"],
+    );
+}
