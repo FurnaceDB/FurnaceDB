@@ -13,7 +13,7 @@
 use furnacedb_kv as kv;
 
 use crate::error::{Error, Result};
-use crate::repl_core::{is_reserved_key, NodeId};
+use crate::repl_core::{is_reserved_key, store_ops_lock, NodeId};
 
 /// Reserved hint prefix: control-space keys are never user data, never
 /// migrated and never user-visible.
@@ -69,28 +69,14 @@ fn decode_hint(buf: &[u8]) -> Result<(u64, bool, &[u8])> {
     Ok((epoch, tombstone == 1, &buf[ENCODED_HINT_OVERHEAD..]))
 }
 
-fn put_one(store: &dyn kv::KvStore, key: &[u8], value: &[u8]) -> Result<()> {
-    store.apply(&[kv::Write {
-        key: key.to_vec(),
-        value: Some(value.to_vec()),
-    }])?;
-    Ok(())
-}
-
-fn del_one(store: &dyn kv::KvStore, key: &[u8]) -> Result<()> {
-    store.apply(&[kv::Write {
-        key: key.to_vec(),
-        value: None,
-    }])?;
-    Ok(())
-}
-
 /// Stashes one hint for `dest`: the value written to a fallback replica while
 /// `dest` was down (`None` records a delete, `Some(&[])` records a present
-/// empty value). It overwrites any earlier hint for the same key.
+/// empty value). It overwrites an earlier hint for the same key at the same or
+/// an older generation, but refuses to let a delayed older-epoch hint replace a
+/// newer one.
 ///
-/// Reserved keys, zero dest/epoch, a zero `max_per_dest`, and full stashes
-/// fail loudly.
+/// Reserved keys, zero dest/epoch, a zero `max_per_dest`, older epochs than an
+/// existing hint, corrupt existing hints, and full stashes fail loudly.
 pub fn stash_hint(
     stash: &dyn kv::KvStore,
     key: &[u8],
@@ -111,17 +97,27 @@ pub fn stash_hint(
     if max_per_dest == 0 {
         return Err(Error::BadLimit);
     }
+    let _guard = store_ops_lock();
     let prefix = hint_dest_prefix(dest);
     let existing = stash.scan(&prefix)?;
-    let already = existing.iter().any(|entry| {
+    let matching = existing.iter().find(|entry| {
         entry.key.len() == prefix.len() + key.len() && entry.key.get(prefix.len()..) == Some(key)
     });
-    if !already && existing.len() >= max_per_dest {
+    if let Some(entry) = matching {
+        let (existing_epoch, _, _) = decode_hint(&entry.value)?;
+        if epoch < existing_epoch {
+            return Err(Error::StaleEpoch);
+        }
+    } else if existing.len() >= max_per_dest {
         return Err(Error::HintsFull);
     }
     let key_bytes = hint_key(dest, key);
     let value_bytes = encode_hint(epoch, value);
-    put_one(stash, &key_bytes, &value_bytes)
+    stash.apply(&[kv::Write {
+        key: key_bytes,
+        value: Some(value_bytes),
+    }])?;
+    Ok(())
 }
 
 /// Number of stashed hints for `dest`.
@@ -129,6 +125,7 @@ pub fn hint_count(stash: &dyn kv::KvStore, dest: NodeId) -> Result<usize> {
     if dest == 0 {
         return Err(Error::BadNode);
     }
+    let _guard = store_ops_lock();
     let prefix = hint_dest_prefix(dest);
     Ok(stash.scan(&prefix)?.len())
 }
@@ -164,33 +161,48 @@ pub fn handback_hints(
     if limit == 0 {
         return Err(Error::BadLimit);
     }
+    let _guard = store_ops_lock();
     let prefix = hint_dest_prefix(dest);
     let all = stash.scan(&prefix)?;
     let mut stats = HandbackStats::default();
+    let mut dest_writes: Vec<kv::Write> = Vec::new();
     let mut applied_keys: Vec<Vec<u8>> = Vec::new();
     let n = limit.min(all.len());
+    // Decode and validate the entire selected prefix before touching either
+    // store, then apply destination changes atomically.
     for entry in &all[..n] {
         let Some(user_key) = entry.key.strip_prefix(prefix.as_slice()) else {
             return Err(Error::Corruption);
         };
+        if is_reserved_key(user_key) {
+            return Err(Error::ReservedKey);
+        }
         let (epoch, tombstone, value) = decode_hint(&entry.value)?;
         if epoch != expected_epoch {
             stats.stale += 1;
             continue;
         }
-        if tombstone {
-            del_one(dest_store, user_key)?;
-        } else {
-            put_one(dest_store, user_key, value)?;
-        }
+        dest_writes.push(kv::Write {
+            key: user_key.to_vec(),
+            value: if tombstone {
+                None
+            } else {
+                Some(value.to_vec())
+            },
+        });
         applied_keys.push(entry.key.clone());
         stats.applied += 1;
     }
-    let writes: Vec<kv::Write> = applied_keys
-        .into_iter()
-        .map(|key| kv::Write { key, value: None })
-        .collect();
-    stash.apply(&writes)?;
+    if !dest_writes.is_empty() {
+        dest_store.apply(&dest_writes)?;
+    }
+    if !applied_keys.is_empty() {
+        let writes: Vec<kv::Write> = applied_keys
+            .into_iter()
+            .map(|key| kv::Write { key, value: None })
+            .collect();
+        stash.apply(&writes)?;
+    }
     Ok(stats)
 }
 
@@ -200,9 +212,13 @@ pub fn discard_hints(stash: &dyn kv::KvStore, dest: NodeId) -> Result<usize> {
     if dest == 0 {
         return Err(Error::BadNode);
     }
+    let _guard = store_ops_lock();
     let prefix = hint_dest_prefix(dest);
     let all = stash.scan(&prefix)?;
     let count = all.len();
+    if all.is_empty() {
+        return Ok(0);
+    }
     let writes: Vec<kv::Write> = all
         .into_iter()
         .map(|entry| kv::Write {

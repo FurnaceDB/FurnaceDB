@@ -17,8 +17,8 @@ use furnacedb_kv as kv;
 
 use crate::error::{Error, Result};
 use crate::repl_core::{
-    apply_op, is_reserved_key, read_applied, read_epoch, read_local, replay, write_epoch, Journal,
-    NodeId, Op, Seq,
+    apply_op, catch_up, is_reserved_key, read_applied, read_epoch, read_local, replay, write_epoch,
+    Journal, NodeId, Op, Seq,
 };
 use crate::support::store_of;
 
@@ -97,8 +97,29 @@ impl PBCluster {
         self.dirs.insert(id, dirname.clone());
         match kv::DB::open(&dirname, kv::Options::for_tests()) {
             Ok(db) => {
-                self.dbs.insert(id, db);
-                Ok(())
+                let has_state = {
+                    let store = store_of(&db);
+                    match (read_applied(&store), read_epoch(&store)) {
+                        (Ok(applied), Ok(epoch)) => Ok(applied != 0 || epoch != 0),
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
+                };
+                match has_state {
+                    Ok(false) => {
+                        self.dbs.insert(id, db);
+                        Ok(())
+                    }
+                    Ok(true) => {
+                        let _ = db.close();
+                        self.dirs.remove(&id);
+                        Err(Error::UnsupportedReopen)
+                    }
+                    Err(err) => {
+                        let _ = db.close();
+                        self.dirs.remove(&id);
+                        Err(err)
+                    }
+                }
             }
             Err(err) => {
                 self.dirs.remove(&id);
@@ -144,26 +165,39 @@ impl PBCluster {
         read_applied(&store).unwrap_or(0)
     }
 
-    /// Live backup ids excluding the primary and down nodes, ascending.
-    fn live_backups(&self) -> Vec<NodeId> {
+    fn applied_index_checked(&self, id: NodeId) -> Result<Seq> {
+        let db = self.dbs.get(&id).ok_or(Error::UnknownNode)?;
+        let store = store_of(db);
+        read_applied(&store)
+    }
+
+    fn live_nodes(&self) -> Vec<NodeId> {
         let mut out = Vec::with_capacity(3);
         for id in 1..=3 as NodeId {
-            if self.primary != 0 && id == self.primary {
-                continue;
+            if !self.down.contains(&id) && self.dbs.contains_key(&id) {
+                out.push(id);
             }
-            if self.down.contains(&id) {
-                continue;
-            }
-            if !self.dbs.contains_key(&id) {
-                continue;
-            }
-            out.push(id);
         }
         out
     }
 
-    /// Policy gate checked before journaling: a refused write leaves no trace
-    /// anywhere.
+    /// Live backup ids excluding the primary and down nodes, ascending.
+    fn live_backups(&self) -> Vec<NodeId> {
+        self.live_nodes()
+            .into_iter()
+            .filter(|&id| self.primary == 0 || id != self.primary)
+            .collect()
+    }
+
+    fn need_acks(&self) -> usize {
+        match self.policy {
+            AckPolicy::All => 3,
+            AckPolicy::Majority => 2,
+        }
+    }
+
+    /// Policy gate checked before journaling: deterministic refusals leave no
+    /// trace anywhere.
     fn check_policy(&self) -> Result<NodeId> {
         let primary = self.live_primary();
         if primary == 0 {
@@ -171,35 +205,71 @@ impl PBCluster {
         }
         if self.policy == AckPolicy::All {
             for id in 1..=3 as NodeId {
-                if self.down.contains(&id) {
+                if self.down.contains(&id) || !self.dbs.contains_key(&id) {
                     return Err(Error::NodeDown);
                 }
+            }
+        } else {
+            let live = 1 + self.live_backups().len();
+            if live < self.need_acks() {
+                return Err(Error::NoQuorum);
             }
         }
         Ok(primary)
     }
 
-    fn replicate(&self, op: &Op, primary: NodeId) -> Result<()> {
-        let db = self.dbs.get(&primary).ok_or(Error::NoPrimary)?;
-        let store = store_of(db);
-        apply_op(&store, op)?;
-        let mut acked: usize = 1; // primary applied
-        for id in self.live_backups() {
-            let Some(db) = self.dbs.get(&id) else {
-                continue;
-            };
+    fn ensure_live_caught_up(&self) -> Result<()> {
+        for id in self.live_nodes() {
+            let db = self.dbs.get(&id).ok_or(Error::NodeDown)?;
             let store = store_of(db);
-            apply_op(&store, op)?;
-            acked += 1;
-        }
-        let need = match self.policy {
-            AckPolicy::All => 3,
-            AckPolicy::Majority => 2,
-        };
-        if acked < need {
-            return Err(Error::NoQuorum);
+            catch_up(&store, &self.journal)?;
         }
         Ok(())
+    }
+
+    fn quarantine(&mut self, id: NodeId) {
+        if let Some(db) = self.dbs.remove(&id) {
+            let _ = db.close();
+        }
+        self.down.insert(id);
+    }
+
+    fn replicate(&mut self, op: &Op, primary: NodeId) -> (usize, Result<()>) {
+        let primary_res = match self.dbs.get(&primary) {
+            Some(db) => {
+                let store = store_of(db);
+                apply_op(&store, op)
+            }
+            None => Err(Error::NoPrimary),
+        };
+        if let Err(err) = primary_res {
+            self.quarantine(primary);
+            return (0, Err(err));
+        }
+        let mut acked: usize = 1;
+        let mut first_err: Option<Error> = None;
+        for id in self.live_backups() {
+            let res = match self.dbs.get(&id) {
+                Some(db) => {
+                    let store = store_of(db);
+                    apply_op(&store, op)
+                }
+                None => continue,
+            };
+            match res {
+                Ok(()) => acked += 1,
+                Err(err) => {
+                    self.quarantine(id);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if acked < self.need_acks() {
+            return (acked, Err(first_err.unwrap_or(Error::NoQuorum)));
+        }
+        (acked, Ok(()))
     }
 
     /// Replicates a write: the primary applies first, then live backups in
@@ -209,8 +279,15 @@ impl PBCluster {
             return Err(Error::ReservedKey);
         }
         let primary = self.check_policy()?;
+        self.ensure_live_caught_up()?;
         let op = self.journal.append_set(key, value);
-        self.replicate(&op, primary)?;
+        let (applied, res) = self.replicate(&op, primary);
+        if let Err(err) = res {
+            if applied == 0 {
+                self.journal.pop_if_last(op.seq);
+            }
+            return Err(err);
+        }
         Ok(BackupReceipt {
             seq: op.seq,
             primary,
@@ -223,8 +300,15 @@ impl PBCluster {
             return Err(Error::ReservedKey);
         }
         let primary = self.check_policy()?;
+        self.ensure_live_caught_up()?;
         let op = self.journal.append_del(key);
-        self.replicate(&op, primary)?;
+        let (applied, res) = self.replicate(&op, primary);
+        if let Err(err) = res {
+            if applied == 0 {
+                self.journal.pop_if_last(op.seq);
+            }
+            return Err(err);
+        }
         Ok(BackupReceipt {
             seq: op.seq,
             primary,
@@ -234,6 +318,9 @@ impl PBCluster {
     /// Linearizable read from the live primary (stable-primary assumption).
     /// `Ok(None)` means absent; `Ok(Some(empty))` means present empty.
     pub fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if is_reserved_key(key) {
+            return Err(Error::ReservedKey);
+        }
         let primary = self.live_primary();
         if primary == 0 {
             return Err(Error::NoPrimary);
@@ -245,6 +332,9 @@ impl PBCluster {
 
     /// Possibly-stale read from any live node.
     pub fn read_stale(&self, id: NodeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if is_reserved_key(key) {
+            return Err(Error::ReservedKey);
+        }
         if self.down.contains(&id) {
             return Err(Error::UnknownNode);
         }
@@ -271,27 +361,35 @@ impl PBCluster {
     /// `new_epoch` must strictly exceed the journal's current generation,
     /// else [`Error::EpochRegression`].
     pub fn failover(&mut self, new_epoch: u64) -> Result<NodeId> {
-        self.journal.bump_epoch(new_epoch)?;
-        for id in 1..=3 as NodeId {
-            if self.down.contains(&id) {
-                continue;
-            }
-            let Some(db) = self.dbs.get(&id) else {
-                continue;
-            };
+        if new_epoch == 0 || new_epoch <= self.journal.epoch {
+            return Err(Error::EpochRegression);
+        }
+        let candidates: Vec<NodeId> = self.live_backups();
+        if candidates.is_empty() {
+            return Err(Error::NoCandidate);
+        }
+        let live = self.live_nodes();
+        // Preflight persisted epochs before mutating journal or stores.
+        for &id in &live {
+            let db = self.dbs.get(&id).ok_or(Error::UnknownNode)?;
             let store = store_of(db);
-            write_epoch(&store, new_epoch)?;
+            let stored = read_epoch(&store)?;
+            if stored > self.journal.epoch {
+                return Err(Error::EpochRegression);
+            }
+        }
+        // Catch every live node up to the journal tail before choosing a
+        // primary, so a lagging live replica cannot be promoted stale and
+        // replay never happens after the generation fence advances.
+        for &id in &live {
+            let db = self.dbs.get(&id).ok_or(Error::NoCandidate)?;
+            let store = store_of(db);
+            catch_up(&store, &self.journal)?;
         }
         let mut best: NodeId = 0;
         let mut best_applied: Seq = 0;
-        for id in 1..=3 as NodeId {
-            if self.primary != 0 && id == self.primary {
-                continue;
-            }
-            if self.down.contains(&id) || !self.dbs.contains_key(&id) {
-                continue;
-            }
-            let applied = self.applied_index(id);
+        for &id in &candidates {
+            let applied = self.applied_index_checked(id)?;
             if best == 0 || applied > best_applied {
                 best = id;
                 best_applied = applied;
@@ -299,6 +397,25 @@ impl PBCluster {
         }
         if best == 0 {
             return Err(Error::NoCandidate);
+        }
+        self.journal.bump_epoch(new_epoch)?;
+        let mut first_err: Option<Error> = None;
+        for &id in &live {
+            let res = match self.dbs.get(&id) {
+                Some(db) => {
+                    let store = store_of(db);
+                    write_epoch(&store, new_epoch)
+                }
+                None => Err(Error::UnknownNode),
+            };
+            if let Err(err) = res {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         self.primary = best;
         Ok(best)
@@ -335,7 +452,9 @@ impl PBCluster {
         if stored_epoch > self.journal.epoch {
             return Err(Error::EpochRegression);
         }
-        replay(&store, &self.journal, from)
+        replay(&store, &self.journal, from)?;
+        write_epoch(&store, self.journal.epoch)?;
+        Ok(())
     }
 }
 

@@ -17,8 +17,8 @@ use furnacedb_kv as kv;
 
 use crate::error::{Error, Result};
 use crate::repl_core::{
-    apply_op, is_reserved_key, read_applied, read_epoch, read_local, replay, write_epoch, Journal,
-    NodeId, Op, Seq,
+    apply_op, catch_up, is_reserved_key, read_applied, read_epoch, read_local, replay, write_epoch,
+    Journal, NodeId, Op, Seq,
 };
 use crate::support::store_of;
 
@@ -90,8 +90,29 @@ impl ChainCluster {
         self.dirs.insert(id, dirname.clone());
         match kv::DB::open(&dirname, kv::Options::for_tests()) {
             Ok(db) => {
-                self.dbs.insert(id, db);
-                Ok(())
+                let has_state = {
+                    let store = store_of(&db);
+                    match (read_applied(&store), read_epoch(&store)) {
+                        (Ok(applied), Ok(epoch)) => Ok(applied != 0 || epoch != 0),
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
+                };
+                match has_state {
+                    Ok(false) => {
+                        self.dbs.insert(id, db);
+                        Ok(())
+                    }
+                    Ok(true) => {
+                        let _ = db.close();
+                        self.dirs.remove(&id);
+                        Err(Error::UnsupportedReopen)
+                    }
+                    Err(err) => {
+                        let _ = db.close();
+                        self.dirs.remove(&id);
+                        Err(err)
+                    }
+                }
             }
             Err(err) => {
                 self.dirs.remove(&id);
@@ -152,11 +173,37 @@ impl ChainCluster {
         Ok(())
     }
 
-    fn propagate(&self, op: &Op) -> Result<()> {
+    fn ensure_all_caught_up(&self) -> Result<()> {
         for &id in &self.order {
             let db = self.dbs.get(&id).ok_or(Error::NodeDown)?;
             let store = store_of(db);
-            apply_op(&store, op)?;
+            catch_up(&store, &self.journal)?;
+        }
+        Ok(())
+    }
+
+    fn quarantine(&mut self, id: NodeId) {
+        if let Some(db) = self.dbs.remove(&id) {
+            let _ = db.close();
+        }
+        self.down.insert(id);
+    }
+
+    fn propagate(&mut self, op: &Op, applied: &mut usize) -> Result<()> {
+        let order = self.order.clone();
+        for id in order {
+            let res = {
+                let db = self.dbs.get(&id).ok_or(Error::NodeDown)?;
+                let store = store_of(db);
+                apply_op(&store, op)
+            };
+            match res {
+                Ok(()) => *applied += 1,
+                Err(err) => {
+                    self.quarantine(id);
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -167,8 +214,15 @@ impl ChainCluster {
             return Err(Error::ReservedKey);
         }
         self.check_live()?;
+        self.ensure_all_caught_up()?;
         let op = self.journal.append_set(key, value);
-        self.propagate(&op)?;
+        let mut applied = 0usize;
+        if let Err(err) = self.propagate(&op, &mut applied) {
+            if applied == 0 {
+                self.journal.pop_if_last(op.seq);
+            }
+            return Err(err);
+        }
         Ok(ChainReceipt {
             seq: op.seq,
             tail: self.tail(),
@@ -181,8 +235,15 @@ impl ChainCluster {
             return Err(Error::ReservedKey);
         }
         self.check_live()?;
+        self.ensure_all_caught_up()?;
         let op = self.journal.append_del(key);
-        self.propagate(&op)?;
+        let mut applied = 0usize;
+        if let Err(err) = self.propagate(&op, &mut applied) {
+            if applied == 0 {
+                self.journal.pop_if_last(op.seq);
+            }
+            return Err(err);
+        }
         Ok(ChainReceipt {
             seq: op.seq,
             tail: self.tail(),
@@ -192,6 +253,9 @@ impl ChainCluster {
     /// Linearizable read from the tail (sees every acked write).
     /// `Ok(None)` means absent; `Ok(Some(empty))` means present empty.
     pub fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if is_reserved_key(key) {
+            return Err(Error::ReservedKey);
+        }
         let tail = self.tail();
         if tail == 0 {
             return Err(Error::EmptyChain);
@@ -206,6 +270,9 @@ impl ChainCluster {
 
     /// Possibly-stale read from any live member.
     pub fn read_stale(&self, id: NodeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if is_reserved_key(key) {
+            return Err(Error::ReservedKey);
+        }
         if !self.is_member(id) {
             return Err(Error::UnknownNode);
         }
@@ -231,30 +298,47 @@ impl ChainCluster {
     /// `new_epoch` must strictly exceed the journal's current generation,
     /// else [`Error::EpochRegression`].
     pub fn reconfigure(&mut self, new_epoch: u64) -> Result<()> {
-        self.journal.bump_epoch(new_epoch)?;
-        let mut ids: Vec<NodeId> = self
-            .dbs
-            .keys()
-            .copied()
-            .filter(|id| !self.down.contains(id))
-            .collect();
-        ids.sort_unstable();
-        for id in ids {
-            let Some(db) = self.dbs.get(&id) else {
-                continue;
-            };
-            let store = store_of(db);
-            write_epoch(&store, new_epoch)?;
+        if new_epoch == 0 || new_epoch <= self.journal.epoch {
+            return Err(Error::EpochRegression);
         }
         let kept: Vec<NodeId> = self
             .order
             .iter()
             .copied()
-            .filter(|id| !self.down.contains(id))
+            .filter(|id| !self.down.contains(id) && self.dbs.contains_key(id))
             .collect();
-        self.order = kept;
-        if self.order.is_empty() {
+        if kept.is_empty() {
+            // No live members remain: clear the chain view but do not fence
+            // the generation or touch any node store.
+            self.order.clear();
             return Err(Error::EmptyChain);
+        }
+        // Catch retained members up under the old generation before fencing:
+        // replaying old-epoch ops onto a fenced node would fail StaleEpoch.
+        for &id in &kept {
+            let db = self.dbs.get(&id).ok_or(Error::NodeDown)?;
+            let store = store_of(db);
+            catch_up(&store, &self.journal)?;
+        }
+        self.journal.bump_epoch(new_epoch)?;
+        let mut first_err: Option<Error> = None;
+        for &id in &kept {
+            let res = match self.dbs.get(&id) {
+                Some(db) => {
+                    let store = store_of(db);
+                    write_epoch(&store, new_epoch)
+                }
+                None => Err(Error::NodeDown),
+            };
+            if let Err(err) = res {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        self.order = kept;
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -305,7 +389,9 @@ impl ChainCluster {
         if stored_epoch > self.journal.epoch {
             return Err(Error::EpochRegression);
         }
-        replay(&store, &self.journal, from)
+        replay(&store, &self.journal, from)?;
+        write_epoch(&store, self.journal.epoch)?;
+        Ok(())
     }
 }
 

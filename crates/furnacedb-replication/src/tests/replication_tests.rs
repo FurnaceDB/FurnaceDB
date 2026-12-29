@@ -32,6 +32,11 @@ fn test_replication_primary_writes_secondaries_converge() {
         }
         assert_eq!(r.role(id), Some(Role::Secondary));
     }
+    assert_eq!(r.read(b"\x00__repl__/x").unwrap_err(), Error::ReservedKey);
+    assert_eq!(
+        r.read_stale(p0, b"\x00__ring__/hint/x").unwrap_err(),
+        Error::ReservedKey
+    );
     let mut last: Index = 0;
     for i in 0..5 {
         let k = format!("rk{i:03}");
@@ -509,6 +514,8 @@ fn test_replication_status_math_and_unavailable() {
     assert_eq!(r.lag(4), None);
     assert_eq!(r.role(4), None);
     r.wait_synced(1, 7, 5).unwrap();
+    r.wait_synced(1, 7, 0).unwrap();
+    assert_eq!(r.wait_synced(1, 8, 0).unwrap_err(), Error::Timeout);
     assert_eq!(r.wait_synced(1, 8, 2).unwrap_err(), Error::Timeout);
     assert_eq!(r.wait_synced(4, 1, 5).unwrap_err(), Error::UnknownNode);
 
