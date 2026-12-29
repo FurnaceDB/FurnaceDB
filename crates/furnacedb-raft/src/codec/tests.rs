@@ -96,10 +96,28 @@ fn chunk_frames_reassemble_byte_exact() {
     let mut over = Assembler::new();
     let mut over_frame = vec![0u8; CHUNK_HEADER_LEN + 1];
     over_frame[0] = CHUNK_TAG;
-    over_frame[1] = 1;
-    over_frame[8] = 0x40; // total = 1<<30 + 1
+    over_frame[1..9].copy_from_slice(&(MAX_REASSEMBLY_BYTES + 1).to_le_bytes());
     assert_eq!(over.feed(&over_frame), Err(Error::Corruption));
     assert_eq!(chunk_encode(&[], 10), Err(Error::Corruption));
+}
+
+#[test]
+fn assembler_aborts_on_error_and_honors_limit() {
+    let data = vec![7u8; 100];
+    let frames = chunk_encode(&data, 30).unwrap();
+    let mut asm = Assembler::new();
+    assert!(asm.feed(&frames[0]).unwrap().is_none());
+    // A malformed frame mid-transfer aborts the in-progress state so a new
+    // transfer can start at offset 0 immediately.
+    assert_eq!(asm.feed(&[CHUNK_TAG]), Err(Error::Corruption));
+    assert!(asm.feed(&frames[0]).unwrap().is_none());
+    // Per-transfer limit rejects oversize total even below the global cap.
+    let mut limited = Assembler::new();
+    assert_eq!(
+        limited.feed_with_limit(&frames[0], 50),
+        Err(Error::Corruption)
+    );
+    assert!(limited.feed_with_limit(&frames[0], 100).unwrap().is_none());
 }
 
 #[test]

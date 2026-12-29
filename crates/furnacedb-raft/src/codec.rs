@@ -41,7 +41,7 @@ pub const CHUNK_BYTES: usize = 1 << 20;
 /// Fixed chunk header size: tag u8 + total u64 LE + offset u64 LE.
 pub const CHUNK_HEADER_LEN: usize = 1 + 8 + 8;
 /// Fail-closed cap on one reassembled transfer.
-pub const MAX_REASSEMBLY_BYTES: u64 = 1 << 30;
+pub const MAX_REASSEMBLY_BYTES: u64 = 256 << 20;
 
 /// Absurd append batch cap mirroring the Zig codec.
 const MAX_APPEND_ENTRIES_PER_MESSAGE: u64 = 1 << 20;
@@ -117,7 +117,13 @@ impl Assembler {
     /// [`Error::Corruption`]; in-progress violations abort the transfer so the
     /// sender retries the snapshot at Raft level.
     pub fn feed(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.feed_with_limit(frame, MAX_REASSEMBLY_BYTES)
+    }
+
+    /// Like [`Assembler::feed`] but with an explicit reassembly byte cap.
+    pub fn feed_with_limit(&mut self, frame: &[u8], max_total: u64) -> Result<Option<Vec<u8>>> {
         if frame.len() < CHUNK_HEADER_LEN + 1 || frame[0] != CHUNK_TAG {
+            self.abort();
             return Err(Error::Corruption);
         }
         let total = u64::from_le_bytes([
@@ -127,12 +133,13 @@ impl Assembler {
             frame[9], frame[10], frame[11], frame[12], frame[13], frame[14], frame[15], frame[16],
         ]);
         let payload = &frame[CHUNK_HEADER_LEN..];
-        if total == 0 || total > MAX_REASSEMBLY_BYTES {
+        if total == 0 || total > max_total || total > MAX_REASSEMBLY_BYTES {
             self.abort();
             return Err(Error::Corruption);
         }
         if !self.active {
             if offset != 0 {
+                self.abort();
                 return Err(Error::Corruption);
             }
             // Grow lazily as chunks arrive so a hostile header claiming a

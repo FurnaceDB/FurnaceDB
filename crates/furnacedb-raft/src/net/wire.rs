@@ -107,8 +107,17 @@ pub(super) fn read_frame(stream: &TcpStream) -> io::Result<Vec<u8>> {
             "raft: corruption",
         ));
     }
-    let mut out = vec![0u8; length];
-    read_exact(stream, &mut out)?;
+    // Grow the buffer only as bytes actually arrive so a peer that sends a
+    // large header then stalls cannot force an immediate multi-MiB allocation.
+    let mut out = Vec::with_capacity(length.min(64 * 1024));
+    let mut remaining = length;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(chunk.len());
+        read_exact(stream, &mut chunk[..n])?;
+        out.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
     Ok(out)
 }
 
@@ -288,6 +297,7 @@ pub(super) fn decode_client_response(
         let err = match f.body[0] {
             ERR_CODE_ABORT => ClientError::Abort,
             ERR_CODE_NOT_LEADER => ClientError::NotLeader,
+            ERR_CODE_INVALID => return Err(Error::RequestIdReused),
             _ => return Err(Error::Corruption),
         };
         return Ok(Response {

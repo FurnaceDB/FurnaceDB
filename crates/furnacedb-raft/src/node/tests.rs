@@ -105,6 +105,12 @@ fn node_open_config_validation() {
         ("snapshot retry zero", Box::new(|c| c.snapshot_retry_ms = 0)),
         ("dedup capacity zero", Box::new(|c| c.dedup_capacity = 0)),
         ("client timeout zero", Box::new(|c| c.client_timeout_ms = 0)),
+        ("max connections zero", Box::new(|c| c.max_connections = 0)),
+        ("max inbox zero", Box::new(|c| c.max_inbox_messages = 0)),
+        (
+            "max reassembly zero",
+            Box::new(|c| c.max_reassembly_bytes = 0),
+        ),
     ];
     for (name, mutate) in cases {
         let mut cfg = Config::default();
@@ -1185,6 +1191,16 @@ fn open_node_prefers_persisted_voters_over_args() {
         &[Voter::new(1, Vec::new()), Voter::new(3, Vec::new())],
     )
     .unwrap();
+    let entries: Vec<Entry> = (1..=3)
+        .map(|i| Entry {
+            index: i,
+            term: 1,
+            command: None,
+            conf: None,
+        })
+        .collect();
+    write_log_entries(store.as_ref(), &entries).unwrap();
+    save_commit(store.as_ref(), 3, 1).unwrap();
     let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
     let store_dyn: Arc<dyn KvStore> = store.clone();
     let mut node = Node::open(2, &[1, 3, 4], Config::for_tests(), fsm, store_dyn, 7, 0).unwrap();
@@ -1211,6 +1227,11 @@ fn leader_sends_snapshot_with_retry_backoff_and_advances_progress() {
         },
     )
     .unwrap();
+    save_commit(store.as_ref(), 10, 2).unwrap();
+    {
+        let seed_fsm = FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap();
+        seed_fsm.install_snapshot(&img).unwrap();
+    }
     let cfg = Config::for_tests();
     let (mut node, _fsm) = open_test_node(1, &[2], cfg.clone(), store.clone(), 1, 0).unwrap();
     assert_eq!(node.log.base_index, 10);
@@ -1843,4 +1864,123 @@ fn follower_aborts_forwarded_request_to_original_reply_to() {
     assert_eq!(r.id, 7);
     assert_eq!(r.response.kind, ResponseKind::Err);
     assert_eq!(r.response.err, ClientError::Abort);
+}
+
+#[test]
+fn node_open_validates_restored_indices_and_snapshot_voters() {
+    // voters_index beyond the recovered log tail is corruption.
+    let store = mem();
+    save_voters(store.as_ref(), 3, &[Voter::new(1, Vec::new())]).unwrap();
+    let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
+    let store_dyn: Arc<dyn KvStore> = store.clone();
+    assert_eq!(
+        Node::open(1, &[], Config::for_tests(), fsm, store_dyn, 1, 0).err(),
+        Some(Error::Corruption)
+    );
+
+    // A state machine applied past the persisted commit is corruption.
+    let store = mem();
+    {
+        let seed_fsm = FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap();
+        seed_fsm
+            .apply(&Entry {
+                index: 1,
+                term: 1,
+                command: None,
+                conf: None,
+            })
+            .unwrap();
+    }
+    let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
+    let store_dyn: Arc<dyn KvStore> = store.clone();
+    assert_eq!(
+        Node::open(1, &[], Config::for_tests(), fsm, store_dyn, 1, 0).err(),
+        Some(Error::Corruption)
+    );
+
+    // Commit index behind the snapshot base is corruption.
+    let store = mem();
+    let img = snapshot_image(2, &[(b"k", b"v")]);
+    save_snapshot(
+        store.as_ref(),
+        &PersistSnapshot {
+            last_index: 2,
+            last_term: 1,
+            data: img.clone(),
+            voters: vec![],
+            voters_index: 0,
+        },
+    )
+    .unwrap();
+    save_commit(store.as_ref(), 1, 1).unwrap();
+    {
+        let seed_fsm = FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap();
+        seed_fsm.install_snapshot(&img).unwrap();
+    }
+    let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
+    let store_dyn: Arc<dyn KvStore> = store.clone();
+    assert_eq!(
+        Node::open(1, &[], Config::for_tests(), fsm, store_dyn, 1, 0).err(),
+        Some(Error::Corruption)
+    );
+
+    // Snapshot-embedded voters are used when no voters key exists.
+    let store = mem();
+    let img = snapshot_image(2, &[(b"k", b"v")]);
+    let snap_voters = vec![Voter::new(1, b"a1".to_vec()), Voter::new(3, b"a3".to_vec())];
+    save_snapshot(
+        store.as_ref(),
+        &PersistSnapshot {
+            last_index: 2,
+            last_term: 1,
+            data: img.clone(),
+            voters: snap_voters.clone(),
+            voters_index: 2,
+        },
+    )
+    .unwrap();
+    save_commit(store.as_ref(), 2, 1).unwrap();
+    {
+        let seed_fsm = FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap();
+        seed_fsm.install_snapshot(&img).unwrap();
+    }
+    let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
+    let store_dyn: Arc<dyn KvStore> = store.clone();
+    let mut node = Node::open(2, &[1, 3], Config::for_tests(), fsm, store_dyn, 1, 0).unwrap();
+    assert_eq!(node.voters(), snap_voters);
+    assert_eq!(node.voters_index, 2);
+    assert!(!node.is_voter());
+    node.close();
+
+    // Same-index snapshot/voters disagreement fails closed.
+    let store = mem();
+    let img = snapshot_image(2, &[(b"k", b"v")]);
+    save_snapshot(
+        store.as_ref(),
+        &PersistSnapshot {
+            last_index: 2,
+            last_term: 1,
+            data: img.clone(),
+            voters: vec![Voter::new(1, Vec::new()), Voter::new(3, Vec::new())],
+            voters_index: 2,
+        },
+    )
+    .unwrap();
+    save_voters(
+        store.as_ref(),
+        2,
+        &[Voter::new(1, Vec::new()), Voter::new(4, Vec::new())],
+    )
+    .unwrap();
+    save_commit(store.as_ref(), 2, 1).unwrap();
+    {
+        let seed_fsm = FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap();
+        seed_fsm.install_snapshot(&img).unwrap();
+    }
+    let fsm = Arc::new(FurnaceStateMachine::new(store.clone() as Arc<dyn KvStore>).unwrap());
+    let store_dyn: Arc<dyn KvStore> = store.clone();
+    assert_eq!(
+        Node::open(1, &[], Config::for_tests(), fsm, store_dyn, 1, 0).err(),
+        Some(Error::Corruption)
+    );
 }

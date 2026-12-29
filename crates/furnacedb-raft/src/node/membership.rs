@@ -127,18 +127,58 @@ impl Node {
         if self.unapplied_conf()?.is_some() {
             return Err(Error::ConfChangeInFlight);
         }
+        match self.dedup_begin(id)? {
+            DedupOutcome::Fresh => {}
+            DedupOutcome::InFlight => return Err(Error::RequestInFlight),
+            DedupOutcome::Done(r) => match r.kind {
+                ResponseKind::Write => {
+                    let idx = if r.data.len() >= 8 {
+                        let mut arr = [0u8; 8];
+                        arr.copy_from_slice(&r.data[..8]);
+                        Index::from_le_bytes(arr)
+                    } else {
+                        0
+                    };
+                    self.respond(reply_to, id, r);
+                    return Ok(idx);
+                }
+                ResponseKind::Err => {
+                    let err = r.err;
+                    self.respond(reply_to, id, r);
+                    return Err(match err {
+                        ClientError::Abort => Error::Aborted,
+                        ClientError::NotLeader => Error::NotLeader,
+                    });
+                }
+                ResponseKind::Read | ResponseKind::Status => {
+                    return Err(Error::RequestIdReused);
+                }
+            },
+        }
         let cf = ConfChange {
             op,
             node,
             addr: addr.to_vec(),
         };
-        let idx = self.append_conf_entry(cf)?;
+        let idx = match self.append_conf_entry(cf) {
+            Ok(idx) => idx,
+            Err(e) => {
+                self.dedup_cancel(id);
+                return Err(e);
+            }
+        };
         if let RoleState::Leader(l) = &mut self.role {
             l.pending_writes.insert(idx, PendingWrite { reply_to, id });
         }
         // May apply synchronously (already-quorate): if this change removed
         // us, apply_conf_change stepped down and aborted other pending work.
-        self.advance_commit()?;
+        if let Err(e) = self.advance_commit() {
+            if let RoleState::Leader(l) = &mut self.role {
+                l.pending_writes.remove(&idx);
+            }
+            self.dedup_cancel(id);
+            return Err(e);
+        }
         Ok(idx)
     }
 

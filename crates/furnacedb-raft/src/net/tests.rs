@@ -321,6 +321,7 @@ fn net_conf_change_adds_voter_over_the_wire() {
     let got = c.read_local(4, &encode_get(b"mk2")).unwrap();
     assert_eq!(net_decode_found(&got).as_deref(), Some(&b"mv2"[..]));
     c.kill(4).unwrap();
+    assert_eq!(c.join_node(4, &voters).err(), Some(Error::AlreadyUp));
     c.restart(4).unwrap();
     c.run_until_leader(30000).unwrap();
     assert!(node_is_voter(&c, 4), "membership did not survive restart");
@@ -528,4 +529,64 @@ fn net_cluster_state_persists_across_close_and_reopen() {
     c2.run_until_leader(30000).unwrap();
     let got = read_on_leader_with_retry(&c2, &encode_get(b"netpersist"), 30000);
     assert_eq!(net_decode_found(&got).as_deref(), Some(&b"ondisk"[..]));
+}
+
+#[test]
+fn client_invalid_response_surfaces_request_id_reused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut lb = [0u8; 4];
+        stream.read_exact(&mut lb).unwrap();
+        let len = u32::from_le_bytes(lb) as usize;
+        let mut req = vec![0u8; len];
+        stream.read_exact(&mut req).unwrap();
+        let id = u64::from_le_bytes(req[1..9].try_into().unwrap());
+        let frame = client_response_frame(id, 1, &[ERR_CODE_INVALID]).unwrap();
+        stream
+            .write_all(&(frame.len() as u32).to_le_bytes())
+            .unwrap();
+        stream.write_all(&frame).unwrap();
+    });
+    let mut c = Client::open(addr, 7).unwrap();
+    assert_eq!(
+        c.request(ClientKind::Status, &[], 3),
+        Err(Error::RequestIdReused)
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn net_membership_sync_updates_existing_peer_addr_and_drops_removed() {
+    let dir = TempDir::new("netsync");
+    let mut addrs = HashMap::new();
+    addrs.insert(1u64, "127.0.0.1:41001".to_string());
+    addrs.insert(3u64, "127.0.0.1:41003".to_string());
+    let mut node = open_net_node(
+        2,
+        dir.path().join("n2"),
+        0,
+        0,
+        &addrs,
+        net_test_config(),
+        77,
+    )
+    .unwrap();
+    // Same voter set index but changed address must replace the peer.
+    node.node_mut()
+        .voter_addrs
+        .insert(1, b"127.0.0.1:42001".to_vec());
+    node.sync_membership().unwrap();
+    {
+        let peers = read_lock(&node.shared.peers);
+        assert_eq!(peers.get(&1).unwrap().addr, "127.0.0.1:42001");
+        assert!(peers.contains_key(&3));
+    }
+    // Removing a voter drops its peer transport.
+    node.node_mut().voter_addrs.remove(&1);
+    node.sync_membership().unwrap();
+    assert!(!node.has_peer(1));
+    assert!(node.has_peer(3));
+    node.close();
 }
