@@ -1,0 +1,635 @@
+//! Transaction lock manager: modes, compatibility, FIFO wait queues and
+//! deadlock detection.
+//!
+//! The lock manager is pure in-memory state owned by `DbInner`; `DB` provides
+//! the owning mutex and `Condvar` used by blocking acquisitions. Lock lifetime
+//! is transaction-scoped: all locks held by a transaction are released when it
+//! commits, rolls back or is dropped.
+//!
+//! 对应 Go: 锁管理语义扩展（行锁/表锁/意向锁统一模型）；对应 Zig:
+//! `src/kv/txn_lock.zig` 的设计扩展。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
+
+/// Lock modes with SQL-style compatibility semantics.
+///
+/// | mode | meaning |
+/// |---|---|
+/// | `Shared` (S) | read lock |
+/// | `Update` (U) | read lock intending to upgrade to X |
+/// | `Exclusive` (X) | write lock |
+/// | `IntentionShared` (IS) | table-level intent to take S below |
+/// | `IntentionExclusive` (IX) | table-level intent to take X below |
+/// | `SharedIntentionExclusive` (SIX) | S + IX |
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LockMode {
+    Shared,
+    Update,
+    Exclusive,
+    IntentionShared,
+    IntentionExclusive,
+    SharedIntentionExclusive,
+}
+
+impl LockMode {
+    /// True when two modes may be held by different live transactions.
+    pub fn compatible(self, other: LockMode) -> bool {
+        use LockMode::*;
+        matches!(
+            (self, other),
+            (Shared, Shared)
+                | (Shared, Update)
+                | (Shared, IntentionShared)
+                | (Update, Shared)
+                | (Update, IntentionShared)
+                | (IntentionShared, Shared)
+                | (IntentionShared, Update)
+                | (IntentionShared, IntentionShared)
+                | (IntentionShared, IntentionExclusive)
+                | (IntentionShared, SharedIntentionExclusive)
+                | (IntentionExclusive, IntentionShared)
+                | (IntentionExclusive, IntentionExclusive)
+                | (SharedIntentionExclusive, IntentionShared)
+        )
+    }
+
+    /// True when the two modes cannot coexist on the same resource.
+    pub fn conflicts_with(self, other: LockMode) -> bool {
+        !self.compatible(other)
+    }
+
+    /// Combine an already-held mode with a newly requested mode for the same
+    /// owner. The result is the weakest mode that covers both requests.
+    pub fn combine(self, other: LockMode) -> LockMode {
+        fn parts(mode: LockMode) -> (bool, bool, bool, bool, bool) {
+            // (IS, IX, S, U, X)
+            match mode {
+                LockMode::IntentionShared => (true, false, false, false, false),
+                LockMode::IntentionExclusive => (false, true, false, false, false),
+                LockMode::Shared => (true, false, true, false, false),
+                LockMode::Update => (true, false, true, true, false),
+                LockMode::SharedIntentionExclusive => (true, true, true, false, false),
+                LockMode::Exclusive => (false, false, false, false, true),
+            }
+        }
+        let (is_a, ix_a, s_a, u_a, x_a) = parts(self);
+        let (is_b, ix_b, s_b, u_b, x_b) = parts(other);
+        let (is, ix, s, u, x) = (
+            is_a || is_b,
+            ix_a || ix_b,
+            s_a || s_b,
+            u_a || u_b,
+            x_a || x_b,
+        );
+        if x {
+            LockMode::Exclusive
+        } else if u {
+            LockMode::Update
+        } else if s && ix {
+            LockMode::SharedIntentionExclusive
+        } else if s {
+            LockMode::Shared
+        } else if ix {
+            LockMode::IntentionExclusive
+        } else if is {
+            LockMode::IntentionShared
+        } else {
+            // Should be unreachable for non-empty combinations; keep a safe
+            // fallback in case a future mode is added.
+            LockMode::Shared
+        }
+    }
+
+    /// True when holding `self` already satisfies a request for `wanted`.
+    pub fn covers(self, wanted: LockMode) -> bool {
+        self.combine(wanted) == self
+    }
+}
+
+/// Resource hierarchy keys. Using explicit namespaces avoids collisions
+/// between row keys, table names and catalog metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LockResource {
+    Row(Vec<u8>),
+    Table(Vec<u8>),
+    Metadata(Vec<u8>),
+}
+
+impl LockResource {
+    /// Row-resource key for a raw KV key (used by SQL row key / `FOR UPDATE`).
+    pub fn row(key: impl Into<Vec<u8>>) -> Self {
+        LockResource::Row(key.into())
+    }
+
+    /// Table-resource key for a table name.
+    pub fn table(table: impl Into<Vec<u8>>) -> Self {
+        LockResource::Table(table.into())
+    }
+
+    /// Catalog/metadata-resource key for a metadata object name.
+    pub fn metadata(name: impl Into<Vec<u8>>) -> Self {
+        LockResource::Metadata(name.into())
+    }
+}
+
+/// Wait policy for acquiring a lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LockWait {
+    /// Fail immediately with `LockConflict` if the lock cannot be granted.
+    #[default]
+    NoWait,
+    /// Wait up to the duration, then fail with `LockTimeout`.
+    Timeout(Duration),
+    /// Wait until granted, cancelled, deadlocked or the database closes.
+    Forever,
+}
+
+/// Result of a non-blocking lock attempt or deadlock check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockError {
+    /// Another live transaction holds an incompatible lock.
+    Conflict,
+    /// Waiting would create a cycle in the wait-for graph.
+    Deadlock,
+}
+
+/// Result of polling/deferring a waiting request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockPoll {
+    /// The lock is granted (or already held in a covering mode).
+    Acquired,
+    /// The request was queued and the caller should wait on the Condvar.
+    Waiting,
+    /// Granting this request would create a deadlock.
+    Deadlock,
+}
+
+/// Snapshot of lock manager gauges and counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockStats {
+    pub active_locks: usize,
+    pub waiting_transactions: usize,
+    pub waits: u64,
+    pub timeouts: u64,
+    pub deadlocks: u64,
+    pub upgrades: u64,
+    pub conflict_rejects: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Waiter {
+    txn: u64,
+    mode: LockMode,
+    _seq: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ResourceState {
+    holders: HashMap<u64, LockMode>,
+    waiters: VecDeque<Waiter>,
+}
+
+/// In-memory lock table with strict-FIFO wait queues and wait-for graph.
+#[derive(Clone, Debug, Default)]
+pub struct LockManager {
+    resources: HashMap<LockResource, ResourceState>,
+    /// Per-transaction reverse index of held locks.
+    grants: HashMap<u64, HashMap<LockResource, LockMode>>,
+    /// Wait-for graph: waiting txn -> transactions that block it (holders or
+    /// an earlier waiter in the FIFO queue).
+    wait_for: HashMap<u64, Vec<u64>>,
+    next_seq: u64,
+    waits: u64,
+    timeouts: u64,
+    deadlocks: u64,
+    upgrades: u64,
+    conflict_rejects: u64,
+}
+
+impl LockManager {
+    /// Create an empty lock manager.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Held mode for `txn` on `resource`, if any.
+    pub fn held_mode(&self, txn: u64, resource: &LockResource) -> Option<LockMode> {
+        self.grants.get(&txn).and_then(|m| m.get(resource).copied())
+    }
+
+    /// True when a holder other than `txn` has a mode incompatible with
+    /// `wanted` on `resource`.
+    pub fn conflicts_with_other(
+        &self,
+        resource: &LockResource,
+        txn: u64,
+        wanted: LockMode,
+    ) -> bool {
+        let Some(state) = self.resources.get(resource) else {
+            return false;
+        };
+        state
+            .holders
+            .iter()
+            .any(|(holder, mode)| *holder != txn && !wanted.compatible(*mode))
+    }
+
+    /// Try to acquire `mode` immediately. Existing reservations/waiters ahead
+    /// in the FIFO queue are respected for fairness.
+    pub fn try_acquire(
+        &mut self,
+        txn: u64,
+        resource: &LockResource,
+        mode: LockMode,
+    ) -> Result<(), LockError> {
+        if let Some(held) = self.held_mode(txn, resource) {
+            if held.covers(mode) {
+                return Ok(());
+            }
+        }
+        let holders_ok = match self.resources.get(resource) {
+            Some(state) => holders_compatible(&state.holders, txn, mode),
+            None => true,
+        };
+        let queue_busy = match self.resources.get(resource) {
+            Some(state) => state.waiters.iter().any(|w| w.txn != txn),
+            None => false,
+        };
+        if !holders_ok || queue_busy {
+            self.conflict_rejects += 1;
+            return Err(LockError::Conflict);
+        }
+        self.grant(txn, resource, mode);
+        Ok(())
+    }
+
+    /// Acquire `mode`, enqueueing the transaction if necessary and checking
+    /// the wait-for graph for deadlocks when a new wait is created.
+    pub fn begin_wait(&mut self, txn: u64, resource: &LockResource, mode: LockMode) -> LockPoll {
+        if let Some(held) = self.held_mode(txn, resource) {
+            if held.covers(mode) {
+                return LockPoll::Acquired;
+            }
+        }
+        let existing_pos = self
+            .resources
+            .get(resource)
+            .and_then(|s| s.waiters.iter().position(|w| w.txn == txn));
+        let holders_ok = match self.resources.get(resource) {
+            Some(state) => holders_compatible(&state.holders, txn, mode),
+            None => true,
+        };
+        let can_grant = match existing_pos {
+            Some(pos) => pos == 0 && holders_ok,
+            None => {
+                self.resources
+                    .get(resource)
+                    .is_none_or(|s| s.waiters.is_empty())
+                    && holders_ok
+            }
+        };
+        if can_grant {
+            if let Some(pos) = existing_pos {
+                if let Some(state) = self.resources.get_mut(resource) {
+                    state.waiters.remove(pos);
+                }
+            }
+            self.wait_for.remove(&txn);
+            self.grant(txn, resource, mode);
+            self.refresh_wait_for(resource);
+            return LockPoll::Acquired;
+        }
+
+        // A new waiter may create a cycle. Existing waiters are only woken to
+        // retry; they already passed this check when enqueued.
+        match existing_pos {
+            None => {
+                let blockers = self.blockers_for(resource, txn, mode, None);
+                if self.would_cycle(txn, &blockers) {
+                    self.deadlocks += 1;
+                    return LockPoll::Deadlock;
+                }
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.resources
+                    .entry(resource.clone())
+                    .or_default()
+                    .waiters
+                    .push_back(Waiter {
+                        txn,
+                        mode,
+                        _seq: seq,
+                    });
+                self.waits += 1;
+            }
+            Some(pos) => {
+                if let Some(state) = self.resources.get_mut(resource) {
+                    if let Some(w) = state.waiters.get_mut(pos) {
+                        w.mode = mode;
+                    }
+                }
+            }
+        }
+        self.refresh_wait_for(resource);
+        LockPoll::Waiting
+    }
+
+    /// Cancel a queued waiter (timeout, close, or caller abort). Returns true
+    /// when a waiter was removed.
+    pub fn cancel_wait(&mut self, txn: u64, resource: &LockResource) -> bool {
+        let mut removed = false;
+        if let Some(state) = self.resources.get_mut(resource) {
+            let before = state.waiters.len();
+            state.waiters.retain(|w| w.txn != txn);
+            removed = state.waiters.len() != before;
+        }
+        self.wait_for.remove(&txn);
+        if removed {
+            self.wake_ready(resource);
+            self.refresh_wait_for(resource);
+        }
+        removed
+    }
+
+    /// Record a waiter timeout for metrics (called after removing the waiter).
+    pub fn note_timeout(&mut self) {
+        self.timeouts += 1;
+    }
+
+    /// Release every lock held or awaited by `txn`. Returns true if anything
+    /// was released or dequeued.
+    pub fn release_all(&mut self, txn: u64) -> bool {
+        let mut changed = false;
+        let held_resources: Vec<LockResource> = self
+            .grants
+            .remove(&txn)
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default();
+        for res in held_resources {
+            if let Some(state) = self.resources.get_mut(&res) {
+                if state.holders.remove(&txn).is_some() {
+                    changed = true;
+                }
+            }
+            if self.wake_ready(&res) {
+                changed = true;
+            }
+            self.refresh_wait_for(&res);
+        }
+        // Cancellation also handles a txn that was waiting without holding
+        // anything, and stale waiters on resources from a failed acquire.
+        let mut affected: Vec<LockResource> = Vec::new();
+        for (res, state) in self.resources.iter_mut() {
+            let before = state.waiters.len();
+            state.waiters.retain(|w| w.txn != txn);
+            if state.waiters.len() != before {
+                changed = true;
+                affected.push(res.clone());
+            }
+        }
+        self.wait_for.remove(&txn);
+        for res in affected {
+            self.wake_ready(&res);
+            self.refresh_wait_for(&res);
+        }
+        self.resources
+            .retain(|_, state| !state.holders.is_empty() || !state.waiters.is_empty());
+        changed
+    }
+
+    /// Points-in-time lock table statistics.
+    pub fn stats(&self) -> LockStats {
+        LockStats {
+            active_locks: self.grants.values().map(|m| m.len()).sum(),
+            waiting_transactions: self.resources.values().map(|s| s.waiters.len()).sum(),
+            waits: self.waits,
+            timeouts: self.timeouts,
+            deadlocks: self.deadlocks,
+            upgrades: self.upgrades,
+            conflict_rejects: self.conflict_rejects,
+        }
+    }
+
+    /// Current wait-for edges for tests/diagnostics.
+    pub fn wait_for_edges(&self) -> HashMap<u64, Vec<u64>> {
+        self.wait_for.clone()
+    }
+
+    fn grant(&mut self, txn: u64, resource: &LockResource, mode: LockMode) {
+        let old = self.held_mode(txn, resource);
+        let combined = match old {
+            Some(prev) => prev.combine(mode),
+            None => mode,
+        };
+        if let Some(prev) = old {
+            if prev != combined {
+                self.upgrades += 1;
+            }
+        }
+        self.resources
+            .entry(resource.clone())
+            .or_default()
+            .holders
+            .insert(txn, combined);
+        self.grants
+            .entry(txn)
+            .or_default()
+            .insert(resource.clone(), combined);
+    }
+
+    fn blockers_for(
+        &self,
+        resource: &LockResource,
+        txn: u64,
+        mode: LockMode,
+        at_pos: Option<usize>,
+    ) -> Vec<u64> {
+        let Some(state) = self.resources.get(resource) else {
+            return Vec::new();
+        };
+        let mut blockers: Vec<u64> = state
+            .holders
+            .iter()
+            .filter(|(holder, held)| **holder != txn && !mode.compatible(**held))
+            .map(|(holder, _)| *holder)
+            .collect();
+        let predecessor = match at_pos {
+            Some(pos) => pos.checked_sub(1).and_then(|i| state.waiters.get(i)),
+            None => state.waiters.back(),
+        };
+        if let Some(prev) = predecessor {
+            if prev.txn != txn {
+                blockers.push(prev.txn);
+            }
+        }
+        blockers.sort_unstable();
+        blockers.dedup();
+        blockers
+    }
+
+    fn would_cycle(&self, start: u64, blockers: &[u64]) -> bool {
+        let mut stack: Vec<u64> = blockers.to_vec();
+        let mut seen: HashSet<u64> = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if current == start {
+                return true;
+            }
+            if !seen.insert(current) {
+                continue;
+            }
+            if let Some(next) = self.wait_for.get(&current) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    }
+
+    fn wake_ready(&mut self, resource: &LockResource) -> bool {
+        let mut progressed = false;
+        loop {
+            let front = self
+                .resources
+                .get(resource)
+                .and_then(|s| s.waiters.front().cloned());
+            let Some(front) = front else {
+                break;
+            };
+            let compatible = self
+                .resources
+                .get(resource)
+                .is_some_and(|s| holders_compatible(&s.holders, front.txn, front.mode));
+            if !compatible {
+                break;
+            }
+            if let Some(state) = self.resources.get_mut(resource) {
+                state.waiters.pop_front();
+            }
+            self.wait_for.remove(&front.txn);
+            self.grant(front.txn, resource, front.mode);
+            progressed = true;
+        }
+        if progressed {
+            self.refresh_wait_for(resource);
+        }
+        progressed
+    }
+
+    fn refresh_wait_for(&mut self, resource: &LockResource) {
+        let snapshot = self.resources.get(resource).cloned();
+        let Some(state) = snapshot else {
+            return;
+        };
+        for (pos, waiter) in state.waiters.iter().enumerate() {
+            let blockers = self.blockers_for(resource, waiter.txn, waiter.mode, Some(pos));
+            if blockers.is_empty() {
+                self.wait_for.remove(&waiter.txn);
+            } else {
+                self.wait_for.insert(waiter.txn, blockers);
+            }
+        }
+    }
+}
+
+fn holders_compatible(holders: &HashMap<u64, LockMode>, txn: u64, mode: LockMode) -> bool {
+    holders
+        .iter()
+        .all(|(holder, held)| *holder == txn || mode.compatible(*held))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_mode_compatibility_and_combination() {
+        use LockMode::*;
+        assert!(Shared.compatible(Shared));
+        assert!(Shared.compatible(Update));
+        assert!(!Shared.compatible(Exclusive));
+        assert!(IntentionShared.compatible(IntentionExclusive));
+        assert!(IntentionExclusive.compatible(IntentionExclusive));
+        assert!(!IntentionExclusive.compatible(Shared));
+        assert!(!SharedIntentionExclusive.compatible(IntentionExclusive));
+        assert!(!Exclusive.compatible(IntentionShared));
+        assert!(Exclusive.covers(Shared));
+        assert!(Exclusive.covers(IntentionExclusive));
+        assert!(Update.covers(Shared));
+        assert!(!Update.covers(Exclusive));
+        assert!(SharedIntentionExclusive.covers(Shared));
+        assert!(SharedIntentionExclusive.covers(IntentionExclusive));
+        assert_eq!(Shared.combine(IntentionExclusive), SharedIntentionExclusive);
+        assert_eq!(
+            IntentionShared.combine(IntentionExclusive),
+            IntentionExclusive
+        );
+        assert_eq!(Shared.combine(Exclusive), Exclusive);
+        assert_eq!(Update.combine(Shared), Update);
+    }
+
+    #[test]
+    fn lock_manager_shared_exclusive_and_upgrade() {
+        let mut lm = LockManager::new();
+        let row = LockResource::row(b"k");
+        lm.try_acquire(1, &row, LockMode::Shared).unwrap();
+        lm.try_acquire(2, &row, LockMode::Shared).unwrap();
+        assert_eq!(
+            lm.try_acquire(3, &row, LockMode::Exclusive),
+            Err(LockError::Conflict)
+        );
+        assert_eq!(lm.held_mode(1, &row), Some(LockMode::Shared));
+        // Upgrading while another S holder exists waits/fails.
+        assert_eq!(
+            lm.try_acquire(1, &row, LockMode::Exclusive),
+            Err(LockError::Conflict)
+        );
+        assert!(lm.release_all(2));
+        lm.try_acquire(1, &row, LockMode::Exclusive).unwrap();
+        assert_eq!(lm.held_mode(1, &row), Some(LockMode::Exclusive));
+        assert_eq!(lm.stats().active_locks, 1);
+        assert_eq!(lm.stats().upgrades, 1);
+        assert!(lm.release_all(1));
+        assert_eq!(lm.stats().active_locks, 0);
+    }
+
+    #[test]
+    fn lock_manager_wait_queue_and_deadlock_graph() {
+        let mut lm = LockManager::new();
+        let a = LockResource::row(b"a");
+        let b = LockResource::row(b"b");
+        lm.try_acquire(1, &a, LockMode::Exclusive).unwrap();
+        lm.try_acquire(2, &b, LockMode::Exclusive).unwrap();
+        assert_eq!(lm.begin_wait(2, &a, LockMode::Exclusive), LockPoll::Waiting);
+        // T1 waiting for b (held by T2) would create T1 -> T2 -> T1.
+        assert_eq!(
+            lm.begin_wait(1, &b, LockMode::Exclusive),
+            LockPoll::Deadlock
+        );
+        assert_eq!(lm.stats().deadlocks, 1);
+        assert!(lm.release_all(1));
+        assert_eq!(lm.held_mode(2, &a), Some(LockMode::Exclusive));
+        assert_eq!(lm.held_mode(2, &b), Some(LockMode::Exclusive));
+        assert_eq!(lm.stats().waiting_transactions, 0);
+    }
+
+    #[test]
+    fn lock_manager_fifo_fairness_and_timeout_cleanup() {
+        let mut lm = LockManager::new();
+        let r = LockResource::row(b"r");
+        lm.try_acquire(1, &r, LockMode::Exclusive).unwrap();
+        assert_eq!(lm.begin_wait(2, &r, LockMode::Exclusive), LockPoll::Waiting);
+        assert_eq!(lm.begin_wait(3, &r, LockMode::Shared), LockPoll::Waiting);
+        assert!(lm.release_all(1));
+        // T2 was first and gets X; T3 must wait behind it even though S
+        // would be compatible with the initial state.
+        assert_eq!(lm.held_mode(2, &r), Some(LockMode::Exclusive));
+        assert_eq!(lm.held_mode(3, &r), None);
+        assert!(lm.cancel_wait(3, &r));
+        lm.note_timeout();
+        assert!(lm.cancel_wait(2, &r) || lm.held_mode(2, &r).is_some());
+        assert!(lm.release_all(2));
+        assert_eq!(lm.stats().active_locks, 0);
+        assert_eq!(lm.stats().waiting_transactions, 0);
+        assert!(lm.stats().timeouts >= 1);
+    }
+}

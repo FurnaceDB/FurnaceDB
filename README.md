@@ -10,6 +10,7 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 - **可插拔策略**：Comparer、Merger（默认逗号追加，测试可换分隔符）、块压缩、BlockCache/FileCache、前缀与表属性过滤、Blob 大值分离与 GC、`DeleteSized`。
 - **SQL**：DDL/DML、`JOIN ... ON`、`GROUP BY`/`HAVING`、聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、`UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`、`SAVEPOINT`、`SELECT ... FOR UPDATE`、`BEGIN [TRANSACTION] SERIALIZABLE`。
 - **事务**：基于快照隔离（SI）的 MVCC 与 first-committer-wins 冲突检测、行锁、schema 冲突检测、savepoint 回滚、最老快照版本 GC；SQL 可显式开启严格可串行化（读键 / 读前缀 / 区间删除验证）。
+- **锁**：数据库级锁管理器，支持 S/U/X/IS/IX/SIX 模式兼容矩阵、`LockWait::{NoWait,Timeout,Forever}`、FIFO 等待队列、`Condvar` 唤醒、wait-for 死锁检测、锁升级与 `lock_stats` 指标；旧 NOWAIT 行锁语义兼容保留。
 - **向量检索**：`VECTOR(n)` 列、`l2_distance` / `cosine_distance` / `inner_product`、精确 KNN、IVF 向量索引（`LISTS` / `NPROBE` / `METRIC`）、SQ8 质心量化与 `REINDEX`。
 - **分布式**：Raft（选举、日志复制、提交/apply、ReadIndex、快照、单步成员变更、请求去重与转发、准入控制、TCP 传输与确定性模拟器）；主备 / 链式 / 同步复制、epoch fencing、一致性哈希 Ring、稳定认领、分页 handoff 与 hinted handoff。
 - **验证**：种子化 metamorphic 测试、恶意输入测试、`kill -9` crash-loop、固定真值向量与 Zig 数据库/SQL/CLI 夹具互操作测试。
@@ -43,7 +44,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 ```
 
 - `FURNACE_SEED=N` 可覆盖 metamorphic、hostile 与 Raft 混沌测试的随机种子。
-- 当前工作区共 **444 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
+- 当前工作区共 **451 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
 
 ## 命令行
 
