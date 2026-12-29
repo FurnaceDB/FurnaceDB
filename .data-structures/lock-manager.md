@@ -1,8 +1,8 @@
 # 锁管理器数据结构：锁模式表、等待队列与 wait-for 图
 
-> 一句话：`LockManager` 用一张以 `LockResource` 为键的哈希表保存每个资源的 holder 与 FIFO waiter 队列，另用 `grants` 反向索引支持按事务释放、用 `wait_for` 图保存阻塞关系，整体由 `DbInner` 的 `Mutex` 保护、`DB.lock_cv` 负责阻塞唤醒。
+> 一句话：`LockManager` 用一张以 `LockResource` 为键的哈希表保存每个资源的 holder 与 FIFO waiter 队列，另用 `grants` 反向索引支持按事务释放、用 `wait_for` 图保存阻塞关系，整体由 `DbInner` 的 `Mutex` 保护、`DB.lock_cv` 负责阻塞唤醒；事务簿记由 `TxnTracker` 统一收口。
 >
-> 源码锚点：`crates/furnacedb-kv/src/locks.rs`（`LockMode/LockResource/LockWait/LockError/LockPoll/LockStats/LockManager`）、`crates/furnacedb-kv/src/db.rs:DbInner.locks/DB.lock_cv/DB::acquire_resource_lock`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode`。符号名为准。
+> 源码锚点：`crates/furnacedb-kv/src/locks.rs`（`LockMode/LockResource/LockWait/LockError/LockPoll/LockStats/LockManager`）、`crates/furnacedb-kv/src/db/txn.rs:TxnTracker/DB::acquire_resource_lock`、`crates/furnacedb-kv/src/db.rs:DB.lock_cv`、`crates/furnacedb-txn/src/lib.rs:Txn::lock_mode`。符号名为准。
 
 ## 1 生活比喻
 
@@ -30,9 +30,13 @@ DB {
   lock_cv: Arc<Condvar>,              // 等待/唤醒锁请求
 }
 DbInner {
-  locks: LockManager,
-  active_txns: Vec<ActiveTxn>,        // 事务注册/快照水位
+  txns: TxnTracker,                   // 事务簿记统一入口（db/txn.rs）
   ...
+}
+TxnTracker {
+  locks: LockManager,                 // 行/表/范围/元数据锁
+  active: Vec<ActiveTxn>,             // 活跃事务与 begin_seq 水位
+  recent_writes / pending_unique / last_range_seq ...
 }
 LockManager {
   resources: HashMap<LockResource, ResourceState>,
@@ -85,6 +89,7 @@ commit/rollback/abort:
 - **`84e7d5c` SQL 锁子句**：`FOR SHARE/UPDATE` 接入 S/X 与等待策略，行锁升级 X。
 - **`8f91474` 表/元数据锁**：新增 `TableRow{table,key}` 与 `Table`/`Metadata` 层级、`LOCK TABLE`、DML 自动表 IX、DDL 表 X+Metadata X。
 - **`4bc87dc` 范围/间隙锁**：新增 `TableRange`、`Txn::lock_table_range/lock_table_prefix`、`conflicting_holders` 点↔范围/范围重叠冲突与索引前缀幻影阻止。
+- **`85366eb` KV 分层**：`DbInner.locks` 与活跃事务/近期写/唯一占位一起收拢到 `db/txn.rs:TxnTracker`；`DB::acquire_resource_lock` 的 `Condvar` 等待循环留在 `db/txn.rs`，`lock_manager` 仍是不懂数据库锁的纯状态机。
 
 ## 6 动手玩
 

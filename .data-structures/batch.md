@@ -1,6 +1,6 @@
 # 拼单小票与原子盖章：写批 Batch
 
-> 一句话：它是“多个读写打包成一次原子提交”的暂存单，像饭馆的拼单小票；Rust 源码在 `crates/furnacedb-kv/src/batch.rs`（`Batch/Op/RangeDelOp/RangeKeyOp`），提交入口在 `crates/furnacedb-kv/src/db.rs`（`DB::apply/DB::apply_with_options`），行号漂移，以符号名为准。
+> 一句话：它是“多个读写打包成一次原子提交”的暂存单，像饭馆的拼单小票；Rust 源码在 `crates/furnacedb-kv/src/batch.rs`（`Batch/Op/RangeDelOp/RangeKeyOp`），提交入口在 `crates/furnacedb-kv/src/db/write.rs`（`DB::apply/DB::apply_with_options/DB::apply_locked`），行号漂移，以符号名为准。
 
 ## 1 生活比喻
 
@@ -56,16 +56,16 @@ WAL 编码：
 - **链式 builder**（`batch.rs:Batch::set/delete/single_delete/delete_sized/merge/log_data/delete_range/range_key_set/range_key_unset/range_key_delete`）：只把操作 push 进 `ops/range_dels/range_keys`，此刻 `seq` 仍为 0；`DELETE_SIZED` 把 advisory 大小放进 `Op.extra`，编码时用 uvarint 写在 key 后面。
 - **编码与解码**（`batch.rs:Batch::encode/encoded_len/Batch::decode`、`decode_batch`）：先 `ops.len() as u32 LE` 再 `seq u64 LE`，逐点操作写 kind/key/value（墓碑只写 key，`DELETE_SIZED` 追加 `extra`），再依次写 `log_datas`、`range_dels`、`range_keys` 三段可选扩展；解码用 `checked_slice` 防越界，全部点操作先放进局部 `ops`，校验通过才赋给 `batch`，避免半截脏批；非法 kind、非法 range-key kind、超大计数直接返回 `Error::Corruption`（测试 `batch_hostile_u32_counts_fail_fast`）。
 - **批内自读**（`batch.rs:Batch::iter(&self, opts) -> Result<DbIterator>`）：非 indexed 返回 `Err(Error::NotIndexed)`；将每个点操作临时编码成 `key ++ trailer(seq=idx+1, kind)` 交给 eager 迭代器，且强制 `snapshot=Some(MAX_SEQUENCE_NUM)`，所以“后写覆盖先写”的语义与 `opts.snapshot` 无关；`get_in_batch` 反向扫 `ops` 取最新一条。
-- **提交单一漏斗**（`crates/furnacedb-kv/src/db.rs:DB::apply/apply_with_options/apply_locked`）：`DB` 是 `Arc<Mutex<DbInner>>` 的廉价克隆句柄，`apply` 默认 `WriteOptions { sync: true }`。`apply_locked` 先 `check_writable()`（只读库 `ReadOnly`、已关闭 `Closed`），空批直接 `Ok(())`；随后校验每个 `RangeKeyOp` 的 kind 与 `start < end`（否则 `EmptyRange`/`Corruption`），**在碰 WAL 之前**返回，避免坏区间污染日志（测试 `invalid_range_key_does_not_poison_wal`）。
-- **赋值与落盘顺序**：`base = last_seq.wrapping_add(1)`，`b.seq = base`，`new_last = last_seq + b.len()`；若未 `disable_wal`，先 `log.add_record(&b.encode())`，`wopts.sync` 时 `sync_wal_locked()`（`WalWriter::sync`），再把点操作按 `base + i` 写进 `MemTable::apply_batch`；区间墓碑从 `base + point_len` 开始逐条赋 seq 并写入 `RangeDelStore`，同时 `materialize_range_del` 对 `[start, end)` 内当前可见键物化点 `DEL`；区间键写入 `RangeKeyStore`。最后推进 `last_seq`、累计 metrics、`record_commit_locked`、`prune_recent_writes_locked`，并按 memtable 大小触发 `maybe_rotate_and_flush_locked`。
+- **提交单一漏斗**（`db/write.rs:DB::apply/apply_with_options` 与 `DbInner::apply_locked`）：`DB` 是 `Arc<Mutex<DbInner>>` 的廉价克隆句柄，`apply` 默认 `WriteOptions { sync: true }`。`apply_locked` 先 `check_writable()`（只读库 `ReadOnly`、已关闭 `Closed`），空批直接 `Ok(())`；随后校验每个 `RangeKeyOp` 的 kind 与 `start < end`（否则 `EmptyRange`/`Corruption`），**在碰 WAL 之前**返回，避免坏区间污染日志（测试 `invalid_range_key_does_not_poison_wal`）。
+- **赋值与落盘顺序**：`base = last_seq.wrapping_add(1)`，`b.seq = base`，`new_last = last_seq + b.len()`；若未 `disable_wal`，先 `log.add_record(&b.encode())`，`wopts.sync` 时 `sync_wal_locked()`（`WalWriter::sync`），再把点操作按 `base + i` 写进 `MemTable::apply_batch`；区间墓碑从 `base + point_len` 开始逐条赋 seq 并写入 `RangeDelStore`，同时 `materialize_range_del` 对 `[start, end)` 内当前可见键物化点 `DEL`；区间键写入 `RangeKeyStore`。最后推进 `last_seq`、累计 metrics，调用 `TxnTracker::record_commit` / `prune_recent_writes`，并按 memtable 大小触发 `maybe_rotate_and_flush_locked`。有区间操作时置 `keyspans_dirty = true`，flush 删除旧 WAL 前会先把区间侧车原子落稳（`db/keyspans.rs`）。
 - **并发与原子性**：整个检查—编码—WAL—memtable 更新都在同一把 `DbInner` 互斥锁内完成；`run` 把锁内入队的 `pending_events` 取出来，解锁后再同步派发回调，避免回调重入死锁。`DB::apply` 返回 `Result<(), furnacedb_kv::Error>`，失败时不会把半批写进 memtable。
-- **WAL 重放**（`db.rs:DB::open`）：逐条 `Batch::decode(payload)`，按 `b.seq`（为 0 则按已重放最大 seq 顺延）把点操作写进 `replay_mem`；区间墓碑收集进 `spans`，开库末尾按原 seq 调 `materialize_range_del` 补偿点删，区间键重新装入 `RangeKeyStore`；无法解码的 WAL 载荷被跳过，WAL 层 CRC 负责撕裂尾。`DB::open` 还恢复 `last_seq`、写回 manifest，并继续使用 `Batch` 作为唯一 WAL 记录格式。
+- **WAL 重放**（`db/open.rs:DB::open`）：逐条 `Batch::decode(payload)`，按 `b.seq`（为 0 则按已重放最大 seq 顺延）把点操作写进 `replay_mem`；区间墓碑收集进 `spans`，开库末尾按原 seq 调 `materialize_range_del` 补偿点删，区间键重新装入 `RangeKeyStore`；无法解码的 WAL 载荷被跳过，WAL 层 CRC 负责撕裂尾。`DB::open` 还恢复 `last_seq`、写回 manifest，并继续使用 `Batch` 作为唯一 WAL 记录格式。
 
 ## 5 在本仓库的演进
 
 - **原 Zig 阶段**：设计手记 `.commit/68f5aed-lsm-foundation.md` 记录首版把 `Batch`、WAL 编码、`DB.apply` 一起落地；`.commit/e4c6e03-delete-sized-caches.md` 记录补齐 `DeleteSized`、range、`logData`、indexed batch 自读；`.commit/f74f507-security-hardening.md` 记录 `Batch.decode` 收敛到 `checked_slice` 防回绕、以及 rangeDel 重启物化补偿。（这些 Zig 提交不在当前浅历史中，手记文件保留在 `.commit/`。）
 - **Rust 完整移植 `fbaf754`**：把原 Zig 版 Batch 模块重写为 `crates/furnacedb-kv/src/batch.rs`，以 `Result`/typed `Error` 取代错误码与手工 allocator，`Op/Batch` 全拥有 `Vec<u8>`，`iter` 返回 owned/RAII 的 `DbIterator`；同时把 `DB` 变成 `Arc<Mutex<DbInner>>` 的可克隆句柄，并在 `DB::open` 保留 Zig/Go 真值夹具互操作（`testdata/zigvec/batch.bin`、`zig_db_fixture_opens_and_reads`）。
-- **后续一致性强化的语义**：Go 回审修复（`fbaf754` 移植）的原子提交/空批语义由 Rust 继承；PR #1 的 Rust 补齐 `c2c5a15` 把懒迭代器和安全 SST reopen 接进 `DB::new_iter`/`TableReader::reopen`（见 `storage-seam.md`），Batch 本身格式不变。当前测试分布见 `crates/furnacedb-kv/src/batch.rs` 与 `db.rs` 的 `#[test]`，README 的统计只作快照参考。
+- **后续一致性强化的语义**：Go 回审修复（`fbaf754` 移植）的原子提交/空批语义由 Rust 继承；PR #1 的 Rust 补齐 `c2c5a15` 把懒迭代器和安全 SST reopen 接进 `DB::new_iter`/`TableReader::reopen`（见 `storage-seam.md`），Batch 本身格式不变。当前测试分布见 `crates/furnacedb-kv/src/batch.rs` 与 `db/tests.rs`，README 的统计只作快照参考。
 - 阅读设计动机可直接看 `.commit/fbaf754-rust-port.md`、`.commit/f74f507-security-hardening.md` 与 `.commit/68f5aed-lsm-foundation.md`。
 
 ## 6 动手玩

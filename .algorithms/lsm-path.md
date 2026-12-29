@@ -70,11 +70,11 @@ opts.validate() → 读 MANIFEST（缺失则按 create_if_missing 决定）
 
 ## 4 源码实现
 
-- `crates/furnacedb-kv/src/db.rs`：`DB { inner: Arc<Mutex<DbInner>> }` 是廉价可克隆、线程安全的句柄；`DbInner` 持有 `mem`、`immutables`、`version: Version`、`next_file`、`last_seq`、`wal_num`、`log: WalWriter`、`snapshots`、范围删除/范围键、`file_cache`、`block_cache`、`recent_writes`、活跃事务/锁/唯一索引预占等。`lock_inner` 对 poisoned mutex 取回内部值；`run`/`run_plain` 在持锁时把事件塞进 `pending_events`，解锁后再同步派发，避免监听回调重入死锁。
+- `crates/furnacedb-kv/src/db.rs`：`DB { inner: Arc<Mutex<DbInner>>, lock_cv: Arc<Condvar> }` 是廉价可克隆、线程安全的句柄；`db.rs` 保留类型/装配/调度，`DbInner` 持有 `mem`、`immutables`、`version: Version`、`next_file`、`last_seq`、`wal_num`、`log: WalWriter`、`snapshots`、范围删除/范围键、`file_cache`、`block_cache`、`txns: TxnTracker` 等，具体方法按职责分在 `src/db/{open,write,read,txn,keyspans,flush,compact,maintenance}.rs`（完整职责表见 [架构分层与职责边界](../docs/26-架构分层与职责边界.md) §2）。`TxnTracker`（`db/txn.rs`）统一持有活跃事务、`recent_writes`、`last_range_seq`、`pending_unique` 与 `LockManager`。`lock_inner` 对 poisoned mutex 取回内部值；`run`/`run_plain` 在持锁时把事件经 `db/events.rs` 塞进 `pending_events`，解锁后再同步派发，避免监听回调重入死锁。
 - 写入：`apply_locked` 先校验 `range_keys` 的 kind 与 `[start,end)` 非空（否则 `EmptyRange`/`Corruption`），`b.seq = base`，写 WAL；`sync` 失败会返回 `Error::Io`，此时尚未改 MemTable，调用方可决定重试。`MemTable::apply_batch` 把点操作按 `base + i` 写入；`range_dels` 逐个分配 `rseq`，`materialize_range_del` 用懒迭代器把区间内旧键写成 `DEL`，保证重启重放后不“复活”。
 - 读取：`get_at_locked` 从 MemTable、逆序 immutables、逆序 L0、再 L1..L6 收集 `Chain`。`fold_level_chain_locked` 对 blob handle 通过 `resolve_value_locked` 解析；遇到 `DEL/SINGLE_DEL/DELETE_SIZED` 立即终止；遇到 `SET` 作为 base 并调用 `opts.merger()`；`finish_found` 把 `None` 映射成 `Error::NotFound`。
 - 打开与生命周期：`DB::open` 校验配置、重建 `Version` 与序列号水位，重放日志；`close` 幂等，`dirty` 时依次 `sync_wal_locked`、`persist_manifest_locked`、`persist_keyspans_locked` 并暴露错误；`Snapshot` 用 RAII `Drop` 回调释放 pin；`DB::new_iter` 构造 detached 懒迭代器，构造时固定 `last_seq`（`IterOptions::snapshot: Option<SequenceNum>`，`None` 表示最新、`Some(0)` 表示空快照）。
-- `flush_immutables_locked` 把每个不可变表经 `TableBuilder::with_level` 编码成 SST，写盘、`fsync_path`、可选 `paranoid_checks` 回读校验，加入 L0 后删除对应 WAL；结束时调用 `maybe_auto_compact_locked`。
+- `flush_immutables_locked`（`db/flush.rs`）把每个不可变表经 `TableBuilder::with_level` 编码成 SST，写盘、`fsync_path`、可选 `paranoid_checks` 回读校验，加入 L0；删除对应 WAL 前先调用 `persist_keyspans_if_dirty_locked` 把 `RANGEDELS/RANGEKEYS` 侧车原子落稳（否则只存在于 WAL 的区间键会随 WAL 消失），最后调用 `maybe_auto_compact_locked`。
 - 协作模块：`memtable.rs:MemTable`（`SkipList`/`RBTree` 双后端）、`wal.rs:WalWriter`、`manifest.rs:Version::{encode_with_format,persist,load_version}`、`table_reader.rs:TableReader`、`lazy_iter.rs`/`iterator.rs`、`errors.rs:Error`。Rust 版所有值用 owned `Vec<u8>`，错误用 `Result<T>`，无手工 allocator/free。
 
 ## 5 在本仓库的演进
@@ -82,6 +82,7 @@ opts.validate() → 读 MANIFEST（缺失则按 create_if_missing 决定）
 - 历史 Zig 阶段：`68f5aed` 首提交一次摆出 WAL、MemTable、SSTable、manifest 与 CLI；`e4c6e03` 补 `DeleteSized`、区间压缩与缓存接线；`b7ec730` 加只读保护与 `checkLevels` 自检；`870ba01` 加表统计缓存、迭代器剪枝与增量 WAL 追加；`c64527f` 做按需块读；`723bf33` 并行子压缩；`014ab8d` 把合并语义收成可插拔 `Merger`。这些设计记录在 `../.commit/` 对应手记里。
 - Rust 完整移植 `fbaf754`（当前分支祖先）：删除 Zig 源码与构建脚本，建立 7 个 crate 的 Cargo workspace；`DB` 改成 `Arc<Mutex<DbInner>>`，`Snapshot` 用 `Drop` 自动释放，错误统一为 typed `Error` 枚举；保留 Zig/Go 字节兼容格式，带入 lazy `BlockIterator`/`MergeIter` 与流式 `FileRoller`。设计详见 `../.commit/fbaf754-rust-port.md`。
 - 后续修复 `c2c5a15`：补 PR #1 的 Rust 懒迭代器端到端 parity 测试，并修复旧 SST 被压缩删除后 `TableReader::reopen()` 在 Linux 走 `/proc/self/fd/<fd>` 重新打开独立句柄，否则快照迭代器克隆会 `NotFound`。
+- 架构分层 `85366eb`：`db.rs` 按职责拆为 `db/` 子模块，事务簿记收拢进 `TxnTracker`；同时修复侧车落盘顺序（flush 删 WAL 前）与 checkpoint 静默跳过缺失活 Blob 的问题。
 - 相邻稳定性修复：`6a0ad94` 稳定回环 TCP 墙钟测试；`807fb27` 修被移除 Raft 节点继续竞选以及 crash-loop 在 SIGKILL 后等待整个进程组退出。它们不改变 LSM 主路径语义，但让全工作区回归与崩溃断言可重复。
 
 ## 6 动手玩

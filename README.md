@@ -8,7 +8,7 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 
 - **存储内核**：内部键（`user ++ trailer(seq + kind)`）、MemTable（默认跳表，可切红黑树）、32 KiB 分块 CRC WAL、SSTable（前缀压缩、Bloom filter、块 CRC、Snappy/LZ4/Zstd 压缩、按需块读取）、7 层 Manifest、原子 Batch、eager/lazy 归并迭代器、快照、flush 与多策略 compaction（leveled / range / universal / FIFO、流式与并行子压缩）。
 - **可插拔策略**：Comparer、Merger（默认逗号追加，测试可换分隔符）、块压缩、BlockCache/FileCache、前缀与表属性过滤、Blob 大值分离与 GC、`DeleteSized`。
-- **SQL**：DDL/DML、`JOIN ... ON`、`GROUP BY`/`HAVING`、聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、`UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`、`SAVEPOINT`、`SELECT ... FOR UPDATE`、`BEGIN [TRANSACTION] SERIALIZABLE`。
+- **SQL**：DDL/DML、`JOIN ... ON`、`GROUP BY`/`HAVING`、聚合、`ORDER BY`/`LIMIT`/`OFFSET`、`DISTINCT`、`EXPLAIN [ANALYZE]`、`UNIQUE` 二级索引、`BEGIN`/`COMMIT`/`ROLLBACK`、`SAVEPOINT`、`SELECT ... FOR UPDATE`、`BEGIN [TRANSACTION] SERIALIZABLE`；解析/求值/别名替换有显式嵌套与展开上限（`Error::NestingTooDeep`）。
 - **事务**：基于快照隔离（SI）的 MVCC 与 first-committer-wins 冲突检测、行锁、schema 冲突检测、savepoint 回滚、最老快照版本 GC；SQL 可显式开启严格可串行化（读键 / 读前缀 / 区间删除验证）。
 - **锁**：数据库级锁管理器，支持 S/U/X/IS/IX/SIX 模式兼容矩阵、`LockWait::{NoWait,Timeout,Forever}`、FIFO 等待队列、`Condvar` 唤醒、wait-for 死锁检测、锁升级与 `lock_stats` 指标；旧 NOWAIT 行锁语义兼容保留。
 - **SQL 锁子句**：`SELECT ... FOR SHARE|UPDATE [NOWAIT | SKIP LOCKED | WAIT <ms> | WAIT FOREVER]`；共享锁可共存，写入自动升级 X，`SKIP LOCKED` 跳过被锁行，冲突/超时/死锁映射为 SQL 错误。
@@ -22,7 +22,7 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 
 | Crate | 职责 |
 |---|---|
-| `furnacedb-kv` | LSM 存储内核、WAL、SSTable、Manifest、Blob、迭代器、事务提交与冲突索引 |
+| `furnacedb-kv` | LSM 存储内核、WAL、SSTable、Manifest、Blob、迭代器、事务提交与冲突索引（`DB` 实现按职责拆在 `src/db/`） |
 | `furnacedb-vec` | 向量编码、距离度量、SQ8 量化与 IVF 索引算法 |
 | `furnacedb-txn` | 快照隔离事务与严格可串行化读集 |
 | `furnacedb-sql` | SQL 词法、语法、求值、执行、查询计划与目录/索引维护 |
@@ -47,7 +47,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 ```
 
 - `FURNACE_SEED=N` 可覆盖 metamorphic、hostile 与 Raft 混沌测试的随机种子。
-- 当前工作区共 **461 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
+- 当前工作区共 **470 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
 
 ## 命令行
 
@@ -128,6 +128,7 @@ COMMIT;               -- 读依赖被并发修改时返回 WriteConflict 并回�
 
 ## 文档
 
+- [架构分层与职责边界](docs/26-架构分层与职责边界.md)
 - [新人图解：数据结构与算法全景](docs/25-新人图解-数据结构与算法全景.md)
 - [算法地图](.algorithms/README.md) · [数据结构地图](.data-structures/README.md)
 - [文档索引](docs/README.md) · [设计手记索引](.commit/README.md)

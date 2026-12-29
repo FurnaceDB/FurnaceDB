@@ -2,14 +2,14 @@
 
 > 一句话：`Txn` 在 `BEGIN` 固定快照，把点写缓冲进草稿镜像与 batch，`COMMIT` 在单次 DB 锁内完成 first-committer-wins 校验并原子应用；SQL 可通过 `BEGIN [TRANSACTION] SERIALIZABLE` 显式登记读键/读前缀，在同一锁内做严格可串行化验证。
 >
-> 源码：`crates/furnacedb-txn/src/lib.rs`（`Txn` / `Error` / `Kv` / `Savepoint` / `SeenSchema`）、`crates/furnacedb-kv/src/db.rs`（`DB::commit_txn` / `commit_txn_locked` / `TxnCommitRequest` / `TxnSchemaCheck` / `ActiveTxn` / `PendingUnique` / `new_snapshot`）、SQL 接入 `crates/furnacedb-sql/src/{parse,exec,select}.rs`。符号名为准，行号会漂移。
+> 源码：`crates/furnacedb-txn/src/lib.rs`（`Txn` / `Error` / `Kv` / `Savepoint` / `SeenSchema`）、`crates/furnacedb-kv/src/db/{txn,read,write}.rs`（`DB::commit_txn` / `TxnTracker` / `commit_txn_locked` / `TxnCommitRequest` / `TxnSchemaCheck` / `ActiveTxn` / `PendingUnique` / `new_snapshot`）、SQL 接入 `crates/furnacedb-sql/src/{parse,exec,select}.rs`。符号名为准，行号会漂移。
 
 ## 1 生活比喻
 
 - **进门拍照**：`Txn::begin` 调 `DB::new_snapshot()` 固定 `begin_seq` 并 pin 住快照；之后别人提交的新版本在你的照片里看不见（可重复读）。
 - **草稿纸与覆盖层**：写操作先记进 `ops: Vec<PointOp>`（保留调用顺序，供 savepoint 截断）与 `mirror: HashMap<key, MirrorOp>`（把同 key 的 SET/DELETE/MERGE 折叠成当前可见效果）。读取时先看草稿，再叠加 `begin_seq` 快照，做到读己之写且提交前对外不可见。
 - **结账柜台**：`COMMIT` 时在**同一把 DB 锁**内核对：写集键是否被并发修改、有没有并发区间操作、读键/读前缀是否被修改、DDL 行前缀栅栏下有没有新写、观察到的 catalog 字节是否仍一致。冲突则整单 `WriteConflict` 回滚；全部通过则 `apply_locked` 原子落盘。
-- **占座牌与书签**：行锁（`SELECT ... FOR UPDATE` / `Txn::lock`）以 NOWAIT 方式占用行主键，提交/回滚/`Drop` 自动释放；UNIQUE 索引用 `pending_unique` 先占座，savepoint 回滚按游标撤回；`SAVEPOINT` 还记录 `ops` 长度与 `mirror` 深拷贝。
+- **占座牌与书签**：行锁（`SELECT ... FOR UPDATE` / `Txn::lock`）以 NOWAIT 方式占用行主键，提交/回滚/`Drop` 自动释放；UNIQUE 索引用 `TxnTracker.pending_unique` 先占座，savepoint 回滚按游标撤回；`SAVEPOINT` 还记录 `ops` 长度与 `mirror` 深拷贝。
 - **自动清理**：未提交事务被 `Drop` 或 `SQL::drop` 时执行 `abort_active`，注销事务、释放行锁/pending unique/快照并置 `RolledBack`。错误发生后事务被毒化，只有事务控制语句可恢复。
 
 ## 2 为什么需要它
@@ -45,10 +45,10 @@ Txn {
          begin_seq, batch, write_keys, read_keys, read_prefixes,
          fence_prefixes, schemas, check_range
        }
-       └─ DB::commit_txn(req) -> DbInner::commit_txn_locked(req)
-            1. write_keys 撞 recent_writes(seq > begin_seq)?       -> TxnConflict
-            2. check_range && last_range_seq > begin_seq?          -> TxnConflict
-            3. read_keys 撞 recent_writes(seq > begin_seq)?        -> TxnConflict
+       └─ DB::commit_txn(req) -> db/txn.rs:commit_txn_locked(req)
+            1. write_keys 撞 TxnTracker.recent_writes(seq > begin_seq)?       -> TxnConflict
+            2. check_range && TxnTracker.last_range_seq > begin_seq?          -> TxnConflict
+            3. read_keys 撞 TxnTracker.recent_writes(seq > begin_seq)?        -> TxnConflict
             4. read_prefixes ∪ fence_prefixes 前缀下有新写?        -> TxnConflict
             5. schemas 当前 catalog 字节 != 观测字节?              -> TxnConflict
             6. apply_locked(&mut batch, WriteOptions::default())
@@ -77,15 +77,15 @@ Txn {
 - **Schema 与依赖**（`Txn::note_schema/note_row_write/fence_rows/note_read_key/note_read_prefix`）：`note_schema` 保存每表首次观测的 `(catkey, committed_bytes: Option<Vec<u8>>)`；`fence_rows` 同时登记 `rows_written` 与 `row_fences`；`note_read_prefix` 登记扫描前缀（空前配合法）。`build_commit_request` 重建 `kv::Batch`，收集 `write_keys`（`mirror.keys()`）、`read_keys`、`read_prefixes`、`fence_prefixes`，为 `rows_written` 中每表查找 `schema_seen`（缺失返回 `SchemaUntracked`），并设置 `check_range = !write_keys.is_empty() || !read_keys.is_empty() || !read_prefixes.is_empty()`。
 - **Savepoint**（`Txn::savepoint/rollback_to/release_savepoint`）：`savepoint` 记录 `ops.len()` 与 `mirror.clone()`；`rollback_to` 截断 `ops`、恢复 `mirror`、调用 `db.truncate_unique_pending(self.id, batch_len)`；保存点保留可重复回滚。`schema_seen`、`rows_written`、`read_keys`、`read_prefixes`、`row_fences` 与行锁故意不撤回（fail-safe 超集）；SQL 层 `ROLLBACK TO` 会清 `txn_err` 并保留 `serializable` 标志。
 - **原子提交与校验**（`Txn::commit/build_commit_request/abort_active` + `DB::commit_txn/commit_txn_locked`）：`commit(mut self)` 消费事务，`build_commit_request` 失败则 `abort_active` 后返回。`commit_txn_locked` 在同一把 `Mutex<DbInner>` 锁内完成：
-  1. `write_keys` 逐键查 `recent_writes`，`seq > begin_seq` 即冲突；
-  2. `check_range` 且存在写键或读依赖时，检查 `last_range_seq > begin_seq`；
-  3. `read_keys` 逐键查 `recent_writes`；
-  4. `read_prefixes` 与 `fence_prefixes` 串联遍历 `recent_writes`，存在 `seq > begin_seq` 且 `key.starts_with(prefix)` 即冲突；
+  1. `write_keys` 逐键查 `TxnTracker.recent_writes`，`seq > begin_seq` 即冲突；
+  2. `check_range` 且存在写键或读依赖时，检查 `TxnTracker.last_range_seq > begin_seq`；
+  3. `read_keys` 逐键查 `TxnTracker.recent_writes`；
+  4. `read_prefixes` 与 `fence_prefixes` 串联遍历 `TxnTracker.recent_writes`，存在 `seq > begin_seq` 且 `key.starts_with(prefix)` 即冲突；
   5. `schemas` 用 `get_at_locked(&sc.key, last_seq)` 取当前值（`NotFound` 当不存在），与观测值比较（`Some` 精确字节含空，`None` 要求不存在），不等即冲突；
   6. 调用 `apply_locked(&mut req.batch, WriteOptions::default())`，WAL 与 memtable 在同一锁临界区应用。
   任一步冲突都会递增 `metrics.write_conflicts` 并返回 `kv::Error::TxnConflict`；`Txn::commit` 映射为 `WriteConflict` 并调用 `abort_active`。其他错误映射为 `Error::Kv`，同样回滚。
-- **冲突索引维护**（`record_commit_locked/prune_recent_writes_locked/unregister_txn`）：`record_commit_locked` 仅在活跃事务存在时记录点操作 `key -> base + i`，存在区间删除/区间键操作时把 `last_range_seq` 抬到该批末尾；`prune_recent_writes_locked` 以最老活跃事务 `begin_seq` 为地板保留 `seq > floor` 的条目；`unregister_txn` 移除活跃事务、清理行锁与 `pending_unique` 并触发裁剪。`DB::get_metrics` 的 `pinned_snapshots` 来自活跃快照数，`write_conflicts` 为累计冲突计数。
-- **SQL 接入**（`crates/furnacedb-sql/src/{parse,exec,select}.rs`）：`SQL { db, txn: Option<txn::Txn>, txn_err: Option<Error>, serializable: bool }`。`BEGIN` / `BEGIN TRANSACTION` 走默认 SI；`BEGIN [TRANSACTION] SERIALIZABLE` 映射为 `Stmt::BeginSerializable` 并设置 `serializable`。`s_get` / `s_scan` 仅在 `serializable && txn` 时先登记 `note_read_key` / `note_read_prefix`（含缺失键与空前缀）再读取。`exec`/`query` 普通语句错误调用 `poison` 记录首错，后续仅控制语句（`BEGIN`、`BEGIN SERIALIZABLE`、`COMMIT`、`ROLLBACK`、`ROLLBACK TO`）可恢复；`Sink::apply` 在事务内逐条 `set/delete` 到 `Txn`，否则组装 `kv::Batch` 调 `DB::apply`。`load_schema` 在事务内用 `db.get` 观测 catalog 并 `note_schema`；`INSERT/UPDATE/DELETE` 调 `note_row_write`；DROP/CREATE INDEX/REINDEX 调 `fence_rows`；向量质心读取调 `note_read_key`。`SELECT ... FOR UPDATE` 仅支持单表且无聚合/去重/连接，在 WHERE 后、LIMIT 前对行主键加锁。
+- **冲突索引维护**（`db/txn.rs:TxnTracker::{record_commit,prune_recent_writes,unregister}`）：`record_commit` 仅在活跃事务存在时记录点操作 `key -> base + i`，存在区间删除/区间键操作时把 `last_range_seq` 抬到该批末尾；`prune_recent_writes(last_seq)` 以最老活跃事务 `begin_seq` 为地板保留 `seq > floor` 的条目；`unregister` 移除活跃事务、清理行锁与 `pending_unique` 并触发裁剪。`DB::unregister_txn` 在释放 `DbInner` 锁后调用 `notify_all`；`DB::get_metrics` 的 `pinned_snapshots` 来自活跃快照数，`write_conflicts` 为累计冲突计数。
+- **SQL 接入**（`crates/furnacedb-sql/src/parse.rs`、`exec.rs` + `exec/session.rs`、`exec/{table,row,ddl,dml}.rs`、`select.rs` + `select/{plan,project,aggregate}.rs`）：`SQL { db, session: TxnSession }`，`TxnSession` 收口 `txn: Option<txn::Txn>`、`poison` 与 `serializable`，只有 `begin/commit/rollback/close/rollback_to` 迁移状态。`BEGIN` / `BEGIN TRANSACTION` 走默认 SI；`BEGIN [TRANSACTION] SERIALIZABLE` 映射为 `Stmt::BeginSerializable` 并设置 `serializable`。`s_get` / `s_scan` 仅在 `serializable && txn` 时先登记 `note_read_key` / `note_read_prefix`（含缺失键与空前缀）再读取。`exec`/`query` 普通语句错误调用 `poison` 记录首错，后续仅控制语句（`BEGIN`、`BEGIN SERIALIZABLE`、`COMMIT`、`ROLLBACK`、`ROLLBACK TO`）可恢复；`Sink::apply` 在事务内逐条 `set/delete` 到 `Txn`，否则组装 `kv::Batch` 调 `DB::apply`。`load_schema` 在事务内用 `db.get` 观测 catalog 并 `note_schema`；`INSERT/UPDATE/DELETE` 调 `note_row_write`；DROP/CREATE INDEX/REINDEX 调 `fence_rows`；向量质心读取调 `note_read_key`。`SELECT ... FOR UPDATE` 仅支持单表且无聚合/去重/连接，在 WHERE 后、LIMIT 前对行主键加锁。
 - **快照 GC**（`gc_group_with_snap` / `scan_compaction_survivors`）：compaction 读取当前快照，取最老三 `oldest = min`，对每个 user key 的版本链保留快照线以上与快照可见链（含 merge 链完整性），其下被遮蔽的历史版本才回收，避免长事务/快照迭代被压缩撕裂。
 
 ## 5 在本仓库的演进
@@ -93,6 +93,7 @@ Txn {
 - **Zig 版本**：`ab7f6f0` 建立快照事务与 SQL 控制语句（最初为 last-writer-wins）；`a355461` 加入 first-committer-wins、`recent_writes` / `last_range_seq`、oldest-snapshot GC 与冲突指标；`8b69c1e` 补齐行锁 NOWAIT、schema 冲突、`SeenSchema`、savepoint 与 poison；`9308f35` 加入 `pending_unique` 占座与游标截断；`9130462` 修复 prune 假冲突。
 - **Rust 完整移植 `fbaf754`**：重写 `Txn` 与 KV 事务段，使用 typed `Error` + `Result`、`Option<SequenceNum>` 快照、消费式 `commit(self)`/`rollback(self)` 与 `Drop` 自动回滚；`DB::commit_txn` 将全部冲突检查与 `apply_locked` 合并到单次锁内。测试覆盖 `txn_read_your_writes_invisible_until_commit`、`txn_write_write_conflict`、`txn_schema_conflict`、`txn_row_locks`、`txn_savepoints`、`txn_register_unique_pending_and_savepoint_truncation`、`txn_fence_rows_conflicts_on_prefix_writes`、`concurrent_commits_same_key_serialize_atomically` 及 SQL 侧 `txn_row_bearing_ddl_conflicts_with_concurrent_writes`、`vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids`。
 - **严格可串行化 `1474731`**：新增 `Stmt::BeginSerializable` / `SQL.serializable`、`Txn::note_read_prefix` / `read_prefixes`、`TxnCommitRequest.read_prefixes`；`commit_txn_locked` 把读前缀与行栅栏合并做前缀验证，并把读依赖纳入 `check_range`。详见 [严格可串行化算法](../.algorithms/strict-serializability.md) 与 [设计手记](../.commit/1474731-sql-strict-serializability.md)。
+- **KV 分层 `85366eb`**：活跃事务/近期写/范围水位/唯一占位/锁管理器统一收进 `DbInner.txns: TxnTracker`（`db/txn.rs`），`commit_txn_locked` 通过 tracker 查询冲突并保持单锁校验顺序不变；`unregister_txn` 走同一 `TxnTracker::unregister` 清理路径。
 - **相邻修复**：`c2c5a15` 为 `TableReader::reopen` 增加 Linux `/proc/self/fd` 回退与懒迭代器端到端 parity 测试，保证快照/事务 pin 住的迭代器在旧 SST 被压缩删除后仍可克隆读取；不改变事务状态机。
 
 ## 6 动手玩

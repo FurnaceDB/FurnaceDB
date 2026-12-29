@@ -16,7 +16,7 @@
 2. **原子批量应用**：`apply_batch` 把 `Batch` 的点操作按 `base_seq + i` 顺序插入，保证同一批次内每个操作都有确定 seq。
 3. **可切换索引后端**：默认 `MemtableBackend::SkipList`；`Options::memtable_backend` 可切 `MemtableBackend::RbTree`，通过同一组公开方法和统一迭代器保持契约一致。
 
-它不是跨层读取的终点：生产点查在 `db.rs:get_at_locked` 里拿 `MemTable::get_chain` 的结果继续向 immutables、L0…L6 折叠，直到某一层给出终结。MemTable 自己只负责“我这一层看到了什么”。
+它不是跨层读取的终点：生产点查在 `db/read.rs:get_at_locked` 里拿 `MemTable::get_chain` 的结果继续向 immutables、L0…L6 折叠，直到某一层给出终结。MemTable 自己只负责“我这一层看到了什么”。
 
 ## 3 长什么样
 
@@ -87,9 +87,9 @@ impl MemTable {
 
 - **构造与后端分派**：`MemTable::new` 按 `MemtableBackend` 只初始化对应容器（另一个为 `None`）；`count()`/`approx_size()`/`get_hit()`/`is_shadowed()`/`iterator()` 逐个 `match self.backend` 分派。与 Zig 原版 `Store` union 相比，Rust 版用枚举 + 两个 `Option` 字段，避免 `unsafe` union；`MemtableBackend` 定义在 `crates/furnacedb-kv/src/backend.rs`，派生 `Default = SkipList`。
 - **写入与墓碑**：`put` 在栈上分配 8 字节 trailer 数组拼出 `Vec<u8>` 编码键；对 `Kind::DEL | SINGLE_DEL | RANGE_DEL | DELETE_SIZED` 强制 `v = &[]`，其余 kind 存传入值。随后调后端 `put(&enc, v)`（内部会拥有拷贝），再 `track_seq` 更新 `min_seq/max_seq`，`entry_count += 1`。`set/delete/merge` 只是不同 kind 的薄封装；`delete` 传空值。
-- **批量应用**：`apply_batch(&Batch, base_seq)` 遍历 `b.ops`，第 `i` 个点操作用 `base_seq + i` 调 `put`，返回 `s` 作为下一个空闲 seq。range-del/range-key 不在这里展开——`db.rs:apply_locked` 用 `b.point_len()` 算出 range 段起始 seq，再写入 `RangeDelStore`/`RangeKeyStore`。
+- **批量应用**：`apply_batch(&Batch, base_seq)` 遍历 `b.ops`，第 `i` 个点操作用 `base_seq + i` 调 `put`，返回 `s` 作为下一个空闲 seq。range-del/range-key 不在这里展开——`db/write.rs:apply_locked` 用 `b.point_len()` 算出 range 段起始 seq，再写入 `RangeDelStore`/`RangeKeyStore`。
 - **`get_chain` 的循环与终止**：`cur_seq` 初始为 `snapshot`，`get_hit(key, cur_seq)` 返回该层可见的最新版本。遇到 `SET` 记录 `base`、`has_base = true`、`terminated = true` 并结束；`MERGE` 把值推入 `merges`（新→旧），若 `seq == 0` 结束否则 `cur_seq = seq - 1`；点墓碑设 `deleted/terminated` 并结束；其他 kind（含未知字节）收窄 `cur_seq` 后继续。循环上限 `1024 * 1024` 防止损坏数据造成死循环。收尾时若 `!terminated && merges.is_empty()` 返回 `Ok(None)`（本层无贡献），否则返回 `Ok(Some(chain))`——只有配料、未终结的链让调用方继续向更深层找。
-- **`get` 与 `is_shadowed`**：`get` 调 `get_chain`，`None` 或 `deleted` 都返回 `Err(Error::NotFound)`；有 `base` 时传 `Some(base)`、否则传 `None`，交给 `crate::merger::assemble_default(base, &merges)`，折叠结果 `None` 也转成 `NotFound`。`is_shadowed` 直接委托后端，合并操作数不能复活被 DEL 盖帽的键。注意 `get` 只是单层便捷函数，生产跨层读取由 `db.rs:fold_level_chain_locked` 用配置的 `Merger` 自己折叠，不走这里。
+- **`get` 与 `is_shadowed`**：`get` 调 `get_chain`，`None` 或 `deleted` 都返回 `Err(Error::NotFound)`；有 `base` 时传 `Some(base)`、否则传 `None`，交给 `crate::merger::assemble_default(base, &merges)`，折叠结果 `None` 也转成 `NotFound`。`is_shadowed` 直接委托后端，合并操作数不能复活被 DEL 盖帽的键。注意 `get` 只是单层便捷函数，生产跨层读取由 `db/read.rs:fold_level_chain_locked` 用配置的 `Merger` 自己折叠，不走这里。
 - **迭代器与所有权**：`MemTableIterator<'a>` 同时持有 `skip: Option<SkipListIterator<'a>>` 与 `rb: Option<RBTreeIterator<'a>>`，`valid/next/key/value` 按哪个为 `Some` 分派；它只读借用 `&MemTable`，不复制数据，生命周期内不能修改 MemTable。`MemTable` 自身没有内部可变性，线程安全由外层 `DB { inner: Arc<Mutex<DbInner>> }` 的互斥锁提供；`Drop` 自动释放两个后端。`get_chain` 返回的 `Chain` 拥有自己的 `Vec<u8>`，离开 MemTable 借用也有效。
 - **错误与不变式**：`put` 不返回 `Result`（内存索引不会出现可恢复 I/O 错误）；`get_chain` 当前实现总是返回 `Ok(...)`（`get_hit` 是 `Option`，坏内部键被后端保守当作未命中），签名使用 `Result<Option<Chain>>` 是为了与 `TableReader::get_chain` 及上层 `db.rs` 的 `?` 传播保持统一；`Ok(None)` 表示“本层没有可见版本”，不是错误。`min_seq` 初值 `MAX_SEQUENCE_NUM` 是哨兵，只有写入后才会更新；`max_seq=0` 对空表无意义。历史对照：Zig 原版 `MemTable.init` 带显式 allocator、`getChain` 返回借用 `Chain`；Rust 版去掉分配器参数，依靠所有权与 `Drop`，并把 `Chain` 变成 owned。
 
@@ -151,7 +151,7 @@ rm -rf /tmp/ds-mem
    <details><summary>答案</summary>`SET` 把值放入 `base`、置 `has_base=true` 与 `terminated=true` 后立即结束；点墓碑 `DEL/SINGLE_DEL/DELETE_SIZED` 置 `deleted=true/terminated=true` 并结束；`MERGE` 把值按新→旧压入 `merges`，若 `seq>0` 则令 `cur_seq = seq-1` 继续向旧版本找。</details>
 
 2. 如果整条可见链只有 `MERGE`、没有任何 `SET`/`DEL`，`get_chain` 返回什么？调用方要做什么？
-   <details><summary>答案</summary>返回 `Ok(Some(chain))` 且 `terminated=false`、`deleted=false`、`has_base=false`、`merges` 非空。调用方（如 `db.rs:fold_level_chain_locked`）必须把这一层的配料累积起来，继续向更旧的 immutable 或 SST 层找，直到某层给出 SET/DEL 或所有层找完，最后用配置的 `Merger::assemble` 折叠；若完全没有可见版本则返回 `Ok(None)`。</details>
+   <details><summary>答案</summary>返回 `Ok(Some(chain))` 且 `terminated=false`、`deleted=false`、`has_base=false`、`merges` 非空。调用方（如 `db/read.rs:fold_level_chain_locked`）必须把这一层的配料累积起来，继续向更旧的 immutable 或 SST 层找，直到某层给出 SET/DEL 或所有层找完，最后用配置的 `Merger::assemble` 折叠；若完全没有可见版本则返回 `Ok(None)`。</details>
 
 3. `count()`、`entry_count` 和 `approx_size()` 有什么区别？为什么两个后端的 `approx_size` 不能直接比？
    <details><summary>答案</summary>`count()` 读取底层索引的 `len`（版本节点数）；`entry_count` 是 `MemTable::put` 调用次数，遇到完全相同编码键替换时两者会分叉（正常写入 seq 唯一，不会触发替换）。`approx_size()` 是 `key + value + 节点结构体大小` 的估算，用于 flush 轮转判满，不是分配器真实字节数；跳表节点带 `[Option<usize>; 12]` 而红黑树节点带父/子/颜色，`SKIP_NODE_OVERHEAD` 与 `RB_NODE_OVERHEAD` 不同，只保证同量级，不能跨后端直接断言相等。</details>
@@ -159,7 +159,7 @@ rm -rf /tmp/ds-mem
 ## 8 误区与扩展
 
 - **误区 1：“`delete` 立刻把数据从内存里抹掉”** → 纠正：它只是插入一条 `DEL` kind 的空值内部键；旧版本还在，只是被墓碑遮蔽，物理清除要等 compaction 掉不再被快照需要的数据。
-- **误区 2：“`MemTable::get` 就是生产读路径”** → 纠正：`MemTable::get` 是单层便捷包装，固定用默认 merger；生产跨层读取由 `db.rs:get_at_locked` → `fold_level_chain_locked` 拿着 `get_chain` 的结果逐层累积，并用 `Options::merger_name` 解析出的 `Merger` 折叠，换用分号 merger 时结果会不同。
+- **误区 2：“`MemTable::get` 就是生产读路径”** → 纠正：`MemTable::get` 是单层便捷包装，固定用默认 merger；生产跨层读取由 `db/read.rs:get_at_locked` → `fold_level_chain_locked` 拿着 `get_chain` 的结果逐层累积，并用 `Options::merger_name` 解析出的 `Merger` 折叠，换用分号 merger 时结果会不同。
 - **误区 3：“`Chain` 的借用切片不能活过 MemTable”** → 纠正：Rust 版 `Chain` 拥有 `Vec<u8>` 数据，可以独立于 MemTable 存在；但 `MemTableIterator` 仍然借用 `&MemTable`，别在迭代期间尝试可变借用（编译器会拦住你）。
 - **误区 4：“换红黑树后端要迁移磁盘格式”** → 纠正：后端只是内存索引；flush 读的是 `MemTableIterator` 按内部键顺序吐出的条目，写出的 SSTable 与后端无关，重启后按 `Options::memtable_backend` 重建即可。
 - **下一步**：读 [跳表](skiplist.md) 与 [红黑树](rbtree.md) 对比底座 → [内部键](internal-key.md) 理解排序与 `Chain` → [合并迭代器](merging-iterator.md) 看读时折叠；扩展阅读 `../docs/02-跳表与内存表-小黑板.md`、`../docs/pluggable-merger.md`、`../.commit/014ab8d-pluggable-merger.md`、`../.commit/1626c68-rbtree-memtable-backend.md`。
