@@ -47,7 +47,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 ```
 
 - `FURNACE_SEED=N` 可覆盖 metamorphic、hostile 与 Raft 混沌测试的随机种子。
-- 当前工作区共 **483 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
+- 当前工作区共 **486 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
 
 ## 命令行
 
