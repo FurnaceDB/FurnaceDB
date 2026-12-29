@@ -58,3 +58,35 @@ fn parse_checks_arity_and_builds_defaults() {
         assert!(parse(&argv(bad)).is_err(), "args={bad:?}");
     }
 }
+
+#[test]
+fn serve_parses_default_address_and_optional_token() {
+    let args = |rest: &[&str]| -> Vec<String> {
+        let mut v = vec!["furnacedb".to_string(), "serve".to_string()];
+        v.extend(rest.iter().map(|s| s.to_string()));
+        v
+    };
+    let argv = args(&["/tmp/db"]);
+    let Command::Serve { dir, addr, token } = crate::command::parse(&argv).unwrap() else {
+        panic!("expected Serve");
+    };
+    assert_eq!(dir, "/tmp/db");
+    assert_eq!(addr.port(), 7070);
+    assert!(addr.ip().is_loopback());
+    assert!(token.is_none());
+
+    let argv = args(&["/tmp/db", "0.0.0.0:9000", "secret"]);
+    let Command::Serve { addr, token, .. } = crate::command::parse(&argv).unwrap() else {
+        panic!("expected Serve");
+    };
+    assert_eq!(addr.port(), 9000);
+    assert_eq!(token, Some("secret"));
+    assert!(matches!(
+        crate::command::parse(&args(&["/tmp/db", "not-an-addr"])),
+        Err(crate::CliError::Usage)
+    ));
+    assert!(matches!(
+        crate::command::parse(&args(&["/tmp/db", "127.0.0.1:1", "a", "b"])),
+        Err(crate::CliError::Usage)
+    ));
+}

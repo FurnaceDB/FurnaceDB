@@ -417,3 +417,44 @@ fn cli_vecbench_isolated_and_reusable() {
         .collect();
     assert!(leftovers.is_empty(), "leftover scratch dirs: {leftovers:?}");
 }
+
+#[test]
+fn cli_serve_exposes_kv_and_sql_over_tcp() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    use furnacedb_net::{Client, ClientConfig};
+
+    let tmp = TempDir::new("serve");
+    let dir = tmp.join("db");
+    let d = dir.to_str().unwrap();
+    let mut child = Command::new(bin())
+        .args(["serve", d, "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let addr = line
+        .strip_prefix("listening on ")
+        .unwrap_or_else(|| panic!("unexpected server banner: {line:?}"))
+        .trim()
+        .to_string();
+    let mut client = Client::connect(addr.as_str(), ClientConfig::new()).expect("connect");
+    client.ping().expect("ping");
+    client.put(b"remote/k", b"value").expect("put");
+    assert_eq!(client.get(b"remote/k").unwrap(), Some(b"value".to_vec()));
+    client
+        .exec("CREATE TABLE r (id INTEGER PRIMARY KEY, v TEXT);")
+        .unwrap();
+    client.exec("INSERT INTO r VALUES (1, 'ok');").unwrap();
+    let rs = client.query("SELECT id, v FROM r;").unwrap();
+    assert_eq!(rs.rows.len(), 1);
+    client.close().unwrap();
+    drop(reader);
+    let _ = child.kill();
+    let _ = child.wait();
+}

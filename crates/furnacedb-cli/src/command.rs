@@ -3,6 +3,8 @@
 //! Keeping parsing separate from execution makes arity/value checks uniform
 //! and lets tests cover usage errors without opening a database.
 
+use std::net::SocketAddr;
+
 use crate::CliError;
 
 pub(crate) enum Command<'a> {
@@ -56,6 +58,11 @@ pub(crate) enum Command<'a> {
     Sql {
         dir: &'a str,
         statement: String,
+    },
+    Serve {
+        dir: &'a str,
+        addr: SocketAddr,
+        token: Option<&'a str>,
     },
 }
 
@@ -178,6 +185,18 @@ pub(crate) fn parse(args: &[String]) -> Result<Command<'_>, CliError> {
             Command::Sql {
                 dir,
                 statement: args[3..].join(" "),
+            }
+        }
+        "serve" => {
+            if args.len() > 5 {
+                return Err(CliError::Usage);
+            }
+            let raw = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:7070");
+            let addr = raw.parse::<SocketAddr>().map_err(|_| CliError::Usage)?;
+            Command::Serve {
+                dir,
+                addr,
+                token: args.get(4).map(String::as_str),
             }
         }
         _ => return Err(CliError::Usage),

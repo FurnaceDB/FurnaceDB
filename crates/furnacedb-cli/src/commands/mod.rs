@@ -4,6 +4,7 @@
 mod admin;
 mod bench;
 mod kv;
+mod serve;
 mod sql;
 
 use std::io::Write;
@@ -26,5 +27,6 @@ pub(crate) fn dispatch(cmd: Command<'_>, out: &mut dyn Write) -> Result<(), CliE
         Command::Bench { dir, n } => bench::bench(dir, n, out),
         Command::VecBench { dir, n } => bench::vecbench(dir, n, out),
         Command::Sql { dir, statement } => sql::run(dir, &statement, out),
+        Command::Serve { dir, addr, token } => serve::run(dir, addr, token, out),
     }
 }

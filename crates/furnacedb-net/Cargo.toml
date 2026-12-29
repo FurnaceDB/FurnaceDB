@@ -1,0 +1,11 @@
+[package]
+name = "furnacedb-net"
+description = "FurnaceDB TCP server/client protocol for KV and SQL access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+furnacedb-kv = { path = "../furnacedb-kv" }
+furnacedb-sql = { path = "../furnacedb-sql" }

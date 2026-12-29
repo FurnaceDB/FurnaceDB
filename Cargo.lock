@@ -31,6 +31,7 @@ name = "furnacedb-cli"
 version = "0.1.0"
 dependencies = [
  "furnacedb-kv",
+ "furnacedb-net",
  "furnacedb-sql",
 ]
 
@@ -39,6 +40,14 @@ name = "furnacedb-kv"
 version = "0.1.0"
 dependencies = [
  "zstd",
+]
+
+[[package]]
+name = "furnacedb-net"
+version = "0.1.0"
+dependencies = [
+ "furnacedb-kv",
+ "furnacedb-sql",
 ]
 
 [[package]]
