@@ -1,7 +1,8 @@
 //! Command-line interface for FurnaceDB (Rust port of `src/main.zig` / Go CLI).
 //!
-//! The CLI exposes the same thirteen verbs: put/get/delete/scan/compact/
-//! checkpoint/ingest/verify/dump/bench/vecbench/check/sql. This file keeps the
+//! The CLI exposes the same thirteen local verbs plus `serve` for the
+//! network protocol: put/get/delete/scan/compact/checkpoint/ingest/verify/
+//! dump/bench/vecbench/check/sql/serve. This file keeps the
 //! public entry point (`run`), usage text and error type; argument parsing
 //! lives in `command`, DB lifecycle in `session`, command implementations in
 //! `commands/*`, and output formatting in `format`.
@@ -29,7 +30,8 @@ pub const USAGE: &str = "usage:
   furnacedb bench <dir> [n]
   furnacedb vecbench <dir> [n]
   furnacedb check <dir>
-  furnacedb sql <dir> <statement...>";
+  furnacedb sql <dir> <statement...>
+  furnacedb serve <dir> [addr] [token]";
 
 #[derive(Debug)]
 pub enum CliError {

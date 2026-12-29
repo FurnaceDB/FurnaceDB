@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/furnacedb-kv", "crates/furnacedb-vec", "crates/furnacedb-txn", "crates/furnacedb-sql", "crates/furnacedb-raft", "crates/furnacedb-replication", "crates/furnacedb-cli"]
+members = ["crates/furnacedb-kv", "crates/furnacedb-vec", "crates/furnacedb-txn", "crates/furnacedb-sql", "crates/furnacedb-raft", "crates/furnacedb-replication", "crates/furnacedb-net", "crates/furnacedb-cli"]
 resolver = "2"
 
 [workspace.package]
