@@ -10,7 +10,7 @@
 - **抄日志**：船长把新命令写在日志下一页（index），盖上当前届号章，抄给所有船员；**过半船员落盘回执**才算“已提交”（commit），随后各自把已提交页誊进正式账本（apply 到 `FurnaceStateMachine`）。上任第一件事先写一页空白页（noop），宣告“这一届的账从这里开始”。
 - **续命与读**：船长按心跳间隔发“我还活着”，顺带带上已提交位置。读者要最新数据，不能随手翻某艘船的旧页，要走 `ReadIndex` 问船长“你还是过半承认的船长吗、这一页提交了吗”，确认后才读本地状态机。
 - **换船员**：要加/减一名投票船员，船长把“人事令”（`Entry.conf`）抄进日志，过半抄到即生效；落队太久的船直接收“整柜快照”，快照里夹着当时的**船员花名册**（voters + `voters_index`），装柜即换册，不会被旧名册拖回旧时代。
-- **码头前台**：客户端不必认识船长，连任意一艘船的客户端端口即可；跟随者把单子转给船长，单子带唯一 `RequestId`。同一张单子重递，船长查去重登记簿：正在做就回“稍后再试”（abort），做完了直接复印上次回执。
+- **码头前台**：客户端不必认识船长，连任意一艘船的客户端端口即可；跟随者把单子转给船长，单子带唯一 `RequestId`。同一张单子重递，船长查去重登记簿：正在做就回“稍后再试”（abort，但不擦掉原登记），做完了直接复印上次回执；未拿到槽位的拒绝同样只回 abort。
 
 ## 2 为什么需要它
 
@@ -89,7 +89,7 @@ pub fn client_read(&mut self, command: &[u8], reply_to: NodeId, id: RequestId) -
 - **选举与投票**：`on_message` 对 `Campaign` 在任期比较**之前**忽略发送者不在本地 `voter_addrs` 的信封（`807fb27`）；普通 Append/Heartbeat/客户端转发不受影响。`on_follower_message` 的 grant 再查 `is_voter() && candidate_is_voter && vote_ok && up_to_date`；`tick` 中非选民不竞选、`check_election_won` 禁止被移除者凭旧票当选。`start_election` 落盘 hard state，`become_leader` 立刻追 noop 并广播心跳。
 - **提交与读**：`advance_commit` 取排序后的 `(len-1)/2` 位置（下中位数，偶数集群不会单主提交），且只提交当前 term 的条目；提交后 `save_commit` 再 apply。`advance_reads` 用同样多数法确认 `read_seq`，并要求 `commit_term == self.term && applied_index >= commit_index` 才调 `sm.read`。
 - **成员与快照**：`apply_conf_change` 按 `index <= voters_index` 幂等跳过，先 `save_voters` 再修 `LeaderState.progress`；`apply_committed` 在应用 conf 前先取出 `pending_writes`，避免自移除退位后丢失应答。快照安装记录 `old_last = log.last_index()`，清理 `old_base+1..max(old_last, s.last_index)` 的持久化后缀，修复了 Rust 移植中发现的“旧尾复活/重启 `Corruption`”回归；`maybe_snapshot` 保存 `voters` 与 `voters_index` 后再 compact 并删除旧日志行。
-- **客户端协议**：`DedupCache`（`map + order + capacity`）由 `dedup_begin/dedup_finish/dedup_cancel/complete_client` 维护；`ResponseKind::Err`（含 Abort）永不缓存；`client_status` 与 `propose_conf_change` 也纳入去重并检查缓存响应 kind。`Node::open` 校验 `voters_index <= log.last_index`、`commit.index` 位于 `[base,last]`、`commit term` 一致、`log.base_index <= sm_applied <= commit`，缺 voters key 时采纳快照内嵌 voters，同 index 不一致则 `Corruption`。follower 只做无状态中继，按 `client_timeout_ms` 窗口抑制重发，`ClientRequest/ClientResponse` 豁免任期门；应答按 `reply_to` 回到经手节点。
+- **客户端协议**：`DedupCache`（`map + order + capacity`）由 `dedup_begin/dedup_finish/dedup_cancel/complete_client` 维护；`ResponseKind::Err`（含 Abort）永不缓存；未拿到新槽位的准入/角色拒绝走 `reject_client` 只回 Abort，不取消既有 `in_flight`/`done` 槽位；`client_status` 与 `propose_conf_change` 也纳入去重并检查缓存响应 kind。`Node::open` 校验 `voters_index <= log.last_index`、`commit.index` 位于 `[base,last]`、`commit term` 一致、`log.base_index <= sm_applied <= commit`，缺 voters key 时采纳快照内嵌 voters，同 index 不一致则 `Corruption`。follower 只做无状态中继，按 `client_timeout_ms` 窗口抑制重发，`ClientRequest/ClientResponse` 豁免任期门；应答按 `reply_to` 回到经手节点。
 - **沙盘与指标**：`Cluster` 每节点打开真实目录下的 `kv::DB`，`tick` 推进逻辑钟并投递 outbox，`kill/restart/isolate/heal` 可复现故障；`RaftMetrics` 记录选举、心跳、append、快照、apply、ReadIndex、abort 与去重次数。
 
 ## 5 在本仓库的演进

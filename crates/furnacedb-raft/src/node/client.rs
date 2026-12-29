@@ -18,6 +18,15 @@ impl Node {
         }
     }
 
+    /// Answer a request with `Abort` without touching the dedup cache.
+    ///
+    /// Used for admission/role rejections before a request owns a slot: the
+    /// existing entry (if any) may be another in-flight request or a cached
+    /// completed result that retries depend on for idempotency.
+    pub(super) fn reject_client(&mut self, reply_to: NodeId, id: RequestId) {
+        self.respond(reply_to, id, Response::from_error(ClientError::Abort));
+    }
+
     pub(super) fn dedup_begin(&mut self, id: RequestId) -> Result<DedupOutcome> {
         if let Some(slot) = self.dedup.map.get(&id) {
             self.metrics.requests_deduped += 1;
@@ -221,7 +230,7 @@ impl Node {
         match self.role_tag() {
             RoleTag::Leader => self.serve_client_request(reply_to, id, request),
             RoleTag::Candidate => {
-                self.complete_client(reply_to, id, Response::from_error(ClientError::Abort));
+                self.reject_client(reply_to, id);
                 Ok(())
             }
             RoleTag::Follower => {
@@ -230,7 +239,7 @@ impl Node {
                     _ => 0,
                 };
                 if leader == 0 {
-                    self.complete_client(reply_to, id, Response::from_error(ClientError::Abort));
+                    self.reject_client(reply_to, id);
                     return Ok(());
                 }
                 // Relay, not a cache: a retry inside the forward window is
@@ -284,9 +293,9 @@ impl Node {
     }
 
     /// Fail a locally-injected request client-visibly (pump-side delivery
-    /// failure).
+    /// failure) without disturbing an existing dedup slot.
     pub fn abort_client(&mut self, id: RequestId) {
-        self.complete_client(LOCAL_CLIENT, id, Response::from_error(ClientError::Abort));
+        self.reject_client(LOCAL_CLIENT, id);
     }
 
     pub(super) fn serve_client_request(
@@ -295,15 +304,11 @@ impl Node {
         id: RequestId,
         request: &Request,
     ) -> Result<()> {
-        let abort = |node: &mut Self, id: RequestId| {
-            node.dedup_cancel(id);
-            node.respond(reply_to, id, Response::from_error(ClientError::Abort));
-        };
         match request.kind {
             RequestKind::Write => match self.propose(&request.command, reply_to, id) {
                 Ok(_) => Ok(()),
                 Err(e) if is_client_admission_error(&e) => {
-                    abort(self, id);
+                    self.reject_client(reply_to, id);
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -311,7 +316,7 @@ impl Node {
             RequestKind::Read => match self.client_read(&request.command, reply_to, id) {
                 Ok(()) => Ok(()),
                 Err(e) if is_client_admission_error(&e) => {
-                    abort(self, id);
+                    self.reject_client(reply_to, id);
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -319,7 +324,7 @@ impl Node {
             RequestKind::Status => match self.client_status(reply_to, id) {
                 Ok(()) => Ok(()),
                 Err(e) if is_client_admission_error(&e) => {
-                    abort(self, id);
+                    self.reject_client(reply_to, id);
                     Ok(())
                 }
                 Err(e) => Err(e),
