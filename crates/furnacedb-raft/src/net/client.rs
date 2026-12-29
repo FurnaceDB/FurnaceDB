@@ -30,7 +30,10 @@ impl Client {
         Ok(Self {
             addr: addr.into(),
             conn: None,
-            next_id: id_base.wrapping_mul(0x9E3779B97F4A7C15) | 1,
+            // Multiplication by an odd constant is bijective, so distinct
+            // nonzero bases start at distinct ids; step 2 preserves parity
+            // (sessions of different parity never overlap).
+            next_id: id_base.wrapping_mul(0x9E3779B97F4A7C15),
             attempt_timeout: CLIENT_ATTEMPT_TIMEOUT,
         })
     }
@@ -114,6 +117,10 @@ impl Client {
             }
             let resp = match decode_client_response(kind, parsed) {
                 Ok(r) => r,
+                Err(Error::RequestIdReused) => {
+                    self.drop_conn();
+                    return Err(Error::RequestIdReused);
+                }
                 Err(_) => {
                     self.drop_conn();
                     continue;

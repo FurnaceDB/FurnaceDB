@@ -297,6 +297,7 @@ fn cluster_conf_change_adds_voter_end_to_end() {
     cluster_write_keys(&mut c, 3, 3);
     require_cluster_value(&c, 4, "k005", "v5");
     c.kill(4).unwrap();
+    assert_eq!(c.join_node(4, &voters).err(), Some(Error::AlreadyUp));
     c.restart(4).unwrap();
     c.tick_n(60).unwrap();
     assert!(c.nodes.get(&4).unwrap().is_voter());

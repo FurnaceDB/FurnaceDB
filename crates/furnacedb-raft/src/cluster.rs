@@ -311,17 +311,18 @@ impl Cluster {
     /// `initial_voters` (the live membership), persisting them before the node
     /// opens so it follows passively until a committed conf change admits it.
     pub fn join_node(&mut self, id: NodeId, initial_voters: &[Voter]) -> Result<()> {
-        if self.nodes.contains_key(&id) {
+        let dirname = self.node_dir(id);
+        if self.nodes.contains_key(&id) || self.dirs.contains_key(&id) || dirname.exists() {
             return Err(Error::AlreadyUp);
         }
         self.down.remove(&id);
-        let dirname = self.node_dir(id);
         fs::create_dir_all(&dirname).map_err(io_err)?;
         let existed = self.dirs.contains_key(&id);
         self.dirs.insert(id, dirname.clone());
         let cleanup = |c: &mut Self| {
             if !existed {
                 c.dirs.remove(&id);
+                let _ = fs::remove_dir_all(&dirname);
             }
         };
         // Seed the voter table on disk first: Node::open prefers persisted

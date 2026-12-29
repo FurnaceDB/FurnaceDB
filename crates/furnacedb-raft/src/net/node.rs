@@ -77,6 +77,8 @@ pub fn open_net_node(
         synced_voters: Mutex::new(None),
         addr_rejects: AtomicU64::new(0),
         rx_chunk_drops: AtomicU64::new(0),
+        rx_inbox_drops: AtomicU64::new(0),
+        send_drops: AtomicU64::new(0),
         inbox: Mutex::new(Vec::new()),
         tracker: Mutex::new(Tracker {
             accepting: false,
@@ -152,6 +154,16 @@ impl NetNode {
     /// Count of chunked-transfer reassembly failures.
     pub fn rx_chunk_drops(&self) -> u64 {
         self.shared.rx_chunk_drops.load(Ordering::SeqCst)
+    }
+
+    /// Count of inbound envelopes dropped due to the inbox cap.
+    pub fn rx_inbox_drops(&self) -> u64 {
+        self.shared.rx_inbox_drops.load(Ordering::SeqCst)
+    }
+
+    /// Count of outbound envelopes dropped because no peer transport exists.
+    pub fn send_drops(&self) -> u64 {
+        self.shared.send_drops.load(Ordering::SeqCst)
     }
 
     /// Count of unparseable membership addresses seen by membership sync.
@@ -298,12 +310,6 @@ impl NetNode {
 
     pub(super) fn sync_membership(&mut self) -> Result<()> {
         let voters_index = self.node.voters_index;
-        {
-            let synced = lock(&self.shared.synced_voters);
-            if *synced == Some(voters_index) {
-                return Ok(());
-            }
-        }
         let mut peers_guard = match self.shared.peers.try_write() {
             Ok(g) => g,
             Err(TryLockError::WouldBlock) => return Ok(()),
@@ -311,8 +317,11 @@ impl NetNode {
         };
         let mut ids: Vec<NodeId> = self.node.voter_addrs.keys().copied().collect();
         ids.sort_unstable();
+        let max_items = self.config.send_queue_items;
+        let max_bytes = self.config.send_queue_bytes;
+        let mut dropped = Vec::new();
         for pid in ids {
-            if pid == self.id || peers_guard.contains_key(&pid) {
+            if pid == self.id {
                 continue;
             }
             let addr_bytes = match self.node.voter_addrs.get(&pid) {
@@ -329,8 +338,16 @@ impl NetNode {
                     continue;
                 }
             };
-            let max_items = self.config.send_queue_items;
-            let max_bytes = self.config.send_queue_bytes;
+            if let Some(existing) = peers_guard.get(&pid) {
+                if existing.addr == addr {
+                    continue;
+                }
+                // Address changed (snapshot/voter update): replace the peer
+                // and shut the old transport down outside the map lock.
+                if let Some(old) = peers_guard.remove(&pid) {
+                    dropped.push(old);
+                }
+            }
             let p = Arc::new(Peer::new(pid, addr, max_items, max_bytes));
             start_sender(&self.shared, &p);
             peers_guard.insert(pid, p);
@@ -341,7 +358,6 @@ impl NetNode {
             .filter(|pid| !self.node.voter_addrs.contains_key(pid))
             .collect();
         drop_ids.sort_unstable();
-        let mut dropped = Vec::new();
         for pid in drop_ids {
             if let Some(p) = peers_guard.remove(&pid) {
                 dropped.push(p);
@@ -418,13 +434,17 @@ impl NetNode {
             self.node.receive(env);
         }
         self.pump_client_requests();
-        self.node.tick(wall_now_ms())?;
-        self.sync_membership()?;
+        let tick_res = self.node.tick(wall_now_ms());
+        let sync_res = self.sync_membership();
+        // Always flush outbox/client responses even if tick or membership sync
+        // failed, so a single fault does not strand completed work in memory.
         let out = self.node.take_outbox();
         for env in out {
             self.shared.send(&env);
         }
         self.deliver_client_responses();
+        tick_res?;
+        sync_res?;
         Ok(())
     }
 }

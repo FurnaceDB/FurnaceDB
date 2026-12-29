@@ -73,6 +73,12 @@ pub struct Config {
     pub send_queue_items: usize,
     /// Per-peer send-queue byte cap.
     pub send_queue_bytes: usize,
+    /// Maximum simultaneous accepted TCP connections (peer + client).
+    pub max_connections: usize,
+    /// Maximum envelopes buffered in the inbound network inbox.
+    pub max_inbox_messages: usize,
+    /// Maximum reassembled chunked-transfer envelope size in bytes.
+    pub max_reassembly_bytes: usize,
 }
 
 impl Default for Config {
@@ -91,6 +97,9 @@ impl Default for Config {
             max_append_bytes: 32 << 20,
             send_queue_items: 1024,
             send_queue_bytes: 64 << 20,
+            max_connections: 256,
+            max_inbox_messages: 4096,
+            max_reassembly_bytes: 256 << 20,
         }
     }
 }
@@ -117,7 +126,12 @@ impl Config {
         if self.snapshot_retry_ms == 0 || self.dedup_capacity == 0 || self.client_timeout_ms == 0 {
             return Err(Error::InvalidConfig);
         }
-        if self.send_queue_items == 0 || self.send_queue_bytes == 0 {
+        if self.send_queue_items == 0
+            || self.send_queue_bytes == 0
+            || self.max_connections == 0
+            || self.max_inbox_messages == 0
+            || self.max_reassembly_bytes == 0
+        {
             return Err(Error::InvalidConfig);
         }
         Ok(())

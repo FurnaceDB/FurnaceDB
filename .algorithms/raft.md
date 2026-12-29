@@ -85,11 +85,11 @@ pub fn propose_conf_change(
 pub fn client_read(&mut self, command: &[u8], reply_to: NodeId, id: RequestId) -> Result<()>;
 ```
 
-- **配置与墙钟**：`Config::validate` 强制 `max > min`、`min >= 3 * heartbeat`、`max_append_bytes >= max_command_bytes`、`snapshot_retry_ms/dedup_capacity/client_timeout_ms > 0`。`for_tests()` 用 40–80ms 选举、10ms 心跳、关闭自动快照；生产默认 150–300ms / 30ms。
+- **配置与墙钟**：`Config::validate` 强制 `max > min`、`min >= 3 * heartbeat`、`max_append_bytes >= max_command_bytes`、`snapshot_retry_ms/dedup_capacity/client_timeout_ms > 0`，以及 `send_queue_*/max_connections/max_inbox_messages/max_reassembly_bytes > 0`。`for_tests()` 用 40–80ms 选举、10ms 心跳、关闭自动快照；生产默认 150–300ms / 30ms。
 - **选举与投票**：`on_message` 对 `Campaign` 在任期比较**之前**忽略发送者不在本地 `voter_addrs` 的信封（`807fb27`）；普通 Append/Heartbeat/客户端转发不受影响。`on_follower_message` 的 grant 再查 `is_voter() && candidate_is_voter && vote_ok && up_to_date`；`tick` 中非选民不竞选、`check_election_won` 禁止被移除者凭旧票当选。`start_election` 落盘 hard state，`become_leader` 立刻追 noop 并广播心跳。
 - **提交与读**：`advance_commit` 取排序后的 `(len-1)/2` 位置（下中位数，偶数集群不会单主提交），且只提交当前 term 的条目；提交后 `save_commit` 再 apply。`advance_reads` 用同样多数法确认 `read_seq`，并要求 `commit_term == self.term && applied_index >= commit_index` 才调 `sm.read`。
 - **成员与快照**：`apply_conf_change` 按 `index <= voters_index` 幂等跳过，先 `save_voters` 再修 `LeaderState.progress`；`apply_committed` 在应用 conf 前先取出 `pending_writes`，避免自移除退位后丢失应答。快照安装记录 `old_last = log.last_index()`，清理 `old_base+1..max(old_last, s.last_index)` 的持久化后缀，修复了 Rust 移植中发现的“旧尾复活/重启 `Corruption`”回归；`maybe_snapshot` 保存 `voters` 与 `voters_index` 后再 compact 并删除旧日志行。
-- **客户端协议**：`DedupCache`（`map + order + capacity`）由 `dedup_begin/dedup_finish/dedup_cancel/complete_client` 维护；`ResponseKind::Err`（含 Abort）永不缓存。follower 只做无状态中继，按 `client_timeout_ms` 窗口抑制重发，`ClientRequest/ClientResponse` 豁免任期门；应答按 `reply_to` 回到经手节点。
+- **客户端协议**：`DedupCache`（`map + order + capacity`）由 `dedup_begin/dedup_finish/dedup_cancel/complete_client` 维护；`ResponseKind::Err`（含 Abort）永不缓存；`client_status` 与 `propose_conf_change` 也纳入去重并检查缓存响应 kind。`Node::open` 校验 `voters_index <= log.last_index`、`commit.index` 位于 `[base,last]`、`commit term` 一致、`log.base_index <= sm_applied <= commit`，缺 voters key 时采纳快照内嵌 voters，同 index 不一致则 `Corruption`。follower 只做无状态中继，按 `client_timeout_ms` 窗口抑制重发，`ClientRequest/ClientResponse` 豁免任期门；应答按 `reply_to` 回到经手节点。
 - **沙盘与指标**：`Cluster` 每节点打开真实目录下的 `kv::DB`，`tick` 推进逻辑钟并投递 outbox，`kill/restart/isolate/heal` 可复现故障；`RaftMetrics` 记录选举、心跳、append、快照、apply、ReadIndex、abort 与去重次数。
 
 ## 5 在本仓库的演进

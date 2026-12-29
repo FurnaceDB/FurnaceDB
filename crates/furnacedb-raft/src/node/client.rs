@@ -182,10 +182,22 @@ impl Node {
         Ok(())
     }
 
-    /// Local client status entrypoint: served immediately by the leader.
+    /// Local client status entrypoint: served immediately by the leader,
+    /// deduplicated so a reused request id cannot mix response kinds.
     pub fn client_status(&mut self, reply_to: NodeId, id: RequestId) -> Result<()> {
         if !self.is_leader() {
             return Err(Error::NotLeader);
+        }
+        match self.dedup_begin(id)? {
+            DedupOutcome::Fresh => {}
+            DedupOutcome::InFlight => return Err(Error::RequestInFlight),
+            DedupOutcome::Done(r) => {
+                if r.kind != ResponseKind::Status {
+                    return Err(Error::RequestIdReused);
+                }
+                self.respond(reply_to, id, r);
+                return Ok(());
+            }
         }
         let status = Status {
             leader: self.id,
@@ -193,7 +205,7 @@ impl Node {
             commit_index: self.log.commit_index,
             applied_index: self.applied_index,
         };
-        self.respond(reply_to, id, Response::status(status));
+        self.complete_client(reply_to, id, Response::status(status));
         Ok(())
     }
 
@@ -304,16 +316,14 @@ impl Node {
                 }
                 Err(e) => Err(e),
             },
-            RequestKind::Status => {
-                let status = Status {
-                    leader: self.id,
-                    term: self.term,
-                    commit_index: self.log.commit_index,
-                    applied_index: self.applied_index,
-                };
-                self.respond(reply_to, id, Response::status(status));
-                Ok(())
-            }
+            RequestKind::Status => match self.client_status(reply_to, id) {
+                Ok(()) => Ok(()),
+                Err(e) if is_client_admission_error(&e) => {
+                    abort(self, id);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
         }
     }
 }

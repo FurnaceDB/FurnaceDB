@@ -86,6 +86,8 @@ pub(super) struct NetShared {
     pub(super) synced_voters: Mutex<Option<Index>>,
     pub(super) addr_rejects: AtomicU64,
     pub(super) rx_chunk_drops: AtomicU64,
+    pub(super) rx_inbox_drops: AtomicU64,
+    pub(super) send_drops: AtomicU64,
     pub(super) inbox: Mutex<Vec<Envelope>>,
     pub(super) tracker: Mutex<Tracker>,
     pub(super) client: Mutex<ClientState>,
@@ -109,12 +111,15 @@ impl NetShared {
 
     pub(super) fn spawn_connection(self: &Arc<Self>, stream: TcpStream, is_client: bool) -> bool {
         let mut tr = lock(&self.tracker);
-        if !tr.accepting {
+        if !tr.accepting || tr.conns.len() >= self.config.max_connections {
+            drop(tr);
             let _ = stream.shutdown(Shutdown::Both);
             return false;
         }
+        // Reap finished per-connection handles so the vector stays bounded.
+        tr.handles.retain(|h| !h.is_finished());
         let conn_id = tr.next_conn_id;
-        tr.next_conn_id += 1;
+        tr.next_conn_id = tr.next_conn_id.wrapping_add(1);
         let arc = Arc::new(stream);
         tr.conns.insert(conn_id, arc.clone());
         let shared = self.clone();
@@ -138,6 +143,10 @@ impl NetShared {
 
     pub(super) fn push_inbox(&self, env: Envelope) {
         let mut inbox = lock(&self.inbox);
+        if inbox.len() >= self.config.max_inbox_messages {
+            self.rx_inbox_drops.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
         inbox.push(env);
     }
 
@@ -152,6 +161,7 @@ impl NetShared {
             peers.get(&env.to).cloned()
         };
         let Some(p) = peer else {
+            self.send_drops.fetch_add(1, Ordering::SeqCst);
             return;
         };
         let bytes = match encode_envelope(env) {
@@ -274,14 +284,19 @@ pub(super) fn accept_loop(shared: Arc<NetShared>, listener: TcpListener, is_clie
 }
 
 pub(super) fn read_loop(shared: Arc<NetShared>, _conn_id: u64, stream: Arc<TcpStream>) {
+    // Idle/partial-frame timeout so a stalled peer cannot pin a reader thread
+    // forever; peers redial automatically when the idle connection closes.
+    let timeout_ms = shared.config.client_timeout_ms.saturating_mul(4).max(5000);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(u64::from(timeout_ms))));
     let mut reasm = Assembler::new();
+    let max_total = shared.config.max_reassembly_bytes as u64;
     while shared.running.load(Ordering::SeqCst) {
         let frame = match read_frame(&stream) {
             Ok(f) => f,
             Err(_) => return,
         };
         if !frame.is_empty() && frame[0] == CHUNK_TAG {
-            match reasm.feed(&frame) {
+            match reasm.feed_with_limit(&frame, max_total) {
                 Err(_) => {
                     shared.rx_chunk_drops.fetch_add(1, Ordering::SeqCst);
                     continue;
@@ -313,6 +328,7 @@ pub(super) fn read_loop(shared: Arc<NetShared>, _conn_id: u64, stream: Arc<TcpSt
 
 pub(super) fn client_connection(shared: Arc<NetShared>, _conn_id: u64, stream: Arc<TcpStream>) {
     let timeout_ms = shared.config.client_timeout_ms.max(1) as u64;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1000))));
     while shared.running.load(Ordering::SeqCst) {
         let frame = match read_frame(&stream) {
             Ok(f) => f,

@@ -26,19 +26,22 @@ impl Node {
         // 1. persisted voters (restart after conf changes resumes the current
         //    set);
         // 2. static open args (fresh cluster).
+        let persisted_snap = load_snapshot(store.as_ref())?;
         let mut voter_addrs: HashMap<NodeId, Vec<u8>> = HashMap::new();
         let mut init_voters_index: Index = 0;
-        if let Some(vs) = load_voters(store.as_ref())? {
+        let had_persisted_voters = if let Some(vs) = load_voters(store.as_ref())? {
             init_voters_index = vs.voters_index;
             for v in vs.voters {
                 voter_addrs.entry(v.id).or_insert(v.addr);
             }
+            true
         } else {
             voter_addrs.insert(id, Vec::new());
             for &p in peers {
                 voter_addrs.entry(p).or_default();
             }
-        }
+            false
+        };
 
         let rng = if seed == 0 {
             0x9E37_79B9_7F4A_7C15
@@ -74,13 +77,32 @@ impl Node {
         let hs = load_hard_state(node.store.as_ref())?;
         node.term = hs.term;
         node.voted_for = hs.voted_for;
-        if let Some(snap) = load_snapshot(node.store.as_ref())? {
+        if let Some(snap) = persisted_snap {
             if snap.last_index == 0 {
                 if snap.last_term != 0 {
                     return Err(Error::Corruption);
                 }
             } else if snap.last_term == 0 {
                 return Err(Error::Corruption);
+            }
+            if !snap.voters.is_empty() {
+                let mut prev: NodeId = 0;
+                for v in &snap.voters {
+                    if v.id == 0 || (prev != 0 && v.id <= prev) {
+                        return Err(Error::Corruption);
+                    }
+                    prev = v.id;
+                }
+                if !had_persisted_voters || snap.voters_index > node.voters_index {
+                    node.voter_addrs.clear();
+                    for v in &snap.voters {
+                        node.voter_addrs.insert(v.id, v.addr.clone());
+                    }
+                    node.voters_index = snap.voters_index;
+                    node.rebuild_peers();
+                } else if snap.voters_index == node.voters_index && node.voters() != snap.voters {
+                    return Err(Error::Corruption);
+                }
             }
             node.log.base_index = snap.last_index;
             node.log.base_term = snap.last_term;
@@ -104,19 +126,25 @@ impl Node {
         }
         let commit = load_commit(node.store.as_ref())?;
         let last = node.log.last_index();
-        if commit.index > last {
+        if node.voters_index > last {
             return Err(Error::Corruption);
         }
-        let mut recovered_commit = commit.index.min(last);
-        if recovered_commit < node.log.base_index {
-            recovered_commit = node.log.base_index;
+        if (commit.index == 0) != (commit.term == 0) {
+            return Err(Error::Corruption);
         }
+        if commit.index > last || commit.index < node.log.base_index {
+            return Err(Error::Corruption);
+        }
+        let recovered_commit = commit.index;
         node.commit_index = recovered_commit;
         // Keep recover-time field and live Log.CommitIndex in sync so reads
         // never observe a gap before the next tick/election.
         node.log.commit_index = recovered_commit;
         let sm_applied = node.sm.get_applied_index();
-        node.applied_index = sm_applied.max(node.log.base_index);
+        if sm_applied < node.log.base_index || sm_applied > recovered_commit {
+            return Err(Error::Corruption);
+        }
+        node.applied_index = sm_applied;
         node.role = RoleState::Follower(FollowerState::new());
         node.reset_election_timer();
         // Replay committed-but-unapplied entries now that log.commit_index is

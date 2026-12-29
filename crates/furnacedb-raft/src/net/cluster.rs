@@ -27,6 +27,7 @@ pub(super) struct NetClusterInner {
     pub(super) port_base: u16,
     pub(super) state: Mutex<ClusterState>,
     pub(super) pump: Mutex<PumpControl>,
+    pub(super) pump_error: Mutex<Option<String>>,
 }
 
 impl NetClusterInner {
@@ -108,6 +109,7 @@ pub fn open_net_cluster(
             stop: None,
             done: None,
         }),
+        pump_error: Mutex::new(None),
     });
     let mut addrs = HashMap::with_capacity(n);
     for id in 1..=n as NodeId {
@@ -187,12 +189,14 @@ impl NetCluster {
         if pc.stop.is_some() {
             return;
         }
+        *lock(&self.inner.pump_error) = None;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let inner = self.inner.clone();
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
-                if inner.pump_all().is_err() {
+                if let Err(e) = inner.pump_all() {
+                    *lock(&inner.pump_error) = Some(e.to_string());
                     break;
                 }
                 for _ in 0..2 {
@@ -205,6 +209,11 @@ impl NetCluster {
         });
         pc.stop = Some(stop);
         pc.done = Some(handle);
+    }
+
+    /// Error that terminated the dedicated pump thread, if any.
+    pub fn pump_error(&self) -> Option<String> {
+        lock(&self.inner.pump_error).clone()
     }
 
     /// Stops the dedicated pump thread if running (idempotent).
@@ -393,17 +402,18 @@ impl NetCluster {
     /// change admits it.
     pub fn join_node(&self, id: NodeId, initial_voters: &[Voter]) -> Result<()> {
         let mut st = lock(&self.inner.state);
-        if st.nodes.contains_key(&id) {
+        let dirname = self.inner.base_dir.join(format!("n{id}"));
+        if st.nodes.contains_key(&id) || st.dirs.contains_key(&id) || dirname.exists() {
             return Err(Error::AlreadyUp);
         }
         st.down.remove(&id);
-        let dirname = self.inner.base_dir.join(format!("n{id}"));
         fs::create_dir_all(&dirname).map_err(io_err)?;
-        let existed = st.dirs.contains_key(&id);
+        let existed = false;
         st.dirs.insert(id, dirname.clone());
         let cleanup = |st: &mut ClusterState| {
             if !existed {
                 st.dirs.remove(&id);
+                let _ = fs::remove_dir_all(&dirname);
             }
         };
         // Seed the voter table on disk first: Node::open prefers persisted
