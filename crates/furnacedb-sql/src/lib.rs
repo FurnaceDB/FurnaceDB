@@ -11,7 +11,8 @@
 //! - a byte-compatible value/schema/key codec shared with the Go and Zig
 //!   implementations;
 //! - strict expression evaluation with three-valued logic, checked integer
-//!   arithmetic and vector distance functions;
+//!   arithmetic and vector distance functions, with explicit nesting budgets
+//!   (`Error::NestingTooDeep`) so hostile SQL cannot overflow the stack;
 //! - the executor [`SQL`] including index/vector query planning, unique
 //!   enforcement, snapshot-isolation transactions, savepoints, catalog views
 //!   (`sql_catalog`, `sql_indexes`), persistence and error translation.

@@ -1,6 +1,6 @@
 # 按气质分抽屉的画像档案馆：精确 KNN 基线、IVF 规划器与 SQ8 质心
 
-> 一句话：输入“向量列 + 距离 ORDER BY + LIMIT”，先用全表求距的精确路径守住正确性基线，再由规划器决定是否只扫 IVF 的 `nprobe` 个候选帖子；候选集之后仍跑完整 WHERE/ORDER/DESC/LIMIT 管线，所以近似只丢召回不丢正确。实现见 `crates/furnacedb-vec/src/codec.rs`（规范字节、距离、SQ8）与 `index.rs`（IVF 键布局、训练、分配、选单），SQL 侧见 `crates/furnacedb-sql/src/select.rs:plan_vector_use/exec_explain` 与 `exec.rs:scan_table/build_vector_posting/train_vector_index`。符号名为准。
+> 一句话：输入“向量列 + 距离 ORDER BY + LIMIT”，先用全表求距的精确路径守住正确性基线，再由规划器决定是否只扫 IVF 的 `nprobe` 个候选帖子；候选集之后仍跑完整 WHERE/ORDER/DESC/LIMIT 管线，所以近似只丢召回不丢正确。实现见 `crates/furnacedb-vec/src/codec.rs`（规范字节、距离、SQ8）与 `index.rs`（IVF 键布局、训练、分配、选单），SQL 侧见 `crates/furnacedb-sql/src/select/{plan,explain}.rs:plan_vector_use/exec_explain` 与 `exec/{table,row,ddl}.rs:scan_table/build_vector_posting/train_vector_index`。符号名为准。
 
 ## 1 生活比喻
 
@@ -82,7 +82,7 @@ pub fn cosine(a: &[u8], b: &[u8]) -> Result<f64>;
 // crates/furnacedb-vec/src/index.rs
 pub fn train(metric: Metric, dims: u16, vecs: &[Vec<u8>], lists: u32) -> Result<Vec<Vec<f32>>>;
 pub fn nearest_lists(metric: Metric, centroids: &[Vec<f32>], query: &[f32], nprobe: u32) -> Result<Vec<u32>>;
-// crates/furnacedb-sql/src/select.rs
+// crates/furnacedb-sql/src/select/plan.rs（规划） / select/project.rs（投影与排序）
 fn plan_vector_use(&self, schema: &TableSchema, alias: &str, sel: &Select) -> Result<Option<VectorUse>>;
 pub(crate) fn exec_explain(&mut self, ex: &Explain) -> Result<ResultSet>;
 ```

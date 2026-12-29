@@ -130,12 +130,13 @@ DB::commit_txn_locked(req):          // 持有 Arc<Mutex<DbInner>> 的同一把�
 
 ### 4.1 SQL 层（`crates/furnacedb-sql/src`）
 
-- `parse.rs`：`Stmt::BeginSerializable`；`KwBegin` 后可选消费 `TRANSACTION`，再识别未加引号、大小写折叠为 `serializable` 的标识符；尾随多余 `TRANSACTION` 会因剩余 token 返回 `UnexpectedToken`。
-- `exec.rs`：
-  - `SQL { db: kv::DB, txn: Option<txn::Txn>, txn_err: Option<Error>, serializable: bool }`。
-  - `begin_txn(serializable)`、`commit_txn`、`rollback_txn`、`close` 以及中毒提交路径维护标志清理；`exec_stmt` 将 `Stmt::BeginSerializable` 路由到 `begin_txn(true)`。
-  - `s_get(&mut self, key)` / `s_scan(&mut self, prefix)` 在 `serializable && txn.is_some()` 时先调用 `Txn::note_read_key` / `Txn::note_read_prefix`，再走原有快照/事务读取路径；`find_index_table`、`catalog_rows`、`index_view_rows` 等读取辅助方法相应接收 `&mut self`。
-  - `load_schema` 仍通过 `db.get` 观测已提交 catalog 字节并调用 `Txn::note_schema`，再通过 `s_get` 读取 schema；DDL 行栅栏、行锁和 `SELECT ... FOR UPDATE` 沿用既有事务机制。
+- `parse.rs`（AST 与入口；递归下降在 `parse/parser.rs`）：`Stmt::BeginSerializable`；`KwBegin` 后可选消费 `TRANSACTION`，再识别未加引号、大小写折叠为 `serializable` 的标识符；尾随多余 `TRANSACTION` 会因剩余 token 返回 `UnexpectedToken`。
+- `exec.rs` + `exec/session.rs`：
+  - `SQL { db: kv::DB, session: TxnSession }`，其中 `TxnSession` 统一持有 `txn: Option<txn::Txn>`、`poison: Option<Error>` 与 `serializable: bool`。
+  - `TxnSession::{begin,commit,rollback,close}` 以及中毒提交路径维护标志清理；`exec_stmt` 将 `Stmt::BeginSerializable` 路由到 `session.begin(&db, true)`。
+  - `SQL::s_get` / `SQL::s_scan` 先经 `TxnSession::note_read_key` / `note_read_prefix` 在严格事务内登记依赖，再走原有快照/事务读取路径；`select/views.rs` 的 `catalog_rows`、`index_view_rows` 等读取辅助方法相应接收 `&mut self`。
+  - `exec/table.rs:load_schema` 仍通过 `db.get` 观测已提交 catalog 字节并调用 `Txn::note_schema`，再通过 `s_get` 读取 schema；DDL 行栅栏、行锁和 `SELECT ... FOR UPDATE` 沿用既有事务机制。
+  - 不可信 SQL 的递归受解析上限 32、求值深度 128、别名替换深度 64/节点 4096 约束（`Error::NestingTooDeep`），不会在到达提交校验前把进程栈打崩。
 - 读己之写、锁、唯一索引、DDL 和向量索引维护复用 SI 路径，不改变任何 SQL/向量键编码。
 
 ### 4.2 事务层（`crates/furnacedb-txn/src/lib.rs`）
@@ -157,9 +158,9 @@ DB::commit_txn_locked(req):          // 持有 Arc<Mutex<DbInner>> 的同一把�
 
 ```text
 SQL BEGIN [TRANSACTION] SERIALIZABLE
-  │ SQL.serializable = true
+  │ TxnSession.serializable = true
   ├─ s_scan(prefix) ──────────────► Txn::note_read_prefix(prefix)
-  ├─ s_get(key) ──────────────────► Txn::note_read_key(key)
+  ├─ s_get(key) ──────────────────► TxnSession::note_read_key → Txn::note_read_key(key)
   └─ load_schema(table) ──────────► Txn::note_schema(...)
                          │
 并发提交 ──► apply_locked ─┴─► record_commit_locked:

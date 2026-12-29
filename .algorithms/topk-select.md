@@ -1,6 +1,6 @@
 # 只留 k 把决赛椅的擂台：SQL 有界 Top-K 堆与确定性排序
 
-> 一句话：输入 n 行已算好排序键的行，输出前 k 行有序结果——像决赛擂台只摆 k 把椅子，最弱者坐 C 位（堆顶），后来者更强就替换它再下滤；实现见 `crates/furnacedb-sql/src/select.rs:top_k_select/sift_down_idx/less_idx/order_compare/finish`，与向量精确/IVF 查询共用同一排序管线。符号名为准。
+> 一句话：输入 n 行已算好排序键的行，输出前 k 行有序结果——像决赛擂台只摆 k 把椅子，最弱者坐 C 位（堆顶），后来者更强就替换它再下滤；实现见 `crates/furnacedb-sql/src/select/project.rs:top_k_select/sift_down_idx/less_idx/order_compare/finish`，与向量精确/IVF 查询共用同一排序管线。符号名为准。
 
 ## 1 生活比喻
 
@@ -64,7 +64,7 @@ top_k_select(rows, descs, k):
 
 ## 4 源码实现
 
-`top_k_select`/`sift_down_idx`/`less_idx`/`order_compare` 都是 `select.rs` 内的纯函数，操作 `WorkRow { scope, vals, order }`。`order` 在 `finish` 阶段临时填充，排序结束后清空；`rows: Vec<WorkRow>` 的所有权在重排时通过 `std::mem::take` + `Vec<Option<WorkRow>>` 暂存槽位转移，不克隆 `Scope`/`Value`，堆内只交换 `usize` 下标。比较统一走 `eval::compare_values`（处理 NULL、整数/实数/文本/blob 等跨类型排序），`LESS` 比较在 `descs` 对应位为 true 时反转。
+`top_k_select`/`sift_down_idx`/`less_idx`/`order_compare` 都是 `select/project.rs` 内的纯函数，操作 `select/model.rs` 定义的 `WorkRow { scope, vals, order }`。`order` 在 `finish` 阶段临时填充，排序结束后清空；`rows: Vec<WorkRow>` 的所有权在重排时通过 `std::mem::take` + `Vec<Option<WorkRow>>` 暂存槽位转移，不克隆 `Scope`/`Value`，堆内只交换 `usize` 下标。比较统一走 `eval::compare_values`（处理 NULL、整数/实数/文本/blob 等跨类型排序），`LESS` 比较在 `descs` 对应位为 true 时反转。
 
 ```rust
 fn less_idx(rows: &[WorkRow], descs: &[bool], a: usize, b: usize) -> bool;
