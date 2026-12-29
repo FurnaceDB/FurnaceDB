@@ -43,7 +43,7 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | 11 | [replication-protocols.md](replication-protocols.md) 送货选型 | 写→回执；读分级；旧主→代际围栏拒绝 | 主备 1 主多从；链式按链长；围栏查代际 O(1) | `repl_core.rs:Journal/Op/Protocol`、`chain.rs:ChainCluster`、`primary_backup.rs:PBCluster`、`replication.rs:Replication` | 原 Zig `680e19e/998307f/dd23013`；Rust 真实 DB 落盘、reserved key 拒绝 `fbaf754` |
 | 12 | [tcp-codec.md](tcp-codec.md) 信封礼仪 | 消息→u32 长度帧；大包分块；客户端转发去重 | 编解码 O(n)；64MB 帧上限；发送队列有界 | `crates/furnacedb-raft/src/codec.rs:encode_envelope/decode_envelope/chunk_encode/Assembler`、`net.rs:SendQueue/Client` | 原 Zig `1caac21/984b230`；Rust `fbaf754` + 墙钟测试稳定 `6a0ad94` |
 | 13 | ★ [txn-si.md](txn-si.md) 快照隔离 | 读写集→原子提交或冲突 abort；savepoint 局部回滚 | 冲突检查 O(写集/范围扫描) | `crates/furnacedb-txn/src/lib.rs:Txn`、`crates/furnacedb-kv/src/db.rs:DB::commit_txn` | 原 Zig `ab7f6f0/a355461`；Rust `commit(self)`+RAII Drop、原子校验 `fbaf754` |
-| 14 | [sql.md](sql.md) 三段式翻译官 | SQL 串→词法/语法/作用域/求值/执行；向量 KNN | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d) 或 IVF 候选 | `crates/furnacedb-sql/src/{lex,parse,scope,eval,exec,select,value}.rs` | 原 Zig `496680d/9308f35/53bc324`；Rust AST 枚举化、signed-zero/SQ8 修复 `fbaf754` |
+| 14 | [sql.md](sql.md) 三段式翻译官 | SQL 串→词法/语法/作用域/求值/执行；向量 KNN | 点查 O(log n)；JOIN O(n×m)；KNN O(n×d) 或 IVF 候选 | `crates/furnacedb-sql/src/{lex,parse,scope,eval,exec,select,value}.rs` + `parse/parser.rs`、`exec/*`、`select/*` | 原 Zig `496680d/9308f35/53bc324`；Rust AST 枚举化、signed-zero/SQ8 修复 `fbaf754`；SQL 分层与嵌套上限 `06bab90` |
 | 15 | [ring-vnode.md](ring-vnode.md) 信箱墙与管家 | key→格主/preflist；成员变更→分页搬家；失败→hints | 查格 O(1)；搬家 O(P)；quorum O(1) | `crates/furnacedb-replication/src/ring.rs:Ring/Move/Coverage/Quorum`、`hints.rs` | 原 Zig `c6d50a5/fb06d06/db978fd`；Rust 稳定 claim/分页 handoff `fbaf754` |
 | 16 | [vector-search.md](vector-search.md) 近似检索 | 表+距离 ORDER+LIMIT→Top-K；IVF/SQ8 候选窄化 | 精确 O(n×dims)；IVF O(候选×dims) | `crates/furnacedb-vec/src/{codec,index}.rs`、`crates/furnacedb-sql/src/select.rs` | 原 Zig `9b26bae/779f1ce`；Rust 位级对拍、SQ8 解码质心回填 `fbaf754` |
 | 17 | [topk-select.md](topk-select.md) 有界堆 | n 行+ORDER BY+LIMIT k→前 k 有序 | O(n log k) 时间、O(k) 堆 | `crates/furnacedb-sql/src/select.rs:top_k_select/less_idx`、`order_compare` | 原 Zig `779f1ce/58cf3b0`；Rust 稳定排序与 NULL/类型序一致 `fbaf754` |
@@ -89,7 +89,7 @@ crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verif
 - **Rust 源码是唯一事实来源**：每篇 §4 用 `crate/路径:符号` 标出类型/方法/不变量，行号不写入正文（避免漂移）。
 - **每篇固定 8 节**：生活比喻 → 为什么 → 怎么做（图/表/代价）→ 源码实现 → 演进 → 动手玩 → 自测（折叠答案）→ 误区与扩展。
 - **证据链**：设计取舍与历史原因查 `../.commit/`（文件名是 `<短hash>-slug.md`）；原始 Zig 故事保留在 `../docs/`，命令以本 README 的 Cargo/CLI 命令为准。
-- **当前验证基线**：全工作区 464 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
+- **当前验证基线**：全工作区 470 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
 - **写文档的约定**：比喻服务于理解，不替代代码；发现文档与符号不符时，以 Rust 源码为准并更新文档。
 
 ## 一页纸速查：把 FurnaceDB 当一个“七层图书馆”
