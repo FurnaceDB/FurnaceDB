@@ -32,6 +32,7 @@ impl Txn {
             ops: Vec::new(),
             mirror: HashMap::new(),
             sps: Vec::new(),
+            next_unique_cursor: 0,
             schema_seen: HashMap::new(),
             rows_written: HashSet::new(),
             read_keys: HashSet::new(),

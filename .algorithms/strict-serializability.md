@@ -145,7 +145,7 @@ DB::commit_txn_locked(req):          // 持有 Arc<Mutex<DbInner>> 的同一把�
 - `Txn::note_read_prefix(&mut self, prefix: &[u8])`：`check_active` 后插入前缀集合；空前配合法，匹配整个 keyspace。
 - `build_commit_request` 从 `mirror.keys()` 收集 `write_keys`，从 `read_keys`、`read_prefixes`、`row_fences` 收集对应字段，并设置：
   `check_range = !write_keys.is_empty() || !read_keys.is_empty() || !read_prefixes.is_empty()`。
-- `rollback_to` 只截断点操作、恢复 `mirror` 并撤销之后的 pending unique 占位；行锁、`schema_seen`、`rows_written`、`read_keys`、`read_prefixes`、`row_fences` 故意不撤回，保持超集 fail-safe。
+- `rollback_to` 截断点操作、恢复 `mirror`、按独立 `unique_cursor` 撤销目标之后的 pending unique 占位并丢弃其后 savepoint；行锁、`schema_seen`、`rows_written`、`read_keys`、`read_prefixes`、`row_fences` 故意不撤回，保持超集 fail-safe。
 
 ### 4.3 KV 层（`crates/furnacedb-kv/src/db.rs` + `db/txn.rs`）
 
