@@ -2,7 +2,7 @@
 
 > 一句话：事务在 `BEGIN` 时固定 `begin_seq` 快照，写操作先进入草稿镜像与 batch；`COMMIT` 在单次 DB 锁内完成冲突校验并原子落盘。默认是快照隔离（SI）+ first-committer-wins；SQL 可用 `BEGIN [TRANSACTION] SERIALIZABLE` 显式开启严格可串行化（读集/读前缀/范围验证，见 [strict-serializability.md](strict-serializability.md)）。
 >
-> 源码：`crates/furnacedb-txn/src/lib.rs:Txn`、`crates/furnacedb-kv/src/db/txn.rs:DB::commit_txn/try_lock/claim_unique/truncate_unique_pending`（事务簿记在 `TxnTracker`）、`crates/furnacedb-sql/src/exec.rs:SQL`。符号名为准。
+> 源码：`crates/furnacedb-txn/src/lib.rs:Txn` 与 `src/{lifecycle,locks,write,read,deps,savepoint,error}.rs`、`crates/furnacedb-kv/src/db/txn.rs:DB::commit_txn/try_lock/claim_unique/truncate_unique_pending`（事务簿记在 `TxnTracker`）、`crates/furnacedb-sql/src/exec.rs:SQL`。符号名为准。
 
 ## 1 生活比喻
 
@@ -106,6 +106,7 @@ pub fn commit(mut self) -> Result<()>;
 - **Go 复审与 Rust 移植 `fbaf754`**：将写/范围/读依赖/行栅栏/schema 校验与 batch 应用合并进 `DB::commit_txn` 单锁临界区；Rust 版用 `Result`/typed `Error`、`Option<SequenceNum>` 快照、`Arc<Mutex<_>>` 与消费式 `Txn::commit(self)` 实现，`Drop` 自动回滚。
 - **严格可串行化 `1474731`**：新增 `BEGIN [TRANSACTION] SERIALIZABLE`、`Txn::read_prefixes` / `note_read_prefix`、`TxnCommitRequest.read_prefixes`，把读键、读前缀与区间删除纳入单锁校验；默认 SI 语义与存储编码不变。详见 [strict-serializability.md](strict-serializability.md) 与 [设计手记](../.commit/1474731-sql-strict-serializability.md)。
 - **KV 分层 `85366eb`**：`DbInner` 不再散落 6 个事务字段，统一由 `db/txn.rs:TxnTracker` 持有；锁、唯一占位与冲突索引继续在同一 `Mutex<DbInner>` 下变换，语义不变。
+- **事务模块拆分 `115411c`**：`Txn` 类型与内部状态留在 `lib.rs`，`begin/commit/rollback/abort`、锁门面、读写/依赖/savepoint/错误分别迁入 `lifecycle/locks/write/read/deps/savepoint/error.rs`，测试整体移入 `tests.rs`；公开 API 与行为不变。
 - **后续基础设施修复**：`c2c5a15` 补齐懒迭代器与 `TableReader::reopen` 在旧 SST 被压缩删除后的可读性（Linux `/proc/self/fd` 独立句柄），确保快照/事务钉住的迭代器克隆仍可读；该改动不改变事务语义。
 
 ## 6 动手玩

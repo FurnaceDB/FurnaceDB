@@ -2,7 +2,7 @@
 
 > 一句话：`Txn` 在 `BEGIN` 固定快照，把点写缓冲进草稿镜像与 batch，`COMMIT` 在单次 DB 锁内完成 first-committer-wins 校验并原子应用；SQL 可通过 `BEGIN [TRANSACTION] SERIALIZABLE` 显式登记读键/读前缀，在同一锁内做严格可串行化验证。
 >
-> 源码：`crates/furnacedb-txn/src/lib.rs`（`Txn` / `Error` / `Kv` / `Savepoint` / `SeenSchema`）、`crates/furnacedb-kv/src/db/{txn,read,write}.rs`（`DB::commit_txn` / `TxnTracker` / `commit_txn_locked` / `TxnCommitRequest` / `TxnSchemaCheck` / `ActiveTxn` / `PendingUnique` / `new_snapshot`）、SQL 接入 `crates/furnacedb-sql/src/{parse,exec,select}.rs`。符号名为准，行号会漂移。
+> 源码：`crates/furnacedb-txn/src/lib.rs`（`Txn` / `Kv` / 状态结构）与同目录 `{lifecycle,locks,write,read,deps,savepoint,error}.rs`（`Error` / `Savepoint` / `SeenSchema`）、`crates/furnacedb-kv/src/db/{txn,read,write}.rs`（`DB::commit_txn` / `TxnTracker` / `commit_txn_locked` / `TxnCommitRequest` / `TxnSchemaCheck` / `ActiveTxn` / `PendingUnique` / `new_snapshot`）、SQL 接入 `crates/furnacedb-sql/src/{parse,exec,select}.rs`。符号名为准，行号会漂移。
 
 ## 1 生活比喻
 
