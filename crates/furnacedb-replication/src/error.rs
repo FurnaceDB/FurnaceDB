@@ -82,6 +82,8 @@ pub enum Error {
     UnknownOwner,
     /// Ring shapes do not match (partition count or owner table length).
     RingMismatch,
+    /// Handoff migration source and destination are the same store.
+    SameStore,
     /// Empty quorum-policy override prefix.
     BadPrefix,
     /// Handoff key is absent at the destination.
@@ -161,6 +163,7 @@ impl fmt::Display for Error {
             Error::NotEnoughReplicas => write!(f, "replication: not enough replicas"),
             Error::UnknownOwner => write!(f, "replication: unknown owner"),
             Error::RingMismatch => write!(f, "replication: ring mismatch"),
+            Error::SameStore => write!(f, "replication: source and destination are the same store"),
             Error::BadPrefix => write!(f, "replication: bad prefix"),
             Error::NotReplicated => write!(f, "replication: not replicated"),
             Error::Mismatch => write!(f, "replication: handoff value mismatch"),
