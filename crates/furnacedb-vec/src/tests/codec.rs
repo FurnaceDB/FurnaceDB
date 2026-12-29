@@ -442,6 +442,7 @@ fn sq8_rejects_garbage_and_non_finite() {
         ("inf_lo", f32::INFINITY, 1.0),
         ("inf_span", 0.0, f32::INFINITY),
         ("negative_span", 0.0, -1.0),
+        ("lo_plus_span_overflows", f32::MAX, f32::MAX),
     ];
     for (name, lo, span) in header_cases {
         let mut buf = must_sq8_encode(&[1.0, 2.0]);

@@ -2,11 +2,10 @@
 //! tombstones materialization.
 
 use std::cmp::Ordering;
-use std::fs;
 use std::sync::Arc;
 
 use crate::batch::Batch;
-use crate::blob::{decode_blob_handle, read_blob_record_from_data};
+use crate::blob::{decode_blob_handle_strict, read_blob_record};
 use crate::errors::{Error, Result};
 use crate::events::WalInfo;
 use crate::iterator::IterOptions;
@@ -15,7 +14,7 @@ use crate::keyspan::RangeKey;
 use crate::memtable::MemTable;
 use crate::options::WriteOptions;
 
-use super::helpers::{blob_path, io_error, wal_path};
+use super::helpers::wal_path;
 use super::{DbInner, ResolveFn, DB};
 
 impl DbInner {
@@ -125,29 +124,30 @@ impl DbInner {
             merger: None,
         };
         let dir = self.dirname.clone();
-        let resolver: ResolveFn = Arc::new(move |key: &[u8], raw: &[u8]| -> Result<Vec<u8>> {
-            let Some(h) = decode_blob_handle(raw) else {
-                return Ok(raw.to_vec());
-            };
-            let p = blob_path(&dir, h.file_num);
-            let data = match fs::read(&p) {
-                Ok(d) => d,
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
+        let resolver: ResolveFn = Arc::new(
+            move |key: &[u8], raw: &[u8], expected_seq: SequenceNum| -> Result<Vec<u8>> {
+                let Some(h) = decode_blob_handle_strict(raw)? else {
+                    return Ok(raw.to_vec());
+                };
+                let rec = match read_blob_record(&dir, h.file_num, h.offset) {
+                    Ok(rec) => rec,
+                    Err(Error::Io {
+                        kind: std::io::ErrorKind::NotFound,
+                        ..
+                    }) => {
                         return Err(Error::Corruption);
                     }
-                    return Err(io_error(&e));
+                    Err(e) => return Err(e),
+                };
+                if rec.value.len() as u64 != h.len
+                    || rec.key.as_slice() != key
+                    || rec.seq != expected_seq
+                {
+                    return Err(Error::Corruption);
                 }
-            };
-            let rec = read_blob_record_from_data(&data, h.offset)?;
-            if rec.value.len() as u64 != h.len {
-                return Err(Error::Corruption);
-            }
-            if rec.key.as_slice() != key {
-                return Err(Error::Corruption);
-            }
-            Ok(rec.value)
-        });
+                Ok(rec.value)
+            },
+        );
         let mut it = self.build_lazy_iter_locked(opts, None, Some(resolver))?;
         it.seek_to_first()?;
         let mut to_del: Vec<Vec<u8>> = Vec::new();

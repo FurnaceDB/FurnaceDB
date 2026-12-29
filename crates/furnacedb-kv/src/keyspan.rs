@@ -165,21 +165,36 @@ impl RangeKeyStore {
         Ok(())
     }
 
-    /// Return the newest visible SET covering `key` at `snapshot`.
+    /// Return the newest visible active SET covering `key` at `snapshot`.
+    ///
+    /// A SET is suppressed by a newer visible UNSET for the same suffix or a
+    /// newer visible whole-range DELETE covering `key`.
     pub fn lookup(&self, key: &[u8], snapshot: SequenceNum) -> Option<RangeKey> {
-        let mut best: Option<&RangeKey> = None;
-        for r in &self.spans {
-            if r.kind != RangeKeyKind::SET {
-                continue;
-            }
-            if !r.covers(key, snapshot) {
-                continue;
-            }
-            if best.is_none_or(|b| r.seq > b.seq) {
-                best = Some(r);
+        let visible: Vec<&RangeKey> = self
+            .spans
+            .iter()
+            .filter(|r| r.covers(key, snapshot))
+            .collect();
+        let mut sets: Vec<&RangeKey> = visible
+            .iter()
+            .copied()
+            .filter(|r| r.kind == RangeKeyKind::SET)
+            .collect();
+        sets.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        for set in sets {
+            let deleted = visible.iter().any(|r| {
+                r.seq > set.seq
+                    && match r.kind {
+                        RangeKeyKind::DEL => true,
+                        RangeKeyKind::UNSET => r.suffix == set.suffix,
+                        _ => false,
+                    }
+            });
+            if !deleted {
+                return Some(set.clone());
             }
         }
-        best.cloned()
+        None
     }
 }
 
@@ -205,6 +220,17 @@ mod tests {
         assert_eq!(ks.lookup(b"m", 10).unwrap().value, b"v1");
         assert!(ks.lookup(b"m", 4).is_none());
         assert!(ks.lookup(b"zz", 10).is_none());
+        // UNSET suppresses only its own suffix; DEL suppresses all older SETs.
+        ks.range_key_set(b"a", b"z", b"@2", b"v2", 6).unwrap();
+        ks.range_key_set(b"a", b"z", b"@1", b"v3", 7).unwrap();
+        ks.range_key_unset(b"a", b"z", b"@1", 8).unwrap();
+        assert_eq!(ks.lookup(b"m", 10).unwrap().suffix, b"@2");
+        assert_eq!(ks.lookup(b"m", 8).unwrap().suffix, b"@2");
+        assert_eq!(ks.lookup(b"m", 7).unwrap().suffix, b"@1");
+        ks.range_key_set(b"a", b"z", b"@3", b"v4", 9).unwrap();
+        ks.range_key_delete(b"a", b"z", 10).unwrap();
+        assert!(ks.lookup(b"m", 10).is_none());
+        assert_eq!(ks.lookup(b"m", 9).unwrap().suffix, b"@3");
         assert_eq!(ks.range_key_delete(b"b", b"a", 1), Err(Error::EmptyRange));
         assert_eq!(
             ks.range_key_unset(b"b", b"b", b"@1", 1),

@@ -342,13 +342,18 @@ impl BlockCache {
     }
 
     /// Insert or replace an entry, evicting from `clock_hand` on capacity.
+    /// Entries larger than `capacity_bytes` (key + value) are not cached when
+    /// capacity is positive; an existing oversized replacement is removed.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) {
-        if self.capacity_bytes > 0 && value.len() > self.capacity_bytes {
+        let need = key.len().saturating_add(value.len());
+        if self.capacity_bytes > 0 && need > self.capacity_bytes {
+            self.remove(key);
             return;
         }
         if let Some(&idx) = self.index.get(key) {
+            let old_len = self.entries[idx].value.len();
+            self.used_bytes -= old_len;
             let e = &mut self.entries[idx];
-            self.used_bytes -= e.value.len();
             e.value = value.to_vec();
             self.used_bytes += e.value.len();
             return;
@@ -578,6 +583,22 @@ mod tests {
         c.insert(b"k2", b"v2");
         assert_eq!(c.len(), 1);
         assert!(c.lookup(b"k2").is_some());
+    }
+
+    #[test]
+    fn block_cache_enforces_key_plus_value_capacity() {
+        let mut c = BlockCache::new(10);
+        // key(3)+value(8) > 10 must not be inserted.
+        c.insert(b"key", b"12345678");
+        assert!(c.is_empty());
+        assert_eq!(c.used_bytes(), 0);
+        c.insert(b"key", b"1234"); // 7 bytes fits
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.used_bytes(), 7);
+        // Replacing with an oversized value evicts the entry.
+        c.insert(b"key", b"1234567890");
+        assert!(c.is_empty());
+        assert_eq!(c.used_bytes(), 0);
     }
 
     fn ref_bytes(name: &str) -> Vec<u8> {

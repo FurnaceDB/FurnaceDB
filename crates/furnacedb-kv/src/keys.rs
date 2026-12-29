@@ -161,25 +161,28 @@ pub fn compare_internal_key(a: &InternalKey, b: &InternalKey) -> Ordering {
 
 /// Compare two encoded internal keys.
 ///
-/// Lenient: if `a` fails to decode it sorts before `b`; if only `b` fails it
-/// sorts after `a` (Zig-compatible behavior).
+/// Lenient: a malformed key sorts before any valid key; two malformed keys
+/// are ordered by raw bytes so the comparator remains a total order (and
+/// never reports `Less` in both directions). Callers that must reject bad
+/// keys should use [`compare_encoded_strict`].
 pub fn compare_encoded(a_enc: &[u8], b_enc: &[u8]) -> Ordering {
     let a = decode_internal_parts(a_enc);
     let b = decode_internal_parts(b_enc);
-    let Ok((au, aseq, akind)) = a else {
-        return Ordering::Less;
-    };
-    let Ok((bu, bseq, bkind)) = b else {
-        return Ordering::Greater;
-    };
-    match compare_user(au, bu) {
-        Ordering::Equal => {}
-        ord => return ord,
+    match (a, b) {
+        (Ok((au, aseq, akind)), Ok((bu, bseq, bkind))) => {
+            match compare_user(au, bu) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+            if aseq != bseq {
+                return bseq.cmp(&aseq);
+            }
+            bkind.0.cmp(&akind.0)
+        }
+        (Err(_), Ok(_)) => Ordering::Less,
+        (Ok(_), Err(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a_enc.cmp(b_enc),
     }
-    if aseq != bseq {
-        return bseq.cmp(&aseq);
-    }
-    bkind.0.cmp(&akind.0)
 }
 
 /// Strict encoded comparison: malformed keys return [`Error::Corruption`].
@@ -221,7 +224,9 @@ pub struct VersionHit {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Chain {
     pub merges: Vec<Vec<u8>>,
+    pub merge_seqs: Vec<SequenceNum>,
     pub base: Vec<u8>,
+    pub base_seq: SequenceNum,
     pub has_base: bool,
     pub deleted: bool,
     pub terminated: bool,
@@ -256,6 +261,10 @@ mod tests {
         assert!(compare_encoded_strict(b"short", &b).is_err());
         assert_eq!(compare_encoded(b"short", &b), Ordering::Less);
         assert_eq!(compare_encoded(&b, b"short"), Ordering::Greater);
+        // Two malformed keys stay antisymmetric by raw byte order.
+        assert_eq!(compare_encoded(b"short", b"tiny"), Ordering::Less);
+        assert_eq!(compare_encoded(b"tiny", b"short"), Ordering::Greater);
+        assert_eq!(compare_encoded(b"short", b"short"), Ordering::Equal);
     }
 
     #[test]

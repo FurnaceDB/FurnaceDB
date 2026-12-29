@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::batch::Batch;
-use crate::blob::decode_blob_handle;
+use crate::blob::decode_blob_handle_strict;
 use crate::errors::{Error, Result};
 use crate::filecache::FileCache;
 use crate::keys::{compare_encoded, compare_user, SequenceNum, MAX_SEQUENCE_NUM};
@@ -39,7 +39,7 @@ impl DbInner {
                 let r = self.get_cached_reader_locked(fn_)?;
                 let entries = read_all_entries(&r)?;
                 for (_k, v) in entries {
-                    if let Some(h) = decode_blob_handle(&v) {
+                    if let Some(h) = decode_blob_handle_strict(&v)? {
                         live.insert(h.file_num);
                     }
                 }
@@ -113,7 +113,7 @@ impl DbInner {
                 let r = self.get_cached_reader_locked(fn_)?;
                 let entries = read_all_entries(&r)?;
                 for (_k, v) in entries {
-                    if let Some(h) = decode_blob_handle(&v) {
+                    if let Some(h) = decode_blob_handle_strict(&v)? {
                         live.insert(h.file_num);
                     }
                 }

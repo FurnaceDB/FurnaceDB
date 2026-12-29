@@ -222,15 +222,12 @@ fn new_eager_state(borrowed: Vec<BorrowedEntry>, mut opts: IterOptions) -> Resul
                 match kind {
                     Kind::SET => {
                         let base = owned[k].value.clone();
-                        let out = merger.assemble(Some(&base), &merge_parts)?;
-                        let out = match out {
-                            Some(v) => v,
-                            None => base,
-                        };
-                        vis.push(VisibleItem {
-                            user_key: uk_owned.clone(),
-                            value: out,
-                        });
+                        if let Some(out) = merger.assemble(Some(&base), &merge_parts)? {
+                            vis.push(VisibleItem {
+                                user_key: uk_owned.clone(),
+                                value: out,
+                            });
+                        }
                         k = j;
                     }
                     Kind::MERGE => {
@@ -461,6 +458,14 @@ mod tests {
     use super::*;
     use crate::keys::{encode_key, Kind};
 
+    fn hide_all(base: Option<&[u8]>, merges: &[Vec<u8>]) -> crate::errors::Result<Option<Vec<u8>>> {
+        if merges.is_empty() {
+            Ok(base.map(|b| b.to_vec()))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn be(user: &str, seq: SequenceNum, kind: Kind, value: &str) -> BorrowedEntry {
         BorrowedEntry {
             enc_key: encode_key(user.as_bytes(), seq, kind),
@@ -629,5 +634,31 @@ mod tests {
         assert!(!e.valid());
         e.seek_to_first().unwrap();
         assert_eq!(e.key(), b"a");
+    }
+
+    #[test]
+    fn eager_iterator_honors_merger_none_hiding_key() {
+        let entries = vec![
+            be("a", 3, Kind::MERGE, "m"),
+            be("a", 2, Kind::SET, "base"),
+            be("b", 1, Kind::SET, "keep"),
+        ];
+        let mut it = DbIterator::new_eager(
+            entries,
+            IterOptions {
+                merger: Some(Merger {
+                    name: "hide",
+                    assemble: hide_all,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        it.seek_to_first().unwrap();
+        assert!(it.valid());
+        assert_eq!(it.key(), b"b");
+        assert_eq!(it.value(), b"keep");
+        it.next().unwrap();
+        assert!(!it.valid());
     }
 }

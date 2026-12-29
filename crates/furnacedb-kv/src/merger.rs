@@ -68,12 +68,30 @@ fn append_comma(base: Option<&[u8]>, merges: &[Vec<u8>]) -> Result<Option<Vec<u8
 }
 
 fn append_semicolon(base: Option<&[u8]>, merges: &[Vec<u8>]) -> Result<Option<Vec<u8>>> {
-    match append_comma(base, merges)? {
-        None => Ok(None),
-        Some(mut out) => {
-            for b in &mut out {
-                if *b == b',' {
-                    *b = b';';
+    match base {
+        Some(base) => {
+            if merges.is_empty() {
+                return Ok(Some(base.to_vec()));
+            }
+            let total = base.len() + merges.iter().map(|p| 1 + p.len()).sum::<usize>();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(base);
+            for p in merges.iter().rev() {
+                out.push(b';');
+                out.extend_from_slice(p);
+            }
+            Ok(Some(out))
+        }
+        None => {
+            if merges.is_empty() {
+                return Ok(None);
+            }
+            let total = merges.iter().map(|p| p.len()).sum::<usize>() + merges.len() - 1;
+            let mut out = Vec::with_capacity(total);
+            for i in (0..merges.len()).rev() {
+                out.extend_from_slice(&merges[i]);
+                if i > 0 {
+                    out.push(b';');
                 }
             }
             Ok(Some(out))
@@ -142,11 +160,12 @@ mod tests {
             assemble_default(Some(b"x"), &[]).unwrap(),
             Some(b"x".to_vec())
         );
+        // Only the join separators are semicolons; embedded commas survive.
         assert_eq!(
             resolve_merger("test.SemicolonAppend")
                 .assemble(Some(b"a,b"), &m(&["c,d"]))
                 .unwrap(),
-            Some(b"a;b;c;d".to_vec())
+            Some(b"a,b;c,d".to_vec())
         );
         assert_eq!(resolve_merger("nope").name, "furnace.DefaultAppend");
         assert!(try_resolve_merger("nope").is_none());

@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 use std::fs;
 use std::sync::Arc;
 
-use crate::blob::{decode_blob_handle, read_blob_record_from_data, BlobHandle};
+use crate::blob::{
+    decode_blob_handle_strict, read_blob_record, read_blob_record_from_data, BlobHandle, BlobRecord,
+};
 use crate::blockprop::Filter;
 use crate::errors::{Error, Result};
 use crate::iterator::{BorrowedEntry, DbIterator, IterOptions};
@@ -23,6 +25,21 @@ use super::helpers::{
 };
 use super::{DbInner, ResolveFn, DB};
 
+fn verify_blob_record(
+    key: &[u8],
+    rec: &BlobRecord,
+    h: &BlobHandle,
+    expected_seq: SequenceNum,
+) -> Result<Vec<u8>> {
+    if rec.value.len() as u64 != h.len {
+        return Err(Error::Corruption);
+    }
+    if rec.key.as_slice() != key || rec.seq != expected_seq {
+        return Err(Error::Corruption);
+    }
+    Ok(rec.value.clone())
+}
+
 impl DbInner {
     fn fold_level_chain_locked(
         &mut self,
@@ -33,15 +50,18 @@ impl DbInner {
         let Some(chain) = chain else {
             return Ok((false, None));
         };
-        for m in chain.merges.iter() {
-            let v = self.resolve_value_locked(key, m)?;
+        if chain.merges.len() != chain.merge_seqs.len() {
+            return Err(Error::Corruption);
+        }
+        for (m, &seq) in chain.merges.iter().zip(chain.merge_seqs.iter()) {
+            let v = self.resolve_value_locked(key, m, seq)?;
             acc.push(v);
         }
         if chain.deleted {
             return Ok((true, None));
         }
         if chain.has_base {
-            let base = self.resolve_value_locked(key, &chain.base)?;
+            let base = self.resolve_value_locked(key, &chain.base, chain.base_seq)?;
             let merger = self.opts.merger();
             let out = (merger.assemble)(Some(base.as_slice()), acc)?;
             return Ok((true, out));
@@ -155,8 +175,13 @@ impl DbInner {
         }
     }
 
-    pub(super) fn resolve_value_locked(&mut self, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
-        let Some(h) = decode_blob_handle(value) else {
+    pub(super) fn resolve_value_locked(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        expected_seq: SequenceNum,
+    ) -> Result<Vec<u8>> {
+        let Some(h) = decode_blob_handle_strict(value)? else {
             return Ok(value.to_vec());
         };
         let use_cache = self.opts.block_cache_capacity > 0;
@@ -166,27 +191,36 @@ impl DbInner {
                 if let Some(cached) = bc.lookup(&ck) {
                     self.metrics.block_cache_hits += 1;
                     let cached = cached.to_vec();
-                    return self.resolve_from_blob_image_locked(key, &cached, &h);
+                    return self.resolve_from_blob_image_locked(key, &cached, &h, expected_seq);
                 }
                 self.metrics.block_cache_misses += 1;
             }
-        }
-        let p = blob_path(&self.dirname, h.file_num);
-        let data = match fs::read(&p) {
-            Ok(d) => d,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err(Error::Corruption);
+            let p = blob_path(&self.dirname, h.file_num);
+            let data = match fs::read(&p) {
+                Ok(d) => d,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return Err(Error::Corruption);
+                    }
+                    return Err(io_error(&e));
                 }
-                return Err(io_error(&e));
-            }
-        };
-        if use_cache {
+            };
             if let Some(bc) = self.block_cache.as_mut() {
                 bc.insert(&ck, &data);
             }
+            return self.resolve_from_blob_image_locked(key, &data, &h, expected_seq);
         }
-        self.resolve_from_blob_image_locked(key, &data, &h)
+        let rec = match read_blob_record(&self.dirname, h.file_num, h.offset) {
+            Ok(rec) => rec,
+            Err(Error::Io {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }) => {
+                return Err(Error::Corruption);
+            }
+            Err(e) => return Err(e),
+        };
+        verify_blob_record(key, &rec, &h, expected_seq)
     }
 
     fn resolve_from_blob_image_locked(
@@ -194,15 +228,10 @@ impl DbInner {
         key: &[u8],
         image: &[u8],
         h: &BlobHandle,
+        expected_seq: SequenceNum,
     ) -> Result<Vec<u8>> {
         let rec = read_blob_record_from_data(image, h.offset)?;
-        if rec.value.len() as u64 != h.len {
-            return Err(Error::Corruption);
-        }
-        if rec.key.as_slice() != key {
-            return Err(Error::Corruption);
-        }
-        Ok(rec.value)
+        verify_blob_record(key, &rec, h, expected_seq)
     }
 
     fn sst_get_chain_locked(
@@ -302,11 +331,11 @@ impl DbInner {
                 Err(_) => continue,
             };
             for (enc_key, value) in entries.into_iter() {
-                if decode_blob_handle(&value).is_some() {
-                    let (uk, _s, _k) =
+                if decode_blob_handle_strict(&value)?.is_some() {
+                    let (uk, seq, _k) =
                         decode_internal_borrowed(&enc_key).map_err(|_| Error::Corruption)?;
                     let uk = uk.to_vec();
-                    let inl = self.resolve_value_locked(&uk, &value)?;
+                    let inl = self.resolve_value_locked(&uk, &value, seq)?;
                     borrowed.push(BorrowedEntry {
                         enc_key,
                         value: inl,
@@ -405,5 +434,42 @@ impl DB {
                 g.snapshots.remove(pos);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_record_verification_checks_len_key_and_seq() {
+        let h = BlobHandle {
+            file_num: 1,
+            offset: 7,
+            len: 3,
+        };
+        let good = BlobRecord {
+            key: b"k".to_vec(),
+            seq: 9,
+            value: b"val".to_vec(),
+        };
+        assert_eq!(verify_blob_record(b"k", &good, &h, 9).unwrap(), b"val");
+        assert_eq!(
+            verify_blob_record(b"k", &good, &h, 8),
+            Err(Error::Corruption),
+            "seq mismatch"
+        );
+        assert_eq!(
+            verify_blob_record(b"other", &good, &h, 9),
+            Err(Error::Corruption),
+            "key mismatch"
+        );
+        let mut wrong_len = good.clone();
+        wrong_len.value = b"longer".to_vec();
+        assert_eq!(
+            verify_blob_record(b"k", &wrong_len, &h, 9),
+            Err(Error::Corruption),
+            "length mismatch"
+        );
     }
 }

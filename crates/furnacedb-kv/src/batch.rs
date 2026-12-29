@@ -91,9 +91,9 @@ impl Batch {
         self.seq = 0;
     }
 
-    /// Total number of point + range + range-key operations.
+    /// Total number of point + log-data + range + range-key operations.
     pub fn len(&self) -> usize {
-        self.ops.len() + self.range_dels.len() + self.range_keys.len()
+        self.ops.len() + self.log_datas.len() + self.range_dels.len() + self.range_keys.len()
     }
 
     /// Whether the batch has no changes (including log data).
@@ -485,7 +485,7 @@ mod tests {
             .range_key_unset(b"a", b"z", b"@2")
             .range_key_delete(b"x", b"y");
         b.seq = 100;
-        assert_eq!(b.len(), 8);
+        assert_eq!(b.len(), 9);
         assert_eq!(b.point_len(), 4);
         assert!(!b.is_empty());
         let enc = b.encode();

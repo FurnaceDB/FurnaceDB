@@ -104,39 +104,35 @@ impl WalWriter {
     /// If the file size differs from `synced_len` (external truncation/torn
     /// tail), falls back to rewriting the whole file.
     pub fn sync(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        if self.buf.len() == self.synced_len {
-            return Ok(());
-        }
         let path = path.as_ref();
-        let tail = &self.buf[self.synced_len..];
-        let mut repaired = false;
-        let mut f = match OpenOptions::new().write(true).open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(path)
-                .map_err(|e| Error::from_io(&e))?,
+        let existing_len = match std::fs::metadata(path) {
+            Ok(meta) => Some(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::from_io(&e)),
         };
-        let meta = f.metadata().map_err(|e| Error::from_io(&e))?;
-        if meta.len() != self.synced_len as u64 {
-            repaired = true;
+        if self.buf.len() == self.synced_len {
+            match existing_len {
+                None if self.synced_len == 0 => return Ok(()),
+                Some(len) if len == self.synced_len as u64 => return Ok(()),
+                _ => {
+                    rewrite_atomic(path, &self.buf)?;
+                    self.synced_len = self.buf.len();
+                    return Ok(());
+                }
+            }
+        }
+        if existing_len != Some(self.synced_len as u64) || self.buf.len() < self.synced_len {
+            rewrite_atomic(path, &self.buf)?;
         } else {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|e| Error::from_io(&e))?;
+            let tail = &self.buf[self.synced_len..];
             f.seek(SeekFrom::Start(self.synced_len as u64))
                 .map_err(|e| Error::from_io(&e))?;
             f.write_all(tail).map_err(|e| Error::from_io(&e))?;
             f.sync_all().map_err(|e| Error::from_io(&e))?;
-        }
-        drop(f);
-        if repaired {
-            std::fs::write(path, &self.buf).map_err(|e| Error::from_io(&e))?;
-            let f2 = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|e| Error::from_io(&e))?;
-            f2.sync_all().map_err(|e| Error::from_io(&e))?;
         }
         self.synced_len = self.buf.len();
         Ok(())
@@ -148,6 +144,35 @@ impl WalWriter {
         self.block_offset = 0;
         self.synced_len = 0;
     }
+}
+
+fn rewrite_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("wal");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".{name}.tmp-{}-{id}", std::process::id()));
+    let res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| Error::from_io(&e))?;
+        f.write_all(data).map_err(|e| Error::from_io(&e))?;
+        f.sync_all().map_err(|e| Error::from_io(&e))?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(|e| Error::from_io(&e))?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Create an empty WAL writer.
@@ -187,13 +212,14 @@ pub fn read_records(data: &[u8]) -> Vec<Vec<u8>> {
             break;
         }
         let payload = &data[off + WAL_HEADER_SIZE..off + WAL_HEADER_SIZE + length];
-        if typ_int > 4 {
-            off += WAL_HEADER_SIZE + length;
-            continue;
-        }
         let crc = crc32c(&[typ_int], 0);
         let crc = crc32c(payload, crc);
         if mask_crc(crc) != want_crc {
+            break;
+        }
+        // Unknown record types stop replay even when their CRC is valid
+        // rather than skipping over bytes that may be corruption.
+        if typ_int > 4 {
             break;
         }
         match WalRecordType::from_u8(typ_int) {
@@ -298,7 +324,15 @@ mod tests {
         assert_eq!(recs[0], b"one");
         assert_eq!(recs[1], b"two");
 
-        // Repair when file has been truncated externally.
+        // Repair when file has been truncated externally even with no new
+        // buffered bytes.
+        std::fs::write(&path, b"junk").unwrap();
+        w3.sync(&path).unwrap();
+        let recs = read_file_records(&path).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0], b"one");
+        assert_eq!(recs[1], b"two");
+        // Repair again while appending a new record.
         std::fs::write(&path, b"junk").unwrap();
         w3.add_record(b"three");
         w3.sync(&path).unwrap();
@@ -355,6 +389,21 @@ mod tests {
         } else {
             s.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         }
+    }
+
+    #[test]
+    fn wal_unknown_type_with_valid_crc_stops_replay() {
+        let mut w = WalWriter::new();
+        w.add_record(b"valid-tail");
+        let payload = b"evil";
+        let mut bad = Vec::new();
+        let crc = crc32c(payload, crc32c(&[9u8], 0));
+        bad.extend_from_slice(&mask_crc(crc).to_le_bytes());
+        bad.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        bad.push(9);
+        bad.extend_from_slice(payload);
+        bad.extend_from_slice(&w.buf);
+        assert!(read_records(&bad).is_empty());
     }
 
     #[test]

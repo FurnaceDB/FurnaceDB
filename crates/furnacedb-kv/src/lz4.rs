@@ -12,7 +12,7 @@ const LZ4_MIN_MATCH: usize = 4;
 const LZ4_HASH_BITS: u32 = 14;
 const LZ4_HASH_SIZE: usize = 1 << LZ4_HASH_BITS;
 const LZ4_LAST_LITERALS: usize = 5;
-const LZ4_MAX_DECODE_SIZE: u64 = 1 << 30;
+const LZ4_MAX_DECODE_SIZE: u64 = 64 << 20;
 
 fn lz4_hash32(u: u32) -> usize {
     (u.wrapping_mul(2_654_435_761) >> 18) as usize

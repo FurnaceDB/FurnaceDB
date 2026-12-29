@@ -9,7 +9,7 @@
 use crate::errors::{Error, Result};
 use crate::util::append_uvarint;
 
-const SNAPPY_MAX_DECODE_BYTES: u64 = 1 << 30;
+const SNAPPY_MAX_DECODE_BYTES: u64 = 64 << 20;
 const SNAPPY_MAX_HASH_TABLE_BITS: u32 = 14;
 const SNAPPY_MAX_HASH_TABLE_SIZE: usize = 1 << SNAPPY_MAX_HASH_TABLE_BITS;
 const SNAPPY_INPUT_MARGIN: usize = 16 - 1;

@@ -57,7 +57,8 @@ pub use store::{from_db, DbStore, FromDb};
 use txn::TxnTracker;
 
 /// Resolver callback used by lazy iterators for blob-handle values.
-type ResolveFn = Arc<dyn Fn(&[u8], &[u8]) -> Result<Vec<u8>> + Send + Sync>;
+type ResolveFn =
+    Arc<dyn Fn(&[u8], &[u8], crate::keys::SequenceNum) -> Result<Vec<u8>> + Send + Sync>;
 
 /// 活跃事务登记（first-committer-wins 与行锁归属）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,21 +180,23 @@ impl DB {
 
     fn make_external_resolver(&self) -> ResolveFn {
         let db = self.clone();
-        Arc::new(move |key: &[u8], raw: &[u8]| -> Result<Vec<u8>> {
-            let (res, events) = {
-                let mut g = db.lock_inner();
-                let r = if g.closed {
-                    Err(Error::Closed)
-                } else {
-                    g.resolve_value_locked(key, raw)
+        Arc::new(
+            move |key: &[u8], raw: &[u8], seq: crate::keys::SequenceNum| -> Result<Vec<u8>> {
+                let (res, events) = {
+                    let mut g = db.lock_inner();
+                    let r = if g.closed {
+                        Err(Error::Closed)
+                    } else {
+                        g.resolve_value_locked(key, raw, seq)
+                    };
+                    let ev = std::mem::take(&mut g.pending_events);
+                    (r, ev)
                 };
-                let ev = std::mem::take(&mut g.pending_events);
-                (r, ev)
-            };
-            for e in events {
-                e();
-            }
-            res
-        })
+                for e in events {
+                    e();
+                }
+                res
+            },
+        )
     }
 }

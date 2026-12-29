@@ -214,7 +214,9 @@ fn encode_user_seek(user_key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(user_key.len() + TRAILER_LEN);
     out.extend_from_slice(user_key);
     let mut tr = [0u8; TRAILER_LEN];
-    encode_trailer(&mut tr, MAX_SEQUENCE_NUM, Kind::SET);
+    // Highest kind sorts before every real entry at MAX_SEQUENCE_NUM under
+    // `seq desc, kind desc`, so find_ge never skips MERGE/DEL entries.
+    encode_trailer(&mut tr, MAX_SEQUENCE_NUM, Kind(0xff));
     out.extend_from_slice(&tr);
     out
 }
