@@ -381,3 +381,39 @@ fn cli_reads_compressed_databases_from_library() {
         assert_eq!(stdout(&out), format!("{}\n", "x".repeat(256)));
     }
 }
+
+#[test]
+fn cli_vecbench_isolated_and_reusable() {
+    let tmp = TempDir::new("vecbench-reuse");
+    let dir = tmp.join("db");
+    let d = dir.to_str().unwrap();
+    // Populate a real database at the target path first.
+    {
+        let db = DB::open(&dir, Options::for_tests()).expect("open db");
+        db.set(b"keep", b"me").expect("set");
+        db.close().expect("close");
+    }
+    for _ in 0..2 {
+        let out = run_cli(&["vecbench", d, "120"]);
+        assert!(
+            out.status.success(),
+            "vecbench failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = stdout(&out);
+        let row: Vec<&str> = text.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(row.len(), 9, "vecbench row={text:?}");
+    }
+    // The target database was not mutated, and scratch directories are gone.
+    let out = run_cli(&["get", d, "keep"]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "me\n");
+    let parent = dir.parent().unwrap();
+    let leftovers: Vec<String> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".vecbench-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover scratch dirs: {leftovers:?}");
+}
