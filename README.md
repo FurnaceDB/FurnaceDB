@@ -15,6 +15,7 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 - **表/元数据锁**：`LOCK TABLE ... IN SHARE|EXCLUSIVE MODE [等待策略]`；`TableRow{table,key}` 自动表 IS/IX，显式事务 DML 自动表 IX，DDL 自动表 X + Metadata X；普通 MVCC 快照读不被表锁阻塞。
 - **范围/间隙锁**：二级索引等值 `SELECT ... FOR SHARE|UPDATE` 自动加索引前缀 `TableRange` 共享范围锁，并发插入或 UPDATE 搬迁索引键落入前缀返回 `LockConflict`，阻止幻影行。
 - **向量检索**：`VECTOR(n)` 列、`l2_distance` / `cosine_distance` / `inner_product`、精确 KNN、IVF 向量索引（`LISTS` / `NPROBE` / `METRIC`）、SQ8 质心量化与 `REINDEX`。
+- **网络协议**：`furnacedb-net` 提供有界 TCP 请求/响应服务与同步客户端，支持 KV（get/put/delete/scan）与 SQL（exec/query/script）及每连接事务会话；默认 8 MiB 帧上限、连接/超时/鉴权（非 loopback 强制 token）与 fail-closed 解析；CLI 增加 `serve` 动词。
 - **分布式**：Raft（选举、日志复制、提交/apply、ReadIndex、快照、单步成员变更、请求去重与转发、准入控制、TCP 传输与确定性模拟器）；主备 / 链式 / 同步复制、epoch fencing、一致性哈希 Ring、稳定认领、分页 handoff 与 hinted handoff。
 - **验证**：种子化 metamorphic 测试、恶意输入测试、`kill -9` crash-loop、固定真值向量与 Zig 数据库/SQL/CLI 夹具互操作测试。
 
@@ -28,7 +29,8 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 | `furnacedb-sql` | SQL 词法、语法、求值、执行、查询计划与目录/索引维护 |
 | `furnacedb-raft` | Raft 日志、节点状态机、持久化、集群模拟器与 TCP 网络 |
 | `furnacedb-replication` | 主备/链式/同步复制、一致性哈希 Ring 与 hinted handoff |
-| `furnacedb-cli` | `furnacedb` 命令行工具 |
+| `furnacedb-net` | 有界 TCP 数据库协议服务端/客户端（`Server`/`Client`，可选 token 鉴权） |
+| `furnacedb-cli` | `furnacedb` 命令行工具（含 `serve`） |
 | `testdata/` | Zig 真值向量与数据库/CLI 互操作夹具 |
 
 各 crate 的 `src/lib.rs` 提供包级文档；模块顶部标注对应的原 Zig / Go 文件，公开项带 rustdoc 注释。
@@ -47,7 +49,7 @@ BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10
 ```
 
 - `FURNACE_SEED=N` 可覆盖 metamorphic、hostile 与 Raft 混沌测试的随机种子。
-- 当前工作区共 **530 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
+- 当前工作区共 **542 个单元/集成测试**；debug 与 release 均为 0 failed，`FURNACE_SEED=1..6` 种子矩阵、crash-loop 以及 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 均通过。
 
 ## 命令行
 
@@ -65,7 +67,10 @@ furnacedb bench <dir> [n]
 furnacedb vecbench <dir> [n]
 furnacedb check <dir>
 furnacedb sql <dir> <statement...>
+furnacedb serve <dir> [addr] [token]
 ```
+
+网络协议细节、安全边界与客户端示例见 [`docs/27-网络连接协议.md`](docs/27-网络连接协议.md)。
 
 ## SQL 示例
 

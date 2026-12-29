@@ -6,7 +6,7 @@
 
 ## 0. 先认识这座城市（Rust 工作区速览）
 
-FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线：
+FurnaceDB 是一个 Cargo workspace，八座“功能区”各管一段流水线：
 
 | crate | 城市里的角色 | 核心入口（以源码符号为准） |
 |---|---|---|
@@ -16,7 +16,8 @@ FurnaceDB 是一个 Cargo workspace，七座“功能区”各管一段流水线
 | `furnacedb-sql` | SQL 翻译官 + 执行器 + 查询计划 | `SQL::new/exec/query/exec_script`、`Value`、`ResultSet` |
 | `furnacedb-raft` | 分馆选馆长与抄书网络 | `Node`、`RaftLog`、`Cluster`、`NetNode`、`Client` |
 | `furnacedb-replication` | 多种送货协议与一致性哈希环 | `ChainCluster`、`PBCluster`、`Replication`、`Ring`、`hints` |
-| `furnacedb-cli` | 13 个动词的终端驾驶舱 | `furnacedb put/get/scan/compact/checkpoint/ingest/verify/dump/bench/vecbench/check/sql` |
+| `furnacedb-net` | 有界 TCP 协议与每连接 SQL 会话 | `Server`/`ServerConfig`、`Client`/`ClientConfig`、`ServerHandle` |
+| `furnacedb-cli` | 14 个动词的终端驾驶舱 | `furnacedb put/get/delete/scan/compact/checkpoint/ingest/verify/dump/bench/vecbench/check/sql/serve` |
 
 > 新读者也可先读 [`../docs/25-新人图解-数据结构与算法全景.md`](../docs/25-新人图解-数据结构与算法全景.md)
 > 与 [`../docs/26-架构分层与职责边界.md`](../docs/26-架构分层与职责边界.md)（crate 依赖与 `src/db/` 模块地图）
@@ -89,7 +90,7 @@ crc → hostile → chaos → wal-recovery（crash-loop）→ compaction（verif
 - **Rust 源码是唯一事实来源**：每篇 §4 用 `crate/路径:符号` 标出类型/方法/不变量，行号不写入正文（避免漂移）。
 - **每篇固定 8 节**：生活比喻 → 为什么 → 怎么做（图/表/代价）→ 源码实现 → 演进 → 动手玩 → 自测（折叠答案）→ 误区与扩展。
 - **证据链**：设计取舍与历史原因查 `../.commit/`（文件名是 `<短hash>-slug.md`）；原始 Zig 故事保留在 `../docs/`，命令以本 README 的 Cargo/CLI 命令为准。
-- **当前验证基线**：全工作区 530 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
+- **当前验证基线**：全工作区 542 个单元/集成测试（debug/release 均 0 failed），`FURNACE_SEED=1..6` 全绿，crash-loop 10/10；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` 通过。
 - **写文档的约定**：比喻服务于理解，不替代代码；发现文档与符号不符时，以 Rust 源码为准并更新文档。
 
 ## 一页纸速查：把 FurnaceDB 当一个“七层图书馆”
