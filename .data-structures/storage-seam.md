@@ -63,7 +63,7 @@
 
 - **原 Zig 阶段**：`.commit/68f5aed-lsm-foundation.md` 记录初版就同时落下 `vfs/filenames/options/events` 等地基模块；`.commit/f74f507-security-hardening.md` 修复 MemFS `deleteTree` 前缀误删与 `readFile` 返回内部引用（改 owned copy）；`.commit/5e6ecd3-decouple-storage-layers.md` 抽出 `KvStore` 窄接口（复制层只认 `get + 原子 apply`）、`MemtableBackend` 叶子、`Options.validate` fail-loud、五个配置投影视角与 `compaction` 纯函数抽取；`.commit/db978fd-ring-round-three.md` 为 ring 分页搬家加 `scanPage` 存储缝。
 - **Rust 完全移植 `fbaf754`**：对应重写为 `crates/furnacedb-kv/src/vfs.rs`、`filenames.rs`、`options.rs`、`events.rs`、`backend.rs`、`kvstore.rs` 与 `db/store.rs:DbStore`；`KvStore` 方法改为 `&self + Result`，用 `Write.value: Option<Vec<u8>>` 表达 set/delete，`Kv`/`Write` 全 owned；`EventListener` 用 `Arc<dyn Fn + Send + Sync>` 并在解锁后派发（避免重入死锁）；`Snapshot` 用 RAII hook 自动释放。`.commit/fbaf754-rust-port.md` 记录了 435 测试的移植验证矩阵、`testdata/zigdb` 夹具互操作与 `Options::validate` 首行校验。
-- **后续**：`5e6ecd3`、`6d28f21`（git 历史可查）之后，PR #1 的 Rust 补齐 `c2c5a15` 为 `TableReader::reopen` 增加 Linux `/proc/self/fd/<fd>` 回退，让旧快照迭代器在 SST 路径被压缩删除后克隆仍可读，并补了 `lazy_iterator_forward_backward_seek_clone_parity`；`db978fd` 的 `scanPage` 缝被 `crates/furnacedb-replication/src/ring.rs` 的分页 handoff 消费（`KvStore::scan_page` 在 `KvStore` trait 中）。Zig 历史提交不在当前浅历史中，手记文件保留在 `.commit/`。
+- **后续**：`5e6ecd3`、`6d28f21`（git 历史可查）之后，PR #1 的 Rust 补齐 `c2c5a15` 为 `TableReader::reopen` 增加 Linux `/proc/self/fd/<fd>` 回退，让旧快照迭代器在 SST 路径被压缩删除后克隆仍可读，并补了 `lazy_iterator_forward_backward_seek_clone_parity`；`db978fd` 的 `scanPage` 缝被 `crates/furnacedb-replication/src/ring/handoff.rs` 的分页 handoff 消费（`KvStore::scan_page` 在 `KvStore` trait 中）。Zig 历史提交不在当前浅历史中，手记文件保留在 `.commit/`。
 
 ## 6 动手玩
 

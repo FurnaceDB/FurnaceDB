@@ -1,6 +1,6 @@
 # 藏书楼的格口与代班便签：一致性哈希环、稳定认领、分页搬家与 hinted handoff
 
-> 一句话：给每个 key 找固定格口和主馆员（vnode），按偏好列表复制 N 份，用 R+W>N 保证读写相交；换成员时尽量不动老格口、先预览再搬家，分页搬完再删源；主馆员出差时邻居代收并贴代际便签，回来按代际归还。实现见 `crates/furnacedb-replication/src/ring.rs` 与 `hints.rs`，分页契约来自 `crates/furnacedb-kv/src/kvstore.rs:KvStore::scan_page`（`DbStore` 与 `MemStore` 各自实现）。符号名为准。
+> 一句话：给每个 key 找固定格口和主馆员（vnode），按偏好列表复制 N 份，用 R+W>N 保证读写相交；换成员时尽量不动老格口、先预览再搬家，分页搬完再删源；主馆员出差时邻居代收并贴代际便签，回来按代际归还。实现见 `crates/furnacedb-replication/src/ring.rs`（公开门面）+ `ring/{placement,quorum,handoff,anti_entropy,scan}.rs` 与 `hints.rs`，分页契约来自 `crates/furnacedb-kv/src/kvstore.rs:KvStore::scan_page`（`DbStore` 与 `MemStore` 各自实现）。符号名为准。
 
 ## 1 生活比喻
 
@@ -54,14 +54,14 @@ hint:     stash_hint -> handback_hints(dest_store, stash, dest, expected_epoch, 
 | `stage_membership` / `sync_membership` | O(P·n) 最坏 | 每步再均衡总偏差减 2，必终止；确定性平局 |
 | 查 quorum / `for_key` | O(1) / O(overrides) | 最长前缀匹配，默认 quorum 兜底 |
 | 全量搬家一页 | 一次 `scan_page` + 一次原子 apply + verify | 源删除再走一次原子 batch |
-| 反熵摘要 | O(P·keys) | XOR 与顺序无关，key 唯一保证不互相抵消 |
+| 反熵摘要 | 每 store O(keys) 单遍 + O(P) 摘要数组 | 通过有界 `scan_page` 流式累计，不再每分区全量扫描 |
 
 ## 4 源码实现
 
-`ring.rs` 与 `hints.rs` 都是纯值 + `KvStore` 窄接口：输入校验失败返回 typed `Error`（`BadPartitionCount`、`DuplicateNode`、`WeakQuorum`、`RingMismatch`、`NotReplicated`、`Mismatch`、`HintsFull` 等），不 panic；`Ring` 拥有 `owners: Vec<NodeId>` 与 `down: HashSet<NodeId>`，`HandoffBatch` 拥有收集到的 `Vec<kv::Kv>`，`PagedBatch` 拥有本页与游标，返回给调用方后生命周期独立。`DbStore::scan_page` 用 `DB::new_iter` + `seek_ge` 跳过 `start_after` 本身，`limit == 0` 报 `BadLimit`；`MemStore::scan_page` 在有序扫描结果上做同义截取，行为一致（`DbStore` 的迭代器仍可能在内部物化文件，分页保证的是返回批次与 apply/delete 批大小，而非 transient 内存严格有界）。
+`ring.rs` 是公开门面，行为拆入 `ring/{placement,quorum,handoff,anti_entropy,scan}.rs`；它们与 `hints.rs` 都是纯值 + `KvStore` 窄接口：输入校验失败返回 typed `Error`（`BadPartitionCount`、`DuplicateNode`、`WeakQuorum`、`RingMismatch`、`SameStore`、`ReservedKey`、`NotReplicated`、`Mismatch`、`HintsFull` 等），不 panic；`Ring` 拥有 `owners: Vec<NodeId>` 与 `down: HashSet<NodeId>`，`HandoffBatch` 拥有收集到的 `Vec<kv::Kv>`，`PagedBatch` 拥有本页与游标，返回给调用方后生命周期独立。`DbStore::scan_page` 用 `DB::new_iter` + `seek_ge` 跳过 `start_after` 本身，`limit == 0` 报 `BadLimit`；`MemStore::scan_page` 在有序扫描结果上做同义截取，行为一致（`DbStore` 的迭代器仍可能在内部物化文件，分页保证的是返回批次与 apply/delete 批大小，而非 transient 内存严格有界）。
 
 ```rust
-// ring.rs
+// ring.rs（门面；行为在 ring/{placement,quorum,handoff,anti_entropy}.rs）
 pub fn build_ring(partitions: u32, voters: &[NodeId]) -> Result<Ring>;
 pub fn partition_for_key(key: &[u8], partitions: u32) -> Partition;
 impl Ring {
@@ -81,9 +81,9 @@ pub fn handback_hints(dest_store: &dyn kv::KvStore, stash: &dyn kv::KvStore,
 ```
 
 - **放置与偏好列表**：`partition_for_key` 直接用 `kv::wyhash(key) % partitions`（`partitions==0` 返回 0 防崩）；`Ring::build` 用 `hash_partition(p) = kv::wyhash(&p.to_le_bytes()) % n` 从排序选民选格主；`build_from_voters` 只取 `Voter.id`，地址对放置层透明。`require_preference_list` 与 `require_alive_targets` 分层报错：`BadQuorum`（n=0）、`SmallBuffer`、`NotEnoughOwners`/`NotEnoughReplicas`。`mark_down/mark_up` 对不在环里的 id 报 `UnknownNode`。`Coverage::new(partitions, start)` 拒绝 0 环或越界起点，`next()` 走完恰好一圈。
-- **稳定认领细节**：`claim_owners` 先把不在新成员集里的 owner 标成内部哨兵 0；目标配额 `targets[i] = P/n + (i < P%n ? 1 : 0)`（按成员 id 升序，前余数个多一格）；孤儿格按格号升序交给 `counts[j] < targets[j]` 且当前计数最小的成员（平局最小 id）；然后循环找超标最多与欠标最多的成员，把 donor 编号最小的格改给 recipient，每步总偏差减 2。`stage_membership` 失败不碰活环（测试 `test_stage_previews_without_touching_commit_adopts`）；`commit_plan` 校验形状不匹配返回 `RingMismatch` 且不改环，成功时只保留仍为 owner 的 down 标记。
-- **分页搬家的游标**：`collect_handoff_keys_paged` 循环 `scan_page(prefix, after, scan_limit)`，`scan_limit = max_keys.max(64)`；跳过控制键（计入 `skipped_reserved`）与非新主人的键；达到 `max_keys` 或累计 `key.len()+value.len()` 达到 `max_bytes` 时停止，`next` 设为 `last_taken`（若本页一条没拿则用页尾键，保证继续前进）。达到限制就返回 `Some(cursor)`（调用方需再取一页确认耗尽，`next == None` 才确定到头），下一页从严格大于游标的键开始。测试 `test_paged_handoff_empty_key_cursor_is_non_nil` 专门钉住空 key 作游标不能与“流到头 `None`”混淆；`test_paged_migration_byte_budget_and_resume_cursors` 验证字节预算与 `next == 最后拿走 key`。
-- **三段式与反熵**：`verify_handoff_keys` 缺键报 `NotReplicated`，值不等报 `Mismatch`；`delete_handoff_keys` 是单次 `apply` 批删，源在 verify 通过前不被触碰。`migrate_handoff_paged` 每页 `apply → verify → delete`，`MigrateStats { pages, keys, bytes }` 累计；验证失败直接返回，失败页源数据仍在。反熵的 `collect_partition_keys` 只按 `partition_for_key` 过滤不按 owner，`apply` 到目标再 `verify`，不删源；`ring_fingerprint` 对所有格摘要异或做快速预检，`fold_ring` 回调返回错误立即中止。
+- **稳定认领细节**：`claim_owners` 先把不在新成员集里的 owner 标成内部哨兵 0；目标配额 `targets[i] = P/n + (i < P%n ? 1 : 0)`（按成员 id 升序，前余数个多一格）；孤儿格按格号升序交给 `counts[j] < targets[j]` 且当前计数最小的成员（平局最小 id）；然后循环找超标最多与欠标最多的成员，把 donor 编号最小的格改给 recipient，每步总偏差减 2。`stage_membership` 失败不碰活环（测试 `test_stage_previews_without_touching_commit_adopts`）；`commit_plan` 还要求 `owners` 无 0（否则 `BadNodeId`），并从当前 live 表重算“逐分区 from→to”的 implied moves 与 plan.moves 完全相等（伪造、篡改或并发生效后的过期计划返回 `RingMismatch`），全部通过后才换表并只保留仍为 owner 的 down 标记。
+- **分页搬家的游标与严格预算**：`collect_handoff_keys_paged` 循环 `scan_page(prefix, after, scan_limit)`，`scan_limit = max_keys.max(64)`；跳过控制键（计入 `skipped_reserved`）与非新主人的键；`stats.scanned` 只统计实际检查到的条目（达标提前 break 时不把整页算进去）。`max_bytes > 0` 时新条目必须满足 `total_bytes + key.len() + value.len() <= max_bytes`；若当前页还是空的而首条匹配键就超预算，直接报 `BadLimit`（绝不超发也无死循环），否则停止并把 `next` 设为 `last_taken`（若本页一条没拿则用页尾键推进）。每页都校验游标严格前进，防坏后端原地循环。达到限制返回 `Some(cursor)`（调用方需再取一页确认耗尽，`next == None` 才到头），下一页从严格大于游标的键开始。测试 `test_paged_handoff_empty_key_cursor_is_non_nil` 钉住空 key 游标；`test_paged_migration_byte_budget_and_resume_cursors` 与 `test_paged_handoff_byte_budget_edges_and_scanned_stats` 验证严格预算、单项超限与 scanned 统计。
+- **三段式与反熵**：`apply/verify/delete_handoff_keys` 都先校验批次不含控制键（否则 `ReservedKey` 且不触碰存储）；`verify_handoff_keys` 缺键报 `NotReplicated`，值不等报 `Mismatch`；`delete_handoff_keys` 是单次 `apply` 批删，源在 verify 通过前不被触碰。`migrate_handoff_paged` 先拒绝同一 store 引用（`SameStore`），再每页 `apply → verify → delete`，`MigrateStats { pages, keys, bytes }` 累计；验证失败直接返回，失败页源数据仍在。反熵的 `collect_partition_keys` 只按 `partition_for_key` 过滤不按 owner，`apply` 到目标再 `verify`，不删源；`partition_digest`/`ring_fingerprint`/`divergent_partitions` 通过 `ring/scan.rs` 的有界 `scan_page` 单遍流式累计（每 store 一次扫描，摘要数组 O(P)），不再对每个分区调用全量 `scan`；`fold_ring` 回调返回错误立即中止。
 - **hints 格式与语义**：`HINT_PREFIX = b"\x00__ring__/hint/"`，键为 `prefix ++ dest(u64LE) ++ key`，值为 `epoch(u64LE) ++ tombstone(u8, 0/1) ++ value`；`decode_hint` 拒绝长度不足、epoch=0、tombstone 非 0/1、墓碑带多余字节。`stash_hint` 要求 dest≠0、epoch≠0、key 非控制键、`max_per_dest > 0`；先扫描该 dest 前缀，若同 key 已存在则覆盖（即使满了），否则 `existing.len() >= max_per_dest` 返回 `HintsFull`。`handback_hints` 按 `scan` 的键序检查最多 `limit` 条（stale 也消耗 limit）：代际相等则应用 set/delete 并把 stash 键加入待删列表，最后一次性从 stash 批删；代际不等只计数 `stale` 并保留；损坏 payload 在解码处报 `Corruption` 并中止本轮（该条不应用，stash 批量删除也不会执行）。
 - **策略与夹具**：`QuorumPolicy::set` 拒绝空前缀、同前缀替换而非重复追加；`QuorumPolicy::for_key` 只在更长前缀匹配时替换默认值。`build_ring_from_voters` 与 `test_ring_build_from_voters_mirrors_raft_membership` 保证消费 Raft 确认后的选民表；`plan_handoff` 对 shape 不同（partition 数或 owners 长度）直接 `RingMismatch`。
 
