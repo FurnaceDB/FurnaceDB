@@ -249,6 +249,17 @@ impl DB {
         })
     }
 
+    /// Return all locks currently held by `id` (sorted by resource).
+    pub fn held_locks(&self, id: u64) -> Vec<(LockResource, LockMode)> {
+        self.run_plain(|g| {
+            if g.closed {
+                Vec::new()
+            } else {
+                g.txns.locks.held_resources(id)
+            }
+        })
+    }
+
     /// Return the current lock mode held by `id` on a table-scoped row.
     pub fn held_table_row_lock_mode(&self, table: &[u8], key: &[u8], id: u64) -> Option<LockMode> {
         let resource = LockResource::table_row(table.to_vec(), key.to_vec());

@@ -1,7 +1,5 @@
 //! Buffered point writes and read-your-writes overlay maintenance.
 
-use furnacedb_kv as kv;
-
 use crate::error::Result;
 
 use super::{MirrorOp, PointOp, Txn};
@@ -69,11 +67,7 @@ impl Txn {
     pub fn set_in_table(&mut self, table: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
         self.check_active()?;
         self.check_table_write_lock(table, key)?;
-        if let Some(mode) = self.held_table_row_lock_mode(table, key) {
-            if !mode.covers(kv::LockMode::Exclusive) {
-                self.lock_table_row(table, key, kv::LockMode::Exclusive, kv::LockWait::NoWait)?;
-            }
-        }
+        self.upgrade_table_write_locks(table, key)?;
         self.ops.push(PointOp::Set {
             key: key.to_vec(),
             value: value.to_vec(),
@@ -90,11 +84,7 @@ impl Txn {
     pub fn delete_in_table(&mut self, table: &[u8], key: &[u8]) -> Result<()> {
         self.check_active()?;
         self.check_table_write_lock(table, key)?;
-        if let Some(mode) = self.held_table_row_lock_mode(table, key) {
-            if !mode.covers(kv::LockMode::Exclusive) {
-                self.lock_table_row(table, key, kv::LockMode::Exclusive, kv::LockWait::NoWait)?;
-            }
-        }
+        self.upgrade_table_write_locks(table, key)?;
         self.ops.push(PointOp::Delete { key: key.to_vec() });
         let m = self.mirror_for(key);
         m.base = None;

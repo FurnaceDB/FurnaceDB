@@ -82,7 +82,10 @@ impl LockMode {
             u_a || u_b,
             x_a || x_b,
         );
-        if x {
+        if x || (u && ix) {
+            // No dedicated mode represents Update + IX; promote to Exclusive
+            // rather than dropping IX (which would let covers() lie about
+            // conflicts with other IX holders).
             LockMode::Exclusive
         } else if u {
             LockMode::Update
@@ -269,6 +272,18 @@ impl LockManager {
         self.grants.get(&txn).and_then(|m| m.get(resource).copied())
     }
 
+    /// All `(resource, mode)` locks currently held by `txn`, sorted by
+    /// resource for deterministic upgrade handling.
+    pub fn held_resources(&self, txn: u64) -> Vec<(LockResource, LockMode)> {
+        let mut out: Vec<(LockResource, LockMode)> = self
+            .grants
+            .get(&txn)
+            .map(|m| m.iter().map(|(r, m)| (r.clone(), *m)).collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// True when another transaction holds an incompatible lock that
     /// conflicts with `wanted` on `resource`, including overlapping/containing
     /// TableRow and TableRange resources in the same table.
@@ -283,15 +298,37 @@ impl LockManager {
 
     fn conflicting_holders(&self, txn: u64, resource: &LockResource, mode: LockMode) -> Vec<u64> {
         let mut out: Vec<u64> = Vec::new();
-        if let Some(state) = self.resources.get(resource) {
+        let push_state = |state: &ResourceState, out: &mut Vec<u64>| {
             for (holder, held) in state.holders.iter() {
                 if *holder != txn && !mode.compatible(*held) {
                     out.push(*holder);
                 }
             }
+        };
+        if let Some(state) = self.resources.get(resource) {
+            push_state(state, &mut out);
         }
         match resource {
+            LockResource::Row(key) => {
+                // Raw row locks share identity with scoped rows/ranges on the
+                // same key bytes across tables (conservative, raw has no table).
+                for (res, state) in self.resources.iter() {
+                    let touches = match res {
+                        LockResource::TableRow { key: rk, .. } => rk == key,
+                        LockResource::TableRange { start, end, .. } => {
+                            range_contains(start, end, key)
+                        }
+                        _ => false,
+                    };
+                    if touches {
+                        push_state(state, &mut out);
+                    }
+                }
+            }
             LockResource::TableRow { table, key } => {
+                if let Some(state) = self.resources.get(&LockResource::Row(key.clone())) {
+                    push_state(state, &mut out);
+                }
                 for (res, state) in self.resources.iter() {
                     let LockResource::TableRange {
                         table: rt,
@@ -302,17 +339,14 @@ impl LockManager {
                         continue;
                     };
                     if rt == table && range_contains(start, end, key) {
-                        for (holder, held) in state.holders.iter() {
-                            if *holder != txn && !mode.compatible(*held) {
-                                out.push(*holder);
-                            }
-                        }
+                        push_state(state, &mut out);
                     }
                 }
             }
             LockResource::TableRange { table, start, end } => {
                 for (res, state) in self.resources.iter() {
                     let other_touches = match res {
+                        LockResource::Row(rk) => range_contains(start, end, rk),
                         LockResource::TableRow { table: rt, key } => {
                             rt == table && range_contains(start, end, key)
                         }
@@ -326,11 +360,7 @@ impl LockManager {
                     if !other_touches {
                         continue;
                     }
-                    for (holder, held) in state.holders.iter() {
-                        if *holder != txn && !mode.compatible(*held) {
-                            out.push(*holder);
-                        }
-                    }
+                    push_state(state, &mut out);
                 }
             }
             _ => {}
@@ -362,7 +392,18 @@ impl LockManager {
             self.conflict_rejects += 1;
             return Err(LockError::Conflict);
         }
+        let removed_own_waiter = if let Some(state) = self.resources.get_mut(resource) {
+            let before = state.waiters.len();
+            state.waiters.retain(|w| w.txn != txn);
+            state.waiters.len() != before
+        } else {
+            false
+        };
         self.grant(txn, resource, mode);
+        if removed_own_waiter {
+            self.wait_for.remove(&txn);
+            self.refresh_wait_for(resource);
+        }
         Ok(())
     }
 
@@ -423,6 +464,20 @@ impl LockManager {
                 self.waits += 1;
             }
             Some(pos) => {
+                // Upgrading an already-queued request can add incompatible
+                // holders as blockers; re-check the wait-for graph before
+                // changing the stored mode.
+                let blockers = self.blockers_for(resource, txn, mode, Some(pos));
+                if self.would_cycle(txn, &blockers) {
+                    if let Some(state) = self.resources.get_mut(resource) {
+                        state.waiters.retain(|w| w.txn != txn);
+                    }
+                    self.wait_for.remove(&txn);
+                    self.deadlocks += 1;
+                    self.wake_ready(resource);
+                    self.refresh_wait_for(resource);
+                    return LockPoll::Deadlock;
+                }
                 if let Some(state) = self.resources.get_mut(resource) {
                     if let Some(w) = state.waiters.get_mut(pos) {
                         w.mode = mode;
@@ -666,6 +721,14 @@ mod tests {
         );
         assert_eq!(Shared.combine(Exclusive), Exclusive);
         assert_eq!(Update.combine(Shared), Update);
+        // Update + IX cannot drop IX; promote conservatively to Exclusive.
+        assert_eq!(Update.combine(IntentionExclusive), Exclusive);
+        assert_eq!(IntentionExclusive.combine(Update), Exclusive);
+        assert_eq!(SharedIntentionExclusive.combine(Update), Exclusive);
+        assert!(!Update.covers(IntentionExclusive));
+        assert!(!SharedIntentionExclusive.covers(Update));
+        assert!(Update.covers(Shared));
+        assert!(SharedIntentionExclusive.covers(IntentionExclusive));
     }
 
     #[test]
@@ -744,6 +807,74 @@ mod tests {
         );
         assert_eq!(prefix_successor(b"p/"), Some(b"p0".to_vec()));
         assert_eq!(prefix_successor(&[0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn lock_manager_cross_namespace_row_table_conflicts() {
+        let mut lm = LockManager::new();
+        let raw = LockResource::row(b"rk");
+        let scoped = LockResource::table_row(b"t", b"rk");
+        let range = LockResource::table_range(b"t", b"r", Some(b"s".to_vec()));
+        let table = LockResource::table(b"t");
+        // Scoped row X blocks raw row X/write check.
+        lm.try_acquire(1, &scoped, LockMode::Exclusive).unwrap();
+        assert_eq!(
+            lm.try_acquire(2, &raw, LockMode::Exclusive),
+            Err(LockError::Conflict)
+        );
+        assert_eq!(
+            lm.try_acquire(2, &table, LockMode::IntentionExclusive),
+            Ok(())
+        );
+        lm.release_all(1);
+        // Raw row X blocks scoped row/range X.
+        lm.try_acquire(1, &raw, LockMode::Exclusive).unwrap();
+        assert_eq!(
+            lm.try_acquire(2, &scoped, LockMode::Exclusive),
+            Err(LockError::Conflict)
+        );
+        assert_eq!(
+            lm.try_acquire(2, &range, LockMode::Exclusive),
+            Err(LockError::Conflict)
+        );
+        lm.release_all(2);
+        lm.release_all(1);
+        // Range S blocks a raw row inside it, not outside.
+        lm.try_acquire(1, &range, LockMode::Shared).unwrap();
+        assert!(lm.conflicts_with_other(&raw, 2, LockMode::Exclusive));
+        let outside = LockResource::row(b"x");
+        assert!(!lm.conflicts_with_other(&outside, 2, LockMode::Exclusive));
+        lm.release_all(1);
+    }
+
+    #[test]
+    fn lock_manager_upgrade_wait_deadlock_and_try_acquire_clears_waiter() {
+        let mut lm = LockManager::new();
+        let a = LockResource::row(b"a");
+        let b = LockResource::row(b"b");
+        // Queue-induced cycle: t1 holds a; t2 holds b and waits on a; t3 waits
+        // on b ahead of t1, so t1's S wait on b would close
+        // t1 -> t3 -> t2 -> t1 and must fail as Deadlock instead of queueing.
+        lm.try_acquire(1, &a, LockMode::Exclusive).unwrap();
+        lm.try_acquire(2, &b, LockMode::Shared).unwrap();
+        assert_eq!(lm.begin_wait(2, &a, LockMode::Shared), LockPoll::Waiting);
+        assert_eq!(lm.begin_wait(3, &b, LockMode::Exclusive), LockPoll::Waiting);
+        assert_eq!(lm.begin_wait(1, &b, LockMode::Shared), LockPoll::Deadlock);
+        assert_eq!(lm.stats().deadlocks, 1);
+        assert_eq!(lm.stats().waiting_transactions, 2);
+        lm.release_all(1);
+        lm.release_all(2);
+        lm.release_all(3);
+
+        // try_acquire for an already-queued txn clears its stale waiter.
+        let r = LockResource::row(b"r");
+        lm.try_acquire(1, &r, LockMode::Shared).unwrap();
+        lm.try_acquire(2, &r, LockMode::Shared).unwrap();
+        assert_eq!(lm.begin_wait(2, &r, LockMode::Exclusive), LockPoll::Waiting);
+        assert_eq!(lm.stats().waiting_transactions, 1);
+        assert_eq!(lm.try_acquire(2, &r, LockMode::Update), Ok(()));
+        assert_eq!(lm.stats().waiting_transactions, 0);
+        assert_eq!(lm.held_mode(2, &r), Some(LockMode::Update));
     }
 
     #[test]
