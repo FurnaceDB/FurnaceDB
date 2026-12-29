@@ -15,7 +15,8 @@
 //!
 //! `Txn` is defined here; its behavior is split by responsibility:
 //! - `lifecycle`: begin / commit / rollback / abort and commit-request assembly;
-//! - `locks`: row/table/range/metadata lock facade and write-lock checks;
+//! - `locks`: row/table/range/metadata lock facade and write-lock checks
+//!   (split into `row`, `table` and `write_checks` submodules);
 //! - `write`: buffered point mutations and the read-your-writes overlay update;
 //! - `read`: point reads, prefix scans and merging overlay over the snapshot;
 //! - `deps`: schema, row-fence and strict read-dependency registration;
@@ -98,6 +99,8 @@ struct Savepoint {
     name: Vec<u8>,
     batch_len: usize,
     mirror: HashMap<Vec<u8>, MirrorOp>,
+    /// Unique prefixes observed by this transaction at savepoint creation.
+    unique_prefixes: HashSet<Vec<u8>>,
     /// Monotonic unique-claim cursor at savepoint creation. Rolling back
     /// removes claims registered at/after this cursor without touching claims
     /// that already existed before the savepoint.
@@ -145,6 +148,11 @@ pub struct Txn {
     /// (anti-phantom dependency on any key inserted/updated/deleted/range-deleted
     /// in that prefix after `begin_seq`).
     read_prefixes: HashSet<Vec<u8>>,
+    /// Unique-index value prefixes scanned/claimed by this transaction. Commit
+    /// checks these against recent writes so a concurrent insert with the same
+    /// value cannot slip between the snapshot scan and commit; savepoint
+    /// rollback restores this set with the buffered writes.
+    unique_prefixes: HashSet<Vec<u8>>,
     /// Key prefixes of tables whose entire row set this transaction depends on.
     row_fences: HashSet<Vec<u8>>,
     state: State,

@@ -428,7 +428,7 @@ impl DB {
         snap.release_early();
     }
 
-    fn release_snapshot_seq(&self, seq: SequenceNum) {
+    pub(super) fn release_snapshot_seq(&self, seq: SequenceNum) {
         self.run_plain(|g| {
             if let Some(pos) = g.snapshots.iter().position(|s| *s == seq) {
                 g.snapshots.remove(pos);

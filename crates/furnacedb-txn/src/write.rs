@@ -66,6 +66,7 @@ impl Txn {
     /// upgrades this transaction's own S/U row lock to X on write.
     pub fn set_in_table(&mut self, table: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
         self.check_active()?;
+        self.ensure_table_write_intent(table)?;
         self.check_table_write_lock(table, key)?;
         self.upgrade_table_write_locks(table, key)?;
         self.ops.push(PointOp::Set {
@@ -83,6 +84,7 @@ impl Txn {
     /// [`Txn::set_in_table`].
     pub fn delete_in_table(&mut self, table: &[u8], key: &[u8]) -> Result<()> {
         self.check_active()?;
+        self.ensure_table_write_intent(table)?;
         self.check_table_write_lock(table, key)?;
         self.upgrade_table_write_locks(table, key)?;
         self.ops.push(PointOp::Delete { key: key.to_vec() });

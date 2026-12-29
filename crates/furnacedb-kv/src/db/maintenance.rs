@@ -319,7 +319,7 @@ impl DbInner {
         m.live_sst_files = self.version.num_files() as u64;
         m.live_memtable_bytes = self.mem.as_ref().map_or(0, |mem| mem.approx_size() as u64);
         m.pinned_snapshots = self.snapshots.len() as u64;
-        let ls = self.txns.locks.stats();
+        let ls = self.txns.lock_stats();
         m.lock_waits = ls.waits;
         m.lock_timeouts = ls.timeouts;
         m.lock_deadlocks = ls.deadlocks;

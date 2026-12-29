@@ -488,7 +488,7 @@ fn sql_transaction_write_conflict() {
 }
 
 #[test]
-fn sql_transaction_schema_conflict() {
+fn sql_transaction_schema_lock_conflict_and_clean_retry() {
     let t = open_test_sql_db();
     let mut s1 = SQL::new(t.db.clone());
     let mut s2 = SQL::new(t.db.clone());
@@ -501,13 +501,19 @@ fn sql_transaction_schema_conflict() {
     expect_exec(&mut s1, "BEGIN;", 0);
     expect_query(&mut s1, "SELECT v FROM t WHERE id = 1;", &["10"]);
     expect_exec(&mut s1, "INSERT INTO t VALUES (2, 20);", 1);
-    expect_exec(&mut s2, "DROP TABLE t;", 1);
-    expect_exec_err(&mut s1, "COMMIT;", Error::WriteConflict);
-    expect_exec(&mut s1, "BEGIN;", 0);
-    expect_exec(&mut s1, "CREATE TABLE u (id INTEGER PRIMARY KEY);", 0);
-    expect_exec(&mut s1, "INSERT INTO u VALUES (7);", 1);
+    // Autocommit DROP takes an implicit transaction/table X lock and must
+    // conflict with the writer's table IX instead of racing schema state.
+    expect_exec_err(&mut s2, "DROP TABLE t;", Error::LockConflict);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(&mut s2, "DROP TABLE t;", Error::LockConflict);
+    expect_exec(&mut s2, "ROLLBACK;", 0);
     expect_exec(&mut s1, "COMMIT;", 0);
-    expect_query(&mut s1, "SELECT id FROM u;", &["7"]);
+    expect_query(&mut s2, "SELECT id FROM t ORDER BY id;", &["1", "2"]);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec(&mut s2, "CREATE TABLE u (id INTEGER PRIMARY KEY);", 0);
+    expect_exec(&mut s2, "INSERT INTO u VALUES (7);", 1);
+    expect_exec(&mut s2, "COMMIT;", 0);
+    expect_query(&mut s2, "SELECT id FROM u;", &["7"]);
 }
 
 #[test]

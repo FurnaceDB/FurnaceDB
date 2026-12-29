@@ -22,15 +22,17 @@ impl Txn {
             name: name.to_vec(),
             batch_len: self.ops.len(),
             mirror: self.mirror.clone(),
+            unique_prefixes: self.unique_prefixes.clone(),
             unique_cursor: self.next_unique_cursor,
         });
         Ok(())
     }
 
-    /// Roll both the buffered writes and the read-your-writes overlay back to
-    /// the state captured by savepoint `name`. Also truncates pending unique
-    /// claims registered at or after that batch length. The savepoint itself
-    /// is kept and may be rolled back to repeatedly.
+    /// Roll both the buffered writes, the read-your-writes overlay and the
+    /// unique-prefix dependency set back to the state captured by savepoint
+    /// `name`. Also truncates pending unique claims registered at or after the
+    /// savepoint's independent cursor. The savepoint itself is kept and may be
+    /// rolled back to repeatedly.
     ///
     /// Returns [`Error::NoSuchSavepoint`] if `name` does not exist.
     /// 对应 Go: `Txn.RollbackTo`.
@@ -48,6 +50,7 @@ impl Txn {
         // happens to equal `batch_len` at savepoint creation.
         self.db.truncate_unique_pending(self.id, sp.unique_cursor);
         self.mirror = sp.mirror;
+        self.unique_prefixes = sp.unique_prefixes;
         // Savepoints created after the target are no longer valid rollback
         // points once the transaction rewinds past them.
         self.sps.truncate(idx + 1);
@@ -65,7 +68,9 @@ impl Txn {
         Ok(())
     }
 
-    /// Claim a pending UNIQUE-index prefix for this transaction (fail-fast).
+    /// Claim a pending UNIQUE-index prefix for this transaction (fail-fast)
+    /// and record the prefix as a commit-time dependency so a concurrent
+    /// commit with the same unique value conflicts instead of duplicating it.
     /// Re-claiming the same prefix by the same owner succeeds; contention with
     /// another live owner returns [`Error::LockConflict`]; a reported unique
     /// conflict is kept as [`Error::Kv`]`(kv::Error::UniqueConflict)`.
@@ -78,6 +83,12 @@ impl Txn {
         match self.db.claim_unique(prefix, self.id, cursor) {
             Ok(()) => {
                 self.next_unique_cursor = next;
+                // The unique-value scan runs against this transaction's
+                // snapshot. Record the prefix as a read dependency so a
+                // concurrent commit inserting the same unique value after our
+                // snapshot (and after the other claim was released) aborts our
+                // commit instead of committing a duplicate index entry.
+                self.unique_prefixes.insert(prefix.to_vec());
                 Ok(())
             }
             Err(err) => Err(map_kv_lock_error(err)),

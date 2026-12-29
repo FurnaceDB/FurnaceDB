@@ -10,20 +10,13 @@ use crate::error::{Error, Result};
 use super::{PointOp, State, Txn};
 
 impl Txn {
-    /// Begin a transaction: pin the current snapshot and register the
-    /// transaction with the database conflict tracker.
+    /// Begin a transaction: atomically pin the current snapshot, allocate the
+    /// transaction id and register it with the database conflict tracker
+    /// under one DB lock.
     ///
     /// 对应 Go: `Begin` in `txn/txn.go`.
-    ///
-    /// On registration failure the snapshot is released immediately.
     pub fn begin(db: &kv::DB) -> Result<Txn> {
-        let snap = db.new_snapshot()?;
-        let begin_seq = snapshot_seq(&snap);
-        let id = db.next_txn_id();
-        if let Err(err) = db.register_txn(id, begin_seq) {
-            db.release_snapshot(snap);
-            return Err(Error::from(err));
-        }
+        let (snap, id, begin_seq) = db.begin_transaction().map_err(Error::from)?;
         Ok(Txn {
             db: db.clone(),
             id,
@@ -37,6 +30,7 @@ impl Txn {
             rows_written: HashSet::new(),
             read_keys: HashSet::new(),
             read_prefixes: HashSet::new(),
+            unique_prefixes: HashSet::new(),
             row_fences: HashSet::new(),
             state: State::Active,
         })
@@ -66,7 +60,8 @@ impl Txn {
 
         let write_keys: Vec<Vec<u8>> = self.mirror.keys().cloned().collect();
         let read_keys: Vec<Vec<u8>> = self.read_keys.iter().cloned().collect();
-        let read_prefixes: Vec<Vec<u8>> = self.read_prefixes.iter().cloned().collect();
+        let mut read_prefixes: Vec<Vec<u8>> = self.read_prefixes.iter().cloned().collect();
+        read_prefixes.extend(self.unique_prefixes.iter().cloned());
         let fence_prefixes: Vec<Vec<u8>> = self.row_fences.iter().cloned().collect();
 
         let mut schemas = Vec::with_capacity(self.rows_written.len());
@@ -176,8 +171,4 @@ impl Drop for Txn {
 /// 对应 Go: `Begin`.
 pub fn begin(db: &kv::DB) -> Result<Txn> {
     Txn::begin(db)
-}
-
-fn snapshot_seq(snap: &kv::Snapshot) -> kv::SequenceNum {
-    snap.seq
 }

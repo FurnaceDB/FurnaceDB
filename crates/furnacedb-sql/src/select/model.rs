@@ -1,6 +1,6 @@
 //! Shared intermediate row and projection state for SELECT execution.
 
-use crate::parse::{Expr, SelectLock};
+use crate::parse::Expr;
 use crate::scope::Scope;
 use crate::value::{TableSchema, Value};
 
@@ -49,11 +49,4 @@ pub(super) struct AliasDef {
     pub(super) name: String,
     pub(super) passthrough: Option<FromCol>,
     pub(super) expr: Option<Expr>,
-}
-
-pub(super) struct LockTarget {
-    pub(super) table: String,
-    pub(super) pk: i32,
-    pub(super) spec: SelectLock,
-    pub(super) range_prefix: Option<Vec<u8>>,
 }

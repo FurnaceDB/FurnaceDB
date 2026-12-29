@@ -1,8 +1,9 @@
 //! SQL row/value codecs and the write-buffering `Sink` seam.
 //!
 //! Everything that converts between SQL `Value`/`Scope` and KV bytes lives
-//! here, together with `Sink`: inside a transaction writes are buffered into
-//! `Txn`; in autocommit mode they collapse into one atomic `kv::Batch`.
+//! here, together with `Sink`: every mutating SQL statement runs inside an
+//! explicit or implicit transaction, so writes are buffered through `Txn` and
+//! never bypass table/row lock checks via a raw KV batch.
 
 use crate::error::{translate_txn_err, Error, Result};
 use crate::parse::ColType;
@@ -77,19 +78,10 @@ impl Sink {
         if ops.is_empty() {
             return Ok(());
         }
-        let mut batch = sql.db.new_batch();
-        for op in ops {
-            match op {
-                WriteOp::Set(k, v) => {
-                    batch.set(&k, &v);
-                }
-                WriteOp::Delete(k) => {
-                    batch.delete(&k);
-                }
-            }
-        }
-        sql.db.apply(&mut batch)?;
-        Ok(())
+        // All mutating statements are wrapped in an explicit or implicit
+        // transaction by `SQL::exec_stmt_autocommit`; reaching here without a
+        // transaction would bypass lock/schema/unique enforcement.
+        Err(Error::InternalError)
     }
 }
 
