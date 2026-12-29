@@ -238,6 +238,13 @@ impl Txn {
         Ok(())
     }
 
+    fn check_table_write_lock(&self, table: &[u8], key: &[u8]) -> Result<()> {
+        if self.db.locked_by_other_in_table(table, key, self.id) {
+            return Err(Error::LockConflict);
+        }
+        Ok(())
+    }
+
     /// If this transaction already holds a weaker lock on `key`, upgrade it
     /// to X before buffering a write. Transactions without an explicit lock
     /// keep the historical optimistic-write behavior.
@@ -292,6 +299,72 @@ impl Txn {
         self.lock_mode(key, kv::LockMode::Shared, wait)
     }
 
+    /// Acquire a table-level lock (`IS/IX/S/SIX/X/U`) with an explicit wait policy.
+    pub fn lock_table(
+        &mut self,
+        table: &[u8],
+        mode: kv::LockMode,
+        wait: kv::LockWait,
+    ) -> Result<()> {
+        self.check_active()?;
+        let resource = kv::LockResource::table(table.to_vec());
+        self.db
+            .acquire_resource_lock(&resource, self.id, mode, wait)
+            .map_err(map_kv_lock_error)
+    }
+
+    /// Acquire a metadata/catalog lock with an explicit wait policy.
+    pub fn lock_metadata(
+        &mut self,
+        name: &[u8],
+        mode: kv::LockMode,
+        wait: kv::LockWait,
+    ) -> Result<()> {
+        self.check_active()?;
+        let resource = kv::LockResource::metadata(name.to_vec());
+        self.db
+            .acquire_resource_lock(&resource, self.id, mode, wait)
+            .map_err(map_kv_lock_error)
+    }
+
+    /// Acquire a table-scoped row lock. Row locks automatically take the
+    /// matching table intention lock first (S/U -> IS, X -> IX).
+    pub fn lock_table_row(
+        &mut self,
+        table: &[u8],
+        key: &[u8],
+        mode: kv::LockMode,
+        wait: kv::LockWait,
+    ) -> Result<()> {
+        self.check_active()?;
+        let intent = match mode {
+            kv::LockMode::Shared | kv::LockMode::Update => kv::LockMode::IntentionShared,
+            kv::LockMode::Exclusive => kv::LockMode::IntentionExclusive,
+            other => other,
+        };
+        self.db
+            .acquire_resource_lock(
+                &kv::LockResource::table(table.to_vec()),
+                self.id,
+                intent,
+                wait,
+            )
+            .map_err(map_kv_lock_error)?;
+        self.db
+            .acquire_resource_lock(
+                &kv::LockResource::table_row(table.to_vec(), key.to_vec()),
+                self.id,
+                mode,
+                wait,
+            )
+            .map_err(map_kv_lock_error)
+    }
+
+    /// Return the lock mode held by this transaction on a table-scoped row.
+    pub fn held_table_row_lock_mode(&self, table: &[u8], key: &[u8]) -> Option<kv::LockMode> {
+        self.db.held_table_row_lock_mode(table, key, self.id)
+    }
+
     /// Buffer a SET write. Visible only inside this transaction until commit.
     ///
     /// Fails with [`Error::LockConflict`] if another live transaction holds the
@@ -342,6 +415,45 @@ impl Txn {
         });
         let m = self.mirror_for(key);
         m.merges.push(value.to_vec());
+        Ok(())
+    }
+
+    /// Buffer a SET for a SQL table row. Respects table-scoped row locks and
+    /// upgrades this transaction's own S/U row lock to X on write.
+    pub fn set_in_table(&mut self, table: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+        self.check_active()?;
+        self.check_table_write_lock(table, key)?;
+        if let Some(mode) = self.held_table_row_lock_mode(table, key) {
+            if !mode.covers(kv::LockMode::Exclusive) {
+                self.lock_table_row(table, key, kv::LockMode::Exclusive, kv::LockWait::NoWait)?;
+            }
+        }
+        self.ops.push(PointOp::Set {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
+        let m = self.mirror_for(key);
+        m.base = Some(value.to_vec());
+        m.deleted = false;
+        m.merges.clear();
+        Ok(())
+    }
+
+    /// Buffer a DELETE for a SQL table row with the same lock semantics as
+    /// [`Txn::set_in_table`].
+    pub fn delete_in_table(&mut self, table: &[u8], key: &[u8]) -> Result<()> {
+        self.check_active()?;
+        self.check_table_write_lock(table, key)?;
+        if let Some(mode) = self.held_table_row_lock_mode(table, key) {
+            if !mode.covers(kv::LockMode::Exclusive) {
+                self.lock_table_row(table, key, kv::LockMode::Exclusive, kv::LockWait::NoWait)?;
+            }
+        }
+        self.ops.push(PointOp::Delete { key: key.to_vec() });
+        let m = self.mirror_for(key);
+        m.base = None;
+        m.deleted = true;
+        m.merges.clear();
         Ok(())
     }
 
@@ -1515,6 +1627,59 @@ mod tests {
         assert_eq!(st.waiting_transactions, 0);
         assert_eq!(st.active_locks, 0);
         assert!(st.waits >= 1);
+    }
+
+    #[test]
+    fn txn_table_row_and_metadata_lock_hierarchy() {
+        let db = open_test_db();
+        let mut t1 = Txn::begin(&db).unwrap();
+        let mut t2 = Txn::begin(&db).unwrap();
+        let mut t3 = Txn::begin(&db).unwrap();
+        t1.lock_table(b"t", kv::LockMode::Shared, kv::LockWait::NoWait)
+            .unwrap();
+        t2.lock_table(b"t", kv::LockMode::Shared, kv::LockWait::NoWait)
+            .unwrap();
+        assert_eq!(
+            t3.lock_table(b"t", kv::LockMode::Exclusive, kv::LockWait::NoWait),
+            Err(Error::LockConflict)
+        );
+        // Row S acquires table IS automatically (covered by existing table S).
+        t1.lock_table_row(b"t", b"r1", kv::LockMode::Shared, kv::LockWait::NoWait)
+            .unwrap();
+        assert_eq!(
+            t1.held_table_row_lock_mode(b"t", b"r1"),
+            Some(kv::LockMode::Shared)
+        );
+        assert!(t1
+            .lock_table_row(b"t", b"r1", kv::LockMode::Exclusive, kv::LockWait::NoWait)
+            .is_err());
+        // Two row-X locks on different rows only need compatible table IX.
+        t2.rollback();
+        t3.rollback();
+        t1.rollback();
+
+        let mut t1 = Txn::begin(&db).unwrap();
+        let mut t2 = Txn::begin(&db).unwrap();
+        t1.lock_table_row(b"t", b"r1", kv::LockMode::Exclusive, kv::LockWait::NoWait)
+            .unwrap();
+        t2.lock_table_row(b"t", b"r2", kv::LockMode::Exclusive, kv::LockWait::NoWait)
+            .unwrap();
+        assert_eq!(
+            t2.lock_table(b"t", kv::LockMode::Shared, kv::LockWait::NoWait),
+            Err(Error::LockConflict)
+        );
+        assert_eq!(
+            t2.lock_metadata(b"cat:t", kv::LockMode::Shared, kv::LockWait::NoWait),
+            Ok(())
+        );
+        let mut t3 = Txn::begin(&db).unwrap();
+        assert_eq!(
+            t3.lock_metadata(b"cat:t", kv::LockMode::Exclusive, kv::LockWait::NoWait),
+            Err(Error::LockConflict)
+        );
+        t1.rollback();
+        t2.rollback();
+        t3.rollback();
     }
 
     #[test]

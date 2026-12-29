@@ -226,8 +226,8 @@ fn txn_row_bearing_ddl_conflicts_with_concurrent_writes() {
         &["1|10", "2|20"],
     );
 
-    // Reverse order: DROP TABLE commits first; the concurrent insert's schema
-    // check aborts instead of recreating an orphan row.
+    // DROP TABLE holds an exclusive table lock; concurrent explicit DML
+    // conflicts immediately instead of waiting until commit.
     setup
         .exec("CREATE TABLE t2 (id INTEGER PRIMARY KEY, v INTEGER);")
         .expect("create t2");
@@ -237,11 +237,14 @@ fn txn_row_bearing_ddl_conflicts_with_concurrent_writes() {
     s1.exec("BEGIN;").expect("begin s1");
     s1.exec("DROP TABLE t2;").expect("drop t2");
     s2.exec("BEGIN;").expect("begin s2");
-    s2.exec("INSERT INTO t2 VALUES (2, 2);")
-        .expect("insert t2 s2");
+    // DROP TABLE holds an exclusive table lock; concurrent explicit DML waits/fails.
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t2 VALUES (2, 2);",
+        Error::LockConflict,
+    );
+    s2.exec("ROLLBACK;").expect("rollback s2");
     s1.exec("COMMIT;").expect("commit s1");
-    let err = s2.exec("COMMIT;").expect_err("commit s2 conflict");
-    assert_eq!(err, Error::WriteConflict);
     expect_query_err(&mut setup, "SELECT * FROM t2;", Error::TableNotFound);
 
     // CREATE INDEX backfill cannot commit while a concurrent row slipped in.
@@ -715,4 +718,211 @@ fn sql_lock_wait_timeout_and_skip_locked() {
         Error::ForUpdateUnsupported,
     );
     expect_exec(&mut s1, "ROLLBACK;", 0);
+}
+
+#[test]
+fn sql_lock_table_parser() {
+    let lt = |src: &str| -> LockTable {
+        let parsed = parse(src).unwrap_or_else(|e| panic!("parse({src:?}): {e}"));
+        let Stmt::LockTable(lt) = parsed.stmt else {
+            panic!("not LOCK TABLE");
+        };
+        lt
+    };
+    assert_eq!(
+        lt("LOCK TABLE t IN SHARE MODE;"),
+        LockTable {
+            table: "t".to_string(),
+            mode: TableLockMode::Share,
+            wait: SelectLockWait::NoWait,
+        }
+    );
+    assert_eq!(
+        lt("LOCK TABLE t IN EXCLUSIVE MODE;"),
+        LockTable {
+            table: "t".to_string(),
+            mode: TableLockMode::Exclusive,
+            wait: SelectLockWait::NoWait,
+        }
+    );
+    assert_eq!(
+        lt("LOCK TABLE t IN EXCLUSIVE MODE WAIT 25;"),
+        LockTable {
+            table: "t".to_string(),
+            mode: TableLockMode::Exclusive,
+            wait: SelectLockWait::TimeoutMillis(25),
+        }
+    );
+    assert_eq!(
+        lt("LOCK TABLE t IN SHARE MODE WAIT FOREVER;"),
+        LockTable {
+            table: "t".to_string(),
+            mode: TableLockMode::Share,
+            wait: SelectLockWait::Forever,
+        }
+    );
+    assert_eq!(
+        parse("LOCK TABLE t IN SHARE;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+    assert_eq!(
+        parse("LOCK TABLE t IN BOGUS MODE;").unwrap_err(),
+        Error::UnexpectedToken
+    );
+}
+
+#[test]
+fn sql_lock_table_modes_and_hierarchy() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut setup, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    let mut s3 = SQL::new(t.db.clone());
+    let mut s4 = SQL::new(t.db.clone());
+
+    expect_exec_err(&mut s1, "LOCK TABLE t IN SHARE MODE;", Error::NoTransaction);
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec(&mut s1, "LOCK TABLE t IN SHARE MODE;", 0);
+    expect_exec(&mut s2, "LOCK TABLE t IN SHARE MODE;", 0);
+    expect_exec(&mut s3, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s3,
+        "LOCK TABLE t IN EXCLUSIVE MODE;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s3, "ROLLBACK;", 0);
+
+    // Row-level S lock only needs table IS, compatible with table SHARE.
+    expect_exec(&mut s4, "BEGIN;", 0);
+    expect_query(&mut s4, "SELECT v FROM t WHERE id = 1 FOR SHARE;", &["10"]);
+    // Upgrading the row lock to X needs table IX, which conflicts with SHARE.
+    expect_exec_err(
+        &mut s4,
+        "UPDATE t SET v = 11 WHERE id = 1;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s4, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+
+    // Row-level X implies table IX, which conflicts with table SHARE/EXCLUSIVE.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_query(&mut s1, "SELECT v FROM t WHERE id = 1 FOR UPDATE;", &["10"]);
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(&mut s2, "LOCK TABLE t IN SHARE MODE;", Error::LockConflict);
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s2,
+        "LOCK TABLE t IN EXCLUSIVE MODE;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+
+    // Table EXCLUSIVE blocks row locks and explicit-transaction DML.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s1, "LOCK TABLE t IN EXCLUSIVE MODE;", 0);
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_query_err(
+        &mut s2,
+        "SELECT v FROM t WHERE id = 1 FOR SHARE;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t VALUES (3, 30);",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    // Plain MVCC reads are not blocked by table locks.
+    expect_query(&mut s2, "SELECT id FROM t ORDER BY id;", &["1", "2"]);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_query(
+        &mut setup,
+        "SELECT id, v FROM t ORDER BY id;",
+        &["1|10", "2|20"],
+    );
+}
+
+#[test]
+fn sql_lock_table_wait_timeout_and_ddl_locks() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut setup, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut setup, "INSERT INTO u VALUES (1, 1);", 1);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec(&mut s1, "LOCK TABLE t IN EXCLUSIVE MODE;", 0);
+
+    let started = std::time::Instant::now();
+    expect_exec_err(
+        &mut s2,
+        "LOCK TABLE t IN SHARE MODE WAIT 25;",
+        Error::LockTimeout,
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(15));
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+
+    // DDL acquires table X + metadata X and conflicts with an existing table lock.
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(&mut s2, "DROP TABLE t;", Error::LockConflict);
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t VALUES (3, 30);",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+
+    // DDL holds table X: concurrent explicit DML conflicts; rollback keeps table.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s1, "DROP TABLE u;", 1);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(&mut s2, "INSERT INTO u VALUES (2, 2);", Error::LockConflict);
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_query(&mut setup, "SELECT id FROM u ORDER BY id;", &["1"]);
+
+    // CREATE TABLE holds a metadata X lock: same-name concurrent create fails.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(
+        &mut s1,
+        "CREATE TABLE meta_new (id INTEGER PRIMARY KEY);",
+        0,
+    );
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec_err(
+        &mut s2,
+        "CREATE TABLE meta_new (id INTEGER PRIMARY KEY);",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "ROLLBACK;", 0);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_query_err(&mut setup, "SELECT * FROM meta_new;", Error::TableNotFound);
 }

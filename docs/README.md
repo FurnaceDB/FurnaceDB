@@ -14,7 +14,7 @@
 | `../.algorithms/README.md` / `../.data-structures/README.md` | 当前 Rust 版 20 篇算法 + 23 篇数据结构精讲地图（每篇 8 节结构，全部 Rust 符号与 `cargo` 实验） | 按三条学习路线逐篇读，与旧故事版交叉对照 |
 | `./00-总览-七层图书馆.md` ~ `./24-向量检索-IVF索引.md` | 原 Zig 时代中文课程故事（历史资料，保留比喻与手记） | 读故事可用；源码路径/命令以 `25` 与两个新地图为准 |
 
-> 快速命令：`cargo test --workspace`（当前 454 测试）、`BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10`、
+> 快速命令：`cargo test --workspace`（当前 458 测试）、`BIN=./target/release/furnacedb ./scripts/crash-loop.sh 10`、
 > `FURNACE_SEED=1..6 cargo test --workspace`。详细速查见 `25` 号新人图解。
 
 ## L0 旧版课程开学（30 分钟，历史 Zig 版）

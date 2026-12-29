@@ -2932,6 +2932,18 @@ impl DB {
         })
     }
 
+    /// Return the current lock mode held by `id` on a table-scoped row.
+    pub fn held_table_row_lock_mode(&self, table: &[u8], key: &[u8], id: u64) -> Option<LockMode> {
+        let resource = LockResource::table_row(table.to_vec(), key.to_vec());
+        self.run_plain(|g| {
+            if g.closed {
+                None
+            } else {
+                g.locks.held_mode(id, &resource)
+            }
+        })
+    }
+
     /// 返回 key 是否被除 id 之外的活跃事务以不兼容模式锁定。
     pub fn locked_by_other(&self, key: &[u8], id: u64) -> bool {
         let resource = LockResource::row(key.to_vec());
@@ -2941,6 +2953,21 @@ impl DB {
             }
             g.locks
                 .conflicts_with_other(&resource, id, LockMode::Exclusive)
+        })
+    }
+
+    /// Check X write conflicts for a table-scoped row against both scoped and
+    /// raw row locks held by other transactions.
+    pub fn locked_by_other_in_table(&self, table: &[u8], key: &[u8], id: u64) -> bool {
+        let raw = LockResource::row(key.to_vec());
+        let scoped = LockResource::table_row(table.to_vec(), key.to_vec());
+        self.run_plain(|g| {
+            if g.closed {
+                return false;
+            }
+            g.locks.conflicts_with_other(&raw, id, LockMode::Exclusive)
+                || g.locks
+                    .conflicts_with_other(&scoped, id, LockMode::Exclusive)
         })
     }
 

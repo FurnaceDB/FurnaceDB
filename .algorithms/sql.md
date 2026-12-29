@@ -77,6 +77,7 @@ SQL 字符串
 - **词法与语法**：`crates/furnacedb-sql/src/lex.rs` 的 `lex(src) -> Result<Vec<Token>>` 手写扫描器；支持关键字表、注释（`--`、`/* */`）、数字、`'...'`（`''` 转义）、`X'hex'`、引号标识；`unescape_text`、`decode_blob` 是公开辅助。`parse.rs` 的 `parse(sql)` 要求恰好一条语句（分号可选，结尾必须 EOF，否则 `UnexpectedToken`；空串/单分号 `EmptyStatement`）；`parse_one(&toks, &mut pos)` 供多语句脚本逐条推进。类型有 `ColType::{Integer,Real,Text,Blob,Vector}`；`Expr` 覆盖列、字面量、一元/二元、`IS [NOT] NULL`、`BETWEEN`、`IN`、函数、聚合；`CREATE VECTOR INDEX` 选项默认 `lists=8`、`nprobe=min(lists,4)`、metric 默认 `l2`、quant 默认 `none`，解析阶段拒绝 `lists=0`/超 `MAX_LISTS=4096`/未知 metric/quant/`nprobe=0` 或 `>lists`。
 - **值、schema 与编码**：`value.rs` 的 `Value` 枚举与 `encode_value`/`decode_value`（tag 0..5，长度前缀 uvarint，`decode_value` 对 `TAG_VEC` 重新 `decode_vec` 校验维度与长度）；`encode_ordered`/`encode_pk`/`encode_index_cols`/`index_entry_key`/`index_prefix`/`index_row_prefix`/`row_key`/`row_prefix`/`catalog_key`；`encode_schema`/`decode_schema` 序列化表结构（含索引与向量参数）并严格校验坏字节/重复索引/无效 tag；`TableSchema::col_index`、`IndexDef`、`VectorDef`、`ColSchema`。所有字节编码与历史 Zig/Go 兼容，测试 `value_codec_roundtrips_every_variant`、`value_order_preserving_pk_encoding_sorts_like_values`、`sql_signed_zero_index_seek_matches_both_zeros` 覆盖。
 - **作用域与求值**：`scope.rs` 的 `Binding{table,col,val}`、`Scope`、`merge_scopes`、`rescope_alias`、`resolve_col`（未限定重名返回 `AmbiguousColumn`，找不到 `NoSuchColumn`）。`eval.rs` 的 `eval_where` 把三值 `to_bool` 的 `None` 当 false；`eval_expr` 返回严格类型结果，NULL 传播；`and3/or3` 实现 Kleene 逻辑（`false AND UNKNOWN = false`、`true OR UNKNOWN = true`）；`eval_arith` 对整数加减乘/取负做溢出检查（`Overflow`、除零 `DivisionByZero`、`i64::MIN / -1` `NumericOverflow`）；`cmp_values`/`compare_values` 做类型排序与 NULL 处理；`like_match`、`eval_in`、`eval_scalar_func`、`vec_distance_func`（`l2_distance`/`cosine_distance`/`inner_product`）都返回 `Result`。
+- **表/元数据锁**：`LOCK TABLE name [IN] {SHARE|EXCLUSIVE} MODE [NOWAIT|WAIT n|WAIT FOREVER]` 需显式事务；`LOCK TABLE` 在表资源取 S/X；显式事务 DML 开始时自动表 IX，`FOR SHARE/UPDATE` 自动表 IS/IX + `TableRow{table,key}`；DDL 自动表 X + `Metadata(name)` X；普通 MVCC 快照读不被表锁阻塞。
 - **锁子句**（SQL 锁表面）：`FOR UPDATE`（X）与 `FOR SHARE`（S）可接等待策略：默认/`NOWAIT` 立刻 `LockConflict`；`WAIT <ms>` 最多等待给定毫秒，超时返回 `LockTimeout`；`WAIT FOREVER` 等待直到授予/取消/死锁/关闭；`SKIP LOCKED` 跳过拿不到锁的行（不报错、不进结果集）。仍需显式事务（否则 `NoTransaction`），限制单表且无 `DISTINCT`/聚合/连接（否则 `ForUpdateUnsupported`）；带锁子句不做向量 planner 加速。持有 S 锁后写入会把该行锁升级 X（其他 S/X 持有者存在则 `LockConflict`）。
 - **执行器与事务**：`exec.rs` 的 `SQL { db: kv::DB, txn: Option<txn::Txn>, txn_err: Option<Error>, serializable: bool }`；`SQL::Drop` 自动回滚未提交事务；`exec` 拒绝 SELECT/EXPLAIN（`IsQuery`），`query` 拒绝非查询（`NotAQuery`）；事务内首错 `poison` 记入 `txn_err`，后续语句重放根错误，只有 `BEGIN`/`BEGIN SERIALIZABLE`/`COMMIT`/`ROLLBACK`/`ROLLBACK TO` 可恢复，`COMMIT` 若已中毒则回滚并返回根错误。`BEGIN [TRANSACTION] SERIALIZABLE` 解析为 `Stmt::BeginSerializable` 并设置 `SQL.serializable`；`s_get`/`s_scan` 仅在严格事务内先登记 `Txn::note_read_key`/`note_read_prefix`（缺失键与空前缀也登记），`commit_txn`/`rollback_txn`/`close`/中毒回滚清除标志。`Sink::apply`：在事务中逐条 `Txn::set/delete`（缓冲镜像+batch），否则汇总成一个 `Batch` 调 `DB::apply` 原子落盘。`CREATE TABLE` 校验单 PK、非空列名、保留名 `sql_catalog`、VECTOR 不可当 PK/默认值等；`INSERT/UPDATE/DELETE` 维护行键、二级索引（UNIQUE 冲突 `DuplicateKey`/`LockConflict`）、向量 posting（`build_vector_posting` 对 NULL 写入 `NULL_LIST`，非 NULL 用 `assign` 选最近质心）；`UPDATE` 兼顾主键搬迁与索引旧键删除。
 - **查询规划与聚合**：`select.rs` 的 `exec_select` 调 `bind_table`；`plan_table_use` 只处理单表 WHERE 的等值合取，把常量转成目标列类型（`normalize_seek_value` 把整数/实数互转、REAL `-0.0→+0.0`，类型不匹配则阻断 seek 强制全扫），选最长前缀索引；`scan_table` 用 `index_prefix` 前缀扫命中的 rowkey 再取行，**命中 0 行时回退全扫**以防残余谓词的类型错误/除零被空索引路径吞掉。`plan_vector_use` 要求单表、无 distinct/group/having/for_update、ORDER BY 首项为匹配列与字面量 probe 的距离函数且升序、存在 LIMIT、索引 metric/列匹配；`scan_table` 加载质心、`nearest_lists` 取 nprobe 列表、扫描 `NULL_LIST` 与这些列表的 posting、解码行并 `db.note_vector_scan(out.len())` 记录候选数；之后仍走完整 WHERE/投影/ORDER BY/LIMIT，所以候选结果会被精确重排，IVF 只窄化候选、不改变 NULL 行语义。聚合在 `aggregate`（5 种聚合、`GROUP BY/HAVING`、无 GROUP BY 的裸列报 `NotGrouped`、空表仍出一行）；`finish` 处理 DISTINCT、ORDER BY（当 `w_end <= n/4` 用 `top_k_select` 堆，否则全排序）、OFFSET/LIMIT 与结果列 `OutType` 推断；`exec_explain` 生成计划行，`analyze=true` 时先真跑再追加 `Execution: N rows in Mus` 与（若有向量扫描）`Vector: C candidates in S scans`。
@@ -91,6 +92,7 @@ SQL 字符串
 - 后续 `c2c5a15`：补齐懒迭代器与旧表删除后的 reopen 行为，不改变 SQL 语义；`6a0ad94` 稳定回环 TCP 墙钟测试；`807fb27` 修复被移除 Raft 节点竞选与 crash-loop 进程组等待问题，使包含 SQL/crash 断言的端到端回归稳定。详见 `../.commit/fbaf754-rust-port.md`、`../.commit/c2c5a15-pr1-rust-parity.md`、`../.commit/807fb27-raft-removal-and-crash-wait.md`。
 
 - SQL 锁子句 `84e7d5c`：`Select` 新增 `SelectLock { strength: Update|Share, wait }` 与 `SelectLockStrength/SelectLockWait`，解析 `FOR UPDATE|SHARE [NOWAIT|SKIP LOCKED|WAIT n|WAIT FOREVER]`；执行时按行调用 `Txn::lock_mode`，`SKIP LOCKED` 跳过冲突行，共享锁写入升级 X；SQL 错误增加 `LockTimeout`/`Deadlock`。详见 `../.commit/84e7d5c-sql-lock-clauses.md`。
+- 表/意向/元数据锁 `8f91474`：新增 `Stmt::LockTable`/`LOCK TABLE`、`TableRow` 资源、DML 自动表 IX、DDL 表 X+Metadata X；并发显式 DDL/DML 冲突改为语句时 `LockConflict`。详见 `../.commit/8f91474-table-metadata-locks.md`。
 
 ## 6 动手玩
 
@@ -167,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 6. CLI 回归测试（旧夹具与多语句脚本）可另跑 `cargo test -p furnacedb-cli --test cli cli_sql_verb_queries_and_script_transactions` 与 `cargo test --workspace`。
 
-## 7 自测 5 问
+## 7 自测 6 问
 
 1. **问：`WHERE v = NULL` 为什么查不到行？**
    <details><summary>答案</summary>三值逻辑下 `NULL = anything` 结果是 `UNKNOWN`，不是 `TRUE`；`eval_where` 调 `to_bool` 得到 `None` 后按 false 处理，只保留 TRUE 行。要判断空值必须用 `IS NULL` / `IS NOT NULL`；`and3/or3` 也遵守 Kleene 表（`false AND UNKNOWN = false`，但 WHERE 最终仍要求真）。</details>
@@ -183,6 +185,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 5. **问：`FOR UPDATE SKIP LOCKED` 是跳过“锁”还是跳过“整行结果”？**
    <details><summary>答案</summary>当前实现跳过整行：锁申请遇到 `LockConflict` 时该行不进入结果集，因此可以用它实现多 worker 争抢队列（每个 worker 拿到不同未锁行）。注意仍是 pre-LIMIT 超集加锁：在投影阶段按行加锁，`LIMIT` 之后还会裁剪，可能锁到最终不返回的行。</details>
+
+6. **问：`LOCK TABLE t IN SHARE MODE` 为什么不会阻塞普通 `SELECT`，却会阻塞 `UPDATE`？**
+   <details><summary>答案</summary>普通 `SELECT` 走 MVCC 快照读，不申请表意向锁；`UPDATE/INSERT/DELETE` 在显式事务中先申请表 IX，表 S 与 IX 冲突；`FOR UPDATE` 也申请 IX，`FOR SHARE` 只申请 IS（与表 S 相容）。</details>
 
 ## 8 误区与扩展
 
