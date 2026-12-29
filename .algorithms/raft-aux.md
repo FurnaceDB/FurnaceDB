@@ -56,11 +56,12 @@ tick(now_ms): 先 drain inbox 处理消息，再跑角色计时器
 | 单条准入 | `max_command_bytes = 8 MiB` | 只在 `append_and_replicate(Some(_))` 前置检查；conf 条目走独立 `append_conf_entry` |
 | Append 预算 | `max_append_entries = 100`，`max_append_bytes = 32 MiB` | 预算不得小于单条上限（`Config::validate`）；`ENTRY_OVERHEAD = 64` 为估算开销 |
 | 发送队列 | `send_queue_items = 1024`，`send_queue_bytes = 64 MiB` | FIFO 保分片连续；至少留一件；`push` 返回被挤掉数量 |
+| 网络资源 | `max_connections = 256`，`max_inbox_messages = 4096`，`max_reassembly_bytes = 256 MiB` | 连接/inbox/重组超限拒绝或丢弃并计数；peer/client 读超时防线程挂死 |
 | 定时 | `tick_ms = 10`，选举 150–300ms，心跳 30ms | `min >= 3 * heartbeat`；快照重发 `snapshot_retry_ms = 30s` |
 
 ## 4 源码实现
 
-去重逻辑集中在 `Node` 的私有 `DedupCache { map, order, capacity }`，状态机入口在 `propose`、`client_read` 与 `serve_client_request`。`complete_client` 是统一出口：先按 `ResponseKind::Err` 决定 `dedup_cancel` 还是 `dedup_finish`，再 `respond`。所有权上缓存存的是拥有的 `Response`（含 `Vec<u8>` 数据），重放时 clone；所有操作返回 `Result`，无裸锁无全局状态。
+去重逻辑集中在 `Node` 的私有 `DedupCache { map, order, capacity }`，状态机入口在 `propose`、`client_read`、`client_status`、`propose_conf_change` 与 `serve_client_request`（Status 也走 dedup，写入 `ResponseKind::Status` 并校验缓存类型，避免同 id 混用）。`complete_client` 是统一出口：先按 `ResponseKind::Err` 决定 `dedup_cancel` 还是 `dedup_finish`，再 `respond`。所有权上缓存存的是拥有的 `Response`（含 `Vec<u8>` 数据），重放时 clone；所有操作返回 `Result`，无裸锁无全局状态。
 
 ```rust
 enum DedupOutcome { Fresh, InFlight, Done(Response) }
@@ -73,7 +74,7 @@ pub fn pop(&self) -> Option<Vec<u8>>;
 pub fn close(&self);
 ```
 
-- **去重的三个出口**：`Fresh` 必须先落 `in_flight`，之后无论同步拒绝还是异步完成都要 resolve——`dedup_cancel` 删 `map` 与 `order`，`dedup_finish` 只改槽位并保存回执。`propose` 在 `append_and_replicate` 或 `advance_commit` 失败时调用 `dedup_cancel`；`abort_pending` 发出的 Abort 经 `complete_client` 不缓存。follower 的 `forwarded: HashMap<RequestId, i64>` 只做窗口中继，窗口为 `client_timeout_ms`，不在 follower 侧缓存结果。
+- **去重的三个出口**：`Fresh` 必须先落 `in_flight`，之后无论同步拒绝还是异步完成都要 resolve——`dedup_cancel` 删 `map` 与 `order`，`dedup_finish` 只改槽位并保存回执。`propose`/`propose_conf_change` 在追加或 `advance_commit` 失败时清 pending write 并 `dedup_cancel`；`abort_pending` 发出的 Abort 经 `complete_client` 不缓存。follower 的 `forwarded: HashMap<RequestId, i64>` 只做窗口中继，窗口为 `client_timeout_ms`，不在 follower 侧缓存结果。
 - **准入的精确落点**：`append_and_replicate` 同时服务本地写、转发写、以及单节点测试入口，所以把闸门放在这里不会漏转发路径。返回值是 `Error::CommandTooLarge` / `Error::ReservedCommand`；`RESERVED_CMD_BYTE` 定义在 `types.rs`，与 `persist::CONF_MAGIC` 一致。`replicate_to` 先按 count 截出候选区间，再累计 `ENTRY_OVERHEAD + command.len()`，第一条无条件发送避免单条超预算时永远卡住；`next_index` 更新为实际发送后的 `idx`，拒绝响应再把进度回退或跳到 `reject_index`。
 - **发送队列与线程**：`SendQueue` 内部是 `Mutex<QueueState { items: VecDeque<Vec<u8>>, bytes, closed }>` + `Condvar`，`push` 在 `closed` 时返回 1（调用方计入丢弃且输入立即释放），超限时从队头挤掉旧包直到满足条数/字节上限且至少保留一件。`sender_loop` 是单个 peer 出站流的唯一写者；失败时 `replace_stream` 只清掉“确实是自己写坏的那个 `Arc<TcpStream>`”，避免误伤并发重拨的新连接。`NetShared::send` 负责编码与入队；`NetNode::pump` 只做收件、tick、成员同步、发件入队与客户端应答投递，永不直接写 socket。
 - **拨号不锁表**：`dial_loop` 先在短读锁内拍下到期候选（`(id, Arc<Peer>, addr)`），释放锁后逐个调用 `dial_fn`；连接成功后再回头确认 peer 仍在表里且未被关闭，再用指针相等防止旧连接覆盖新连接。单测 `dialer_does_not_hold_peers_lock_while_dialing` 用阻塞 dialer 证明 `has_peer` 立即返回。
