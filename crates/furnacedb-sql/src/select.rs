@@ -9,6 +9,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use furnacedb_txn as txn;
+
 use crate::error::{translate_txn_err, Error, Result};
 use crate::eval::{
     and3, cmp_values, compare_values, eval_arith, eval_expr, eval_scalar_func, eval_where,
@@ -18,7 +20,7 @@ use crate::exec::SQL;
 use crate::lex::ascii_equal_fold;
 use crate::parse::{
     AggExpr, AggFunc, BinOp, ColumnRef, Explain, Expr, FuncCall, Literal, Select, SelectItem,
-    TableRef, UnOp,
+    SelectLock, SelectLockStrength, SelectLockWait, TableRef, UnOp,
 };
 use crate::scope::{merge_scopes, resolve_col, Binding, Scope};
 use crate::value::{
@@ -100,6 +102,7 @@ struct AliasDef {
 struct LockTarget {
     table: String,
     pk: i32,
+    spec: SelectLock,
 }
 
 impl SQL {
@@ -495,7 +498,13 @@ impl SQL {
             }
         }
         let mut lock: Option<LockTarget> = None;
-        if sel.for_update {
+        let lock_spec = sel.lock.or_else(|| {
+            sel.for_update.then_some(SelectLock {
+                strength: SelectLockStrength::Update,
+                wait: SelectLockWait::NoWait,
+            })
+        });
+        if let Some(spec) = lock_spec {
             if self.txn.is_none() {
                 return Err(Error::NoTransaction);
             }
@@ -518,6 +527,7 @@ impl SQL {
             lock = Some(LockTarget {
                 table: schema.name.clone(),
                 pk: schema.pk_index,
+                spec,
             });
         }
         if !need_agg {
@@ -531,7 +541,28 @@ impl SQL {
                     let Some(t) = self.txn.as_mut() else {
                         return Err(Error::Corruption);
                     };
-                    t.lock(&kk).map_err(translate_txn_err)?;
+                    let mode = match lock.spec.strength {
+                        SelectLockStrength::Update => furnacedb_kv::LockMode::Exclusive,
+                        SelectLockStrength::Share => furnacedb_kv::LockMode::Shared,
+                    };
+                    let wait = match lock.spec.wait {
+                        SelectLockWait::NoWait | SelectLockWait::SkipLocked => {
+                            furnacedb_kv::LockWait::NoWait
+                        }
+                        SelectLockWait::Forever => furnacedb_kv::LockWait::Forever,
+                        SelectLockWait::TimeoutMillis(ms) => {
+                            furnacedb_kv::LockWait::Timeout(std::time::Duration::from_millis(ms))
+                        }
+                    };
+                    match t.lock_mode(&kk, mode, wait) {
+                        Ok(()) => {}
+                        Err(txn::Error::LockConflict)
+                            if lock.spec.wait == SelectLockWait::SkipLocked =>
+                        {
+                            continue;
+                        }
+                        Err(err) => return Err(translate_txn_err(err)),
+                    }
                 }
                 let mut vals: Vec<Value> = Vec::with_capacity(exp.len());
                 for e in &exp {
@@ -806,7 +837,12 @@ impl SQL {
         if sel.from.len() != 1 {
             return Ok(None);
         }
-        if sel.distinct || !sel.group_by.is_empty() || sel.having.is_some() || sel.for_update {
+        if sel.distinct
+            || !sel.group_by.is_empty()
+            || sel.having.is_some()
+            || sel.for_update
+            || sel.lock.is_some()
+        {
             return Ok(None);
         }
         if sel.order_by.is_empty() {

@@ -1338,6 +1338,8 @@ fn is_control_stmt(stmt: &Stmt) -> bool {
 fn map_kv_lock_err(err: kv::Error) -> Error {
     match err {
         kv::Error::LockConflict | kv::Error::UniqueConflict => Error::LockConflict,
+        kv::Error::LockTimeout => Error::LockTimeout,
+        kv::Error::Deadlock => Error::Deadlock,
         kv::Error::TxnConflict => Error::WriteConflict,
         other => Error::Kv(other),
     }

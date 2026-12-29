@@ -102,7 +102,7 @@ FURNACE_SEED=1..6 cargo test --workspace
   ./target/release/furnacedb scan /tmp/ds-demo
   ./target/release/furnacedb verify /tmp/ds-demo
   ```
-- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 451 个单元/集成测试全绿。
+- **质量门**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；当前工作区共 454 个单元/集成测试全绿。
 - **设计手记**：`../.commit/` 记录从 Zig 到 Rust 的设计取舍、格式兼容修复与各功能点验证；阅读源码时以当前 Rust 符号为准。
 
 继续读：[算法地图](../.algorithms/README.md) · [源码总览与运行指南](../README.md) · [设计手记索引](../.commit/README.md)

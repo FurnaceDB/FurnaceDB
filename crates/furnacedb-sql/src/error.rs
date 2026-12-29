@@ -90,6 +90,10 @@ pub enum Error {
     InternalError,
     /// Row lock or pending UNIQUE contention (NOWAIT).
     LockConflict,
+    /// Lock acquisition wait timed out.
+    LockTimeout,
+    /// Lock wait was rejected because it would create a deadlock cycle.
+    Deadlock,
     /// First-committer-wins or schema conflict at commit.
     WriteConflict,
     /// `ROLLBACK TO` / `RELEASE` of an unknown savepoint.
@@ -238,6 +242,8 @@ impl fmt::Display for Error {
             Error::UnsupportedInAggregate => f.write_str("sql: unsupported in aggregate"),
             Error::InternalError => f.write_str("sql: internal error"),
             Error::LockConflict => f.write_str("sql: lock conflict"),
+            Error::LockTimeout => f.write_str("sql: lock wait timeout"),
+            Error::Deadlock => f.write_str("sql: deadlock detected"),
             Error::WriteConflict => f.write_str("sql: write conflict"),
             Error::NoSuchSavepoint => f.write_str("sql: no such savepoint"),
             Error::DuplicateSavepoint => f.write_str("sql: duplicate savepoint"),
@@ -296,12 +302,16 @@ pub(crate) fn translate_txn_err(err: txn::Error) -> Error {
     match &err {
         txn::Error::WriteConflict => return Error::WriteConflict,
         txn::Error::LockConflict => return Error::LockConflict,
+        txn::Error::LockTimeout => return Error::LockTimeout,
+        txn::Error::Deadlock => return Error::Deadlock,
         txn::Error::NoSuchSavepoint => return Error::NoSuchSavepoint,
         txn::Error::DuplicateSavepoint => return Error::DuplicateSavepoint,
         txn::Error::Internal => return Error::InternalError,
         txn::Error::Kv(kv::Error::LockConflict) | txn::Error::Kv(kv::Error::UniqueConflict) => {
             return Error::LockConflict
         }
+        txn::Error::Kv(kv::Error::LockTimeout) => return Error::LockTimeout,
+        txn::Error::Kv(kv::Error::Deadlock) => return Error::Deadlock,
         txn::Error::Kv(kv::Error::TxnConflict) => return Error::WriteConflict,
         _ => {}
     }

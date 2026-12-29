@@ -81,7 +81,8 @@ commit/rollback/abort:
 ## 5 在本仓库的演进
 
 - **原实现**：`DbInner.row_locks: HashMap<Vec<u8>, u64>` 仅支持一个独占 holder、NOWAIT 获取；`DB::try_lock`/`locked_by_other` 供 `Txn::lock` 和 SQL `FOR UPDATE` 使用。
-- **`e0e82de` 锁管理器核心**：迁移到 `LockManager`（六模式、资源层级、FIFO 队列、`Condvar` 等待/超时、wait-for 死锁检测、`Metrics.lock_*`）；会保留旧接口语义并补齐 Txn 新 API。表/元数据锁、SQL 锁语法与范围锁在后续特性中扩展同一数据结构。
+- **`e0e82de` 锁管理器核心**：迁移到 `LockManager`（六模式、资源层级、FIFO 队列、`Condvar` 等待/超时、wait-for 死锁检测、`Metrics.lock_*`）；保留旧接口语义并补齐 Txn 新 API。
+- **`84e7d5c` SQL 锁子句**：`FOR SHARE/UPDATE` 接入 S/X 与等待策略，行锁升级 X。表/元数据锁与范围锁在后续特性中扩展同一数据结构。
 
 ## 6 动手玩
 
@@ -113,4 +114,4 @@ cargo test -p furnacedb-txn --lib txn_row_locks
 - **误区“有了锁就不需要 MVCC/OCC”**：锁只约束显式/自动申请的资源；提交仍保留 first-committer-wins、范围与 schema 校验。共享锁/更新锁由调用方选择，不会自动取消 MVCC 快照。
 - **边界**：`LockResource` 已预留 Table/Metadata 变体但本层只接入 Row 资源；同一事务不要并行发起多个阻塞等待；没有锁超时全局默认值、锁升级阈值、死锁牺牲者自动中止（死锁请求直接返回 `Error::Deadlock` 由调用方回滚重试）。
 
-继续读：[锁管理算法](../.algorithms/lock-manager.md) · [MVCC 事务](mvcc-txn.md) · [快照隔离算法](../.algorithms/txn-si.md) · [设计手记](../.commit/e0e82de-lock-manager-core.md)。
+继续读：[锁管理算法](../.algorithms/lock-manager.md) · [MVCC 事务](mvcc-txn.md) · [快照隔离算法](../.algorithms/txn-si.md) · [核心设计手记](../.commit/e0e82de-lock-manager-core.md) · [SQL 锁子句手记](../.commit/84e7d5c-sql-lock-clauses.md)。
