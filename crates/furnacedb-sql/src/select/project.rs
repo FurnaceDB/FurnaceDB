@@ -3,22 +3,15 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use furnacedb_txn as txn;
-
-use crate::error::{translate_txn_err, Error, Result};
+use crate::error::{Error, Result};
 use crate::eval::{compare_values, eval_expr};
 use crate::exec::SQL;
-use crate::parse::{
-    AggExpr, ColumnRef, Expr, FuncCall, Literal, Select, SelectItem, SelectLock,
-    SelectLockStrength, SelectLockWait,
-};
+use crate::parse::{AggExpr, ColumnRef, Expr, FuncCall, Literal, Select, SelectItem};
 use crate::scope::{resolve_col, Scope};
-use crate::value::{row_key, Column, OutType, ResultSet, Value};
+use crate::value::{Column, OutType, ResultSet, Value};
 
 use super::aggregate::{aggregate, expr_eql, expr_has_agg};
-use super::model::{
-    AliasDef, BoundTable, ExpItem, FromCol, LockTarget, OrderKey, WorkOut, WorkRow,
-};
+use super::model::{AliasDef, BoundTable, ExpItem, FromCol, OrderKey, WorkOut, WorkRow};
 use super::CATALOG_VIEW_COLS;
 
 impl SQL {
@@ -103,93 +96,17 @@ impl SQL {
                 }
             }
         }
-        let mut lock: Option<LockTarget> = None;
-        let lock_spec = sel.lock.or_else(|| {
-            sel.for_update.then_some(SelectLock {
-                strength: SelectLockStrength::Update,
-                wait: SelectLockWait::NoWait,
-            })
-        });
-        if let Some(spec) = lock_spec {
-            if !self.in_transaction() {
-                return Err(Error::NoTransaction);
-            }
-            if sel.distinct {
-                return Err(Error::ForUpdateUnsupported);
-            }
-            if tables.len() != 1 {
-                return Err(Error::ForUpdateUnsupported);
-            }
-            if sel.from.len() != 1 || !sel.from[0].joins.is_empty() {
-                return Err(Error::ForUpdateUnsupported);
-            }
-            let bt = &tables[0];
-            let Some(schema) = &bt.schema else {
-                return Err(Error::ForUpdateUnsupported);
-            };
-            if need_agg {
-                return Err(Error::ForUpdateUnsupported);
-            }
-            lock = Some(LockTarget {
-                table: schema.name.clone(),
-                pk: schema.pk_index,
-                spec,
-                range_prefix: bt.lock_range.clone(),
-            });
-        }
+        let lock = self.resolve_select_lock(sel, tables, need_agg)?;
         if !need_agg {
-            let mut skip_range = false;
-            if let Some(lock) = &lock {
-                if let Some(pfx) = &lock.range_prefix {
-                    let wait = crate::parse::kv_lock_wait(lock.spec.wait);
-                    let Some(t) = self.txn_mut() else {
-                        return Err(Error::Corruption);
-                    };
-                    // Gap/predicate lock: shared range over the scanned index
-                    // prefix, conflicting with writes/inserts whose index key
-                    // falls inside this range.
-                    match t.lock_table_prefix(
-                        lock.table.as_bytes(),
-                        pfx,
-                        furnacedb_kv::LockMode::Shared,
-                        wait,
-                    ) {
-                        Ok(()) => {}
-                        Err(txn::Error::LockConflict)
-                            if lock.spec.wait == SelectLockWait::SkipLocked =>
-                        {
-                            skip_range = true;
-                        }
-                        Err(err) => return Err(translate_txn_err(err)),
-                    }
-                }
-            }
+            let skip_range = self.acquire_range_lock(lock.as_ref())?;
             let mut wrows: Vec<WorkRow> = Vec::with_capacity(rows.len());
             for scope in &rows {
+                if skip_range {
+                    continue;
+                }
                 if let Some(lock) = &lock {
-                    if skip_range {
+                    if self.acquire_row_lock(lock, scope)? {
                         continue;
-                    }
-                    if lock.pk < 0 || lock.pk as usize >= scope.bindings.len() {
-                        return Err(Error::Corruption);
-                    }
-                    let kk = row_key(&lock.table, &scope.bindings[lock.pk as usize].val)?;
-                    let Some(t) = self.txn_mut() else {
-                        return Err(Error::Corruption);
-                    };
-                    let mode = match lock.spec.strength {
-                        SelectLockStrength::Update => furnacedb_kv::LockMode::Exclusive,
-                        SelectLockStrength::Share => furnacedb_kv::LockMode::Shared,
-                    };
-                    let wait = crate::parse::kv_lock_wait(lock.spec.wait);
-                    match t.lock_table_row(lock.table.as_bytes(), &kk, mode, wait) {
-                        Ok(()) => {}
-                        Err(txn::Error::LockConflict)
-                            if lock.spec.wait == SelectLockWait::SkipLocked =>
-                        {
-                            continue;
-                        }
-                        Err(err) => return Err(translate_txn_err(err)),
                     }
                 }
                 let mut vals: Vec<Value> = Vec::with_capacity(exp.len());

@@ -202,7 +202,7 @@ fn sq8_quantized_vector_index_backfill_matches_decoded_centroids() {
 }
 
 #[test]
-fn txn_row_bearing_ddl_conflicts_with_concurrent_writes() {
+fn ddl_table_locks_block_concurrent_autocommit_and_explicit_writers() {
     let t = open_test_sql_db();
     let mut setup = SQL::new(t.db.clone());
     setup
@@ -214,40 +214,27 @@ fn txn_row_bearing_ddl_conflicts_with_concurrent_writes() {
     let mut s1 = SQL::new(t.db.clone());
     let mut s2 = SQL::new(t.db.clone());
 
-    // Concurrent INSERT commits before DROP TABLE's txn -> fence conflict.
+    // DROP TABLE holds table X: autocommit writers now take an implicit
+    // transaction and must fail immediately instead of slipping in.
     s1.exec("BEGIN;").expect("begin s1");
     s1.exec("DROP TABLE t;").expect("drop t");
-    s2.exec("INSERT INTO t VALUES (2, 20);").expect("insert s2");
-    let err = s1.exec("COMMIT;").expect_err("commit should conflict");
-    assert_eq!(err, Error::WriteConflict);
-    expect_query(
-        &mut s2,
-        "SELECT id, v FROM t ORDER BY id;",
-        &["1|10", "2|20"],
-    );
-
-    // DROP TABLE holds an exclusive table lock; concurrent explicit DML
-    // conflicts immediately instead of waiting until commit.
-    setup
-        .exec("CREATE TABLE t2 (id INTEGER PRIMARY KEY, v INTEGER);")
-        .expect("create t2");
-    setup
-        .exec("INSERT INTO t2 VALUES (1, 1);")
-        .expect("insert t2");
-    s1.exec("BEGIN;").expect("begin s1");
-    s1.exec("DROP TABLE t2;").expect("drop t2");
-    s2.exec("BEGIN;").expect("begin s2");
-    // DROP TABLE holds an exclusive table lock; concurrent explicit DML waits/fails.
     expect_exec_err(
         &mut s2,
-        "INSERT INTO t2 VALUES (2, 2);",
+        "INSERT INTO t VALUES (2, 20);",
+        Error::LockConflict,
+    );
+    s2.exec("BEGIN;").expect("begin s2");
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t VALUES (2, 20);",
         Error::LockConflict,
     );
     s2.exec("ROLLBACK;").expect("rollback s2");
-    s1.exec("COMMIT;").expect("commit s1");
-    expect_query_err(&mut setup, "SELECT * FROM t2;", Error::TableNotFound);
+    s1.exec("COMMIT;").expect("commit drop");
+    expect_query_err(&mut setup, "SELECT * FROM t;", Error::TableNotFound);
 
-    // CREATE INDEX backfill cannot commit while a concurrent row slipped in.
+    // CREATE INDEX backfill holds table X; both autocommit and explicit
+    // writers are blocked until it finishes, then the index is usable.
     setup
         .exec("CREATE TABLE t3 (id INTEGER PRIMARY KEY, v INTEGER);")
         .expect("create t3");
@@ -256,20 +243,26 @@ fn txn_row_bearing_ddl_conflicts_with_concurrent_writes() {
         .expect("insert t3");
     s1.exec("BEGIN;").expect("begin s1");
     s1.exec("CREATE INDEX ix ON t3 (v);").expect("create index");
-    s2.exec("INSERT INTO t3 VALUES (2, 2);")
-        .expect("insert t3 s2");
-    let err = s1
-        .exec("COMMIT;")
-        .expect_err("create index commit conflict");
-    assert_eq!(err, Error::WriteConflict);
-    setup
-        .exec("CREATE INDEX ix ON t3 (v);")
-        .expect("CREATE INDEX after rollback");
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t3 VALUES (2, 2);",
+        Error::LockConflict,
+    );
+    s2.exec("BEGIN;").expect("begin s2");
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t3 VALUES (2, 2);",
+        Error::LockConflict,
+    );
+    s2.exec("ROLLBACK;").expect("rollback s2");
+    s1.exec("COMMIT;").expect("commit index");
+    expect_query(&mut setup, "SELECT id FROM t3 WHERE v = 2;", &[] as &[&str]);
+    expect_exec(&mut setup, "INSERT INTO t3 VALUES (2, 2);", 1);
     expect_query(&mut setup, "SELECT id FROM t3 WHERE v = 2;", &["2"]);
 }
 
 #[test]
-fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
+fn vector_index_reindex_table_lock_blocks_concurrent_writer() {
     let t = open_test_sql_db();
     let mut setup = SQL::new(t.db.clone());
     expect_exec(
@@ -290,14 +283,17 @@ fn vector_index_reindex_conflicts_with_concurrent_writer_read_of_centroids() {
     let mut s1 = SQL::new(t.db.clone());
     let mut s2 = SQL::new(t.db.clone());
     expect_exec(&mut s1, "BEGIN;", 0);
-    // Buffers a row using the centroid image read at this snapshot.
+    // Buffers a row while its explicit transaction holds table IX.
     expect_exec(&mut s1, "INSERT INTO docs VALUES (3, '[0.5,0.5]');", 1);
+    // Autocommit REINDEX takes an implicit table X lock and conflicts now.
+    expect_exec_err(&mut s2, "REINDEX INDEX vx;", Error::LockConflict);
+    expect_exec(&mut s1, "COMMIT;", 0);
     expect_exec(&mut s2, "REINDEX INDEX vx;", 0);
-    let err = s1
-        .exec("COMMIT;")
-        .expect_err("writer commit after concurrent REINDEX");
-    assert_eq!(err, Error::WriteConflict);
-    expect_query(&mut setup, "SELECT id FROM docs ORDER BY id;", &["1", "2"]);
+    expect_query(
+        &mut setup,
+        "SELECT id FROM docs ORDER BY id;",
+        &["1", "2", "3"],
+    );
 }
 
 #[test]
@@ -984,4 +980,132 @@ fn sql_index_prefix_range_lock_blocks_phantom_inserts() {
         "SELECT id FROM t ORDER BY id;",
         &["1", "2", "4", "5"],
     );
+}
+
+#[test]
+fn sql_autocommit_dml_respects_explicit_table_and_row_locks() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut setup, "INSERT INTO t VALUES (1, 10), (2, 20);", 2);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s1, "LOCK TABLE t IN SHARE MODE;", 0);
+    // Autocommit DML creates an implicit transaction and respects table locks.
+    expect_exec_err(
+        &mut s2,
+        "INSERT INTO t VALUES (3, 30);",
+        Error::LockConflict,
+    );
+    expect_exec_err(
+        &mut s2,
+        "UPDATE t SET v = 11 WHERE id = 1;",
+        Error::LockConflict,
+    );
+    expect_exec_err(&mut s2, "DELETE FROM t WHERE id = 2;", Error::LockConflict);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "INSERT INTO t VALUES (3, 30);", 1);
+
+    // Row-level FOR UPDATE blocks only the locked row for autocommit writes.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_query(&mut s1, "SELECT v FROM t WHERE id = 1 FOR UPDATE;", &["10"]);
+    expect_exec_err(
+        &mut s2,
+        "UPDATE t SET v = 99 WHERE id = 1;",
+        Error::LockConflict,
+    );
+    expect_exec(&mut s2, "UPDATE t SET v = 22 WHERE id = 2;", 1);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_query(
+        &mut setup,
+        "SELECT id, v FROM t ORDER BY id;",
+        &["1|10", "2|22", "3|30"],
+    );
+}
+
+#[test]
+fn sql_autocommit_ddl_respects_explicit_table_locks() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+        0,
+    );
+    expect_exec(&mut setup, "INSERT INTO t VALUES (1, 10);", 1);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s1, "LOCK TABLE t IN SHARE MODE;", 0);
+    expect_exec_err(&mut s2, "DROP TABLE t;", Error::LockConflict);
+    expect_exec_err(&mut s2, "CREATE INDEX ix ON t (v);", Error::LockConflict);
+    expect_exec(&mut s1, "ROLLBACK;", 0);
+    expect_exec(&mut s2, "CREATE INDEX ix ON t (v);", 0);
+    expect_exec(&mut s2, "DROP INDEX ix;", 0);
+    expect_exec(&mut s2, "DROP TABLE t;", 1);
+    expect_query_err(&mut setup, "SELECT * FROM t;", Error::TableNotFound);
+}
+
+#[test]
+fn sql_autocommit_unique_claims_serialize_concurrent_inserts() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT);",
+        0,
+    );
+    expect_exec(&mut setup, "CREATE UNIQUE INDEX ux ON u (email);", 0);
+    let db = t.db.clone();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for id in 1..=2 {
+        let db = db.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut s = SQL::new(db);
+            barrier.wait();
+            s.exec(&format!("INSERT INTO u VALUES ({id}, 'same@example.com');"))
+        }));
+    }
+    let outcomes: Vec<Result<u64>> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join insert"))
+        .collect();
+    assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(outcomes.iter().filter(|r| r.is_err()).count(), 1);
+    assert!(outcomes.iter().any(|r| matches!(
+        r,
+        Err(Error::DuplicateKey) | Err(Error::LockConflict) | Err(Error::WriteConflict)
+    )));
+    expect_query(&mut setup, "SELECT COUNT(*) FROM u;", &["1"]);
+}
+
+#[test]
+fn sql_unique_claim_released_before_commit_still_conflicts_with_stale_snapshot() {
+    let t = open_test_sql_db();
+    let mut setup = SQL::new(t.db.clone());
+    expect_exec(
+        &mut setup,
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT);",
+        0,
+    );
+    expect_exec(&mut setup, "CREATE UNIQUE INDEX ux ON u (email);", 0);
+    let mut s1 = SQL::new(t.db.clone());
+    let mut s2 = SQL::new(t.db.clone());
+    // Both snapshots predate either insert; s2 checks uniqueness only after
+    // s1 has already committed and released its pending unique claim.
+    expect_exec(&mut s1, "BEGIN;", 0);
+    expect_exec(&mut s2, "BEGIN;", 0);
+    expect_exec(&mut s1, "INSERT INTO u VALUES (1, 'dup@example.com');", 1);
+    expect_exec(&mut s1, "COMMIT;", 0);
+    expect_exec(&mut s2, "INSERT INTO u VALUES (2, 'dup@example.com');", 1);
+    expect_exec_err(&mut s2, "COMMIT;", Error::WriteConflict);
+    expect_query(&mut setup, "SELECT COUNT(*) FROM u;", &["1"]);
+    expect_query(&mut setup, "SELECT id FROM u;", &["1"]);
 }

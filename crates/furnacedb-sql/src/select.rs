@@ -2,6 +2,7 @@
 //!
 //! Layering under this module:
 //! - [`plan`]: equality-index and vector IVF plan selection
+//! - [`lock`]: SELECT locking validation, range/gap lock and row lock calls
 //! - [`project`]: projection, aliases, grouping/aggregation, ORDER BY/LIMIT
 //! - [`explain`]: EXPLAIN [ANALYZE] plan rendering
 //! - [`views`]: read-only `sql_catalog` / `sql_indexes` virtual tables
@@ -31,6 +32,7 @@ const INDEXES_VIEW_COLS: &[&str] = &[
 
 mod aggregate;
 mod explain;
+mod lock;
 mod model;
 mod plan;
 mod project;

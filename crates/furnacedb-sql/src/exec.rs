@@ -3,7 +3,8 @@
 //!
 //! Layering under this module:
 //! - [`session`]: transaction/poison/serializable state machine (`TxnSession`)
-//! - [`table`]: catalog reads, schema loading, table scans and table/catalog locks
+//! - [`lock`]: SQL lock policy → txn/KV resource acquisition wrappers
+//! - [`table`]: catalog reads, schema loading, table scans and schema decoding
 //! - [`row`]: row/value codecs and the `Sink` transaction-or-batch write seam
 //! - [`ddl`]: CREATE/DROP INDEX/TABLE and REINDEX
 //! - [`dml`]: INSERT/UPDATE/DELETE and unique-index reservations
@@ -20,6 +21,7 @@ use crate::parse::{parse, parse_one, Stmt};
 
 mod ddl;
 mod dml;
+mod lock;
 mod row;
 mod session;
 mod table;
@@ -159,7 +161,7 @@ impl SQL {
                 return Err(e);
             }
         }
-        let n = self.exec_stmt(stmt);
+        let n = self.exec_stmt_autocommit(stmt);
         match n {
             Ok(n) => Ok(n),
             Err(err) => {
@@ -234,7 +236,7 @@ impl SQL {
                 Stmt::Explain(ex) => {
                     let _rs = self.exec_explain(ex)?;
                 }
-                _ => match self.exec_stmt(stmt) {
+                _ => match self.exec_stmt_autocommit(stmt) {
                     Ok(n) => total += n,
                     Err(err) => {
                         if !is_control_stmt(stmt) {
@@ -246,6 +248,32 @@ impl SQL {
             }
         }
         Ok(total)
+    }
+
+    /// Execute a mutating statement inside an implicit transaction when the
+    /// session is in autocommit mode, so table/row/range locks, schema checks
+    /// and unique-pending claims apply uniformly to explicit and single-
+    /// statement writers. Explicit transactions keep their own lifecycle;
+    /// `LOCK TABLE` intentionally still requires an explicit transaction.
+    fn exec_stmt_autocommit(&mut self, stmt: &Stmt) -> Result<u64> {
+        if self.session.is_active() || !needs_implicit_txn(stmt) {
+            return self.exec_stmt(stmt);
+        }
+        self.begin_txn(false)?;
+        let result = self.exec_stmt(stmt);
+        match result {
+            Ok(n) => match self.commit_txn() {
+                Ok(()) => Ok(n),
+                Err(err) => {
+                    self.session.close();
+                    Err(err)
+                }
+            },
+            Err(err) => {
+                self.session.close();
+                Err(err)
+            }
+        }
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<u64> {
@@ -299,6 +327,21 @@ impl SQL {
 pub(crate) struct KvEntry {
     pub(crate) key: Vec<u8>,
     pub(crate) value: Vec<u8>,
+}
+
+fn needs_implicit_txn(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::CreateTable(_)
+            | Stmt::DropTable(_)
+            | Stmt::Insert(_)
+            | Stmt::Update(_)
+            | Stmt::Delete(_)
+            | Stmt::CreateIndex(_)
+            | Stmt::CreateVectorIndex(_)
+            | Stmt::Reindex(_)
+            | Stmt::DropIndex(_)
+    )
 }
 
 fn recovers_txn(stmt: &Stmt) -> bool {

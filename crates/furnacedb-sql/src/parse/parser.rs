@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::lex::{ascii_equal_fold, decode_blob, unescape_text};
+
+mod lock;
 use crate::vec_glue::{self, MAX_DIMS, MAX_LISTS};
 
 /// Maximum nesting depth of parentheses, call arguments, unary operators and
@@ -840,48 +842,6 @@ impl<'a> Parser<'a> {
             for_update,
             lock,
         })
-    }
-
-    fn parse_lock_wait(&mut self) -> Result<SelectLockWait> {
-        if self.eat_word("nowait") {
-            Ok(SelectLockWait::NoWait)
-        } else if self.eat_word("skip") {
-            if !self.eat_word("locked") {
-                return Err(Error::UnexpectedToken);
-            }
-            Ok(SelectLockWait::SkipLocked)
-        } else if self.eat_word("wait") {
-            if self.eat_word("forever") {
-                Ok(SelectLockWait::Forever)
-            } else {
-                let t = self.expect(TokenKind::Integer)?;
-                let ms = t.span.parse::<u64>().map_err(|_| Error::BadLiteral)?;
-                Ok(SelectLockWait::TimeoutMillis(ms))
-            }
-        } else {
-            Ok(SelectLockWait::NoWait)
-        }
-    }
-
-    fn parse_lock_table(&mut self) -> Result<Stmt> {
-        self.next(); // LOCK
-        if !self.eat(TokenKind::KwTable) {
-            return Err(Error::UnexpectedToken);
-        }
-        let table = self.parse_ident()?;
-        self.eat(TokenKind::KwIn);
-        let mode = if self.eat_word("share") {
-            TableLockMode::Share
-        } else if self.eat_word("exclusive") {
-            TableLockMode::Exclusive
-        } else {
-            return Err(Error::UnexpectedToken);
-        };
-        if !self.eat_word("mode") {
-            return Err(Error::UnexpectedToken);
-        }
-        let wait = self.parse_lock_wait()?;
-        Ok(Stmt::LockTable(LockTable { table, mode, wait }))
     }
 
     fn parse_limit_int(&mut self) -> Result<i64> {

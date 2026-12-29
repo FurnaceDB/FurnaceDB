@@ -14,8 +14,11 @@
 //!   arithmetic and vector distance functions, with explicit nesting budgets
 //!   (`Error::NestingTooDeep`) so hostile SQL cannot overflow the stack;
 //! - the executor [`SQL`] including index/vector query planning, unique
-//!   enforcement, snapshot-isolation transactions, savepoints, catalog views
-//!   (`sql_catalog`, `sql_indexes`), persistence and error translation.
+//!   enforcement, snapshot-isolation transactions (including implicit
+//!   transactions for autocommit DDL/DML so locks always apply), savepoints,
+//!   catalog views (`sql_catalog`, `sql_indexes`), persistence and error
+//!   translation. Lock policy stays in `parse/lock.rs`, `exec/lock.rs` and
+//!   `select/lock.rs` rather than being scattered through query code.
 //!
 //! The entry point is [`SQL::new`] with [`SQL::exec`], [`SQL::query`],
 //! [`SQL::exec_script`] and [`SQL::in_transaction`]; dropping [`SQL`] rolls
