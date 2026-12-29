@@ -2,7 +2,7 @@
 
 > 一句话：SQL 事务可用 `BEGIN [TRANSACTION] SERIALIZABLE` 显式开启严格可串行化；事务在 `s_get` / `s_scan` 时登记精确读键和读前缀，`COMMIT` 在 `DB::commit_txn_locked` 的同一把锁内验证写集、读依赖、区间删除与 schema，冲突返回 `WriteConflict` 并回滚，全部通过才原子应用写批。
 >
-> 源码锚点：`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan`、`crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest`、`crates/furnacedb-kv/src/db/txn.rs:commit_txn_locked/TxnTracker.recent_writes`。符号名为准，行号会漂移。
+> 源码锚点：`crates/furnacedb-sql/src/{parse,exec}.rs:Stmt::BeginSerializable/SQL::s_get/s_scan`、`crates/furnacedb-txn/src/lib.rs:Txn::note_read_prefix/build_commit_request`、`crates/furnacedb-kv/src/db.rs:TxnCommitRequest`、`crates/furnacedb-kv/src/db/txn/{commit,tracker}.rs:commit_txn_locked/TxnTracker.recent_writes`。符号名为准，行号会漂移。
 
 ## 1 生活比喻
 
