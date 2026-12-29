@@ -70,8 +70,8 @@ commit/rollback/abort:
 
 ## 4 源码实现
 
-- **`LockMode`**（`locks.rs`）：六种模式；`compatible` 显式相容表；`combine` 把两个模式拆成 `(IS,IX,S,U,X)` 布尔并集再映射回模式，S+IX→SIX、S+X→X、IS+IX→IX；`covers` 复用 `combine` 判断重入/已满足。
-- **`ResourceState` / `LockManager`**（`locks.rs`）：`holders: HashMap<u64, LockMode>` 记录每个活跃事务在此资源上的合并后模式；`waiters: VecDeque<Waiter>` 保存 FIFO 队列；`grants` 在每次 `grant` 时写入、释放时移除；`wait_for` 由 `refresh_wait_for` 根据当前 holders/前驱 waiter 重新生成。`conflicting_holders` 在精确资源外检查同表 `TableRow` 落在 `TableRange` 内、以及同表 `TableRange` 重叠且模式不兼容的情形。
+- **`LockMode`**（`locks.rs`）：六种模式；`compatible` 显式相容表；`combine` 把两个模式拆成 `(IS,IX,S,U,X)` 布尔并集再映射回模式，S+IX→SIX、S+X→X、IS+IX→IX；`U+IX`/`SIX+U` 无对应既有模式时保守返回 `Exclusive`（不再落到 `Update` 丢掉 IX），`covers` 复用 `combine` 判断重入/已满足。
+- **`ResourceState` / `LockManager`**（`locks.rs`）：`holders: HashMap<u64, LockMode>` 记录每个活跃事务在此资源上的合并后模式；`waiters: VecDeque<Waiter>` 保存 FIFO 队列；`grants` 在每次 `grant` 时写入、释放时移除；`wait_for` 由 `refresh_wait_for` 根据当前 holders/前驱 waiter 重新生成。`conflicting_holders` 在精确资源外检查同表 `TableRow` 落在 `TableRange` 内、以及同表 `TableRange` 重叠且模式不兼容的情形；`Row(key)` 额外与所有表的 `TableRow`（同 key）及包含该 key 的 `TableRange` 冲突，且反方向同样生效。`try_acquire` 授予时清掉本事务同资源旧 waiter；`begin_wait` 对已排队事务改模式时重新计算 blockers 并做环检测，死锁则移除 waiter 返回 `Deadlock`。
 - **等待与唤醒**（`DB::acquire_resource_lock`）：先检查 `closed` 及阻塞等待时的事务注册状态；`NoWait` 调 `try_acquire`；阻塞路径循环调用 `begin_wait`，`Waiting` 时用 `Condvar::wait`/`wait_timeout` 释放 DB 锁；超时 `cancel_wait → note_timeout` 后返回 `LockTimeout`；成功或失败后 `notify_all`，让可能的后续队首重新尝试。
 - **释放与清理**（`DB::unregister_txn` → `LockManager::release_all`）：通过 `grants` 找到事务持有锁并移除 holder，`wake_ready` 从队首依次把可授予以 holder 身份授予 waiter；同时扫描并清理该事务残留在任意队列的 waiter，`wait_for.remove`，最后裁剪空资源；`DB::close` 清空管理器并唤醒等待者。
 - **指标与观测**：`LockManager::stats()` 汇总 `active_locks`（grants 总数）、`waiting_transactions`（各队列 waiter 总数）与累计 `waits/timeouts/deadlocks/upgrades/conflict_rejects`；`DB::get_metrics` 投影到 `Metrics.lock_* / active_locks / lock_waiters`，`DB::lock_stats()` 直接返回 `LockStats`。测试用的 `held_mode` / `wait_for_edges` 也都是只读查询。
@@ -109,7 +109,7 @@ cargo test -p furnacedb-sql --lib sql_index_prefix_range_lock_blocks_phantom_ins
 ## 7 自测 3 问
 
 1. **为什么 `holders` 是 `HashMap<txn, LockMode>` 而不是 `Vec<(txn, mode)>`？**
-   <details><summary>答案</summary>同一事务可对同一资源重复请求（例如先 S 后 X 升级、或 X 后再请求 S），用 map 可按事务找到已有模式并用 `combine` 合并；同时检查冲突时遍历其他事务的 mode 即可。锁数量通常与活跃事务数同阶，哈希表足够。</details>
+   <details><summary>答案</summary>同一事务可对同一资源重复请求（例如先 S 后 X 升级、或 X 后再请求 S），用 map 可按事务找到已有模式并用 `combine` 合并；`U+IX` 等无既有模式组合保守提升为 X。`DB::held_locks(txn)` 导出持锁表，写前升级会同时处理同事务的 raw Row、TableRow、TableRange 弱锁。锁数量通常与活跃事务数同阶，哈希表足够。</details>
 
 2. **`grants` 与 `resources.holders` 冗余吗？会不会不一致？**
    <details><summary>答案</summary>略有冗余但方向相反：`resources` 便于按资源查冲突/排队，`grants` 便于事务结束时按 owner 反查所有持锁。二者只在 `LockManager::grant` 中同步写入、`release_all` 中同步移除，所有锁状态变更都在同一个 `LockManager`/DB 互斥锁临界区内；空的 `resources` 条目在释放后清理。</details>

@@ -9,7 +9,7 @@
 - **进门拍照**：`Txn::begin` 调 `DB::new_snapshot()` 固定 `begin_seq` 并 pin 住快照；之后别人提交的新版本在你的照片里看不见（可重复读）。
 - **草稿纸与覆盖层**：写操作先记进 `ops: Vec<PointOp>`（保留调用顺序，供 savepoint 截断）与 `mirror: HashMap<key, MirrorOp>`（把同 key 的 SET/DELETE/MERGE 折叠成当前可见效果）。读取时先看草稿，再叠加 `begin_seq` 快照，做到读己之写且提交前对外不可见。
 - **结账柜台**：`COMMIT` 时在**同一把 DB 锁**内核对：写集键是否被并发修改、有没有并发区间操作、读键/读前缀是否被修改、DDL 行前缀栅栏下有没有新写、观察到的 catalog 字节是否仍一致。冲突则整单 `WriteConflict` 回滚；全部通过则 `apply_locked` 原子落盘。
-- **占座牌与书签**：行锁（`SELECT ... FOR UPDATE` / `Txn::lock`）以 NOWAIT 方式占用行主键，提交/回滚/`Drop` 自动释放；UNIQUE 索引用 `TxnTracker.pending_unique` 先占座，savepoint 回滚按独立单调游标撤回（不依赖 `ops.len()`，因此不会误删保存点之前登记的占位）；`SAVEPOINT` 还记录 `ops` 长度、`mirror` 深拷贝与唯一占位游标。
+- **占座牌与书签**：行锁（`SELECT ... FOR UPDATE` / `Txn::lock` / `Txn::lock_table_row`/`lock_table_range`）以统一锁管理器占用行/范围；raw 与表作用域锁互相可见，写前同时升级同事务持有的弱锁，提交/回滚/`Drop` 自动释放；UNIQUE 索引用 `TxnTracker.pending_unique` 先占座，savepoint 回滚按独立单调游标撤回（不依赖 `ops.len()`，因此不会误删保存点之前登记的占位）；`SAVEPOINT` 还记录 `ops` 长度、`mirror` 深拷贝与唯一占位游标。
 - **自动清理**：未提交事务被 `Drop` 或 `SQL::drop` 时执行 `abort_active`，注销事务、释放行锁/pending unique/快照并置 `RolledBack`。错误发生后事务被毒化，只有事务控制语句可恢复。
 
 ## 2 为什么需要它
