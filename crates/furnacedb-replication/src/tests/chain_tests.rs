@@ -179,12 +179,59 @@ fn test_chain_hostile_rejoin_and_empty_chain() {
     assert_eq!(c.rejoin(99).unwrap_err(), Error::UnknownNode);
     assert_eq!(c.kill(99).unwrap_err(), Error::UnknownNode);
     assert_eq!(c.read_stale(99, b"k").unwrap_err(), Error::UnknownNode);
+    assert_eq!(c.read(b"\x00__repl__/x").unwrap_err(), Error::ReservedKey);
+    assert_eq!(
+        c.read_stale(1, b"\x00__ring__/hint/x").unwrap_err(),
+        Error::ReservedKey
+    );
     c.kill(1).unwrap();
     c.kill(2).unwrap();
     assert_eq!(c.reconfigure(2).unwrap_err(), Error::EmptyChain);
+    // Failed reconfiguration must not fence the generation.
+    assert_eq!(c.journal.epoch, 1);
     assert_eq!(c.head(), 0);
     assert_eq!(c.tail(), 0);
     assert_eq!(c.read(b"k").unwrap_err(), Error::EmptyChain);
     assert_eq!(c.write(b"k", b"v").unwrap_err(), Error::EmptyChain);
     c.close();
+}
+
+#[test]
+fn test_chain_lagging_live_replica_catches_up_before_next_write() {
+    let dir = TempDir::new("chain-catchup");
+    let mut c = open_test_chain(&dir, 3);
+    // Simulate a partially completed propagation: op 1 is journaled and
+    // applied only on node 1 while nodes 2/3 are still live at applied 0.
+    let op = c.journal.append_set(b"manual", b"m");
+    {
+        let store = store_of(c.dbs.get(&1).expect("node 1"));
+        apply_op(&store, &op).unwrap();
+    }
+    assert_eq!(c.applied_index(1), 1);
+    assert_eq!(c.applied_index(2), 0);
+    // The next write must replay the missing suffix first instead of wedging
+    // node 2 with an out-of-order seq.
+    let receipt = c.write(b"next", b"n").unwrap();
+    assert_eq!(receipt.seq, 2);
+    for id in 1..=3u64 {
+        assert_eq!(c.applied_index(id), 2, "node {id}");
+    }
+    assert_eq!(c.read(b"manual").unwrap().as_deref(), Some(b"m".as_slice()));
+    assert_eq!(
+        c.read_stale(3, b"next").unwrap().as_deref(),
+        Some(b"n".as_slice())
+    );
+    c.close();
+}
+
+#[test]
+fn test_chain_reopen_existing_state_fails_loud() {
+    let dir = TempDir::new("chain-reopen");
+    let mut c = open_test_chain(&dir, 3);
+    c.write(b"k", b"v").unwrap();
+    c.close();
+    assert_eq!(
+        open_chain_cluster(dir.path(), 3).err(),
+        Some(Error::UnsupportedReopen)
+    );
 }

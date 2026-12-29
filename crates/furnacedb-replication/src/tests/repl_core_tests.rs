@@ -56,10 +56,25 @@ fn test_apply_op_strictly_in_order_with_atomic_applied_index() {
     apply_op(&store, &b).unwrap();
     let got = read_local(&store, b"k").unwrap();
     assert_eq!(got.as_deref(), Some(b"v2".as_slice()));
-    // Reserved keys are invisible to reads.
+    // Reserved keys (all first-byte-zero control space) are invisible.
     let mut applied = APPLIED_PREFIX.to_vec();
     applied.extend_from_slice(b"applied");
     assert_eq!(read_local(&store, &applied).unwrap(), None);
+    put(&store, b"\x00__ring__/hint/x", b"secret");
+    assert_eq!(read_local(&store, b"\x00__ring__/hint/x").unwrap(), None);
+}
+
+#[test]
+fn test_replay_rejects_store_ahead_of_journal() {
+    let store = new_memstore();
+    let mut j = Journal::new();
+    let op = j.append_set(b"k", b"v");
+    apply_op(&store, &op).unwrap();
+    assert_eq!(
+        replay(&store, &Journal::new(), 1).unwrap_err(),
+        Error::Corruption
+    );
+    assert_eq!(replay(&store, &j, 2).unwrap_err(), Error::Corruption);
 }
 
 #[test]

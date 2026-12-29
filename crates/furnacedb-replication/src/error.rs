@@ -84,6 +84,9 @@ pub enum Error {
     RingMismatch,
     /// Handoff migration source and destination are the same store.
     SameStore,
+    /// Existing replica state cannot be reopened because the journal is not
+    /// persisted across process lifetimes.
+    UnsupportedReopen,
     /// Empty quorum-policy override prefix.
     BadPrefix,
     /// Handoff key is absent at the destination.
@@ -164,6 +167,10 @@ impl fmt::Display for Error {
             Error::UnknownOwner => write!(f, "replication: unknown owner"),
             Error::RingMismatch => write!(f, "replication: ring mismatch"),
             Error::SameStore => write!(f, "replication: source and destination are the same store"),
+            Error::UnsupportedReopen => write!(
+                f,
+                "replication: cannot reopen existing replica state without a persisted journal"
+            ),
             Error::BadPrefix => write!(f, "replication: bad prefix"),
             Error::NotReplicated => write!(f, "replication: not replicated"),
             Error::Mismatch => write!(f, "replication: handoff value mismatch"),

@@ -10,10 +10,22 @@
 //! 对应 Zig: src/replication/repl_core.zig
 //! 对应 Go: replication/repl_core.go
 
+use std::sync::{Mutex, MutexGuard};
+
 use furnacedb_kv as kv;
 use furnacedb_raft as raft;
 
 use crate::error::{Error, Result};
+
+/// Process-wide lock serializing logical read-modify-write operations on
+/// `KvStore` metadata (applied/epoch markers and hint stashes). Individual
+/// `KvStore::apply` calls are atomic, but reading a marker and writing the
+/// next value must not interleave with another writer on a shared store.
+static STORE_OPS_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn store_ops_lock() -> MutexGuard<'static, ()> {
+    STORE_OPS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A replica identifier (never 0), matching `raft::NodeId`.
 pub type NodeId = raft::NodeId;
@@ -149,6 +161,17 @@ impl Journal {
         }
         self.ops.get((seq - 1) as usize)
     }
+
+    /// Drop the last op iff it is `seq`. Used only to roll back an op whose
+    /// first replica apply failed before any state was mutated.
+    pub(crate) fn pop_if_last(&mut self, seq: Seq) -> bool {
+        if self.last_seq() == seq {
+            self.ops.pop();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub(crate) fn applied_key() -> Vec<u8> {
@@ -193,6 +216,11 @@ pub fn read_epoch(store: &dyn kv::KvStore) -> Result<u64> {
 /// regressing a persisted generation fails with [`Error::EpochRegression`];
 /// writing the same generation is a no-op.
 pub fn write_epoch(store: &dyn kv::KvStore, epoch: u64) -> Result<()> {
+    let _guard = store_ops_lock();
+    write_epoch_locked(store, epoch)
+}
+
+fn write_epoch_locked(store: &dyn kv::KvStore, epoch: u64) -> Result<()> {
     if epoch == 0 {
         return Err(Error::InvalidEpoch);
     }
@@ -226,6 +254,11 @@ pub fn read_applied(store: &dyn kv::KvStore) -> Result<Seq> {
 /// applies. Reserved control keys and unknown kinds are rejected before any
 /// state changes.
 pub fn apply_op(store: &dyn kv::KvStore, op: &Op) -> Result<()> {
+    let _guard = store_ops_lock();
+    apply_op_locked(store, op)
+}
+
+fn apply_op_locked(store: &dyn kv::KvStore, op: &Op) -> Result<()> {
     if is_reserved_key(&op.key) {
         return Err(Error::ReservedKey);
     }
@@ -268,21 +301,39 @@ pub fn apply_op(store: &dyn kv::KvStore, op: &Op) -> Result<()> {
 }
 
 /// Replay the journal suffix `(from_seq, last_seq]` onto `store` in order.
+/// A store whose persisted applied seq is ahead of the journal fails with
+/// [`Error::Corruption`] instead of being silently accepted.
 pub fn replay(store: &dyn kv::KvStore, journal: &Journal, from_seq: Seq) -> Result<()> {
-    if from_seq == Seq::MAX {
+    let last = journal.last_seq();
+    if from_seq > last {
+        return Err(Error::Corruption);
+    }
+    if from_seq == last {
         return Ok(());
     }
-    let mut seq = from_seq + 1;
-    loop {
-        let Some(op) = journal.get(seq) else {
-            return Ok(());
-        };
+    for seq in (from_seq + 1)..=last {
+        let op = journal.get(seq).ok_or(Error::Corruption)?;
         apply_op(store, op)?;
-        match seq.checked_add(1) {
-            Some(next) => seq = next,
-            None => return Ok(()),
-        }
     }
+    Ok(())
+}
+
+/// Bring one live replica up to the journal tail, validating that it is not
+/// ahead of the journal and has not adopted a future generation.
+pub(crate) fn catch_up(store: &dyn kv::KvStore, journal: &Journal) -> Result<()> {
+    let applied = read_applied(store)?;
+    let last = journal.last_seq();
+    if applied > last {
+        return Err(Error::Corruption);
+    }
+    let stored_epoch = read_epoch(store)?;
+    if stored_epoch > journal.epoch {
+        return Err(Error::EpochRegression);
+    }
+    if applied < last {
+        replay(store, journal, applied)?;
+    }
+    Ok(())
 }
 
 /// Read a user key from `store`, skipping reserved replication keys (returns
@@ -291,7 +342,7 @@ pub fn replay(store: &dyn kv::KvStore, journal: &Journal, from_seq: Seq) -> Resu
 /// Returns `Ok(None)` when the key is absent and `Ok(Some(value))` when
 /// present, including present empty values.
 pub fn read_local(store: &dyn kv::KvStore, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    if key.starts_with(APPLIED_PREFIX) {
+    if is_reserved_key(key) {
         return Ok(None);
     }
     let value = store.get(key)?;

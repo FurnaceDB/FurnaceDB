@@ -11,6 +11,14 @@ use crate::hints::{
 use crate::repl_core::NodeId;
 use crate::tests::common::{get, new_memstore, put};
 
+fn raw_hint(epoch: u64, tombstone: bool, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + value.len());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.push(u8::from(tombstone));
+    out.extend_from_slice(value);
+    out
+}
+
 #[test]
 fn test_hint_stash_handback_and_stale_generations() {
     let stash = new_memstore();
@@ -240,4 +248,64 @@ fn test_hint_stash_encoding_key_layout() {
     assert_eq!(hint_count(&stash, dest).unwrap(), 2);
     assert_eq!(discard_hints(&stash, dest).unwrap(), 2);
     assert_eq!(hint_count(&stash, 2).unwrap(), 0);
+}
+
+#[test]
+fn test_hint_stash_rejects_older_epoch_and_corrupt_existing_hint() {
+    let stash = new_memstore();
+    stash_hint(&stash, b"u/k", Some(b"new"), 2, 7, 8).unwrap();
+    assert_eq!(
+        stash_hint(&stash, b"u/k", Some(b"old"), 2, 5, 8).unwrap_err(),
+        Error::StaleEpoch
+    );
+    let dest = new_memstore();
+    let hb = handback_hints(&dest, &stash, 2, 7, 10).unwrap();
+    assert_eq!(hb.applied, 1);
+    assert_eq!(get(&dest, b"u/k").as_deref(), Some(b"new".as_slice()));
+
+    let stash2 = new_memstore();
+    put(&stash2, &hint_key(2, b"u/bad"), b"short");
+    assert_eq!(
+        stash_hint(&stash2, b"u/bad", Some(b"v"), 2, 1, 8).unwrap_err(),
+        Error::Corruption
+    );
+    assert_eq!(
+        get(&stash2, &hint_key(2, b"u/bad")).as_deref(),
+        Some(b"short".as_slice())
+    );
+}
+
+#[test]
+fn test_hint_handback_corrupt_later_hint_does_not_apply_prefix() {
+    let stash = new_memstore();
+    let dest = new_memstore();
+    stash_hint(&stash, b"u/a", Some(b"va"), 2, 5, 16).unwrap();
+    put(&stash, &hint_key(2, b"u/b"), b"corrupt");
+    assert_eq!(
+        handback_hints(&dest, &stash, 2, 5, 100).unwrap_err(),
+        Error::Corruption
+    );
+    assert_eq!(
+        get(&dest, b"u/a"),
+        None,
+        "earlier hint applied before error"
+    );
+    assert_eq!(hint_count(&stash, 2).unwrap(), 2);
+}
+
+#[test]
+fn test_hint_handback_rejects_reserved_user_key_in_stash() {
+    let stash = new_memstore();
+    let dest = new_memstore();
+    put(
+        &stash,
+        &hint_key(2, b"\x00__repl__/evil"),
+        &raw_hint(5, false, b"x"),
+    );
+    assert_eq!(
+        handback_hints(&dest, &stash, 2, 5, 100).unwrap_err(),
+        Error::ReservedKey
+    );
+    assert_eq!(get(&dest, b"\x00__repl__/evil"), None);
+    assert_eq!(hint_count(&stash, 2).unwrap(), 1);
 }

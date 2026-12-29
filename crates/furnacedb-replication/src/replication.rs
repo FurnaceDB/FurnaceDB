@@ -238,6 +238,9 @@ impl Replication {
     /// committed write). Fails with [`Error::NoLeader`] when there is no
     /// single primary. `Ok(None)` means absent.
     pub fn read(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if is_reserved_key(key) {
+            return Err(Error::ReservedKey);
+        }
         let query = raft::encode_get(key);
         let raw = self
             .cluster
@@ -250,6 +253,9 @@ impl Replication {
     /// but may lag the primary by `lag(id)`. Fails with
     /// [`Error::UnknownNode`] when `id` is down or never existed.
     pub fn read_stale(&self, id: NodeId, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if is_reserved_key(key) {
+            return Err(Error::ReservedKey);
+        }
         if !self.node_exists(id) {
             return Err(Error::UnknownNode);
         }
@@ -299,15 +305,17 @@ impl Replication {
         if self.status().is_none() {
             return Err(Error::StatusUnavailable);
         }
+        let is_synced = |status: Option<&dyn ClusterStatus>| {
+            status.is_some_and(|s| s.node_applied_index(id) >= index)
+        };
+        if is_synced(self.status()) {
+            return Ok(());
+        }
         for _ in 0..max_rounds {
-            let applied = match self.status() {
-                Some(s) => s.node_applied_index(id),
-                None => return Err(Error::StatusUnavailable),
-            };
-            if applied >= index {
+            self.cluster.tick().map_err(map_cluster_err)?;
+            if is_synced(self.status()) {
                 return Ok(());
             }
-            self.cluster.tick().map_err(map_cluster_err)?;
         }
         Err(Error::Timeout)
     }

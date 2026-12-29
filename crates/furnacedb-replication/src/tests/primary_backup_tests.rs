@@ -7,7 +7,7 @@ use furnacedb_kv as kv;
 
 use crate::error::Error;
 use crate::primary_backup::{open_pb_cluster, AckPolicy, PBCluster};
-use crate::repl_core::{read_epoch, write_epoch, NodeId};
+use crate::repl_core::{apply_op, read_epoch, write_epoch, NodeId};
 use crate::support::store_of;
 use crate::tests::common::{TempDir, XorshiftPrng};
 
@@ -283,6 +283,7 @@ fn test_pb_hostile_no_primary_no_candidate_no_quorum() {
     c.kill(2).unwrap();
     c.kill(3).unwrap();
     assert_eq!(c.failover(2).unwrap_err(), Error::NoCandidate);
+    assert_eq!(c.journal.epoch, 1, "failed failover must not fence");
     c.close();
 }
 
@@ -293,17 +294,19 @@ fn test_pb_majority_write_without_backup_leaves_no_quorum_receipt() {
     c.kill(2).unwrap();
     c.kill(3).unwrap();
     assert_eq!(c.write(b"k", b"v").unwrap_err(), Error::NoQuorum);
-    // Primary applied and journaled before the ack failed; rejoined backups
-    // converge via replay (documented behavior).
-    assert_eq!(c.applied_index(1), 1);
-    assert_eq!(c.journal.last_seq(), 1);
+    // A deterministic policy refusal leaves no trace anywhere: no op is
+    // journaled and the primary is not mutated.
+    for id in 1..=3u64 {
+        assert_eq!(c.applied_index(id), 0, "node {id}");
+    }
+    assert_eq!(c.journal.last_seq(), 0);
     c.rejoin(2).unwrap();
     c.rejoin(3).unwrap();
     for id in 1..=3u64 {
-        assert_eq!(c.applied_index(id), 1);
+        assert_eq!(c.applied_index(id), 0);
     }
     let got = c.read(b"k").unwrap();
-    assert_eq!(got.as_deref(), Some(b"v".as_slice()));
+    assert_eq!(got, None);
     c.close();
 }
 
@@ -315,6 +318,11 @@ fn test_pb_rejoin_future_generation_and_hostile() {
     assert_eq!(c.rejoin(99).unwrap_err(), Error::UnknownNode);
     assert_eq!(c.kill(99).unwrap_err(), Error::UnknownNode);
     assert_eq!(c.read_stale(99, b"k").unwrap_err(), Error::UnknownNode);
+    assert_eq!(c.read(b"\x00__repl__/x").unwrap_err(), Error::ReservedKey);
+    assert_eq!(
+        c.read_stale(1, b"\x00__ring__/hint/x").unwrap_err(),
+        Error::ReservedKey
+    );
     c.write(b"k", b"v1").unwrap();
     c.kill(3).unwrap();
     let dirname = c.node_dir_name(3);
@@ -325,4 +333,63 @@ fn test_pb_rejoin_future_generation_and_hostile() {
     assert!(!c.dbs.contains_key(&3));
     assert_eq!(c.read_stale(3, b"k").unwrap_err(), Error::UnknownNode);
     c.close();
+}
+
+#[test]
+fn test_pb_all_rejoin_failure_missing_handle_blocks_writes_atomically() {
+    let dir = TempDir::new("pb-all-missing-handle");
+    let mut c = open_test_pb(&dir, AckPolicy::All);
+    c.write(b"k", b"v").unwrap();
+    c.kill(3).unwrap();
+    // Succeeding rejoin is not allowed to fake liveness if the disk claims a
+    // future generation; the failed rejoin removes the down mark but leaves
+    // no open DB handle.
+    let dirname = c.node_dir_name(3);
+    let db = kv::DB::open(&dirname, kv::Options::for_tests()).unwrap();
+    write_epoch(&store_of(&db), 99).unwrap();
+    db.close().unwrap();
+    assert_eq!(c.rejoin(3).unwrap_err(), Error::EpochRegression);
+    assert!(!c.down.contains(&3));
+    assert!(!c.dbs.contains_key(&3));
+    assert_eq!(c.write(b"k", b"v2").unwrap_err(), Error::NodeDown);
+    assert_eq!(c.journal.last_seq(), 1);
+    for id in 1..=2u64 {
+        assert_eq!(c.applied_index(id), 1);
+    }
+    c.close();
+}
+
+#[test]
+fn test_pb_failover_replays_journal_before_promotion() {
+    let dir = TempDir::new("pb-failover-replay");
+    let mut c = open_test_pb(&dir, AckPolicy::Majority);
+    c.write(b"a", b"1").unwrap();
+    // Simulate a journaled op applied only on the primary, then kill it.
+    let op = c.journal.append_set(b"manual", b"m");
+    {
+        let store = store_of(c.dbs.get(&1).expect("primary"));
+        apply_op(&store, &op).unwrap();
+    }
+    c.kill(1).unwrap();
+    let new_primary = c.failover(2).unwrap();
+    assert_eq!(new_primary, 2);
+    // Backups were caught up to the journal tail before the epoch fence, so
+    // the new primary can serve the journaled value and accept the next write.
+    assert_eq!(c.read(b"manual").unwrap().as_deref(), Some(b"m".as_slice()));
+    let receipt = c.write(b"b", b"2").unwrap();
+    assert_eq!(receipt.seq, 3);
+    assert_eq!(c.read(b"b").unwrap().as_deref(), Some(b"2".as_slice()));
+    c.close();
+}
+
+#[test]
+fn test_pb_reopen_existing_state_fails_loud() {
+    let dir = TempDir::new("pb-reopen");
+    let mut c = open_test_pb(&dir, AckPolicy::Majority);
+    c.write(b"k", b"v").unwrap();
+    c.close();
+    assert_eq!(
+        open_pb_cluster(dir.path(), AckPolicy::Majority).err(),
+        Some(Error::UnsupportedReopen)
+    );
 }
