@@ -1,6 +1,6 @@
 # 脏水测试电池：喂解析器喝脏水，只许拒收、不许爆管（hostile）
 
-> 一句话：解决“解析器遇到坏人怎么办”——像验收新水管：全偏移截断、位翻转、坏版本/标签、恶意长度、随机垃圾全灌一遍，只能干净返回错误；源码锚点 `crates/furnacedb-kv/src/util.rs:decode_uvarint/checked_slice`，以及分布在各 crate `#[cfg(test)]` 里的 hostile 用例（`crates/furnacedb-kv/src/{wal,sstable,table_reader,batch,manifest,blob,util}.rs`、`crates/furnacedb-sql/src/tests/exec.rs`、`crates/furnacedb-vec/src/tests/{codec,index}.rs`、`crates/furnacedb-raft/src/{codec,node,persist,store}.rs`、`crates/furnacedb-replication/src/tests/`）。行号会漂移，以符号名为准。
+> 一句话：解决“解析器遇到坏人怎么办”——像验收新水管：全偏移截断、位翻转、坏版本/标签、恶意长度、随机垃圾全灌一遍，只能干净返回错误；源码锚点 `crates/furnacedb-kv/src/util/encoding.rs:decode_uvarint/checked_slice`（门面 `util.rs` 重导出），以及分布在各 crate `#[cfg(test)]` 里的 hostile 用例（`crates/furnacedb-kv/src/{wal,sstable,batch,manifest,blob}.rs` 与 `util/tests.rs`、`table_reader/{header,iter,tests}.rs`、`crates/furnacedb-sql/src/tests/exec.rs`、`crates/furnacedb-vec/src/tests/{codec,index}.rs`、`crates/furnacedb-raft/src/{codec,node,persist,store}.rs`、`crates/furnacedb-replication/src/tests/`）。行号会漂移，以符号名为准。
 
 ## 1 生活比喻
 
@@ -64,9 +64,9 @@
 
 ## 4 源码实现
 
-- `crates/furnacedb-kv/src/util.rs`：`decode_uvarint` 是总闸之一，循环用 `i >= 10` 与 `i == 9` 双重守卫，任何超长/截断返回 `Overflow`/`Truncated`；`checked_slice` 用 `u64` 剩余长度比较避免 `pos+len` 溢出；`get_u16_le/get_u32_le/get_u64_le` 返回 `Option`；`test_seed()` 解析环境变量；`BlockCache::new(0)` 也有界（只保留至多一条最新项）。测试用 `HostileMut` 结构体（xorshift64*）手写变异器，不引入外部 fuzz 依赖。
+- `crates/furnacedb-kv/src/util.rs` / `util/encoding.rs`：`decode_uvarint` 是总闸之一，循环用 `i >= 10` 与 `i == 9` 双重守卫，任何超长/截断返回 `Overflow`/`Truncated`；`checked_slice` 用 `u64` 剩余长度比较避免 `pos+len` 溢出；`get_u16_le/get_u32_le/get_u64_le` 返回 `Option`；`test_seed()` 解析环境变量；`BlockCache::new(0)` 也有界（只保留至多一条最新项）。测试用 `HostileMut` 结构体（xorshift64*）手写变异器，不引入外部 fuzz 依赖。
 - `crates/furnacedb-kv/src/wal.rs`：`read_records` 内部所有读取用 `get_u32_le/get_u16_le` 与显式 `data.len() - off` 比较；截断/CRC 错 `break`；测试 `hostile_wal_records_bounded` 对翻转/垃圾断言 `recs.iter().map(len).sum() <= input.len()`，控制组仍解出 3 条。
-- `crates/furnacedb-kv/src/sstable.rs` 与 `table_reader.rs`：`decode_block` 所有 varint 错误映射 `Corruption`，`shared > last_key.len()`、`non_shared/value_len` 超 `restarts_off-pos` 直接拒绝；`verify_block` 先查长度/CRC/压缩 tag；`parse_header` 用 `range_in` 拦 footer/handle 越界、`decode_block` 解 filter/index 均 fail-closed。`sstable_hostile_inputs_never_panic` 每 7 字节切一刀并跑 200 轮随机变异，覆盖内存 reader 的 `open/ensure_entries/get/block_iterator`。
+- `crates/furnacedb-kv/src/sstable.rs` 与 `table_reader.rs`（解析在 `table_reader/header.rs`、游标在 `table_reader/iter.rs`）：`decode_block` 所有 varint 错误映射 `Corruption`，`shared > last_key.len()`、`non_shared/value_len` 超 `restarts_off-pos` 直接拒绝；`verify_block` 先查长度/CRC/压缩 tag；`parse_header` 用 `range_in` 拦 footer/handle 越界、`decode_block` 解 filter/index 均 fail-closed。`sstable_hostile_inputs_never_panic` 每 7 字节切一刀并跑 200 轮随机变异，覆盖内存 reader 的 `open/ensure_entries/get/block_iterator`。
 - `crates/furnacedb-kv/src/errors.rs`：所有解析错误落到 typed `Error`，没有 stringly error；测试可精确断言 `Err(Error::Corruption)`/`Overflow`/`TooLarge`；`Error::Io` 保留 `ErrorKind` 区分缺文件与真 IO 错。
 - `crates/furnacedb-sql/src/tests/exec.rs`：`sql_hostile_garbage_fragments_no_panic` 用片段表（`SELECT `、`FROM t`、`WHERE `、未闭合引号、`999...`、`OR 1=1` 等）随机拼 1–4 段跑 200 轮，先 `query` 失败再 `exec`；`vector_sql_hostile_garbage_fragments_no_panic` 覆盖向量 DDL/距离函数/坏向量字面量/`REINDEX`/`DROP` 片段；`Error::is_bad_sql()` 汇总词法/语法错误类（含 `NestingTooDeep`）。`crates/furnacedb-sql/src/tests/security.rs` 钉住四类递归边界：解析嵌套上限 32、求值深度上限 128、别名深度 64、别名总展开节点 4096；`parse/parser.rs` 每层守卫递减计数，`select/project.rs:subst_inner` 用节点预算阻止指数级 AST 复制。
 - `crates/furnacedb-vec/src/codec.rs`/`index.rs`：`decode_view` 检查 `len >= 2`、dims `1..=4096`、长度精确 `2+4*dims`；`parse_text` 解析中即按 `MAX_DIMS` 截断，防超长字面量先攒几百万 f32；`decode_centroids` 手写 varint 最多 5 字节、检查 nlists/dims/quant/payload 精确长度；`sq8_decode_view` 检查 10B 头、dims、span 有限且非负；所有 hostile 测试断言不 panic。

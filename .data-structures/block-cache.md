@@ -63,7 +63,7 @@ Blob 大值读取（db/read.rs:resolve_value_locked；未开 block cache 时流�
 
 ## 4 源码实现
 
-`BlockCache`（`crates/furnacedb-kv/src/util.rs`）：
+`BlockCache`（`crates/furnacedb-kv/src/util/cache.rs`；`util.rs` 门面重导出）：
 
 ```rust
 pub struct BlockCache {
@@ -96,6 +96,7 @@ impl BlockCache {
 - **`870ba01`**：blob 整镜像进 BlockCache、`cached_data_bytes/smallest/largest` 表统计缓存、WAL 尾追加、`dirty` 脏关跟踪；迭代器按 span 剪枝文件。
 - **`c8c1320`**：修复迭代器借用缓存条目导致的 use-after-free（即时代替借用为拷贝），并把 `materialize_range_del` 改为有界扫描；Rust 版对应测试是 `db_iterator_survives_cache_eviction`（`file_cache_capacity=2` 下逐条断言 10 张表）。
 - **`c64527f`**：按需读块落地并重申“解码块（scratch）不缓存”，`BlockCache` 继续只存原始 SST/blob 镜像；同期的 `9130462`（事务 `recent_writes` 两阶段剪枝）与 `ab92fea`（paranoid 接线、文件名收口）不改变缓存语义。
+- **架构分层 `500e450`**：`util.rs` 拆出 `util/cache.rs` 等纯工具子模块，`BlockCache` 符号与行径不变。
 - **Rust 移植 `fbaf754`**：`util.rs:BlockCache` 与 `filecache.rs:FileCache` 重写为 owned `Vec<u8>`/`Arc<TableReader>`，`BlockCache::insert` 保留零容量最多一条的行为，正容量按 `key.len()+value.len()` 严格限容（超限不插入/替换时移除旧项）；`FileCache::default()` 与 `new(0)` 一样使用默认容量 32，`DB` 用 `Arc<Mutex<DbInner>>` 统一保护，`get_cached_reader_locked`/`evict_caches_locked`/`resolve_value_locked`/`gc_blobs_locked` 构成完整接线；`Options` 默认值 8 MiB / 32。
 - **`c2c5a15`（PR #1 Rust 补齐）**：懒迭代器改用独立 file-backed `TableReader` 并能安全 `reopen`（Linux `/proc/self/fd`），避免快照克隆依赖被压缩删除的目录项或共享 FileCache 句柄；`80484c8` 合并 PR #1。
 

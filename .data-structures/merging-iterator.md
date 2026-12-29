@@ -69,7 +69,7 @@ Eager 后端（Batch / 外部 SST / 测试输入）：
 
 ## 4 源码实现
 
-`merge_iter.rs` 与 `lazy_iter.rs` 核心签名（节选）：
+`merge_iter.rs` 与 `lazy_iter.rs` 核心签名（节选；`LazyIterator` 实现仍在门面，选项/`ResolveFunc` 在 `lazy_iter/options.rs`，eager 后端在 `iterator/eager.rs`，测试各自在 `*/tests.rs`）：
 
 ```rust
 pub struct MergeIter { sources: Vec<MergeSource>, heap: Vec<usize> }
@@ -119,6 +119,7 @@ impl LazyIterator {
 - **`014ab8d`**：合并语义收归可插拔 `Merger`（Zig 版 `src/kv/merger.zig` + `Options.merger_name` + `IterOptions.merger`），compaction 从不折叠、读时统一调用 `assemble`。
 - **原 Zig PR #1 方向**：引入懒 k 路归并迭代器与流式压缩，`BlockIterator` 按块读 SST、`FileRoller` 滚动输出；这是 Rust `MergeIter`/`LazyIterator`/`FileRoller` 的直接设计来源，Rust 版在 `fbaf754` 落地并由 `c2c5a15` 补齐安全 reopen 与端到端 parity。
 - **Rust 移植 `fbaf754`**：落地 `merge_iter.rs`（`6286c5d` 统一 `Ok(None)` 隐藏语义、`ResolveFunc` 增加 seq 参数、`LazyIterOptions::default` 改为最新快照）（`MergeIter`/`OwnedCursor`/`TableCursor`/`MergeSource`/`OwnedEntry`）、`lazy_iter.rs`（`LazyIterator`/`LazyIterOptions`/`ResolveFunc`/`prefix_successor`/`make_low_bound`）、`iterator.rs`（`DbIterator`/`EagerState`/`IterOptions`/`BorrowedEntry`/`TableFilterFn`）与 `merger.rs`（`Merger`/`DEFAULT_MERGER`/`SEMICOLON_MERGER`/`resolve_merger`/`assemble_default`）；`db.rs:new_iter` 默认返回懒迭代器，eager 留给 batch 与外部表。
+- **架构分层 `500e450`**：`lazy_iter.rs` 拆出 `lazy_iter/{options,tests}.rs`，`iterator.rs` 拆出 `iterator/{eager,tests}.rs`，`DbIterator`/`LazyIterator` 公开路径与行为不变。
 - **`c2c5a15`（PR #1 Rust 补齐）**：为 `TableReader::reopen` 补 Linux `/proc/self/fd` 回退并新增 `lazy_iterator_forward_backward_seek_clone_parity`（`db.rs`）端到端测试：多阶段写/删/merge/blob/flush/compact + pinned/latest 快照 + 前向/后向/seek/prefix/table_filter/set_bounds/clone，覆盖构造懒迭代器后旧 SST 被 unlink 仍可克隆读取；`80484c8` 合并 PR #1。
 
 ## 6 动手玩

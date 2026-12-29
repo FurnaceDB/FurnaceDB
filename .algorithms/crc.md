@@ -24,7 +24,7 @@ Rust 版把“错误”做成真正的类型：`Error::Corruption`、`Error::Tru
 
 ## 3 怎么做
 
-算法与 mask（`crates/furnacedb-kv/src/util.rs`）：
+算法与 mask（`crates/furnacedb-kv/src/util/encoding.rs`；`util.rs` 保留门面重导出）：
 
 ```
 Castagnoli 多项式 0x82F63B78
@@ -55,13 +55,13 @@ unmask_crc(m) = m.wrapping_sub(0xA282_EAD8).rotate_left(15)  // 逆变换，测�
 | Manifest 快照 | 整个版本快照字节（`next_file/last_seq/fmt/magic/各层文件表`） | 文件末尾 4B masked CRC | `decode_version` 先比 CRC 再解布局、最后 `pos == end`，否则 `Corruption` |
 | Blob handle | 16B magic + `file_num/offset/len` 共 40B | 44B handle 最后 4B | `decode_blob_handle` 返回 `None`（按内联值处理）；真正的 blob 记录损坏才 `Corruption` |
 | Blob 记录 | 从记录起点到 `stored` 结尾（key/seq/codec/len/压缩值） | 记录末尾 4B masked CRC | `read_blob_record_from_data` 返回 `Corruption`；先验 codec≤3 |
-| Raft wire 帧 | 无 CRC，靠严格格式（版本=2、tag 1..12、长度前缀 uvarint、尾字节必须耗尽） | 帧头/帧体 | `decode_envelope` 返回 `Corruption`/`Truncated`/`Overflow`；chunk 重组上限 1 GiB |
+| Raft wire 帧 | 无 CRC，靠严格格式（版本=2、tag 1..12、长度前缀 uvarint、尾字节必须耗尽） | 帧头/帧体 | `decode_envelope` 返回 `Corruption`/`Truncated`/`Overflow`；chunk 重组上限 256 MiB（`Config::max_reassembly_bytes` 可再收紧） |
 
 代价：CRC32C 是 O(n) 字节查表，相对磁盘/网络 IO 几乎可忽略；换来的是“坏数据绝不被静默当成好数据”的确定性。
 
 ## 4 源码实现
 
-- `crates/furnacedb-kv/src/util.rs`：
+- `crates/furnacedb-kv/src/util.rs` 与 `util/encoding.rs`（门面保留平铺导出）：
   - `CRC32C_POLY = 0x82F6_3B78`；`const CRC32C_TABLE: [u32; 256]` 用 `const` 块生成；`crc32c(data, prev)` 支持分段续算；`mask_crc`/`unmask_crc` 如第 3 节。单测 `crc32c_known_vector_and_mask` 断言 `crc32c(b"123456789", 0) == 0xE306_9283` 及 mask/unmask 互逆。
   - `checked_slice(data, pos, length: u64)` 把长度先按 `u64` 比较剩余字节，避免 `pos + length` 溢出，越界返回 `Error::Corruption`；`get_u16_le/get_u32_le/get_u64_le` 用 `checked_add` + `data.get(off..end)?` 返回 `Option`，从根源上替代库代码里的裸切片。
   - `decode_uvarint` 最多 10 字节：截断返回 `Truncated`，第 10 字节仍延续或大于 1、或第 11 字节出现返回 `Overflow`；`varint_roundtrip` 覆盖 `u64::MAX` 与十连 `0x80`。
@@ -70,11 +70,12 @@ unmask_crc(m) = m.wrapping_sub(0xA282_EAD8).rotate_left(15)  // 逆变换，测�
 - `crates/furnacedb-kv/src/sstable.rs`：`write_block_with_trailer_compressed` 计算 `crc32c(payload)` 后接 `crc32c(&[ctype], crc)`，写 `mask_crc(c).to_le_bytes()`；`verify_block` 切分 `stored/ctype/want`、先验 CRC、再白名单 `0..=3`、再 `decompress`；`TableBuilder::finish` 的 footer 固定 40B；`hostile_restart_count_and_order` 验证短块/未知 ctype/超大 restart 计数都干净返回错误。
 - `crates/furnacedb-kv/src/manifest.rs`：`Version::encode_into` 在完整快照后追加 `mask_crc(crc32c(dst, 0))`；`decode_version` 先要求 `len >= 28`、用末尾 4B 校验 `data[..len-4]` 的 CRC，再严格解析 `next_file/last_seq/fmt/magic/各层 u32 文件数 + 文件记录`，每步 `checked_slice`/`decode_uvarint` 映射为 `Corruption`，最后 `pos != end` 也 `Corruption`；`manifest_hostile_inputs` 覆盖每个前缀截断与尾部追加。
 - `crates/furnacedb-kv/src/blob.rs`：`BlobHandle::encode` 前 40B 为 magic+三字段，末尾 4B 为 masked CRC；`decode_blob_handle_strict` 对非 magic 前缀判 inline，命中 `BLOB_MAGIC` 但长度不符或 CRC 错返回 `Corruption`（`decode_blob_handle` 兼容旧 `Option` 接口仍返回 `None`）；`read_blob_record_from_data` 对 offset 越界、长度越界、codec>3、CRC 不符返回 `Corruption`，再由 `decompress` 做 codec 级检查。
-- `crates/furnacedb-raft/src/codec.rs`：wire v1 版本字节 `WIRE_VERSION = 2`，`decode_envelope` 校验版本、逐字段边界（`WireReader` 的 u8/u64/uvarint/bytes 全 fail-closed），解析后 `r.pos != buf.len()` 即 `Corruption`；`chunk_encode`/`Assembler::feed` 对 `MAX_FRAME_BYTES=64MiB`、`MAX_REASSEMBLY_BYTES=1GiB`、offset 连续性、重复/空洞/超长做严格拒绝；测试 `codec_rejects_hostile_inputs` 覆盖全前缀截断、改版本/tag/kind、尾赃、超限计数。
+- `crates/furnacedb-raft/src/codec.rs`：wire v1 版本字节 `WIRE_VERSION = 2`，`decode_envelope` 校验版本、逐字段边界（`WireReader` 的 u8/u64/uvarint/bytes 全 fail-closed），解析后 `r.pos != buf.len()` 即 `Corruption`；`chunk_encode`/`Assembler::feed` 对 `MAX_FRAME_BYTES=64MiB`、`MAX_REASSEMBLY_BYTES=256MiB`、offset 连续性、重复/空洞/超长做严格拒绝，错误即 abort 清零；测试 `codec_rejects_hostile_inputs` 覆盖全前缀截断、改版本/tag/kind、尾赃、超限计数。
 - Rust 特有：没有 Zig 错误联合/手工 errdefer，所有资源为 RAII（`Vec`/`Arc`/`MutexGuard`）；`fbaf754` 清理了非测试路径的 `.unwrap()/.expect()/panic!`，固定宽度小端读取统一走 `get_u*_le`，库调用坏数据只返回 `Err`。
 
 ## 5 在本仓库的演进
 
+- 架构分层 `500e450`：`util.rs` 的编码/CRC 移入 `util/encoding.rs`（门面重导出不变），`table_reader.rs` 解析移入 `table_reader/header.rs`，无校验语义变化。
 - 历史 Zig 阶段：`68f5aed` 首版就有 CRC 与 mask；`7a4bcbe` 做 Zig 0.16 风格收窄错误；`f74f507` 安全大扫除把边界检查收敛到 `checkedSlice`、补 Snappy/LZ4 1 GiB 上限与原子 manifest，并修 quorum/范围删除同批问题；`1caac21` 落地真实 TCP codec，严格长度并设 64 MiB 帧上限；`104d6f2` hostile 电池验证“未知即坏/越界即错”并修两个真 bug（varint 十字节 panic、TableReader open 失败泄漏）；`4db914b` 固定全偏移截断 sweep 与 `crash-loop.sh`。见 `../.commit/f74f507-security-hardening.md`、`../.commit/104d6f2-hostile-battery.md`、`../.commit/4db914b-crash-evidence.md`。
 - Rust 完整移植 `fbaf754`：纯 Rust 重写 CRC32C、mask、varint、`checked_slice`、`Reader` 边界助手与所有文件/网络解码，保持 `testdata/zigvec/*` 真值向量一致；把错误从 Zig error set 改为 `crates/furnacedb-kv/src/errors.rs:Error` + `Result`，并让 WAL 前缀截断、SST CRC、manifest 全文件 CRC 与 Raft 严格尾长各自保持原有失败语义；同步清理库代码所有 panic。
 - 后续 `c2c5a15` 补懒迭代/旧表删除后 reopen parity（不改 CRC 格式）；`6a0ad94` 稳定真网络墙钟测试；`807fb27` 修被移除 Raft 节点仍拉票与 crash-loop 等待进程组，避免测试脚本误报。历史手记里大量旧 Zig 行号/路径已过期，以当前符号为准。

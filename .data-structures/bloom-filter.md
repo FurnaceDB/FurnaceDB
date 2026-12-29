@@ -71,7 +71,7 @@ n=100  → p ≈ 0.8% 左右      n=1000 → p ≈ 8% 量级（随 n 增长迅�
 
 ## 4 源码实现
 
-`crates/furnacedb-kv/src/util.rs` 的通用实现（节选）：
+`crates/furnacedb-kv/src/util.rs`（实现位于 `util/bloom.rs`，哈希在 `util/hash.rs`，门面重导出不变）的通用实现（节选）：
 
 ```rust
 pub struct BloomFilter { pub bits: Vec<u8>, pub num_probes: u8 }
@@ -86,7 +86,7 @@ pub fn bits_per_key_to_probes(bits_per_key: u32) -> u8;
 
 - **通用 `BloomFilter` 的细节**：`for_keys` 把 `bits_per_key` 为 0 的情况落到默认 10，`num_keys.saturating_mul(bpk)` 后若小于 64 位则抬到 64 位，`nbytes = nbits.div_ceil(8)`，`bits` 初始化为全零；探针数由 `bits_per_key_to_probes` 计算，`(bpk * 69) / 100` 后夹在 `[1, 30]`。`add` 与 `may_contain` 循环完全对称：`nbits == 0` 时 `add` 直接返回、`may_contain` 返回 `true`（fail-open，空试纸不敢说“没有”）；否则 `h64 = wyhash_with_seed(0, key)`，折叠 `h = (h64 as u32) ^ ((h64 >> 32) as u32)`，`delta = h.rotate_left(15)`，每次 `bitpos = h % nbits`，用 `|= 1 << (bitpos & 7)` 置位或 `>> (bitpos & 7)) & 1 == 0` 提前返回 false，然后 `h = h.wrapping_add(delta)`。`u32` 的折叠加法溢出用 `wrapping_add` 明确语义，不依赖 debug/release 溢出差异。
 - **SST 内嵌版（`sstable.rs`）**：`TableBuilder` 构造时 `filter_bits: vec![0u8; FILTER_BYTES]`；`add` 对每条 entry 调 `decode_internal_parts(enc_key)?` 取用户键后执行私有 `filter_add`，逻辑与通用 `BloomFilter` 的 `add` 相同但探针数固定 `FILTER_PROBES`、位图大小固定 `FILTER_BYTES`。`finish` 组装 `FILTER_BYTES as u32`（小端）++ `filter_bits` ++ `FILTER_PROBES`，交给 `write_block_with_trailer_compressed` 压缩落盘并拿到 `BlockHandle`，把偏移/长度写进 footer 的 filter 位置。`add` 遇到不足 8 字节/编码失败的内部键会返回 `Err(Error::Corruption)`，不会 panic。
-- **Reader 侧（`table_reader.rs`）**：`parse_header` 读取 filter 块（`read_range_copy` 覆盖 `flen + 5` 字节），`verify_block` 验 CRC/解压，再检查 `fdata.len() >= 5`、读 `blen u32`、用 `range_in` 确认 `4 + blen + 1` 合法，然后复制 `filter_bits` 与 `filter_probes` 存进 `TableReaderInner`。`may_contain` 返回 `bool`（无 I/O、无错误分支）：`filter_bits` 为空或位数为 0 返回 true；否则用同一套折叠+`rotate_left(15)`+步进公式逐探针检查，任一 0 位立即 false。`get_chain`/`is_shadowed` 在开头 `if !self.may_contain(user_key) { return Ok(None/Ok(false)); }`，所以 Bloom 未中连 `find_start_block` 与 `decode_data_block` 都不会调用。
+- **Reader 侧（`table_reader/header.rs`，`table_reader.rs` 门面重导出）**：`parse_header` 读取 filter 块（`read_range_copy` 覆盖 `flen + 5` 字节），`verify_block` 验 CRC/解压，再检查 `fdata.len() >= 5`、读 `blen u32`、用 `range_in` 确认 `4 + blen + 1` 合法，然后复制 `filter_bits` 与 `filter_probes` 存进 `TableReaderInner`。`may_contain` 返回 `bool`（无 I/O、无错误分支）：`filter_bits` 为空或位数为 0 返回 true；否则用同一套折叠+`rotate_left(15)`+步进公式逐探针检查，任一 0 位立即 false。`get_chain`/`is_shadowed` 在开头 `if !self.may_contain(user_key) { return Ok(None/Ok(false)); }`，所以 Bloom 未中连 `find_start_block` 与 `decode_data_block` 都不会调用。
 - **`may_contain_prefix` 的真实语义**：它不是独立的“前缀 Bloom 位图”。函数先调 `may_contain(user_key)`，命中直接返回 `Ok(true)`；全键未中时，只有传入 `Some(prefix_extractor)` 才会 `ensure_entries()` 解完整张表，然后遍历 `all_entries`，解码每条用户键、调用提取器比较前缀，找到任意同前缀键就返回 `Ok(true)`，否则 `Ok(false)`；没有提取器直接 `Ok(false)`。调用方要清楚：带前缀提取器的回退路径会触发全表解码，适合离线统计/极端剪枝场景；普通 DB 迭代剪枝走的是 `blockprop.rs:PrefixFilter` 对 `FileMeta` 边界键的区间判断（`db.rs:file_relevant_for_iter`），不是这里。
 - **所有权、错误与不变式**：位图在 Builder 和 Reader 中各持有一份 owned `Vec<u8>`，Reader 侧 `Arc<TableReaderInner>` 共享后不可变，无锁并发读安全（`may_contain` 只读不可变字段）；`TableReader` 打开损坏的 filter 块在 `parse_header` 阶段返回 `Corruption`/`UnsupportedCompression`，不会带病运行。关键不变式：一旦某键被 `add` 过，之后任何时刻 `may_contain(key)` 必须为 true（无假阴性）；位只置 1 不清 0；空 filter 行为 fail-open。历史对照：Zig 原版把 filter 逻辑内嵌在 SST 模块并复用通用 `BloomFilter`；Rust 版保留两套（`util.rs:BloomFilter` 与 `TableReader` 内嵌 filter）但共享 `wyhash_with_seed(0, ...)` 与同一折叠公式，`TableReader::may_contain` 直接操作解析阶段缓存的 `filter_bits/filter_probes`，不构造临时 `BloomFilter`。
 
@@ -97,6 +97,7 @@ pub fn bits_per_key_to_probes(bits_per_key: u32) -> u8;
 - **`c64527f`**：按需读块后明确“Bloom 未中不碰数据块/scratch”——Rust 版对应为 `get_chain` 开头提前返回 `Ok(None)`，不调用 `decode_data_block`。
 - **`104d6f2` / `f74f507`**：恶意输入与安全审计轮次把 `decode_uvarint` 上界、块范围判定 `range_in`、`checked_slice` 收紧，filter 块解析也走这些 fail-closed 检查。
 - **`168b876`**：`Options::zstd_level` 同时作用于数据块、filter 块与 index 块（Rust `TableBuilder` 把 `zstd_level` 传给 `write_block_with_trailer_compressed`，filter 块同样被压缩）。
+- **架构分层 `500e450`**：`BloomFilter` 移入 `util/bloom.rs`、`wyhash_with_seed` 移入 `util/hash.rs`、filter 解析移入 `table_reader/header.rs`，公开路径与行为不变。
 - **Rust 移植 `fbaf754`**：`BloomFilter` 与 `wyhash_with_seed` 落在 `util.rs` 并保留 `zig_vector_bloom` 真值测试；`sstable.rs` 的 `FILTER_BYTES/FILTER_PROBES` 与 `TableBuilder::filter_add` 对接固定位图；`table_reader.rs` 的 `parse_header` 在打开阶段解出 filter 块，`may_contain` 无锁只读；`fmt`/`clippy` 与无 panic 收口一并完成。
 - **`c2c5a15`（PR #1 Rust 补齐）**：懒迭代器与表过滤端到端测试把 `prefix`/`table_filter` 路径跑通；`80484c8` 合并 PR #1。后续 `807fb27` 只动 Raft 与 crash-loop，不再触碰 Bloom。
 

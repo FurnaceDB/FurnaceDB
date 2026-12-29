@@ -95,17 +95,18 @@ while pos < restarts_off:
   - `shared_prefix(a,b)` 线性比较公共字节；`BlockHandle { offset, size }` 提供 `encode/encode_into`（两个 uvarint），`decode_block_handle` 返回 `(BlockHandle, consumed)`，越界/截断返回 `Corruption`/`Truncated`。
   - `TableBuilder { block_size, compression, zstd_level, file, block_buf, restarts, block_entries, last_key, block_last, index_keys, index_vals, filter_bits, num_entries, smallest, largest, last_added, finished }`：`with_level` 构造；`add` 校验单调顺序、写重启点/前缀条目、更新 Bloom 并可能 `flush_block`；`flush_block` 写 restart 偏移数组与数量，经 `write_block_with_trailer_compressed` 压成 `[payload][ctype][masked_crc]`，记录 `index_keys` 为该块最后一条内部键、`index_vals` 为 handle；`finish` 封数据块、写 filter 块、写前缀压缩 index 块，最后固定 40 字节 footer 并 `std::mem::take` 返回文件字节；重复 `finish` 或 `finish` 后 `add` 返回 `Corruption`。
   - `decode_block` 见第 3 节：全部 varint 错误经 `map_err(|_| Error::Corruption)` 归一为 Corruption；长度先读成 `u64` 再检查 `usize::MAX` 与剩余字节；`DecodedBlock { keys: Vec<Vec<u8>>, values: Vec<Vec<u8>> }`。`verify_block` 先查 len≥5、CRC、合法 ctype（0..=3）再 `decompress`；`decode_block` 不检查 restart 偏移数组内容本身是否有序，只校验其数量能塞进块尾（测试 `hostile_restart_count_and_order` 覆盖超大 restart 数）。
-- `crates/furnacedb-kv/src/util.rs`：
+- `crates/furnacedb-kv/src/util.rs` 与 `util/encoding.rs`（门面保留平铺导出）：
   - `append_uvarint(dst: &mut Vec<u8>, v: u64)` 逐 7 位写入；`varint_len(v) -> usize` 计算字节数；`decode_uvarint(buf) -> Result<(u64, usize)>` 用 `i` 索引限制最多 10 字节，`i == 9` 时若 `b >= 0x80` 或 `b > 1` 返回 `Overflow`，无数据或中途结束返回 `Truncated`，成功返回 `(value, consumed)`。
   - `checked_slice(data, pos, length: u64) -> Result<&[u8]>`：`pos > len` 或 `length > remaining as u64` 返回 `Corruption`，否则返回借用切片；`get_u16_le/get_u32_le/get_u64_le` 用 `checked_add` + `data.get(..)` 返回 `Option`，避免库代码 panic。
   - 单测 `varint_roundtrip` 覆盖 0/127/128/255/300/16384/u32::MAX/u64::MAX、截断 `[0x80]` 为 `Truncated`、十个 `0x80` 为 `Overflow`；`checked_slice_bounds` 覆盖边界与 `Corruption`。
 - `crates/furnacedb-kv/src/keys.rs`：`InternalKey { user_key, seq, kind }`；`pack_trailer/unpack_trailer` 用 56 位 seq（`MAX_SEQUENCE_NUM = (1<<56)-1`）与低 8 位 kind；`encode_key` 返回 `user_key ++ trailer`；`decode_internal_parts` 借用返回 `(&[u8], seq, Kind)`；`compare_encoded` 宽松比较（坏键排前）而 `compare_encoded_strict` 返回 `Result<Ordering>`，迭代器/构建器内部按需选用，确保下游解坏键不会 panic。
-- `crates/furnacedb-kv/src/table_reader.rs`：`parse_header`/`decode_data_block`/`BlockIterator` 使用 `decode_block` 与严格比较；`may_contain` 用 `wyhash_with_seed(0, user_key)` 的双哈希 Bloom，固定 1024B/7 probes，无假阴性。
+- `crates/furnacedb-kv/src/table_reader.rs`（`parse_header` 在 `table_reader/header.rs`，`BlockIterator` 在 `table_reader/iter.rs`）：`parse_header`/`decode_data_block`/`BlockIterator` 使用 `decode_block` 与严格比较；`may_contain` 用 `wyhash_with_seed(0, user_key)` 的双哈希 Bloom，固定 1024B/7 probes，无假阴性。
 
 ## 5 在本仓库的演进
 
 - 历史 Zig 阶段：`68f5aed` 首版 SST 就带前缀压缩、restart 点与 varint；`7a4bcbe` 做 Zig 0.16 风格整理；`f74f507` 安全硬化把块解析改成溢出检查并收拢到 `checkedSlice`；`104d6f2` 的脏水电池抓到一个真实 bug：`decodeUvarint` 在 10 字节延续时移位计数溢出导致 panic，修复为第 10 字节延续即 `Overflow`，同时加了 `sstable corrupt restart count is Corruption not panic` 测试；`c64527f` 懒读仍复用同一块解码器；`e4c6e03` 补 `DeleteSized` 等新 kind 编码兼容。对应手记：`../.commit/104d6f2-hostile-battery.md`、`../.commit/f74f507-security-hardening.md`。
 - Rust 完整移植 `fbaf754`：用 `Vec<u8>`/`Result` 重写 `encode_block`/`decode_block` 与 `append_uvarint`/`decode_uvarint`/`checked_slice`；Rust 的 `decode_uvarint` 显式处理第 10 字节（仅允许 bit 0）与第 11 字节 `Overflow`，历史上 Zig 的“移位溢出 panic”在 Rust 类型/边界检查下无对应入口；`testdata/zigvec/{sst_none,sst_snappy,sst_lz4,batch,manifest,wal}.bin` 验证编码逐字节兼容；`sstable.rs` 与 `table_reader.rs` 的所有解析失败统一成 typed `Error`，库代码非测试路径不使用 `unwrap/expect/panic!`。
+- 架构分层 `500e450`：`util.rs` 拆为 `util/{encoding,hash,bloom,cache,misc,tests}.rs`，`table_reader.rs` 拆为 `table_reader/{header,iter,tests}.rs`，门面重导出保持不变，编码/解析语义未改。
 - 后续修复 `c2c5a15`：补齐 PR #1 的懒迭代器/克隆 parity 测试并修 `reopen` 在旧表被删后的 Linux 回退；与编码格式无变化，但再次验证了 `BlockIterator` 的解块与边界逻辑与 eager 路径一致。`6a0ad94`/`807fb27` 为分支上网络与 crash-loop 测试稳定性修复。
 
 ## 6 动手玩
