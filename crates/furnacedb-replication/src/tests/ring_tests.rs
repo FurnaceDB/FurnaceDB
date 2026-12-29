@@ -12,7 +12,7 @@ use crate::ring::{
     collect_handoff_keys_paged, collect_partition_keys, delete_handoff_keys, divergent_partitions,
     fold_ring, hash_partition, migrate_handoff_paged, new_coverage, new_quorum, new_quorum_policy,
     partition_digest, partition_for_key, plan_handoff, ring_fingerprint, verify_handoff_keys,
-    PageLimit, Partition, Ring, MAX_PARTITIONS, MAX_REPLICAS,
+    HandoffBatch, PageLimit, Partition, Ring, StagedPlan, MAX_PARTITIONS, MAX_REPLICAS,
 };
 use crate::tests::common::{del, get, new_memstore, put};
 
@@ -575,7 +575,7 @@ fn test_paged_migration_byte_budget_and_resume_cursors() {
         let v = format!("val-{idx:02}");
         put(&src, k.as_bytes(), v.as_bytes());
     }
-    // 7-byte key + 6-byte value = 13 bytes per entry; cap 20 takes two keys.
+    // 7-byte key + 6-byte value = 13 bytes per entry; cap 20 fits only one.
     let page = collect_handoff_keys_paged(
         &src,
         &ring,
@@ -588,7 +588,7 @@ fn test_paged_migration_byte_budget_and_resume_cursors() {
         },
     )
     .unwrap();
-    assert_eq!(page.batch.keys.len(), 2);
+    assert_eq!(page.batch.keys.len(), 1);
     assert!(page.next.is_some(), "byte-capped page Next nil");
     assert_eq!(
         page.next.as_deref(),
@@ -628,7 +628,7 @@ fn test_paged_migration_byte_budget_and_resume_cursors() {
     .unwrap();
     assert_eq!(stats.keys, 12);
     assert_eq!(stats.bytes, 156);
-    assert!(stats.pages >= 6, "byte-budget pages = {}", stats.pages);
+    assert_eq!(stats.pages, 12, "one 13-byte entry per 20-byte page");
     let rest = src.scan(b"u/").unwrap();
     assert_eq!(rest.len(), 0, "source left {} keys", rest.len());
 }
@@ -779,4 +779,224 @@ fn test_partition_hashing_matches_wyhash_over_little_endian_partition() {
         assert!(got < 8, "PartitionForKey({key:?}) = {got} out of range");
         assert_eq!(partition_for_key(key, 8), got);
     }
+}
+
+#[test]
+fn test_paged_handoff_byte_budget_edges_and_scanned_stats() {
+    let ring = must_ring(8, &[1, 2]);
+    let src = new_memstore();
+    let mut keys: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while keys.len() < 2 && i < 1000 {
+        let k = format!("u/s{i:03}");
+        if ring.owner_for_key(k.as_bytes()) == 2 {
+            keys.push(k);
+        }
+        i += 1;
+    }
+    assert_eq!(keys.len(), 2);
+    put(&src, keys[0].as_bytes(), &[b'x'; 30]);
+    // A single matching entry larger than max_bytes must fail loudly rather
+    // than exceed the page budget or loop forever.
+    assert_eq!(
+        collect_handoff_keys_paged(
+            &src,
+            &ring,
+            2,
+            b"u/",
+            None,
+            PageLimit {
+                max_keys: 100,
+                max_bytes: 20,
+            },
+        )
+        .unwrap_err(),
+        Error::BadLimit
+    );
+    // With a second small key, max_keys=1 stops after the first examined
+    // entry: stats.scanned must not count the unexamined tail of the page.
+    put(&src, keys[1].as_bytes(), b"v");
+    let page = collect_handoff_keys_paged(
+        &src,
+        &ring,
+        2,
+        b"u/",
+        None,
+        PageLimit {
+            max_keys: 1,
+            max_bytes: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(page.batch.keys.len(), 1);
+    assert_eq!(page.batch.stats.scanned, 1);
+    assert_eq!(page.batch.stats.collected, 1);
+}
+
+#[test]
+fn test_handoff_batch_rejects_reserved_keys_atomically() {
+    let src = new_memstore();
+    let dst = new_memstore();
+    put(&src, b"u/move", b"v");
+    put(&src, b"\x00__repl__/epoch", b"1");
+    let batch = HandoffBatch {
+        keys: vec![
+            kv::Kv {
+                key: b"u/move".to_vec(),
+                value: b"v".to_vec(),
+            },
+            kv::Kv {
+                key: b"\x00__repl__/epoch".to_vec(),
+                value: b"evil".to_vec(),
+            },
+        ],
+        stats: Default::default(),
+    };
+    assert_eq!(
+        verify_handoff_keys(&dst, &batch).unwrap_err(),
+        Error::ReservedKey
+    );
+    assert_eq!(
+        apply_handoff_keys(&dst, &batch).unwrap_err(),
+        Error::ReservedKey
+    );
+    assert_eq!(get(&dst, b"u/move"), None, "partial apply leaked");
+    assert_eq!(
+        delete_handoff_keys(&src, &batch).unwrap_err(),
+        Error::ReservedKey
+    );
+    assert_eq!(get(&src, b"u/move").as_deref(), Some(b"v".as_slice()));
+    assert_eq!(
+        get(&src, b"\x00__repl__/epoch").as_deref(),
+        Some(b"1".as_slice())
+    );
+}
+
+#[test]
+fn test_commit_plan_rejects_forged_stale_and_zero_owner_plans() {
+    let mut ring = must_ring(8, &[1, 2]);
+    let before = ring.owners.clone();
+    let staged = ring.stage_membership(&[1, 2, 3]).unwrap();
+    let forged = StagedPlan {
+        partitions: staged.partitions,
+        owners: staged.owners.clone(),
+        moves: Vec::new(),
+    };
+    assert_eq!(ring.commit_plan(forged).unwrap_err(), Error::RingMismatch);
+    assert_eq!(ring.owners, before);
+    let mut zero = staged.clone();
+    zero.owners[0] = 0;
+    assert_eq!(ring.commit_plan(zero).unwrap_err(), Error::BadNodeId);
+    assert_eq!(ring.owners, before);
+    let mut tampered = staged.clone();
+    if let Some(first) = tampered.moves.first_mut() {
+        first.to = 99;
+    }
+    assert_eq!(ring.commit_plan(tampered).unwrap_err(), Error::RingMismatch);
+    assert_eq!(ring.owners, before);
+    // A plan staged before another membership change must not clobber it.
+    ring.sync_membership(&[1, 3]).unwrap();
+    let after_other = ring.owners.clone();
+    assert_eq!(ring.commit_plan(staged).unwrap_err(), Error::RingMismatch);
+    assert_eq!(ring.owners, after_other);
+}
+
+#[test]
+fn test_migrate_handoff_rejects_same_store() {
+    let ring = must_ring(8, &[1, 2]);
+    let src = new_memstore();
+    let mut key = None;
+    for i in 0..1000 {
+        let cand = format!("u/same{i}");
+        if ring.owner_for_key(cand.as_bytes()) == 2 {
+            key = Some(cand);
+            break;
+        }
+    }
+    let key = key.expect("owner-2 key");
+    put(&src, key.as_bytes(), b"v");
+    assert_eq!(
+        migrate_handoff_paged(
+            &src,
+            &src,
+            &ring,
+            2,
+            b"u/",
+            PageLimit {
+                max_keys: 1,
+                max_bytes: 0,
+            },
+        )
+        .unwrap_err(),
+        Error::SameStore
+    );
+    assert_eq!(get(&src, key.as_bytes()).as_deref(), Some(b"v".as_slice()));
+}
+
+struct PagedOnlyStore {
+    inner: kv::MemStore,
+    pages: std::sync::atomic::AtomicUsize,
+}
+
+impl PagedOnlyStore {
+    fn new() -> Self {
+        Self {
+            inner: kv::MemStore::new(),
+            pages: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn page_calls(&self) -> usize {
+        self.pages.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl KvStore for PagedOnlyStore {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, kv::Error> {
+        self.inner.get(key)
+    }
+    fn apply(&self, writes: &[kv::Write]) -> Result<(), kv::Error> {
+        self.inner.apply(writes)
+    }
+    fn scan(&self, _prefix: &[u8]) -> Result<Vec<kv::Kv>, kv::Error> {
+        panic!("anti-entropy must stream through scan_page, not materialize scan")
+    }
+    fn scan_page(
+        &self,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<kv::Kv>, kv::Error> {
+        assert!(limit <= 1024, "page limit {limit} exceeds bound");
+        self.pages
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.scan_page(prefix, start_after, limit)
+    }
+}
+
+#[test]
+fn test_anti_entropy_is_single_pass_streaming_not_per_partition_scan() {
+    let ring = must_ring(8, &[1, 2]);
+    let a = PagedOnlyStore::new();
+    let b = PagedOnlyStore::new();
+    for i in 0..5 {
+        let k = format!("u/k{i}");
+        let v = format!("v{i}");
+        put(&a, k.as_bytes(), v.as_bytes());
+        put(&b, k.as_bytes(), v.as_bytes());
+    }
+    let fp = ring_fingerprint(&a, &ring, b"u/").unwrap();
+    // One full page of 5 keys + one empty terminating page, regardless of 8
+    // partitions.
+    assert_eq!(
+        a.page_calls(),
+        2,
+        "ring_fingerprint rescanned per partition"
+    );
+    assert_eq!(ring_fingerprint(&b, &ring, b"u/").unwrap(), fp);
+    put(&b, b"u/k0", b"changed");
+    let bad = divergent_partitions(&a, &b, &ring, b"u/").unwrap();
+    let want = vec![partition_for_key(b"u/k0", 8)];
+    assert_eq!(bad, want);
+    assert_eq!(a.page_calls(), 4, "divergent_partitions not one pass/store");
+    assert_eq!(b.page_calls(), 4, "divergent_partitions not one pass/store");
 }
