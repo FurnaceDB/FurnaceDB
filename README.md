@@ -24,7 +24,7 @@ FurnaceDB 是一个用 **Rust** 编写的嵌入式 LSM-tree 键值存储，内�
 |---|---|
 | `furnacedb-kv` | LSM 存储内核、WAL、SSTable、Manifest、Blob、迭代器、事务提交与冲突索引（`DB` 实现按职责拆在 `src/db/`） |
 | `furnacedb-vec` | 向量编码、距离度量、SQ8 量化与 IVF 索引算法 |
-| `furnacedb-txn` | 快照隔离事务与严格可串行化读集 |
+| `furnacedb-txn` | 快照隔离事务与严格可串行化读集（`Txn` 行为拆在 `src/{lifecycle,locks,write,read,deps,savepoint,error}.rs`） |
 | `furnacedb-sql` | SQL 词法、语法、求值、执行、查询计划与目录/索引维护 |
 | `furnacedb-raft` | Raft 日志、节点状态机、持久化、集群模拟器与 TCP 网络 |
 | `furnacedb-replication` | 主备/链式/同步复制、一致性哈希 Ring 与 hinted handoff |
