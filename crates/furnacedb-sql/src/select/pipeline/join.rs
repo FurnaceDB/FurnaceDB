@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::error::{Error, Result};
 use crate::eval::eval_where;
-use crate::exec::batch::{BatchBuilder, RowBatch};
+use crate::exec::batch::{estimate_scope_bytes, BatchBuilder, RowBatch};
 use crate::parse::Expr;
 use crate::scope::{merge_scopes, Scope};
 use crate::select::WorkRow;
@@ -20,6 +20,7 @@ pub(crate) struct NestedLoopJoinOperator {
     left_queue: VecDeque<WorkRow>,
     current_left: Option<WorkRow>,
     right_pos: usize,
+    mem_bytes: usize,
     done: bool,
 }
 
@@ -37,6 +38,7 @@ impl NestedLoopJoinOperator {
             left_queue: VecDeque::new(),
             current_left: None,
             right_pos: 0,
+            mem_bytes: 0,
             done: false,
         }
     }
@@ -44,7 +46,12 @@ impl NestedLoopJoinOperator {
     fn materialize_right(&mut self, ctx: &mut ExecCtx<'_>) -> Result<()> {
         let mut scopes = Vec::new();
         while let Some(batch) = self.right.next_batch(ctx)? {
+            ctx.checkpoint()?;
             for row in batch.into_rows() {
+                self.mem_bytes = self
+                    .mem_bytes
+                    .saturating_add(estimate_scope_bytes(&row.scope));
+                ctx.report_memory(self.mem_bytes)?;
                 scopes.push(row.scope);
             }
         }
@@ -55,6 +62,7 @@ impl NestedLoopJoinOperator {
 
 impl Operator for NestedLoopJoinOperator {
     fn next_batch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        ctx.checkpoint()?;
         if self.done {
             return Ok(None);
         }

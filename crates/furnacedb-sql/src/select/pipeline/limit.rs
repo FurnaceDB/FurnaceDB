@@ -62,6 +62,7 @@ impl Operator for LimitOperator {
         if self.done {
             return Ok(None);
         }
+        ctx.checkpoint()?;
         let cfg = ctx.cfg;
         let mut builder = BatchBuilder::new(&cfg);
         loop {

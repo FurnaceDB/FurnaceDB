@@ -64,6 +64,11 @@ fn pk_order_allowed(sel: &Select, schema: &TableSchema, alias: &str) -> bool {
 
 impl SQL {
     pub(super) fn try_exec_select_stream(&mut self, sel: &Select) -> Result<Option<ResultSet>> {
+        // Active limits/cancel/timeout need pipeline checkpoints; leave the
+        // fast stream path for unguarded queries (it still polls cancel).
+        if !self.guards_unlimited() {
+            return Ok(None);
+        }
         if sel.from.len() != 1 {
             return Ok(None);
         }
@@ -137,6 +142,7 @@ impl SQL {
         let mut window = Vec::new();
         let mut skipped: i64 = 0;
         while window.len() < capacity {
+            self.query_checkpoint()?;
             let Some(scope) = stream.next_row(self)? else {
                 break;
             };

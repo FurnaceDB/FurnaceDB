@@ -31,6 +31,7 @@ mod eval;
 mod exec;
 mod lex;
 mod parse;
+mod query;
 mod scope;
 mod select;
 mod value;
@@ -50,6 +51,9 @@ pub use parse::{
     CreateTable, CreateVectorIndex, Delete, DropIndex, DropTable, Explain, Expr, FuncCall, Insert,
     Join, Literal, LockTable, OrderItem, Parsed, Reindex, Select, SelectItem, SelectLock,
     SelectLockStrength, SelectLockWait, SetClause, Stmt, TableLockMode, TableRef, UnOp, Update,
+};
+pub use query::{
+    CancelToken, OperatorKind, OperatorProfile, QueryLimits, QueryOptions, QueryProfile, Resource,
 };
 pub use scope::{merge_scopes, rescope_alias, resolve_col, Binding, Scope};
 pub use value::{

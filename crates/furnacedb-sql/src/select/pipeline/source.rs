@@ -24,12 +24,15 @@ impl TableStreamSource {
 
 impl Operator for TableStreamSource {
     fn next_batch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        ctx.checkpoint()?;
         let cfg = ctx.cfg;
         let mut builder = BatchBuilder::new(&cfg);
         loop {
+            ctx.checkpoint()?;
             match self.stream.next_row(ctx.sql)? {
                 None => return Ok(builder.take()),
                 Some(scope) => {
+                    ctx.note_rows_read(1)?;
                     builder.push(WorkRow::from_scope(scope));
                     if builder.is_full() {
                         return Ok(builder.take());
@@ -62,8 +65,15 @@ impl VecSource {
 }
 
 impl Operator for VecSource {
-    fn next_batch(&mut self, _ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
-        Ok(self.batches.pop_front())
+    fn next_batch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        ctx.checkpoint()?;
+        match self.batches.pop_front() {
+            Some(batch) => {
+                ctx.note_rows_read(batch.len() as u64)?;
+                Ok(Some(batch))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -80,6 +90,7 @@ impl SingleEmptySource {
 
 impl Operator for SingleEmptySource {
     fn next_batch(&mut self, _ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        _ctx.checkpoint()?;
         if self.emitted {
             return Ok(None);
         }

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::error::{Error, Result};
 use crate::eval::eval_expr;
-use crate::exec::batch::{BatchBuilder, RowBatch};
+use crate::exec::batch::{estimate_workrow_bytes, BatchBuilder, RowBatch};
 use crate::select::model::OrderKey;
 use crate::select::project::helpers::order_compare;
 use crate::select::WorkRow;
@@ -17,6 +17,7 @@ pub(crate) struct OrderOperator {
     keys: Vec<OrderKey>,
     descs: Vec<bool>,
     sorted: Option<VecDeque<WorkRow>>,
+    mem_bytes: usize,
 }
 
 impl OrderOperator {
@@ -30,6 +31,7 @@ impl OrderOperator {
             keys,
             descs,
             sorted: None,
+            mem_bytes: 0,
         }
     }
 
@@ -58,6 +60,8 @@ impl OrderOperator {
         while let Some(batch) = input.next_batch(ctx)? {
             for mut row in batch.into_rows() {
                 self.evaluate_order(&mut row)?;
+                self.mem_bytes = self.mem_bytes.saturating_add(estimate_workrow_bytes(&row));
+                ctx.report_memory(self.mem_bytes)?;
                 rows.push(row);
             }
         }
@@ -72,6 +76,7 @@ impl OrderOperator {
 
 impl Operator for OrderOperator {
     fn next_batch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        ctx.checkpoint()?;
         if self.sorted.is_none() {
             self.materialize(ctx)?;
         }
@@ -81,6 +86,9 @@ impl Operator for OrderOperator {
             return Err(Error::InternalError);
         };
         while let Some(row) = sorted.pop_front() {
+            let sz = estimate_workrow_bytes(&row);
+            self.mem_bytes = self.mem_bytes.saturating_sub(sz);
+            ctx.report_memory(self.mem_bytes)?;
             builder.push(row);
             if builder.is_full() {
                 return Ok(builder.take());
