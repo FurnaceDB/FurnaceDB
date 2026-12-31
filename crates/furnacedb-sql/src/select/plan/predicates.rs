@@ -87,7 +87,7 @@ pub(super) fn normalize_seek_value(schema: &TableSchema, col: &str, v: &Value) -
 /// Static value kind of an expression that is proven to evaluate without
 /// error. `None` means "could raise or is unsupported" (conservative).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ValueKind {
+pub(crate) enum ValueKind {
     Null,
     Integer,
     Real,
@@ -98,22 +98,12 @@ pub(super) enum ValueKind {
 
 impl ValueKind {
     /// Whether `to_bool` accepts values of this kind (NULL/INTEGER/REAL).
-    fn predicate_safe(self) -> bool {
+    pub(crate) fn predicate_safe(self) -> bool {
         matches!(self, ValueKind::Null | ValueKind::Integer | ValueKind::Real)
     }
 }
 
-fn column_kind(
-    schema: &TableSchema,
-    alias: &str,
-    name: &str,
-    table: Option<&str>,
-) -> Option<ValueKind> {
-    if let Some(t) = table {
-        if t != alias {
-            return None;
-        }
-    }
+fn column_kind_for(schema: &TableSchema, name: &str) -> Option<ValueKind> {
     let ci = schema.col_index(name)?;
     Some(match schema.cols[ci].ctype {
         crate::parse::ColType::Integer => ValueKind::Integer,
@@ -139,8 +129,13 @@ fn comparable(a: ValueKind, b: ValueKind) -> bool {
     )
 }
 
-/// Returns the static result kind iff evaluating `e` cannot raise.
-fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> {
+/// Returns the static result kind iff evaluating `e` cannot raise, using
+/// `resolve(table, column)` to look up qualified/unqualified columns across
+/// one or more tables.
+fn value_kind_with<F>(e: &Expr, resolve: &F) -> Option<ValueKind>
+where
+    F: Fn(Option<&str>, &str) -> Option<ValueKind>,
+{
     match e {
         Expr::Literal(lit) => Some(match lit {
             Literal::Null => ValueKind::Null,
@@ -149,11 +144,11 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
             Literal::Text(_) => ValueKind::Text,
             Literal::Blob(_) => ValueKind::Blob,
         }),
-        Expr::Column(c) => column_kind(schema, alias, &c.name, c.table.as_deref()),
+        Expr::Column(c) => resolve(c.table.as_deref(), &c.name),
         Expr::Star | Expr::TableStar(_) | Expr::Func(_) | Expr::Agg(_) => None,
         Expr::Unary { op, expr } => match op {
             crate::parse::UnOp::Not => {
-                let inner = value_kind(schema, alias, expr)?;
+                let inner = value_kind_with(expr, resolve)?;
                 if inner.predicate_safe() {
                     Some(ValueKind::Integer)
                 } else {
@@ -164,8 +159,8 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
         },
         Expr::Binary { op, left, right } => match op {
             BinOp::And | BinOp::Or => {
-                let l = value_kind(schema, alias, left)?;
-                let r = value_kind(schema, alias, right)?;
+                let l = value_kind_with(left, resolve)?;
+                let r = value_kind_with(right, resolve)?;
                 if l.predicate_safe() && r.predicate_safe() {
                     Some(ValueKind::Integer)
                 } else {
@@ -173,8 +168,8 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
                 }
             }
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
-                let l = value_kind(schema, alias, left)?;
-                let r = value_kind(schema, alias, right)?;
+                let l = value_kind_with(left, resolve)?;
+                let r = value_kind_with(right, resolve)?;
                 if comparable(l, r) {
                     Some(ValueKind::Integer)
                 } else {
@@ -182,8 +177,8 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
                 }
             }
             BinOp::Like | BinOp::NotLike => {
-                let l = value_kind(schema, alias, left)?;
-                let r = value_kind(schema, alias, right)?;
+                let l = value_kind_with(left, resolve)?;
+                let r = value_kind_with(right, resolve)?;
                 let ok = |k: ValueKind| matches!(k, ValueKind::Null | ValueKind::Text);
                 if ok(l) && ok(r) {
                     Some(ValueKind::Integer)
@@ -194,7 +189,7 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat => None,
         },
         Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            let _ = value_kind(schema, alias, inner)?;
+            let _ = value_kind_with(inner, resolve)?;
             Some(ValueKind::Integer)
         }
         Expr::Between {
@@ -203,9 +198,9 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
             hi,
             not: _,
         } => {
-            let v = value_kind(schema, alias, expr)?;
-            let l = value_kind(schema, alias, lo)?;
-            let h = value_kind(schema, alias, hi)?;
+            let v = value_kind_with(expr, resolve)?;
+            let l = value_kind_with(lo, resolve)?;
+            let h = value_kind_with(hi, resolve)?;
             if comparable(v, l) && comparable(v, h) {
                 Some(ValueKind::Integer)
             } else {
@@ -213,15 +208,38 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
             }
         }
         Expr::InList { expr, list, not: _ } => {
-            let v = value_kind(schema, alias, expr)?;
+            let v = value_kind_with(expr, resolve)?;
             for item in list {
-                let k = value_kind(schema, alias, item)?;
+                let k = value_kind_with(item, resolve)?;
                 if !comparable(v, k) {
                     return None;
                 }
             }
             Some(ValueKind::Integer)
         }
+    }
+}
+
+fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> {
+    let resolve = |table: Option<&str>, name: &str| -> Option<ValueKind> {
+        if table.is_some_and(|t| t != alias) {
+            return None;
+        }
+        column_kind_for(schema, name)
+    };
+    value_kind_with(e, &resolve)
+}
+
+/// Multi-table variant of `expr_may_error` used by join planning: resolves
+/// columns through `resolve(table_alias, column_name)`; unqualified columns
+/// must be handled conservatively by the caller's resolver.
+pub(crate) fn expr_may_error_with<F>(e: &Expr, resolve: &F) -> bool
+where
+    F: Fn(Option<&str>, &str) -> Option<ValueKind>,
+{
+    match value_kind_with(e, resolve) {
+        Some(kind) => !kind.predicate_safe(),
+        None => true,
     }
 }
 
