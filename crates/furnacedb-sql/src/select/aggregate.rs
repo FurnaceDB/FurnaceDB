@@ -15,6 +15,9 @@ use crate::value::Value;
 
 use super::model::{ExpItem, WorkOut, WorkRow};
 
+mod operator;
+pub(crate) use operator::AggregateOperator;
+
 pub(super) fn expr_has_agg(e: &Expr) -> bool {
     match e {
         Expr::Agg(_) => true,
@@ -117,7 +120,7 @@ pub(super) fn expr_eql(a: &Expr, b: &Expr) -> bool {
 // ---- aggregation ----
 
 #[derive(Clone)]
-struct AggState {
+pub(crate) struct AggState {
     count: u64,
     rows: u64,
     sum: f64,
@@ -137,10 +140,10 @@ fn new_agg_state() -> AggState {
     }
 }
 
-struct Group {
-    keys: Vec<Value>,
-    members: Vec<usize>,
-    states: Vec<AggState>,
+pub(crate) struct Group {
+    pub(crate) keys: Vec<Value>,
+    pub(crate) members: Vec<usize>,
+    pub(crate) states: Vec<AggState>,
 }
 
 fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
@@ -216,13 +219,22 @@ fn require_grouped_expr(e: &Expr, gkeys: &[Expr]) -> Result<()> {
     }
 }
 
-pub(super) fn aggregate(
+/// Validated aggregate metadata reused by legacy and streaming paths.
+pub(crate) struct AggregatePlan {
+    pub(crate) keys: Vec<Expr>,
+    pub(crate) agg_items: Vec<Expr>,
+}
+
+/// Validates GROUP BY keys/aggregate placement and collects aggregate calls.
+///
+/// Mirrors the legacy validation order: collect aggregates from the select
+/// list then HAVING, normalize ordinal GROUP BY keys, reject nested/ungrouped
+/// expressions. Returns an error rather than partially mutating state.
+pub(crate) fn build_aggregate_plan(
     exp: &[ExpItem],
-    names: Vec<String>,
     gkeys: &[Expr],
     having: Option<&Expr>,
-    rows: &[Scope],
-) -> Result<WorkOut> {
+) -> Result<AggregatePlan> {
     let mut agg_items: Vec<Expr> = Vec::new();
     for e in exp {
         if let Some(expr) = &e.expr {
@@ -263,6 +275,59 @@ pub(super) fn aggregate(
             require_grouped_expr(expr, &keys)?;
         }
     }
+    Ok(AggregatePlan { keys, agg_items })
+}
+
+/// Emits one WorkRow per surviving group (applying HAVING in group order).
+pub(crate) fn emit_group_rows(
+    exp: &[ExpItem],
+    having: Option<&Expr>,
+    keys: &[Expr],
+    agg_items: &[Expr],
+    groups: &[Group],
+) -> Result<Vec<WorkRow>> {
+    let mut wrows: Vec<WorkRow> = Vec::with_capacity(groups.len());
+    for gr in groups {
+        let mut vals: Vec<Value> = Vec::with_capacity(exp.len());
+        for e in exp {
+            if let Some(fc) = &e.from_col {
+                let tmp = Expr::Column(ColumnRef {
+                    table: Some(fc.table.clone()),
+                    name: fc.name.clone(),
+                });
+                let Some(keyi) = group_key_index(&tmp, keys) else {
+                    return Err(Error::NotGrouped);
+                };
+                vals.push(gr.keys[keyi].clone());
+            } else {
+                let expr = e.expr.as_ref().ok_or(Error::UnsupportedInAggregate)?;
+                vals.push(eval_group_expr(expr, gr, keys, agg_items)?);
+            }
+        }
+        if let Some(h) = having {
+            let hv = eval_group_expr(h, gr, keys, agg_items)?;
+            let b = to_bool(&hv)?;
+            if !b.unwrap_or(false) {
+                continue;
+            }
+        }
+        wrows.push(WorkRow {
+            scope: Scope::new(),
+            vals,
+            order: Vec::new(),
+        });
+    }
+    Ok(wrows)
+}
+
+pub(super) fn aggregate(
+    exp: &[ExpItem],
+    names: Vec<String>,
+    gkeys: &[Expr],
+    having: Option<&Expr>,
+    rows: &[Scope],
+) -> Result<WorkOut> {
+    let AggregatePlan { keys, agg_items } = build_aggregate_plan(exp, gkeys, having)?;
     let mut groups: Vec<Group> = Vec::new();
     let mut gindex: HashMap<Vec<u8>, usize> = HashMap::new();
     for (ri, scope) in rows.iter().enumerate() {
@@ -306,44 +371,56 @@ pub(super) fn aggregate(
             accum_agg(a, &mut states[ai], members, rows)?;
         }
     }
-    let mut wrows: Vec<WorkRow> = Vec::with_capacity(groups.len());
-    for gr in &groups {
-        let mut vals: Vec<Value> = Vec::with_capacity(exp.len());
-        for e in exp {
-            if let Some(fc) = &e.from_col {
-                let tmp = Expr::Column(ColumnRef {
-                    table: Some(fc.table.clone()),
-                    name: fc.name.clone(),
-                });
-                let Some(keyi) = group_key_index(&tmp, &keys) else {
-                    return Err(Error::NotGrouped);
-                };
-                vals.push(gr.keys[keyi].clone());
-            } else {
-                let expr = e.expr.as_ref().ok_or(Error::UnsupportedInAggregate)?;
-                vals.push(eval_group_expr(expr, gr, &keys, &agg_items)?);
-            }
-        }
-        if let Some(h) = having {
-            let hv = eval_group_expr(h, gr, &keys, &agg_items)?;
-            let b = to_bool(&hv)?;
-            if !b.unwrap_or(false) {
-                continue;
-            }
-        }
-        wrows.push(WorkRow {
-            scope: Scope::new(),
-            vals,
-            order: Vec::new(),
-        });
-    }
+    let rows = emit_group_rows(exp, having, &keys, &agg_items, &groups)?;
     Ok(WorkOut {
         names,
-        rows: wrows,
+        rows,
         agg: true,
         order_keys: Vec::new(),
         order_descs: Vec::new(),
     })
+}
+
+fn accumulate_value(a: &AggExpr, st: &mut AggState, v: Value) -> Result<()> {
+    if v.is_null() {
+        return Ok(());
+    }
+    st.count += 1;
+    match a.func {
+        AggFunc::Count => {}
+        AggFunc::Sum | AggFunc::Avg => {
+            let f = match &v {
+                Value::Integer(x) => *x as f64,
+                Value::Real(x) => *x,
+                _ => return Err(Error::TypeMismatch),
+            };
+            st.sum += f;
+        }
+        AggFunc::Min => {
+            if !st.has_min_max || compare_values(&v, &st.min) == Ordering::Less {
+                st.min = v;
+            }
+            st.has_min_max = true;
+        }
+        AggFunc::Max => {
+            if !st.has_min_max || compare_values(&v, &st.max) == Ordering::Greater {
+                st.max = v;
+            }
+            st.has_min_max = true;
+        }
+    }
+    Ok(())
+}
+
+/// Incrementally accumulates one row into one aggregate state (pipeline path).
+pub(crate) fn accumulate_row_agg(a: &AggExpr, st: &mut AggState, scope: &Scope) -> Result<()> {
+    if a.star {
+        st.rows += 1;
+        return Ok(());
+    }
+    let arg = a.arg.as_ref().ok_or(Error::InternalError)?;
+    let v = eval_expr(arg, scope)?;
+    accumulate_value(a, st, v)
 }
 
 fn accum_agg(a: &AggExpr, st: &mut AggState, members: &[usize], rows: &[Scope]) -> Result<()> {
@@ -353,35 +430,8 @@ fn accum_agg(a: &AggExpr, st: &mut AggState, members: &[usize], rows: &[Scope]) 
     }
     let arg = a.arg.as_ref().ok_or(Error::InternalError)?;
     for &mi in members {
-        let scope = &rows[mi];
-        let v = eval_expr(arg, scope)?;
-        if v.is_null() {
-            continue;
-        }
-        st.count += 1;
-        match a.func {
-            AggFunc::Count => {}
-            AggFunc::Sum | AggFunc::Avg => {
-                let f = match &v {
-                    Value::Integer(x) => *x as f64,
-                    Value::Real(x) => *x,
-                    _ => return Err(Error::TypeMismatch),
-                };
-                st.sum += f;
-            }
-            AggFunc::Min => {
-                if !st.has_min_max || compare_values(&v, &st.min) == Ordering::Less {
-                    st.min = v.clone();
-                }
-                st.has_min_max = true;
-            }
-            AggFunc::Max => {
-                if !st.has_min_max || compare_values(&v, &st.max) == Ordering::Greater {
-                    st.max = v.clone();
-                }
-                st.has_min_max = true;
-            }
-        }
+        let v = eval_expr(arg, &rows[mi])?;
+        accumulate_value(a, st, v)?;
     }
     Ok(())
 }

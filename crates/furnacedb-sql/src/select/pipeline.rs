@@ -12,6 +12,7 @@ use crate::parse::{Expr, Select, SelectItem};
 use crate::scope::Scope;
 use crate::value::{index_prefix, prefix_successor, ResultSet, TableSchema};
 
+use super::aggregate::{build_aggregate_plan, AggregateOperator};
 use super::model::{BoundTable, WorkRow};
 use super::plan::{
     expr_may_error, scalar_may_error, IndexUse, KeyRange, ScanAccess, SingleTableAccess,
@@ -200,23 +201,33 @@ impl SQL {
             Ok(plan) => plan,
             Err(_) => return Ok(None),
         };
-        // PR-45A covers non-aggregate SELECT; PR-45B adds the aggregate
-        // operator and removes this fallback.
-        if project_plan.need_agg {
-            return Ok(None);
-        }
+        let need_agg = project_plan.need_agg;
+        let aggregate_plan = if need_agg {
+            match build_aggregate_plan(
+                &project_plan.exp,
+                &project_plan.gkeys,
+                project_plan.having.as_ref(),
+            ) {
+                Ok(plan) => Some(plan),
+                // Preserve legacy error ordering relative to row evaluation.
+                Err(_) => return Ok(None),
+            }
+        } else {
+            None
+        };
         let (order_keys, order_descs) = match resolve_order_keys(
             &project_plan.ob_exprs,
             &project_plan.ob_descs,
             &project_plan.names,
             &project_plan.exp,
-            false,
+            need_agg,
         ) {
             Ok(keys) => keys,
             Err(_) => return Ok(None),
         };
 
         let early_stop = limit.is_some()
+            && !need_agg
             && order_keys.is_empty()
             && refs.len() == 1
             && refs[0].joins.is_empty()
@@ -255,8 +266,14 @@ impl SQL {
         if let Some(w) = &sel.where_clause {
             op = Box::new(FilterOperator::new(op, w.clone()));
         }
-        let ProjectionPlan { exp, names, .. } = project_plan;
-        op = Box::new(ProjectOperator::new(op, exp));
+        let ProjectionPlan {
+            exp, names, having, ..
+        } = project_plan;
+        if let Some(agg_plan) = aggregate_plan {
+            op = Box::new(AggregateOperator::new(op, exp, agg_plan, having));
+        } else {
+            op = Box::new(ProjectOperator::new(op, exp));
+        }
         if sel.distinct {
             op = Box::new(DistinctOperator::new(op));
         }
