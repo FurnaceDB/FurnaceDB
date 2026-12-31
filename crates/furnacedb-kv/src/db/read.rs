@@ -423,6 +423,26 @@ impl DB {
         })
     }
 
+    /// 固定指定序列号用于一致读取。
+    ///
+    /// Used by owned transaction scan iterators so the pinned `begin_seq`
+    /// remains protected from compaction GC even after the owning [`Txn`]
+    /// handle is dropped. `seq` should be an already-observed sequence
+    /// (normally a transaction's `begin_seq`); this method does not validate
+    /// future sequences, matching `get_at`'s read semantics.
+    pub fn pin_snapshot_at(&self, seq: SequenceNum) -> Result<Snapshot> {
+        let db = self.clone();
+        self.run(move |g| {
+            g.check_open()?;
+            g.snapshots.push(seq);
+            let db2 = db.clone();
+            let hook: Arc<dyn Fn(SequenceNum) + Send + Sync> = Arc::new(move |s| {
+                db2.release_snapshot_seq(s);
+            });
+            Ok(Snapshot::with_release(seq, hook))
+        })
+    }
+
     /// 释放快照（幂等；一般由 Snapshot Drop 自动完成）。
     pub fn release_snapshot(&self, mut snap: Snapshot) {
         snap.release_early();

@@ -150,6 +150,60 @@ impl SQL {
         Ok(out)
     }
 
+    /// Records a conservative read-prefix dependency for strict-serializable
+    /// scans (no-op outside `SERIALIZABLE` transactions).
+    pub(crate) fn note_read_prefix(&mut self, prefix: &[u8]) -> Result<()> {
+        self.session.note_read_prefix(prefix)
+    }
+
+    /// Scans `[lower, upper)` (both byte bounds optional) in ascending key
+    /// order, using the transaction overlay when a transaction is active.
+    ///
+    /// The caller is responsible for registering the appropriate conservative
+    /// read-prefix dependency; this helper is deliberately lower-level than
+    /// [`SQL::s_scan`] so range/index plans can keep the same prefix
+    /// granularity as the legacy scan without re-implementing overlay merge.
+    pub(crate) fn s_scan_range(
+        &mut self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> Result<Vec<KvEntry>> {
+        if let Some(t) = self.session.txn() {
+            let bounds = txn::ScanBounds {
+                lower: lower.map(|b| b.to_vec()),
+                upper: upper.map(|b| b.to_vec()),
+                prefix: None,
+            };
+            let kvs = t.scan_bounds(&bounds).map_err(translate_txn_err)?;
+            return Ok(kvs
+                .into_iter()
+                .map(|kv| KvEntry {
+                    key: kv.key,
+                    value: kv.value,
+                })
+                .collect());
+        }
+        let opts = kv::IterOptions {
+            lower: lower.map(|b| b.to_vec()),
+            upper: upper.map(|b| b.to_vec()),
+            ..Default::default()
+        };
+        let mut it = self.db.new_iter(opts)?;
+        it.seek_to_first()?;
+        let mut out: Vec<KvEntry> = Vec::new();
+        while it.valid() {
+            out.push(KvEntry {
+                key: it.key().to_vec(),
+                value: it.value().to_vec(),
+            });
+            it.next()?;
+        }
+        if let Some(e) = it.err() {
+            return Err(Error::Kv(e.clone()));
+        }
+        Ok(out)
+    }
+
     pub fn exec(&mut self, query: &str) -> Result<u64> {
         let parsed = parse(query)?;
         let stmt = &parsed.stmt;

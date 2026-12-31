@@ -37,6 +37,27 @@ impl SQL {
                 && tr.table != "sql_indexes";
             if seek_ok {
                 let schema = self.load_schema(&tr.table)?;
+                if let Some(plan) =
+                    self.plan_table_scan(&schema, &alias, sel.where_clause.as_ref())?
+                {
+                    match &plan.access {
+                        crate::select::ScanAccess::PkPoints(keys) => {
+                            if keys.len() == 1 {
+                                lines.push(format!("PkPointScan ON {alias}"));
+                            } else {
+                                lines.push(format!("PkPointScan ON {alias} ({} keys)", keys.len()));
+                            }
+                        }
+                        crate::select::ScanAccess::PkRanges(_) => {
+                            lines.push(format!("PkRangeScan ON {alias}"));
+                        }
+                    }
+                    for j in &tr.joins {
+                        let ja = j.alias.clone().unwrap_or_else(|| j.table.clone());
+                        lines.push(format!("  Nested Loop Join {ja}"));
+                    }
+                    continue;
+                }
                 let use_idx = self.plan_table_use(&schema, &alias, sel.where_clause.as_ref())?;
                 if let Some(use_idx) = use_idx {
                     let def = schema

@@ -40,6 +40,7 @@ mod tests;
 
 pub use error::{Error, Result};
 pub use lifecycle::begin;
+pub use read::{ScanBounds, TxnScanIter};
 
 /// One owned row returned by [`Txn::scan_prefix`].
 ///

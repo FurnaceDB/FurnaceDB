@@ -186,6 +186,23 @@ pub fn row_prefix(table: &str) -> Vec<u8> {
     out
 }
 
+/// Lexicographically next byte string after all keys starting with `prefix`.
+///
+/// Returns `None` when every byte is `0xFF` (no finite successor): the upper
+/// bound is then unbounded for that prefix family. Used for half-open scan
+/// bounds and inclusive upper ranges. Kept in SQL rather than importing a
+/// private KV helper because both crates need the same pure byte logic.
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    for i in (0..prefix.len()).rev() {
+        if prefix[i] != 0xff {
+            let mut out = prefix[..=i].to_vec();
+            out[i] += 1;
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// Returns the catalog key for a table's schema row.
 ///
 /// 对应 Go: `CatalogKey`.

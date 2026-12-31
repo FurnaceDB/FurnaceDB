@@ -74,7 +74,45 @@ impl SQL {
         use_idx: Option<&crate::select::IndexUse>,
         vuse: Option<&crate::select::VectorUse>,
     ) -> Result<Vec<Scope>> {
+        self.scan_table_with_plan(schema, None, use_idx, vuse)
+    }
+
+    pub(crate) fn scan_table_with_plan(
+        &mut self,
+        schema: &TableSchema,
+        scan_plan: Option<&crate::select::TableScanPlan>,
+        use_idx: Option<&crate::select::IndexUse>,
+        vuse: Option<&crate::select::VectorUse>,
+    ) -> Result<Vec<Scope>> {
         let mut out: Vec<Scope> = Vec::new();
+        if let Some(plan) = scan_plan {
+            match &plan.access {
+                crate::select::ScanAccess::PkPoints(keys) => {
+                    // Keep the broad table-prefix strict-serializable read
+                    // dependency used by the legacy full scan; narrowing it is
+                    // a separate transaction-dependency optimization.
+                    self.note_read_prefix(&row_prefix(&schema.name))?;
+                    for key in keys {
+                        let Some(row) = self.s_get(key)? else {
+                            continue;
+                        };
+                        out.push(decode_scope(schema, &row)?);
+                    }
+                    return Ok(out);
+                }
+                crate::select::ScanAccess::PkRanges(ranges) => {
+                    self.note_read_prefix(&row_prefix(&schema.name))?;
+                    for range in ranges {
+                        let kvs =
+                            self.s_scan_range(range.lower.as_deref(), range.upper.as_deref())?;
+                        for entry in &kvs {
+                            out.push(decode_scope(schema, &entry.value)?);
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+        }
         if let Some(use_idx) = use_idx {
             if use_idx.def_index >= schema.indexes.len() {
                 return Err(Error::Corruption);
