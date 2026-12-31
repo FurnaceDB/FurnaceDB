@@ -18,8 +18,8 @@ use crate::value::{index_prefix, prefix_successor, ResultSet, TableSchema};
 use super::aggregate::{build_aggregate_plan, AggregateOperator};
 use super::model::{BoundTable, WorkRow};
 use super::plan::{
-    expr_may_error, scalar_may_error, IndexUse, KeyRange, ScanAccess, SingleTableAccess,
-    TableScanPlan,
+    expr_may_error, plan_join, scalar_may_error, IndexUse, JoinPlan, KeyRange, ScanAccess,
+    SingleTableAccess, TableScanPlan,
 };
 use super::project::helpers::resolve_order_keys;
 use super::project::{build_projection_plan, build_result_rows, ProjectionPlan};
@@ -27,6 +27,7 @@ use super::project::{build_projection_plan, build_result_rows, ProjectionPlan};
 mod context;
 mod distinct;
 mod filter;
+mod hash_join;
 mod join;
 mod limit;
 mod operator;
@@ -38,6 +39,7 @@ pub(crate) use context::ExecCtx;
 use context::OpDescriptor;
 use distinct::DistinctOperator;
 use filter::FilterOperator;
+use hash_join::HashJoinOperator;
 use join::NestedLoopJoinOperator;
 use limit::LimitOperator;
 pub(crate) use operator::Operator;
@@ -268,6 +270,23 @@ impl SQL {
         let mut nodes: Vec<OpDescriptor> = Vec::new();
         let mut chain: Option<Box<dyn Operator>> = None;
         for bound in refs {
+            let join_plans: Vec<JoinPlan> = {
+                let mut left_schemas: Vec<(&str, &TableSchema)> = Vec::new();
+                if let Some(schema) = bound.schema.as_ref() {
+                    left_schemas.push((bound.alias.as_str(), schema));
+                }
+                let mut plans = Vec::with_capacity(bound.joins.len());
+                for join in &bound.joins {
+                    plans.push(plan_join(
+                        &left_schemas,
+                        &join.alias,
+                        &join.schema,
+                        &join.on,
+                    ));
+                    left_schemas.push((join.alias.as_str(), &join.schema));
+                }
+                plans
+            };
             let source = self.build_table_source(&bound, &cfg)?;
             let mut current = wrap_op(
                 source,
@@ -275,7 +294,7 @@ impl SQL {
                 format!("Scan {}", bound.alias),
                 &mut nodes,
             );
-            for join in bound.joins {
+            for (join, plan) in bound.joins.into_iter().zip(join_plans) {
                 let right_stream = self.open_row_stream(&join.schema, &join.alias, None)?;
                 let right = wrap_op(
                     Box::new(TableStreamSource::new(right_stream)),
@@ -283,13 +302,24 @@ impl SQL {
                     format!("Scan {}", join.alias),
                     &mut nodes,
                 );
-                let join_name = format!("Nested Loop Join {}", join.alias);
-                current = wrap_op(
-                    Box::new(NestedLoopJoinOperator::new(current, right, Some(join.on))),
-                    OperatorKind::Join,
-                    join_name,
-                    &mut nodes,
-                );
+                match plan {
+                    JoinPlan::HashEqui(hash_plan) => {
+                        current = wrap_op(
+                            Box::new(HashJoinOperator::new(current, right, hash_plan)),
+                            OperatorKind::Join,
+                            format!("Hash Join {}", join.alias),
+                            &mut nodes,
+                        );
+                    }
+                    JoinPlan::NestedLoop => {
+                        current = wrap_op(
+                            Box::new(NestedLoopJoinOperator::new(current, right, Some(join.on))),
+                            OperatorKind::Join,
+                            format!("Nested Loop Join {}", join.alias),
+                            &mut nodes,
+                        );
+                    }
+                }
             }
             chain = Some(match chain {
                 None => current,
