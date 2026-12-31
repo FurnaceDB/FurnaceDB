@@ -111,6 +111,28 @@ impl SQL {
                     }
                     return Ok(out);
                 }
+                crate::select::ScanAccess::IndexRanges {
+                    def_index,
+                    equality_prefix,
+                    bounds,
+                } => {
+                    let def = schema.indexes.get(*def_index).ok_or(Error::Corruption)?;
+                    if def.vector.is_some() {
+                        return Err(Error::Corruption);
+                    }
+                    self.note_read_prefix(&index_prefix(&schema.name, def, equality_prefix)?)?;
+                    for range in bounds {
+                        let hits =
+                            self.s_scan_range(range.lower.as_deref(), range.upper.as_deref())?;
+                        for hit in &hits {
+                            let Some(row) = self.s_get(&hit.value)? else {
+                                return Err(Error::Corruption);
+                            };
+                            out.push(decode_scope(schema, &row)?);
+                        }
+                    }
+                    return Ok(out);
+                }
             }
         }
         if let Some(use_idx) = use_idx {

@@ -36,6 +36,7 @@ mod lock;
 mod model;
 mod plan;
 mod project;
+mod stream;
 mod views;
 
 use model::BoundTable;
@@ -43,6 +44,9 @@ pub(crate) use plan::{IndexUse, ScanAccess, TableScanPlan, VectorUse};
 
 impl SQL {
     pub(crate) fn exec_select(&mut self, sel: &Select) -> Result<ResultSet> {
+        if let Some(rs) = self.try_exec_select_stream(sel)? {
+            return Ok(rs);
+        }
         let mut tables: Vec<BoundTable> = Vec::with_capacity(sel.from.len());
         for (ti, tr) in sel.from.iter().enumerate() {
             let seek_ok = sel.from.len() == 1 && ti == 0 && tr.joins.is_empty();
@@ -100,26 +104,33 @@ impl SQL {
             return Ok(());
         }
         let schema = self.load_schema(&tr.table)?;
-        let mut scan_plan: Option<TableScanPlan> = None;
-        if let Some(wc) = where_clause {
-            scan_plan = self.plan_table_scan(&schema, &new_alias, Some(wc))?;
-        }
-        let mut use_idx: Option<IndexUse> = None;
-        if scan_plan.is_none() {
-            if let Some(wc) = where_clause {
-                use_idx = self.plan_table_use(&schema, &new_alias, Some(wc))?;
-            }
-        }
-        let mut vuse: Option<VectorUse> = None;
-        if scan_plan.is_none() && use_idx.is_none() {
-            if let Some(vs) = vsel {
-                vuse = self.plan_vector_use(&schema, &new_alias, vs)?;
-            }
-        }
-        let lock_range = match (vsel, use_idx.as_ref()) {
-            (Some(sel), Some(u)) if sel.lock.is_some() || sel.for_update => {
-                let def = schema.indexes.get(u.def_index).ok_or(Error::Corruption)?;
-                Some(index_prefix(&schema.name, def, &u.prefix)?)
+        let access = self.plan_single_table_access(&schema, &new_alias, where_clause, vsel)?;
+        let scan_plan = access.scan;
+        let use_idx = access.index;
+        let vuse = access.vector;
+        let lock_range = match (vsel, use_idx.as_ref(), scan_plan.as_ref()) {
+            (Some(sel), _, _) if sel.lock.is_some() || sel.for_update => {
+                if let Some(u) = use_idx.as_ref() {
+                    let def = schema.indexes.get(u.def_index).ok_or(Error::Corruption)?;
+                    Some(index_prefix(&schema.name, def, &u.prefix)?)
+                } else if let Some(TableScanPlan {
+                    access:
+                        ScanAccess::IndexRanges {
+                            def_index,
+                            equality_prefix,
+                            ..
+                        },
+                }) = scan_plan.as_ref()
+                {
+                    if equality_prefix.is_empty() {
+                        None
+                    } else {
+                        let def = schema.indexes.get(*def_index).ok_or(Error::Corruption)?;
+                        Some(index_prefix(&schema.name, def, equality_prefix)?)
+                    }
+                } else {
+                    None
+                }
             }
             _ => None,
         };

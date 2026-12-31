@@ -11,10 +11,16 @@
 
 use crate::error::Result;
 use crate::exec::SQL;
-use crate::parse::{BinOp, ColType, Expr};
-use crate::value::{prefix_successor, row_key, row_prefix, TableSchema, Value};
+use crate::parse::{BinOp, ColType, Expr, Select};
+use crate::value::{
+    encode_ordered, index_prefix, prefix_successor, row_key, row_prefix, TableSchema, Value,
+};
 
-use super::predicates::{conjuncts, eval_const, expr_may_error, normalize_seek_value};
+use super::predicates::{
+    conjuncts, eval_const, expr_may_error, extract_equalities, normalize_seek_value,
+};
+use super::table::IndexUse;
+use super::vector::VectorUse;
 
 const MAX_SCAN_POINTS: usize = 256;
 const EXACT_LIMIT: f64 = 9_007_199_254_740_992.0; // 2^53
@@ -33,19 +39,33 @@ impl KeyRange {
 }
 
 /// Planned physical access path for a single table scan.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ScanAccess {
     /// Exact row keys, ascending and de-duplicated.
     PkPoints(Vec<Vec<u8>>),
     /// Disjoint ascending row-key intervals.
     PkRanges(Vec<KeyRange>),
+    /// Secondary-index key intervals after an equality prefix.
+    IndexRanges {
+        def_index: usize,
+        equality_prefix: Vec<Value>,
+        bounds: Vec<KeyRange>,
+    },
 }
 
 /// Single-table scan plan. `select.rs` passes this to the table scan layer;
 /// query projection/residual WHERE semantics stay unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TableScanPlan {
     pub(crate) access: ScanAccess,
+}
+
+/// Chosen access paths for one table: at most one of `scan`/`index`/`vector`
+/// is populated by the planner (the caller treats all-`None` as Seq scan).
+pub(crate) struct SingleTableAccess {
+    pub(crate) scan: Option<TableScanPlan>,
+    pub(crate) index: Option<IndexUse>,
+    pub(crate) vector: Option<VectorUse>,
 }
 
 fn column_matches_pk(e: &Expr, alias: &str, pk_name: &str) -> bool {
@@ -180,6 +200,154 @@ fn tighten(cur: &mut KeyRange, next: &KeyRange) {
 
 fn range_is_empty(r: &KeyRange) -> bool {
     matches!((&r.lower, &r.upper), (Some(lo), Some(up)) if lo >= up)
+}
+
+fn column_matches(e: &Expr, alias: &str, col_name: &str) -> bool {
+    matches!(
+        e,
+        Expr::Column(c)
+            if c.name == col_name && c.table.as_deref().is_none_or(|t| t == alias)
+    )
+}
+
+/// Encodes a numeric target column value as the `0x01 || encode_ordered(v)`
+/// suffix used inside secondary-index keys. Returns `None` for non-numeric
+/// columns or values that cannot be safely represented.
+fn target_value_suffix(col_type: ColType, op: BinOp, v: &Value) -> Option<KeyRange> {
+    match col_type {
+        ColType::Integer => match v {
+            Value::Integer(x) => {
+                let mut enc = Vec::with_capacity(9);
+                enc.push(0x01);
+                encode_ordered(&mut enc, &Value::Integer(*x)).ok()?;
+                apply_suffix_op(enc, op)
+            }
+            Value::Real(r) => {
+                if !r.is_finite() || r.abs() >= EXACT_LIMIT {
+                    return None;
+                }
+                let r = if *r == 0.0 { 0.0 } else { *r };
+                // Same conservative "first included / first excluded integer"
+                // mapping as the PRIMARY KEY bound logic above.
+                let i: i64 = match op {
+                    BinOp::Gte | BinOp::Lt => r.ceil() as i64,
+                    BinOp::Gt | BinOp::Lte => (r.floor() as i64).checked_add(1)?,
+                    _ => return None,
+                };
+                let mut suffix = Vec::with_capacity(9);
+                suffix.push(0x01);
+                encode_ordered(&mut suffix, &Value::Integer(i)).ok()?;
+                match op {
+                    BinOp::Gte | BinOp::Gt => Some(KeyRange::new(Some(suffix), None)),
+                    BinOp::Lte | BinOp::Lt => Some(KeyRange::new(None, Some(suffix))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        ColType::Real => {
+            let real = match v {
+                Value::Real(r) => {
+                    if !r.is_finite() {
+                        return None;
+                    }
+                    if *r == 0.0 {
+                        0.0
+                    } else {
+                        *r
+                    }
+                }
+                Value::Integer(x) => *x as f64,
+                _ => return None,
+            };
+            let mut suffix = Vec::with_capacity(9);
+            suffix.push(0x01);
+            encode_ordered(&mut suffix, &Value::Real(real)).ok()?;
+            apply_suffix_op(suffix, op)
+        }
+        ColType::Text | ColType::Blob | ColType::Vector => None,
+    }
+}
+
+fn apply_suffix_op(suffix: Vec<u8>, op: BinOp) -> Option<KeyRange> {
+    match op {
+        BinOp::Gte => Some(KeyRange::new(Some(suffix), None)),
+        BinOp::Gt => prefix_successor(&suffix).map(|next| KeyRange::new(Some(next), None)),
+        BinOp::Lte => prefix_successor(&suffix).map(|next| KeyRange::new(None, Some(next))),
+        BinOp::Lt => Some(KeyRange::new(None, Some(suffix))),
+        _ => None,
+    }
+}
+
+/// Extracts an intersected suffix-space interval for one numeric index column.
+///
+/// Suffix bounds are byte bounds over `0x01 || encode_ordered(value)`; they
+/// are later prefixed by the index's equality-prefix key. Returns `None` when
+/// no safe/useful constraint exists (including contradictory bounds, which we
+/// deliberately leave to the residual filter rather than optimizing empty).
+fn column_suffix_range(
+    alias: &str,
+    where_clause: &Expr,
+    col_name: &str,
+    col_type: ColType,
+) -> Option<KeyRange> {
+    let mut list = Vec::new();
+    conjuncts(where_clause, &mut list);
+    let mut out = KeyRange::new(None, None);
+    let mut found = false;
+    for c in &list {
+        match c {
+            Expr::Binary { op, left, right }
+                if matches!(op, BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte) =>
+            {
+                let (col_ok, cmp, other) = match (left.as_ref(), right.as_ref()) {
+                    (l, r) if column_matches(l, alias, col_name) => (true, *op, r),
+                    (l, r) if column_matches(r, alias, col_name) => (true, flip_op(*op), l),
+                    _ => (false, *op, right.as_ref()),
+                };
+                if !col_ok {
+                    continue;
+                }
+                let Some(v) = eval_const(other) else { continue };
+                if let Some(bound) = target_value_suffix(col_type, cmp, &v) {
+                    tighten(&mut out, &bound);
+                    found = true;
+                    if range_is_empty(&out) {
+                        return None;
+                    }
+                }
+            }
+            Expr::Between {
+                expr,
+                lo,
+                hi,
+                not: false,
+            } => {
+                if !column_matches(expr, alias, col_name) {
+                    continue;
+                }
+                let Some(lo_v) = eval_const(lo) else { continue };
+                let Some(hi_v) = eval_const(hi) else { continue };
+                if let Some(b) = target_value_suffix(col_type, BinOp::Gte, &lo_v) {
+                    tighten(&mut out, &b);
+                    found = true;
+                }
+                if let Some(b) = target_value_suffix(col_type, BinOp::Lte, &hi_v) {
+                    tighten(&mut out, &b);
+                    found = true;
+                }
+                if range_is_empty(&out) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if found {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 impl SQL {
@@ -372,6 +540,160 @@ impl SQL {
         }
 
         Ok(None)
+    }
+
+    /// Chooses one access path for a single table, preserving the existing
+    /// priority rules: PRIMARY KEY plan, same-index equality-prefix extension,
+    /// existing equality index, vector IVF, secondary-index range, Seq.
+    pub(crate) fn plan_single_table_access(
+        &self,
+        schema: &TableSchema,
+        alias: &str,
+        where_clause: Option<&Expr>,
+        vsel: Option<&Select>,
+    ) -> Result<SingleTableAccess> {
+        let mut scan = self.plan_table_scan(schema, alias, where_clause)?;
+        let mut index = if scan.is_none() {
+            self.plan_table_use(schema, alias, where_clause)?
+        } else {
+            None
+        };
+        let mut vector = None;
+        if scan.is_none() {
+            let ir = self.plan_index_range(schema, alias, where_clause)?;
+            let mut chosen_ir = None;
+            match (&index, ir) {
+                (Some(u), Some(ir)) => {
+                    if let ScanAccess::IndexRanges {
+                        def_index,
+                        equality_prefix,
+                        ..
+                    } = &ir.access
+                    {
+                        if *def_index == u.def_index && equality_prefix.len() == u.nprefix {
+                            chosen_ir = Some(ir);
+                        }
+                    }
+                }
+                (None, Some(ir)) => chosen_ir = Some(ir),
+                _ => {}
+            }
+            if let Some(ir) = chosen_ir {
+                if index.is_some() {
+                    // Same index: replace plain equality seek with the tighter
+                    // range scan (keeps existing index choice for other indexes).
+                    scan = Some(ir);
+                    index = None;
+                } else {
+                    if let Some(sel) = vsel {
+                        vector = self.plan_vector_use(schema, alias, sel)?;
+                    }
+                    if vector.is_none() {
+                        scan = Some(ir);
+                    }
+                }
+            } else if index.is_none() {
+                if let Some(sel) = vsel {
+                    vector = self.plan_vector_use(schema, alias, sel)?;
+                }
+            }
+        }
+        Ok(SingleTableAccess {
+            scan,
+            index,
+            vector,
+        })
+    }
+
+    /// Plans a secondary-index range scan: leading equality prefix plus a
+    /// range on the next numeric index column.
+    ///
+    /// Only needed when no PRIMARY KEY plan was chosen. Existing equality
+    /// index selection stays authoritative otherwise; callers may extend an
+    /// equal-prefix `IndexUse` with this plan when it targets the same index.
+    pub(crate) fn plan_index_range(
+        &self,
+        schema: &TableSchema,
+        alias: &str,
+        where_clause: Option<&Expr>,
+    ) -> Result<Option<TableScanPlan>> {
+        let Some(where_clause) = where_clause else {
+            return Ok(None);
+        };
+        if expr_may_error(schema, alias, where_clause) || schema.indexes.is_empty() {
+            return Ok(None);
+        }
+        let (eq, _blocked) = extract_equalities(schema, alias, where_clause);
+        let table = schema.name.as_str();
+
+        let mut best: Option<(usize, usize, Vec<Value>, Vec<KeyRange>)> = None;
+        for (di, def) in schema.indexes.iter().enumerate() {
+            if def.vector.is_some() || def.cols.is_empty() {
+                continue;
+            }
+            let mut prefix: Vec<Value> = Vec::new();
+            let mut k = 0usize;
+            while k < def.cols.len() {
+                if let Some(v) = eq.get(&def.cols[k]) {
+                    prefix.push(v.clone());
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if k >= def.cols.len() {
+                continue;
+            }
+            let target = &def.cols[k];
+            let Some(ci) = schema.col_index(target) else {
+                continue;
+            };
+            let col_type = schema.cols[ci].ctype;
+            if !matches!(col_type, ColType::Integer | ColType::Real) {
+                continue;
+            }
+            let Some(suffix) = column_suffix_range(alias, where_clause, target, col_type) else {
+                continue;
+            };
+            let base = index_prefix(table, def, &prefix)?;
+            let family_upper = prefix_successor(&base);
+            let mut lower = base.clone();
+            if let Some(lo) = &suffix.lower {
+                lower.extend_from_slice(lo);
+            }
+            let mut upper = match &suffix.upper {
+                Some(up) => {
+                    let mut u = base.clone();
+                    u.extend_from_slice(up);
+                    Some(u)
+                }
+                None => family_upper.clone(),
+            };
+            if let Some(fam) = &family_upper {
+                if upper.as_ref().is_none_or(|u| u > fam) {
+                    upper = Some(fam.clone());
+                }
+            }
+            if let Some(up) = &upper {
+                if lower >= *up {
+                    continue;
+                }
+            }
+            let better = match &best {
+                None => true,
+                Some((bk, bdi, _, _)) => k > *bk || (k == *bk && di < *bdi),
+            };
+            if better {
+                best = Some((k, di, prefix, vec![KeyRange::new(Some(lower), upper)]));
+            }
+        }
+        Ok(best.map(|(_, di, prefix, bounds)| TableScanPlan {
+            access: ScanAccess::IndexRanges {
+                def_index: di,
+                equality_prefix: prefix,
+                bounds,
+            },
+        }))
     }
 }
 
