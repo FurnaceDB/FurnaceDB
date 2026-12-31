@@ -23,6 +23,7 @@ mod ddl;
 mod dml;
 mod lock;
 mod row;
+mod scan;
 mod session;
 mod table;
 
@@ -38,6 +39,47 @@ use session::TxnSession;
 pub struct SQL {
     pub(crate) db: kv::DB,
     session: TxnSession,
+}
+
+/// Lazy KV scan iterator over either an autocommit DB iterator or an owned
+/// transaction snapshot+overlay iterator.
+pub(crate) enum KvScanIter {
+    Db(kv::DbIterator),
+    Txn(txn::TxnScanIter),
+}
+
+impl KvScanIter {
+    pub(crate) fn next(&mut self) -> Result<Option<KvEntry>> {
+        match self {
+            KvScanIter::Db(it) => {
+                if !it.valid() {
+                    if let Some(err) = it.err() {
+                        return Err(Error::Kv(err.clone()));
+                    }
+                    return Ok(None);
+                }
+                let entry = KvEntry {
+                    key: it.key().to_vec(),
+                    value: it.value().to_vec(),
+                };
+                it.next().map_err(Error::Kv)?;
+                if !it.valid() {
+                    if let Some(err) = it.err() {
+                        return Err(Error::Kv(err.clone()));
+                    }
+                }
+                Ok(Some(entry))
+            }
+            KvScanIter::Txn(it) => match it.next() {
+                Some(Ok(kv)) => Ok(Some(KvEntry {
+                    key: kv.key,
+                    value: kv.value,
+                })),
+                Some(Err(err)) => Err(translate_txn_err(err)),
+                None => Ok(None),
+            },
+        }
+    }
 }
 
 /// Rolls back and releases any active transaction.
@@ -154,6 +196,42 @@ impl SQL {
     /// scans (no-op outside `SERIALIZABLE` transactions).
     pub(crate) fn note_read_prefix(&mut self, prefix: &[u8]) -> Result<()> {
         self.session.note_read_prefix(prefix)
+    }
+
+    /// Opens a lazy ordered KV scan over `[lower, upper)` and optional prefix,
+    /// registering `read_prefix` as a strict-serializable dependency.
+    ///
+    /// Used by streaming SELECT row sources and range scans; the returned
+    /// iterator owns any transaction snapshot pin it needs.
+    pub(crate) fn open_scan_iter(
+        &mut self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+        prefix: Option<&[u8]>,
+        read_prefix: &[u8],
+    ) -> Result<KvScanIter> {
+        self.session.note_read_prefix(read_prefix)?;
+        if let Some(t) = self.session.txn() {
+            let bounds = txn::ScanBounds {
+                lower: lower.map(|b| b.to_vec()),
+                upper: upper.map(|b| b.to_vec()),
+                prefix: prefix.map(|p| p.to_vec()),
+            };
+            let iter = t.scan_bounds_iter(&bounds).map_err(translate_txn_err)?;
+            return Ok(KvScanIter::Txn(iter));
+        }
+        let opts = kv::IterOptions {
+            lower: lower.map(|b| b.to_vec()),
+            upper: upper.map(|b| b.to_vec()),
+            prefix: prefix.map(|p| p.to_vec()),
+            ..Default::default()
+        };
+        let mut it = self.db.new_iter(opts)?;
+        it.seek_to_first()?;
+        if let Some(e) = it.err() {
+            return Err(Error::Kv(e.clone()));
+        }
+        Ok(KvScanIter::Db(it))
     }
 
     /// Scans `[lower, upper)` (both byte bounds optional) in ascending key

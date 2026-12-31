@@ -128,10 +128,10 @@ impl Iterator for TxnScanIter {
                 }
             };
             if take_mirror {
-                let (mk, mv) = self
-                    .mirror
-                    .pop_front()
-                    .expect("mirror_key implies a front entry");
+                let Some((mk, mv)) = self.mirror.pop_front() else {
+                    self.done = true;
+                    return None;
+                };
                 if let Some((sk, _)) = &snap {
                     if *sk == mk {
                         // Mirror wins for this key; consume snapshot copy.
@@ -147,7 +147,10 @@ impl Iterator for TxnScanIter {
                 // Tombstone or a merge that materialized to absent: skip only.
                 continue;
             }
-            let (sk, sv) = snap.expect("take_mirror=false requires a snapshot entry");
+            let Some((sk, sv)) = snap else {
+                self.done = true;
+                return None;
+            };
             if let Err(err) = self.inner.next() {
                 self.done = true;
                 return Some(Err(Error::from(err)));

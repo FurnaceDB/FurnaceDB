@@ -7,6 +7,8 @@
 //! to the legacy scan path so existing residual-error semantics
 //! (`sql_index_seek_zero_rows_still_raises_residual_errors`) are preserved.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::eval::eval_expr;
 use crate::parse::{BinOp, Expr, Literal};
 use crate::scope::Scope;
@@ -225,11 +227,80 @@ fn value_kind(schema: &TableSchema, alias: &str, e: &Expr) -> Option<ValueKind> 
 
 /// `true` if evaluating `where_clause` (or any subexpression) could raise an
 /// error, or if the predicate result is not boolean-convertible.
-pub(super) fn expr_may_error(schema: &TableSchema, alias: &str, e: &Expr) -> bool {
+pub(crate) fn expr_may_error(schema: &TableSchema, alias: &str, e: &Expr) -> bool {
     match value_kind(schema, alias, e) {
         Some(kind) => !kind.predicate_safe(),
         None => true,
     }
+}
+
+/// `true` if evaluating a scalar SELECT-list expression could raise. Unlike
+/// `expr_may_error`, any known non-erroring result kind (text/blob/vector) is
+/// acceptable here; only the evaluation itself must be total.
+pub(crate) fn scalar_may_error(schema: &TableSchema, alias: &str, e: &Expr) -> bool {
+    value_kind(schema, alias, e).is_none()
+}
+
+/// Extracts normalized constant equalities from top-level AND conjuncts.
+///
+/// Returns `(eq, blocked)` where `blocked` names columns that had a
+/// non-seekable/type-mismatched equality (legacy planner forces sequential
+/// scan for those). This mirrors the existing `plan_table_use` rules so range
+/// planning and equality-prefix planning agree on which predicates are usable.
+pub(super) fn extract_equalities(
+    schema: &TableSchema,
+    alias: &str,
+    where_clause: &Expr,
+) -> (HashMap<String, Value>, HashSet<String>) {
+    let mut list: Vec<Expr> = Vec::new();
+    conjuncts(where_clause, &mut list);
+    let mut eq: HashMap<String, Value> = HashMap::new();
+    let mut blocked: HashSet<String> = HashSet::new();
+    for c in &list {
+        let Expr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+        } = c
+        else {
+            continue;
+        };
+        let sides = [left.as_ref(), right.as_ref()];
+        for si in 0..2 {
+            let side = sides[si];
+            let Expr::Column(cref) = side else {
+                continue;
+            };
+            if let Some(t) = &cref.table {
+                if t != alias {
+                    continue;
+                }
+            }
+            if blocked.contains(&cref.name) {
+                continue;
+            }
+            let other = sides[1 - si];
+            let Some(v) = eval_const(other) else {
+                continue;
+            };
+            if v.is_null() {
+                continue;
+            }
+            match normalize_seek_value(schema, &cref.name, &v) {
+                Some(norm) => {
+                    if eq.contains_key(&cref.name) {
+                        continue;
+                    }
+                    eq.insert(cref.name.clone(), norm);
+                }
+                None => {
+                    blocked.insert(cref.name.clone());
+                    eq.remove(&cref.name);
+                }
+            }
+        }
+    }
+    (eq, blocked)
 }
 
 #[cfg(test)]

@@ -37,9 +37,13 @@ impl SQL {
                 && tr.table != "sql_indexes";
             if seek_ok {
                 let schema = self.load_schema(&tr.table)?;
-                if let Some(plan) =
-                    self.plan_table_scan(&schema, &alias, sel.where_clause.as_ref())?
-                {
+                let access = self.plan_single_table_access(
+                    &schema,
+                    &alias,
+                    sel.where_clause.as_ref(),
+                    Some(sel),
+                )?;
+                if let Some(plan) = &access.scan {
                     match &plan.access {
                         crate::select::ScanAccess::PkPoints(keys) => {
                             if keys.len() == 1 {
@@ -51,15 +55,12 @@ impl SQL {
                         crate::select::ScanAccess::PkRanges(_) => {
                             lines.push(format!("PkRangeScan ON {alias}"));
                         }
+                        crate::select::ScanAccess::IndexRanges { def_index, .. } => {
+                            let def = schema.indexes.get(*def_index).ok_or(Error::InternalError)?;
+                            lines.push(format!("IndexRangeScan {} ON {alias}", def.name));
+                        }
                     }
-                    for j in &tr.joins {
-                        let ja = j.alias.clone().unwrap_or_else(|| j.table.clone());
-                        lines.push(format!("  Nested Loop Join {ja}"));
-                    }
-                    continue;
-                }
-                let use_idx = self.plan_table_use(&schema, &alias, sel.where_clause.as_ref())?;
-                if let Some(use_idx) = use_idx {
+                } else if let Some(use_idx) = &access.index {
                     let def = schema
                         .indexes
                         .get(use_idx.def_index)
@@ -72,33 +73,30 @@ impl SQL {
                         .collect::<Vec<_>>()
                         .join(", ");
                     lines.push(format!("Index Seek {} ON {} ({})", def.name, alias, cols));
-                } else {
-                    let vu = self.plan_vector_use(&schema, &alias, sel)?;
-                    if let Some(vu) = vu {
-                        let def = schema
-                            .indexes
-                            .get(vu.def_index)
-                            .ok_or(Error::InternalError)?;
-                        let vd = def.vector.as_ref().ok_or(Error::InternalError)?;
-                        let col0 = def.cols.first().cloned().unwrap_or_default();
-                        let mut line = format!(
-                            "Vector IVF {} ON {} ({}, metric {}, nprobe {}/{}",
-                            def.name,
-                            alias,
-                            col0,
-                            vec_glue::metric_name(vd.metric),
-                            vd.nprobe,
-                            vd.lists
-                        );
-                        if vd.quant != Quant::None {
-                            line.push_str(", quant ");
-                            line.push_str(vec_glue::quant_name(vd.quant));
-                        }
-                        line.push(')');
-                        lines.push(line);
-                    } else {
-                        lines.push(format!("Seq Scan on {alias}"));
+                } else if let Some(vu) = &access.vector {
+                    let def = schema
+                        .indexes
+                        .get(vu.def_index)
+                        .ok_or(Error::InternalError)?;
+                    let vd = def.vector.as_ref().ok_or(Error::InternalError)?;
+                    let col0 = def.cols.first().cloned().unwrap_or_default();
+                    let mut line = format!(
+                        "Vector IVF {} ON {} ({}, metric {}, nprobe {}/{}",
+                        def.name,
+                        alias,
+                        col0,
+                        vec_glue::metric_name(vd.metric),
+                        vd.nprobe,
+                        vd.lists
+                    );
+                    if vd.quant != Quant::None {
+                        line.push_str(", quant ");
+                        line.push_str(vec_glue::quant_name(vd.quant));
                     }
+                    line.push(')');
+                    lines.push(line);
+                } else {
+                    lines.push(format!("Seq Scan on {alias}"));
                 }
             } else {
                 lines.push(format!("Seq Scan on {alias}"));
