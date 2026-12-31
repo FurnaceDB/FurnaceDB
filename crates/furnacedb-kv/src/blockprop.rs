@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use crate::errors::Result;
+use crate::keys::Kind;
+use crate::sst_stats::SstBlockProperty;
 
 /// Single-table aggregate properties used for filter decisions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -171,6 +173,29 @@ impl PrefixFilter {
         }
     }
 }
+
+/// Observer called by `TableBuilder` for every entry in a data block.
+pub trait BlockPropertyCollectorInstance: Send {
+    /// Observe one internal entry (user key, kind and stored value).
+    fn observe(&mut self, user_key: &[u8], kind: Kind, value: &[u8]);
+    /// Emit the property blob for the just-finished data block.
+    fn finish_block(&mut self) -> Vec<u8>;
+    /// Reset per-block state after `finish_block`.
+    fn reset(&mut self);
+}
+
+/// Registered producer of persistent block-property collectors.
+pub trait BlockPropertyFactory: Send + Sync {
+    /// Stable persisted property name.
+    fn name(&self) -> &'static str;
+    /// Create a fresh collector for one SST build.
+    fn new_collector(&self) -> Box<dyn BlockPropertyCollectorInstance>;
+}
+
+/// Query-time block filter: receives the block's persisted properties and
+/// returns `false` to skip decoding the block. Missing properties must be
+/// treated as "keep" by implementations (fail-open).
+pub type BlockFilterFn = Arc<dyn Fn(&[SstBlockProperty]) -> bool + Send + Sync>;
 
 #[cfg(test)]
 mod tests;

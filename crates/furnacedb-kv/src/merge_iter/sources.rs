@@ -1,9 +1,12 @@
 //! Cursor implementations behind a merge source: owned entries and SST blocks.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
+use crate::blockprop::BlockFilterFn;
 use crate::errors::Result;
 use crate::keys::compare_encoded_strict;
+use crate::sst_stats::SstBlockProperty;
 use crate::table_reader::{BlockIterator, TableReader};
 
 use super::OwnedEntry;
@@ -124,13 +127,24 @@ impl OwnedCursor {
 
 pub(super) struct TableCursor {
     reader: TableReader,
+    filter: Option<BlockFilterFn>,
+    properties: Option<Arc<Vec<Vec<SstBlockProperty>>>>,
     iter: BlockIterator,
 }
 
 impl TableCursor {
-    fn new(reader: TableReader) -> Self {
-        let iter = reader.block_iterator();
-        TableCursor { reader, iter }
+    fn new(
+        reader: TableReader,
+        filter: Option<BlockFilterFn>,
+        properties: Option<Arc<Vec<Vec<SstBlockProperty>>>>,
+    ) -> Self {
+        let iter = reader.block_iterator_with_properties(filter.clone(), properties.clone());
+        TableCursor {
+            reader,
+            filter,
+            properties,
+            iter,
+        }
     }
 
     fn valid(&self) -> bool {
@@ -171,11 +185,17 @@ impl TableCursor {
 
     fn try_clone(&self) -> Result<Self> {
         let reader = self.reader.reopen()?;
-        let mut iter = reader.block_iterator();
+        let mut iter =
+            reader.block_iterator_with_properties(self.filter.clone(), self.properties.clone());
         if self.iter.valid() {
             iter.seek_ge(self.iter.key())?;
         }
-        Ok(TableCursor { reader, iter })
+        Ok(TableCursor {
+            reader,
+            filter: self.filter.clone(),
+            properties: self.properties.clone(),
+            iter,
+        })
     }
 }
 
@@ -189,8 +209,12 @@ impl MergeSource {
         Self::Owned(OwnedCursor::new(entries))
     }
 
-    pub(super) fn table(reader: TableReader) -> Self {
-        Self::Table(TableCursor::new(reader))
+    pub(super) fn table(
+        reader: TableReader,
+        filter: Option<BlockFilterFn>,
+        properties: Option<Arc<Vec<Vec<SstBlockProperty>>>>,
+    ) -> Self {
+        Self::Table(TableCursor::new(reader, filter, properties))
     }
 
     pub(super) fn valid(&self) -> bool {

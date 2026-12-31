@@ -29,6 +29,8 @@ pub struct IterOptions {
     pub upper: Option<Vec<u8>>,
     pub prefix: Option<Vec<u8>>,
     pub table_filter: Option<TableFilterFn>,
+    /// Optional per-block metadata filter; returns false to skip decoding a block.
+    pub block_filter: Option<crate::blockprop::BlockFilterFn>,
     pub snapshot: Option<SequenceNum>,
     pub merger: Option<Merger>,
 }

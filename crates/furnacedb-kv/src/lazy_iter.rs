@@ -28,6 +28,7 @@ pub struct LazyIterator {
     resolver: Option<ResolveFunc>,
     merger: Merger,
     table_filter: Option<TableFilterFn>,
+    block_filter: Option<crate::blockprop::BlockFilterFn>,
     snapshot: SequenceNum,
 
     lower: Option<Vec<u8>>,

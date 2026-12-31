@@ -19,6 +19,7 @@ pub struct LazyIterOptions {
     pub upper: Option<Vec<u8>>,
     pub prefix: Option<Vec<u8>>,
     pub table_filter: Option<TableFilterFn>,
+    pub block_filter: Option<crate::blockprop::BlockFilterFn>,
 }
 
 impl Default for LazyIterOptions {
@@ -30,6 +31,7 @@ impl Default for LazyIterOptions {
             upper: None,
             prefix: None,
             table_filter: None,
+            block_filter: None,
         }
     }
 }

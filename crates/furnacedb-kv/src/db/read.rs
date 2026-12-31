@@ -273,6 +273,8 @@ impl DbInner {
         let upper = opts.upper.clone();
         let prefix = opts.prefix.clone();
         let table_filter = opts.table_filter.clone();
+        let block_filter = opts.block_filter.clone();
+        let has_block_filter = block_filter.is_some();
         let lazy_opts = LazyIterOptions {
             snapshot,
             merger: Some(merger),
@@ -280,6 +282,7 @@ impl DbInner {
             upper: upper.clone(),
             prefix: prefix.clone(),
             table_filter,
+            block_filter,
         };
         let mut lazy = LazyIterator::new(lazy_opts, resolver);
         add_memtable_snapshot(&mut lazy, self.mem.as_ref());
@@ -297,24 +300,36 @@ impl DbInner {
                 ) {
                     continue;
                 }
+                let mut sidecar_checked = false;
+                let mut loaded_stats = None;
                 if let Some(flt) = prop_filter {
                     if let Some(stats) = super::stats::load_sst_stats(&self.dirname, fm) {
+                        sidecar_checked = true;
                         if !flt.intersects(&stats.table_properties()) {
                             continue;
                         }
-                        let r = self.open_file_table_for_iter_locked(fm.file_num)?;
-                        lazy.add_table_reader(r);
-                        continue;
+                        loaded_stats = Some(stats);
                     }
                 }
                 let r = self.open_file_table_for_iter_locked(fm.file_num)?;
                 if let Some(flt) = prop_filter {
-                    let keep = table_passes_filter(&r, flt)?;
-                    if !keep {
-                        continue;
+                    if !sidecar_checked {
+                        let keep = table_passes_filter(&r, flt)?;
+                        if !keep {
+                            continue;
+                        }
                     }
                 }
-                lazy.add_table_reader(r);
+                if has_block_filter {
+                    let stats = match loaded_stats {
+                        Some(s) => Some(s),
+                        None => super::stats::load_sst_stats(&self.dirname, fm),
+                    };
+                    let props = stats.map(|s| std::sync::Arc::new(s.summary.block_properties));
+                    lazy.add_table_reader_with_properties(r, props);
+                } else {
+                    lazy.add_table_reader(r);
+                }
             }
         }
         Ok(DbIterator::new_lazy(lazy))

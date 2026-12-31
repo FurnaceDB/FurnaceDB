@@ -501,6 +501,32 @@ impl DbInner {
 }
 
 impl DB {
+    /// Registers (or replaces by name) a persistent block-property factory.
+    ///
+    /// Collectors run inside SST builders for subsequent flushes/compactions;
+    /// duplicate names are replaced idempotently.
+    pub fn register_block_property_factory(
+        &self,
+        factory: std::sync::Arc<dyn crate::blockprop::BlockPropertyFactory>,
+    ) -> Result<()> {
+        let name = factory.name();
+        if name.is_empty() || name.len() > 128 {
+            return Err(Error::InvalidOptions);
+        }
+        self.run(|g| {
+            g.check_open()?;
+            if let Some(pos) = g.property_factories.iter().position(|f| f.name() == name) {
+                g.property_factories[pos] = factory;
+            } else {
+                if g.property_factories.len() >= 32 {
+                    return Err(Error::TooLarge);
+                }
+                g.property_factories.push(factory);
+            }
+            Ok(())
+        })
+    }
+
     /// 持久化脏状态并释放资源；幂等。
     pub fn close(&self) -> Result<()> {
         let res = self.run(|g| g.close_locked());

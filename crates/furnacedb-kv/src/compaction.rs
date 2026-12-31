@@ -2,6 +2,9 @@
 //!
 //! 对应 Zig: `src/kv/compaction.zig`；对应 Go: `kv/compaction.go`。
 
+use std::sync::Arc;
+
+use crate::blockprop::BlockPropertyFactory;
 use crate::compression::Compression;
 use crate::errors::{Error, Result};
 use crate::keys::{compare_user, decode_internal_parts, Kind, SequenceNum, MAX_SEQUENCE_NUM};
@@ -53,6 +56,7 @@ pub type EmitFunc = Box<dyn FnMut(BuiltFile) -> Result<()>>;
 /// time; when `target_file_size` is reached it finishes and emits.
 pub struct FileRoller {
     opts: BuildOptions,
+    factories: Arc<[Arc<dyn BlockPropertyFactory>]>,
     emit: Option<EmitFunc>,
     builder: Option<TableBuilder>,
     cur_size: usize,
@@ -71,6 +75,7 @@ impl FileRoller {
     {
         FileRoller {
             opts,
+            factories: Arc::from(Vec::new()),
             emit: Some(Box::new(emit)),
             builder: None,
             cur_size: 0,
@@ -86,6 +91,7 @@ impl FileRoller {
     pub fn new_no_emit(opts: BuildOptions) -> Self {
         FileRoller {
             opts,
+            factories: Arc::from(Vec::new()),
             emit: None,
             builder: None,
             cur_size: 0,
@@ -95,6 +101,30 @@ impl FileRoller {
             file_sseq: MAX_SEQUENCE_NUM,
             file_lseq: 0,
         }
+    }
+
+    /// Create a rolling output with persistent block-property factories.
+    pub fn new_with_properties<F>(
+        opts: BuildOptions,
+        factories: Arc<[Arc<dyn BlockPropertyFactory>]>,
+        emit: F,
+    ) -> Self
+    where
+        F: FnMut(BuiltFile) -> Result<()> + 'static,
+    {
+        let mut r = FileRoller::new(opts, emit);
+        r.factories = factories;
+        r
+    }
+
+    /// Like `new_with_properties` without an emit callback.
+    pub fn new_no_emit_with_properties(
+        opts: BuildOptions,
+        factories: Arc<[Arc<dyn BlockPropertyFactory>]>,
+    ) -> Self {
+        let mut r = FileRoller::new_no_emit(opts);
+        r.factories = factories;
+        r
     }
 
     fn roll_file(&mut self) -> Result<()> {
@@ -125,7 +155,12 @@ impl FileRoller {
     pub fn add(&mut self, enc_key: &[u8], value: &[u8]) -> Result<()> {
         if self.builder.is_none() {
             let (bs, lvl) = self.opts.to_builder_options();
-            self.builder = Some(TableBuilder::with_level(bs, self.opts.compression, lvl));
+            self.builder = Some(TableBuilder::with_level_properties(
+                bs,
+                self.opts.compression,
+                lvl,
+                self.factories.clone(),
+            )?);
         }
         if let Some(b) = self.builder.as_mut() {
             b.add(enc_key, value)?;
@@ -166,6 +201,31 @@ where
     F: FnMut(BuiltFile) -> Result<()> + 'static,
 {
     FileRoller::new(opts, emit)
+}
+
+/// Like `build_chunk_files` with registered block-property factories.
+pub fn build_chunk_files_with_properties(
+    opts: BuildOptions,
+    factories: Arc<[Arc<dyn BlockPropertyFactory>]>,
+    owned: &[Entry],
+    kept: &[usize],
+) -> Result<Vec<BuiltFile>> {
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let collected = std::rc::Rc::new(std::cell::RefCell::new(Vec::<BuiltFile>::new()));
+    let collected2 = collected.clone();
+    let mut roller = FileRoller::new_with_properties(opts, factories, move |f| {
+        collected2.borrow_mut().push(f);
+        Ok(())
+    });
+    for &idx in kept {
+        let e = owned.get(idx).ok_or(Error::Corruption)?;
+        roller.add(&e.enc, &e.val)?;
+    }
+    roller.finish()?;
+    let files = collected.borrow().clone();
+    Ok(files)
 }
 
 /// Build size-rolled SST file images from the kept indices of `owned`.

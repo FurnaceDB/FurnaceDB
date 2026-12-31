@@ -16,6 +16,14 @@ use crate::sst_stats::{
 
 use super::helpers::{io_error, sst_stats_path};
 
+impl super::DbInner {
+    pub(super) fn property_factories_snapshot(
+        &self,
+    ) -> std::sync::Arc<[std::sync::Arc<dyn crate::blockprop::BlockPropertyFactory>]> {
+        self.property_factories.clone().into()
+    }
+}
+
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 /// Atomically writes `<file_num>.sst.stats` (temp + fsync + rename).
@@ -127,6 +135,7 @@ mod tests {
                 largest_user: Some(b"z".to_vec()),
                 block_entries: vec![2],
                 block_data_bytes: vec![20],
+                block_properties: Vec::new(),
             },
         };
         write_sst_stats(&ds, &stats).unwrap();
@@ -305,5 +314,109 @@ mod tests {
         let _ = db.close();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cp);
+    }
+
+    struct FirstKeyCollector {
+        first: Option<Vec<u8>>,
+    }
+    impl crate::blockprop::BlockPropertyCollectorInstance for FirstKeyCollector {
+        fn observe(&mut self, user_key: &[u8], _kind: crate::keys::Kind, _value: &[u8]) {
+            if self.first.is_none() {
+                self.first = Some(user_key.to_vec());
+            }
+        }
+        fn finish_block(&mut self) -> Vec<u8> {
+            self.first.take().unwrap_or_default()
+        }
+        fn reset(&mut self) {
+            self.first = None;
+        }
+    }
+    struct FirstKeyFactory;
+    impl crate::blockprop::BlockPropertyFactory for FirstKeyFactory {
+        fn name(&self) -> &'static str {
+            "test.first_key"
+        }
+        fn new_collector(&self) -> Box<dyn crate::blockprop::BlockPropertyCollectorInstance> {
+            Box::new(FirstKeyCollector { first: None })
+        }
+    }
+
+    #[test]
+    fn block_properties_roundtrip_and_block_filter_skips_bidirectionally() {
+        let dir = temp_dir("blockprops");
+        let mut opts = crate::Options::for_tests();
+        opts.block_size = 1; // force one entry per data block
+        opts.persist_sst_metadata = true;
+        let db = crate::DB::open(&dir, opts).unwrap();
+        db.register_block_property_factory(std::sync::Arc::new(FirstKeyFactory))
+            .unwrap();
+        db.set(b"a", b"1").unwrap();
+        db.set(b"b", b"2").unwrap();
+        db.set(b"c", b"3").unwrap();
+        db.flush().unwrap();
+        let infos = db.sstables().unwrap();
+        assert_eq!(infos.len(), 1);
+        let side = dir.join(format!("{}.sst.stats", infos[0].file_num));
+        let stats = decode_sst_stats(&fs::read(&side).unwrap()).unwrap();
+        assert_eq!(stats.summary.block_properties.len(), 3);
+        let firsts: Vec<Vec<u8>> = stats
+            .summary
+            .block_properties
+            .iter()
+            .map(|props| props[0].data.clone())
+            .collect();
+        assert_eq!(firsts, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+
+        let filter: crate::blockprop::BlockFilterFn = std::sync::Arc::new(|props| {
+            props
+                .iter()
+                .find(|p| p.name == "test.first_key")
+                .map(|p| p.data != b"b")
+                .unwrap_or(true)
+        });
+        let mut it = db
+            .new_iter(crate::IterOptions {
+                block_filter: Some(filter.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut forward = Vec::new();
+        it.seek_to_first().unwrap();
+        while it.valid() {
+            forward.push(it.key().to_vec());
+            it.next().unwrap();
+        }
+        assert_eq!(forward, vec![b"a".to_vec(), b"c".to_vec()]);
+        let mut reverse = Vec::new();
+        it.seek_to_last().unwrap();
+        while it.valid() {
+            reverse.push(it.key().to_vec());
+            it.prev().unwrap();
+        }
+        assert_eq!(reverse, vec![b"c".to_vec(), b"a".to_vec()]);
+        it.seek_ge(b"b").unwrap();
+        assert_eq!(it.key(), b"c");
+        it.seek_lt(b"c").unwrap();
+        assert_eq!(it.key(), b"a");
+        drop(it);
+
+        // Missing sidecar => no properties => filter must fail open and keep all.
+        fs::remove_file(&side).unwrap();
+        let mut it2 = db
+            .new_iter(crate::IterOptions {
+                block_filter: Some(filter),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut all = Vec::new();
+        it2.seek_to_first().unwrap();
+        while it2.valid() {
+            all.push(it2.key().to_vec());
+            it2.next().unwrap();
+        }
+        assert_eq!(all, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        let _ = db.close();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

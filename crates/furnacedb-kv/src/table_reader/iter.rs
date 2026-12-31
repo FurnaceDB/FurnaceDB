@@ -129,17 +129,38 @@ pub struct BlockIterator {
     block: Option<DecodedBlock>,
     pos: usize,
     valid_flag: bool,
+    block_filter: Option<crate::blockprop::BlockFilterFn>,
+    block_properties: Option<std::sync::Arc<Vec<Vec<crate::sst_stats::SstBlockProperty>>>>,
 }
 
 impl BlockIterator {
-    pub(super) fn new(reader: TableReader) -> Self {
+    pub(super) fn new_with_properties(
+        reader: TableReader,
+        block_filter: Option<crate::blockprop::BlockFilterFn>,
+        block_properties: Option<std::sync::Arc<Vec<Vec<crate::sst_stats::SstBlockProperty>>>>,
+    ) -> Self {
         BlockIterator {
             reader,
             block_idx: 0,
             block: None,
             pos: 0,
             valid_flag: false,
+            block_filter,
+            block_properties,
         }
+    }
+
+    fn block_allowed(&self, idx: usize) -> bool {
+        let Some(filter) = &self.block_filter else {
+            return true;
+        };
+        let props: &[crate::sst_stats::SstBlockProperty] = self
+            .block_properties
+            .as_ref()
+            .and_then(|all| all.get(idx))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        filter(props)
     }
 
     fn clear_block(&mut self) {
@@ -210,6 +231,9 @@ impl BlockIterator {
     pub fn seek_to_first(&mut self) -> Result<()> {
         self.clear_block();
         for bi in 0..self.reader.inner.index.len() {
+            if !self.block_allowed(bi) {
+                continue;
+            }
             self.load_block(bi)?;
             if self.block_len() > 0 {
                 self.pos = 0;
@@ -223,6 +247,9 @@ impl BlockIterator {
     pub fn seek_to_last(&mut self) -> Result<()> {
         self.clear_block();
         for bi in (0..self.reader.inner.index.len()).rev() {
+            if !self.block_allowed(bi) {
+                continue;
+            }
             self.load_block(bi)?;
             if self.block_len() > 0 {
                 self.pos = self.block_len() - 1;
@@ -251,6 +278,9 @@ impl BlockIterator {
             }
         }
         for bi in lo..n {
+            if !self.block_allowed(bi) {
+                continue;
+            }
             self.load_block(bi)?;
             let p = self.lower_bound_in_block(target)?;
             if p < self.block_len() {
@@ -283,14 +313,19 @@ impl BlockIterator {
         if lo >= n {
             return self.seek_to_last();
         }
-        self.load_block(lo)?;
-        let p = self.lower_bound_in_block(target)?;
-        if p > 0 {
-            self.pos = p - 1;
-            self.valid_flag = true;
-            return Ok(());
+        if self.block_allowed(lo) {
+            self.load_block(lo)?;
+            let p = self.lower_bound_in_block(target)?;
+            if p > 0 {
+                self.pos = p - 1;
+                self.valid_flag = true;
+                return Ok(());
+            }
         }
         for bi in (0..lo).rev() {
+            if !self.block_allowed(bi) {
+                continue;
+            }
             self.load_block(bi)?;
             if self.block_len() > 0 {
                 self.pos = self.block_len() - 1;
@@ -312,6 +347,9 @@ impl BlockIterator {
             return Ok(());
         }
         for bi in self.block_idx + 1..self.reader.inner.index.len() {
+            if !self.block_allowed(bi) {
+                continue;
+            }
             self.load_block(bi)?;
             if self.block_len() > 0 {
                 self.pos = 0;
@@ -332,6 +370,9 @@ impl BlockIterator {
             return Ok(());
         }
         for bi in (0..self.block_idx).rev() {
+            if !self.block_allowed(bi) {
+                continue;
+            }
             self.load_block(bi)?;
             if self.block_len() > 0 {
                 self.pos = self.block_len() - 1;

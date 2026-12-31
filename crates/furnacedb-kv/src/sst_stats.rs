@@ -19,8 +19,18 @@ pub const SST_STATS_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 const TAG_FILE_PROPS: u16 = 1;
 const TAG_BLOCK_SUMMARY: u16 = 2;
+const TAG_BLOCK_PROPERTIES: u16 = 3;
+const MAX_BLOCK_PROPERTY_BYTES: usize = 64 * 1024;
+const MAX_BLOCK_PROPERTIES: usize = 64;
 const FILE_PROPS_LEN: usize = 8 + 8 + 4;
 const BLOCK_SUMMARY_ENTRY_LEN: usize = 4 + 8;
+
+/// One opaque per-block property blob produced by a registered collector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SstBlockProperty {
+    pub name: String,
+    pub data: Vec<u8>,
+}
 
 /// Cheap per-table summary collected while building an SST.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,6 +44,8 @@ pub struct SstTableSummary {
     pub block_entries: Vec<u32>,
     /// Sum of `enc_key.len() + stored_value.len()` per data block.
     pub block_data_bytes: Vec<u64>,
+    /// Optional named block properties aligned with blocks (empty vec = none).
+    pub block_properties: Vec<Vec<SstBlockProperty>>,
 }
 
 impl SstTableSummary {
@@ -53,6 +65,21 @@ impl SstTableSummary {
         }
         if self.block_entries.len() != self.num_blocks as usize {
             return Err(Error::Corruption);
+        }
+        if !self.block_properties.is_empty()
+            && self.block_properties.len() != self.num_blocks as usize
+        {
+            return Err(Error::Corruption);
+        }
+        for props in &self.block_properties {
+            if props.len() > MAX_BLOCK_PROPERTIES {
+                return Err(Error::TooLarge);
+            }
+            for p in props {
+                if p.name.is_empty() || p.data.len() > MAX_BLOCK_PROPERTY_BYTES {
+                    return Err(Error::TooLarge);
+                }
+            }
         }
         match (&self.smallest_user, &self.largest_user) {
             (None, None) if self.num_entries == 0 => {}
@@ -129,6 +156,17 @@ pub fn encode_sst_stats(stats: &SstFileStats) -> Result<Vec<u8>> {
             blocks.extend_from_slice(&bytes.to_le_bytes());
         }
         append_section(&mut body, TAG_BLOCK_SUMMARY, &blocks);
+    }
+    if !stats.summary.block_properties.is_empty() {
+        let mut props = Vec::new();
+        for block_props in &stats.summary.block_properties {
+            append_uvarint(&mut props, block_props.len() as u64);
+            for p in block_props {
+                append_bytes(&mut props, p.name.as_bytes());
+                append_bytes(&mut props, &p.data);
+            }
+        }
+        append_section(&mut body, TAG_BLOCK_PROPERTIES, &props);
     }
     if body.len().saturating_add(4) > SST_STATS_MAX_BYTES {
         return Err(Error::TooLarge);
@@ -263,6 +301,39 @@ pub fn decode_sst_stats(data: &[u8]) -> Result<SstFileStats> {
                 }
                 have_blocks = true;
             }
+            TAG_BLOCK_PROPERTIES => {
+                if !summary.block_properties.is_empty() || !have_props {
+                    return Err(Error::Corruption);
+                }
+                let blocks = summary.num_blocks as usize;
+                let mut sp = 0usize;
+                for _ in 0..blocks {
+                    if sp >= section.len() {
+                        return Err(Error::Corruption);
+                    }
+                    let (cnt, used) =
+                        decode_uvarint(&section[sp..]).map_err(|_| Error::Corruption)?;
+                    sp += used;
+                    let cnt = usize::try_from(cnt).map_err(|_| Error::Corruption)?;
+                    if cnt > MAX_BLOCK_PROPERTIES {
+                        return Err(Error::TooLarge);
+                    }
+                    let mut block = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        let name = read_bytes(section, &mut sp)?;
+                        let name = String::from_utf8(name).map_err(|_| Error::Corruption)?;
+                        let data = read_bytes(section, &mut sp)?;
+                        if name.is_empty() || data.len() > MAX_BLOCK_PROPERTY_BYTES {
+                            return Err(Error::TooLarge);
+                        }
+                        block.push(SstBlockProperty { name, data });
+                    }
+                    summary.block_properties.push(block);
+                }
+                if sp != section.len() {
+                    return Err(Error::Corruption);
+                }
+            }
             _ => {
                 // Forward-compatible extension section: length checked above.
             }
@@ -298,6 +369,13 @@ mod tests {
                 largest_user: Some(b"z".to_vec()),
                 block_entries: vec![3, 2],
                 block_data_bytes: vec![60, 39],
+                block_properties: vec![
+                    vec![SstBlockProperty {
+                        name: "test.prop".to_string(),
+                        data: vec![1, 2, 3],
+                    }],
+                    Vec::new(),
+                ],
             },
         }
     }

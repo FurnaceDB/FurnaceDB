@@ -26,6 +26,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::batch::Batch;
+use crate::blockprop::BlockPropertyFactory;
 use crate::errors::{Error, Result};
 use crate::filecache::FileCache;
 use crate::keys::SequenceNum;
@@ -137,6 +138,8 @@ struct DbInner {
 
     // Callbacks queued under the lock and dispatched after releasing it.
     pending_events: Vec<Box<dyn FnOnce() + Send>>,
+
+    property_factories: Vec<Arc<dyn BlockPropertyFactory>>,
 }
 
 /// LSM 存储编排器（线程安全，Clone 廉价）。
