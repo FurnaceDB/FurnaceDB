@@ -15,10 +15,7 @@ mod scan;
 mod table;
 mod vector;
 
-#[allow(unused_imports)]
-pub(crate) use join::{
-    join_bucket_key, plan_join, HashJoinPlan, JoinKeyKind, JoinKeyPair, JoinPlan,
-};
+pub(crate) use join::{eval_join_key, plan_join, HashJoinPlan, JoinKeyKind, JoinPlan};
 pub(crate) use predicates::{expr_may_error, scalar_may_error};
 pub(crate) use scan::{KeyRange, ScanAccess, SingleTableAccess, TableScanPlan};
 pub(crate) use table::IndexUse;

@@ -1,5 +1,6 @@
 mod exec;
 mod frontend;
+mod hash_join;
 mod limits;
 mod pipeline;
 mod review;
