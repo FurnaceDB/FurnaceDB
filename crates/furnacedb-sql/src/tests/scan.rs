@@ -56,7 +56,7 @@ fn pk_range_plan_matches_legacy_results() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT * FROM t WHERE id >= 3 AND id < 6;",
-        &["PkRangeScan ON t"],
+        &["PkRangeScan ON t [id >= 3 AND id < 6]"],
     );
     for (q, want) in [
         (
@@ -221,7 +221,7 @@ fn secondary_index_range_plan_and_order() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM t WHERE a = 1 AND b >= 5;",
-        &["IndexRangeScan ix_ab ON t"],
+        &["IndexRangeScan ix_ab ON t [a = 1 AND b >= 5]"],
     );
     expect_query(
         &mut s,
@@ -243,7 +243,7 @@ fn secondary_index_range_plan_and_order() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM t WHERE b >= 5 AND b < 8;",
-        &["IndexRangeScan ix_b ON t"],
+        &["IndexRangeScan ix_b ON t [b >= 5 AND b < 8]"],
     );
     expect_query(
         &mut s,

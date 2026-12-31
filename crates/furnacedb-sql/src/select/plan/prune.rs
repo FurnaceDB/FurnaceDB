@@ -120,4 +120,40 @@ impl SQL {
             },
         ))
     }
+
+    /// Formats the EXPLAIN skip-index line for an eligible scan, or `None`
+    /// when pruning is disabled/ineligible/no index applies.
+    pub(crate) fn skip_index_plan_line(
+        &self,
+        schema: &TableSchema,
+        alias: &str,
+        plan: Option<&TableScanPlan>,
+        has_index_or_vector: bool,
+        where_clause: Option<&Expr>,
+    ) -> Option<String> {
+        if !self.skip_index_enabled() || has_index_or_vector {
+            return None;
+        }
+        let where_clause = where_clause?;
+        let eligible = matches!(
+            plan.map(|p| &p.access),
+            None | Some(ScanAccess::PkRanges(_))
+        );
+        if !eligible {
+            return None;
+        }
+        let config = self.skip_config_snapshot();
+        if config.defs_for(&schema.name).is_empty() {
+            return None;
+        }
+        let names = colstats::matching_skip_index_names(schema, alias, where_clause, &config);
+        if names.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "SkipIndex {} [{}]",
+            names.join(", "),
+            super::query::render_expr(where_clause)
+        ))
+    }
 }

@@ -77,7 +77,7 @@ impl SQL {
     pub(super) fn try_exec_select_stream(&mut self, sel: &Select) -> Result<Option<ResultSet>> {
         // Active limits/cancel/timeout need pipeline checkpoints; leave the
         // fast stream path for unguarded queries (it still polls cancel).
-        if !self.guards_unlimited() {
+        if !self.guards_unlimited() || self.force_pipeline() {
             return Ok(None);
         }
         if sel.from.len() != 1 {

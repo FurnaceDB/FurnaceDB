@@ -21,4 +21,4 @@ pub(crate) use config::{
     encode_skip_def, kind_supports, load_skip_config, register_factory, skip_def_key,
     skip_table_prefix, valid_ident, SkipConfig, SkipDef,
 };
-pub(crate) use prune::build_block_filter;
+pub(crate) use prune::{build_block_filter, matching_skip_index_names};

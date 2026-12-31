@@ -1075,7 +1075,12 @@ fn vector_index_ddl_validation() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;",
-        &["Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)"],
+        &[
+            "Limit [limit=2 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[0,0]')]",
+            "    Project [id]",
+            "      Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)",
+        ],
     );
 }
 
@@ -1233,17 +1238,33 @@ fn vector_planner_fallbacks_stay_correct() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY cosine_distance(emb, '[1,0]') LIMIT 1;",
-        &["Vector IVF iv ON docs (emb, metric cosine, nprobe 2/2)"],
+        &[
+            "Limit [limit=1 offset=0]",
+            "  Sort [keys=cosine_distance(emb, '[1,0]')]",
+            "    Project [id]",
+            "      Vector IVF iv ON docs (emb, metric cosine, nprobe 2/2)",
+        ],
     );
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[1,0]') LIMIT 1;",
-        &["Seq Scan on docs"],
+        &[
+            "Limit [limit=1 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[1,0]')]",
+            "    Project [id]",
+            "      Seq Scan on docs",
+        ],
     );
     expect_query(
         &mut s,
         "EXPLAIN SELECT DISTINCT id FROM docs ORDER BY l2_distance(emb, '[1,0]') LIMIT 1;",
-        &["Seq Scan on docs"],
+        &[
+            "Limit [limit=1 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[1,0]')]",
+            "    Distinct",
+            "      Project [id]",
+            "        Seq Scan on docs",
+        ],
     );
     expect_query(
         &mut s,
@@ -1325,7 +1346,12 @@ fn vector_drop_index_and_drop_table_clean_postings() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 1;",
-        &["Seq Scan on docs"],
+        &[
+            "Limit [limit=1 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[0,0]')]",
+            "    Project [id]",
+            "      Seq Scan on docs",
+        ],
     );
     expect_query(
         &mut s,
@@ -1478,7 +1504,12 @@ fn vector_quantize_sq8_end_to_end() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;",
-        &["Vector IVF ivq ON docs (emb, metric l2, nprobe 2/2, quant sq8)"],
+        &[
+            "Limit [limit=2 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[0,0]')]",
+            "    Project [id]",
+            "      Vector IVF ivq ON docs (emb, metric l2, nprobe 2/2, quant sq8)",
+        ],
     );
     expect_query(
         &mut s,
@@ -1510,22 +1541,29 @@ fn explain_analyze_reports_actuals() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;",
-        &["Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)"],
+        &[
+            "Limit [limit=2 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[0,0]')]",
+            "    Project [id]",
+            "      Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)",
+        ],
     );
     let rs = s
         .query("EXPLAIN ANALYZE SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 2;")
         .expect("EXPLAIN ANALYZE");
-    assert_eq!(rs.rows.len(), 3);
+    assert!(rs.rows.len() > 5);
     let mut plan = String::new();
     let mut exec_line = String::new();
     let mut vec_line = String::new();
+    let mut scan_line = String::new();
+    let mut operator_lines = Vec::new();
     for row in &rs.rows {
         let text = match &row[0] {
             Value::Text(b) => String::from_utf8_lossy(b).into_owned(),
             other => panic!("unexpected explain cell {other:?}"),
         };
-        if text.starts_with("Vector IVF") {
-            plan = text.clone();
+        if text.trim_start().starts_with("Vector IVF") {
+            plan = text.trim_start().to_string();
         }
         if text.starts_with("Execution: ") {
             exec_line = text.clone();
@@ -1533,8 +1571,33 @@ fn explain_analyze_reports_actuals() {
         if text.starts_with("Vector: ") {
             vec_line = text.clone();
         }
+        if text.starts_with("Scan: ") {
+            scan_line = text.clone();
+        }
+        if text.starts_with("Operator ") {
+            operator_lines.push(text.clone());
+        }
     }
     assert!(!plan.is_empty(), "missing Vector IVF plan line");
+    assert!(
+        operator_lines
+            .iter()
+            .any(|l| l.starts_with("Operator Limit:")),
+        "missing Limit operator profile: {operator_lines:?}"
+    );
+    assert!(
+        operator_lines
+            .iter()
+            .any(|l| l.starts_with("Operator Scan docs:")),
+        "missing Scan operator profile: {operator_lines:?}"
+    );
+    assert!(
+        scan_line.starts_with("Scan: rows_read="),
+        "scan line = {scan_line:?}"
+    );
+    let profile = s.last_profile().expect("profile after analyze");
+    assert_eq!(operator_lines.len(), profile.operators.len());
+    assert!(scan_line.contains(&format!("blocks_checked={}", profile.blocks_checked)));
     let prefix = "Execution: 2 rows in ";
     assert!(
         exec_line.starts_with(prefix),
@@ -1615,7 +1678,12 @@ fn vector_index_matches_exact_path_with_nulls_present() {
     expect_query(
         &mut s,
         "EXPLAIN SELECT id FROM docs ORDER BY l2_distance(emb, '[0,0]') LIMIT 1;",
-        &["Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)"],
+        &[
+            "Limit [limit=1 offset=0]",
+            "  Sort [keys=l2_distance(emb, '[0,0]')]",
+            "    Project [id]",
+            "      Vector IVF iv ON docs (emb, metric l2, nprobe 2/2)",
+        ],
     );
     expect_exec(&mut s, "UPDATE docs SET emb = '[0.5, 0]' WHERE id = 2;", 1);
     expect_query(

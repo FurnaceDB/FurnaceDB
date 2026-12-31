@@ -358,6 +358,39 @@ fn stat_matches_def(stat: &ColStat, col_type: ColType, kind: SkipIndexKind) -> b
     )
 }
 
+fn def_matches_schema(schema: &TableSchema, def: &SkipDef) -> bool {
+    if !kind_supports(def.kind, def.col_type) {
+        return false;
+    }
+    let Some(ci) = schema.col_index(&def.column) else {
+        return false;
+    };
+    ci as u32 == def.ordinal && schema.cols[ci].ctype == def.col_type
+}
+
+/// Lists configured skip-index names that contribute a safe pruning predicate
+/// for `where_clause` on `schema` (used only for EXPLAIN rendering).
+pub(crate) fn matching_skip_index_names(
+    schema: &TableSchema,
+    alias: &str,
+    where_clause: &Expr,
+    config: &SkipConfig,
+) -> Vec<String> {
+    if expr_may_error(schema, alias, where_clause) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for def in config.defs_for(&schema.name) {
+        if !def_matches_schema(schema, def) {
+            continue;
+        }
+        if !build_predicates(alias, where_clause, def).is_empty() {
+            names.push(def.name.clone());
+        }
+    }
+    names
+}
+
 /// Builds a conservative block filter for one table scan, or `None` when no
 /// configured skip index / safe predicate applies (zero query overhead).
 pub(crate) fn build_block_filter(
@@ -377,15 +410,9 @@ pub(crate) fn build_block_filter(
     }
     let mut compiled: Vec<(u32, ColType, SkipIndexKind, u8, Vec<ColPred>)> = Vec::new();
     for def in defs {
-        if !kind_supports(def.kind, def.col_type) {
-            continue;
-        }
         // Stale definitions from another session / recreated table are
         // ignored unless they still match the current schema column exactly.
-        let Some(ci) = schema.col_index(&def.column) else {
-            continue;
-        };
-        if ci as u32 != def.ordinal || schema.cols[ci].ctype != def.col_type {
+        if !def_matches_schema(schema, def) {
             continue;
         }
         let preds = build_predicates(alias, where_clause, def);

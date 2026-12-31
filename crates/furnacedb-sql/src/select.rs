@@ -30,8 +30,8 @@ mod views;
 use model::BoundTable;
 pub(crate) use model::WorkRow;
 pub(crate) use plan::{
-    conjuncts, expr_may_error, BlockPruneStats, IndexUse, RowVerifier, ScanAccess, TableScanPlan,
-    VectorUse, VerifyOutcome,
+    conjuncts, expr_may_error, scan_access_line, BlockPruneStats, IndexUse, QueryPlan, RowVerifier,
+    ScanAccess, TableScanPlan, VectorUse, VerifyOutcome,
 };
 
 /// Whether `name` is a reserved system-view identifier.
