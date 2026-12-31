@@ -8,8 +8,8 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::compaction::{
-    build_chunk_files, chunk_bounds, gc_group_no_snaps, gc_group_with_snap, BuiltFile, Entry,
-    FileRoller,
+    build_chunk_files_with_properties, chunk_bounds, gc_group_no_snaps, gc_group_with_snap,
+    BuiltFile, Entry, FileRoller,
 };
 use crate::errors::{Error, Result};
 use crate::events::CompactionInfo;
@@ -318,7 +318,12 @@ impl DbInner {
             return Ok(0);
         }
         let opts = build_opts(&self.opts);
-        let built = build_chunk_files(opts, owned, kept)?;
+        let built = build_chunk_files_with_properties(
+            opts,
+            self.property_factories_snapshot(),
+            owned,
+            kept,
+        )?;
         self.publish_built_files_locked(target, &built)
     }
 
@@ -358,12 +363,16 @@ impl DbInner {
             return Ok(0);
         }
         let opts = build_opts(&self.opts);
+        let factories = self.property_factories_snapshot();
         let results: Vec<Result<Vec<BuiltFile>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunks
                 .iter()
                 .map(|chunk| {
                     let chunk = chunk.clone();
-                    scope.spawn(move || build_chunk_files(opts, owned, &chunk))
+                    let factories = factories.clone();
+                    scope.spawn(move || {
+                        build_chunk_files_with_properties(opts, factories, owned, &chunk)
+                    })
                 })
                 .collect();
             handles
@@ -402,6 +411,7 @@ impl DbInner {
     ) -> Result<bool> {
         let dirname = self.dirname.clone();
         let opts = self.opts.clone();
+        let property_factories = self.property_factories_snapshot();
         let shared_next = Rc::new(Cell::new(self.next_file));
         let shared_pending: Rc<RefCell<Vec<FileMeta>>> = Rc::new(RefCell::new(Vec::new()));
         let mut input_nums: Vec<u64> = Vec::new();
@@ -452,7 +462,11 @@ impl DbInner {
                     pending_c.borrow_mut().push(fm);
                     Ok(())
                 };
-                let mut roller = FileRoller::new(build_opts, emit_file);
+                let mut roller = FileRoller::new_with_properties(
+                    build_opts,
+                    property_factories.clone(),
+                    emit_file,
+                );
                 let mut emit = |enc: &[u8], val: &[u8]| -> Result<()> { roller.add(enc, val) };
                 let scan = scan_compaction_survivors(
                     &self.version,

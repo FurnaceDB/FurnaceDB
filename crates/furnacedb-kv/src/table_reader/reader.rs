@@ -441,6 +441,15 @@ impl TableReader {
 
     /// Create a lazily decoded block-at-a-time cursor (initial invalid).
     pub fn block_iterator(&self) -> BlockIterator {
-        BlockIterator::new(self.clone())
+        BlockIterator::new_with_properties(self.clone(), None, None)
+    }
+
+    /// Block iterator with optional persisted block properties and skip filter.
+    pub fn block_iterator_with_properties(
+        &self,
+        filter: Option<crate::blockprop::BlockFilterFn>,
+        properties: Option<std::sync::Arc<Vec<Vec<crate::sst_stats::SstBlockProperty>>>>,
+    ) -> BlockIterator {
+        BlockIterator::new_with_properties(self.clone(), filter, properties)
     }
 }

@@ -3,6 +3,7 @@
 //! 对应 Zig: `src/kv/merge_iter.zig`；对应 Go: `kv/merge_iter.go`。
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::errors::{Error, Result};
 use crate::keys::{compare_encoded_strict, compare_user, decode_internal_parts};
@@ -53,7 +54,19 @@ impl MergeIter {
 
     /// Add an SST source (takes ownership; `Arc<TableReader>` accepted).
     pub fn add_table_reader<R: Into<TableReader>>(&mut self, reader: R) {
-        self.sources.push(MergeSource::table(reader.into()));
+        self.sources
+            .push(MergeSource::table(reader.into(), None, None));
+    }
+
+    /// Add an SST source with optional block filter and per-block properties.
+    pub fn add_table_reader_with_properties(
+        &mut self,
+        reader: TableReader,
+        block_filter: Option<crate::blockprop::BlockFilterFn>,
+        properties: Option<Arc<Vec<Vec<crate::sst_stats::SstBlockProperty>>>>,
+    ) {
+        self.sources
+            .push(MergeSource::table(reader, block_filter, properties));
     }
 
     fn less_source(&self, a: usize, b: usize) -> Result<bool> {

@@ -49,11 +49,12 @@ impl DbInner {
                 continue;
             }
             let file_num = self.alloc_file_num();
-            let mut builder = TableBuilder::with_level(
+            let mut builder = TableBuilder::with_level_properties(
                 self.opts.block_size,
                 self.opts.compression,
                 self.opts.zstd_level,
-            );
+                self.property_factories_snapshot(),
+            )?;
             let mut smallest: Option<Vec<u8>> = None;
             let mut largest: Option<Vec<u8>> = None;
             let mut sseq = MAX_SEQUENCE_NUM;

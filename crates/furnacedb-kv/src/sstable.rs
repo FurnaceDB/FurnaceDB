@@ -5,10 +5,13 @@
 //! Output is byte-compatible with the Zig reference builder (verified against
 //! `testdata/zigvec/sst_{none,snappy,lz4}.bin`).
 
+use std::sync::Arc;
+
+use crate::blockprop::{BlockPropertyCollectorInstance, BlockPropertyFactory};
 use crate::compression::{compress_level, decompress, Compression};
 use crate::errors::{Error, Result};
 use crate::keys::{compare_encoded_strict, decode_internal_parts};
-use crate::sst_stats::SstTableSummary;
+use crate::sst_stats::{SstBlockProperty, SstTableSummary};
 use crate::util::{append_uvarint, crc32c, decode_uvarint, get_u32_le, mask_crc, wyhash_with_seed};
 
 /// Default target block size.
@@ -78,6 +81,9 @@ pub struct TableBuilder {
     block_bytes: u64,
     block_entries_meta: Vec<u32>,
     block_data_bytes_meta: Vec<u64>,
+    property_names: Vec<String>,
+    property_collectors: Vec<Box<dyn BlockPropertyCollectorInstance>>,
+    block_properties_meta: Vec<Vec<SstBlockProperty>>,
     finished: bool,
 }
 
@@ -126,8 +132,33 @@ impl TableBuilder {
             block_bytes: 0,
             block_entries_meta: Vec::new(),
             block_data_bytes_meta: Vec::new(),
+            property_names: Vec::new(),
+            property_collectors: Vec::new(),
+            block_properties_meta: Vec::new(),
             finished: false,
         }
+    }
+
+    /// Create a builder with registered persistent block-property collectors.
+    pub fn with_level_properties(
+        block_size: usize,
+        comp: Compression,
+        zstd_level: i32,
+        factories: Arc<[Arc<dyn BlockPropertyFactory>]>,
+    ) -> Result<TableBuilder> {
+        let mut b = Self::with_level(block_size, comp, zstd_level);
+        if factories.len() > 32 {
+            return Err(Error::TooLarge);
+        }
+        for f in factories.iter() {
+            let name = f.name();
+            if name.is_empty() || name.len() > 128 || b.property_names.iter().any(|n| n == name) {
+                return Err(Error::InvalidOptions);
+            }
+            b.property_names.push(name.to_string());
+            b.property_collectors.push(f.new_collector());
+        }
+        Ok(b)
     }
 
     fn filter_add(&mut self, user_key: &[u8]) {
@@ -168,7 +199,7 @@ impl TableBuilder {
         if self.finished {
             return Err(Error::Corruption);
         }
-        let (user_key, _, _) = decode_internal_parts(enc_key)?;
+        let (user_key, _, kind) = decode_internal_parts(enc_key)?;
         if let Some(last) = &self.last_added {
             if compare_encoded_strict(last, enc_key)?.is_gt() {
                 return Err(Error::InvalidOrder);
@@ -180,6 +211,9 @@ impl TableBuilder {
         self.largest = Some(enc_key.to_vec());
         self.last_added = Some(enc_key.to_vec());
         self.block_last = Some(enc_key.to_vec());
+        for c in &mut self.property_collectors {
+            c.observe(user_key, kind, value);
+        }
         let entry_bytes = (enc_key.len() + value.len()) as u64;
         self.encode_entry(enc_key, value);
         self.filter_add(user_key);
@@ -199,6 +233,22 @@ impl TableBuilder {
         self.block_entries_meta.push(self.block_entries as u32);
         self.block_data_bytes_meta.push(self.block_bytes);
         self.block_bytes = 0;
+        let mut props = Vec::new();
+        for (name, collector) in self
+            .property_names
+            .iter()
+            .zip(self.property_collectors.iter_mut())
+        {
+            let data = collector.finish_block();
+            collector.reset();
+            if !data.is_empty() && data.len() <= 64 * 1024 {
+                props.push(SstBlockProperty {
+                    name: name.clone(),
+                    data,
+                });
+            }
+        }
+        self.block_properties_meta.push(props);
         for r in &self.restarts {
             self.block_buf.extend_from_slice(&r.to_le_bytes());
         }
@@ -288,7 +338,9 @@ impl TableBuilder {
             None => None,
         };
         // Keep block metadata aligned with the SST index.
-        if self.block_entries_meta.len() != self.index_keys.len() {
+        if self.block_entries_meta.len() != self.index_keys.len()
+            || self.block_properties_meta.len() != self.index_keys.len()
+        {
             return Err(Error::Corruption);
         }
         let summary = SstTableSummary {
@@ -299,6 +351,7 @@ impl TableBuilder {
             largest_user,
             block_entries: std::mem::take(&mut self.block_entries_meta),
             block_data_bytes: std::mem::take(&mut self.block_data_bytes_meta),
+            block_properties: std::mem::take(&mut self.block_properties_meta),
         };
         Ok(BuiltTable {
             bytes: std::mem::take(&mut self.file),

@@ -1,5 +1,7 @@
 //! LazyIterator construction, sources, accessors and cloning.
 
+use std::sync::Arc;
+
 use super::*;
 
 impl LazyIterator {
@@ -18,6 +20,7 @@ impl LazyIterator {
             resolver,
             merger,
             table_filter: opts.table_filter,
+            block_filter: opts.block_filter,
             snapshot: opts.snapshot,
             lower: opts.lower,
             upper: opts.upper,
@@ -43,6 +46,20 @@ impl LazyIterator {
     /// Add an SST source (takes ownership; `Arc<TableReader>` accepted).
     pub fn add_table_reader<R: Into<TableReader>>(&mut self, reader: R) {
         self.merge.add_table_reader(reader);
+    }
+
+    /// Add an SST source with per-block properties and an optional block
+    /// filter (used for persisted block-property pruning).
+    pub fn add_table_reader_with_properties<R: Into<TableReader>>(
+        &mut self,
+        reader: R,
+        properties: Option<Arc<Vec<Vec<crate::sst_stats::SstBlockProperty>>>>,
+    ) {
+        self.merge.add_table_reader_with_properties(
+            reader.into(),
+            self.block_filter.clone(),
+            properties,
+        );
     }
 
     /// First deferred error (I/O, bad block, bad blob), if any.
@@ -74,6 +91,7 @@ impl LazyIterator {
             upper: self.upper.clone(),
             prefix: self.prefix.clone(),
             table_filter: self.table_filter.clone(),
+            block_filter: self.block_filter.clone(),
         };
         let mut out = LazyIterator::new(out_opts, self.resolver.clone());
         out.merge = self.merge.try_clone()?;

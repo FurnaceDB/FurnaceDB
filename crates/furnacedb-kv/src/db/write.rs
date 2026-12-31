@@ -120,6 +120,7 @@ impl DbInner {
             upper: Some(end.to_vec()),
             prefix: None,
             table_filter: None,
+            block_filter: None,
             snapshot: Some(snapshot),
             merger: None,
         };

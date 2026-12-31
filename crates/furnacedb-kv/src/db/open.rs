@@ -137,6 +137,7 @@ impl DB {
             replayed_wals: Vec::new(),
             replay_mem_log: 0,
             pending_events: Vec::new(),
+            property_factories: Vec::new(),
         };
         if let Some(existing) = existing {
             inner.version = existing.version;
