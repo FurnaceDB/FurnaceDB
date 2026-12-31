@@ -15,6 +15,6 @@ mod table;
 mod vector;
 
 pub(crate) use predicates::{expr_may_error, scalar_may_error};
-pub(crate) use scan::{ScanAccess, TableScanPlan};
+pub(crate) use scan::{KeyRange, ScanAccess, SingleTableAccess, TableScanPlan};
 pub(crate) use table::IndexUse;
 pub(crate) use vector::VectorUse;

@@ -34,17 +34,22 @@ mod aggregate;
 mod explain;
 mod lock;
 mod model;
+mod pipeline;
 mod plan;
 mod project;
 mod stream;
 mod views;
 
 use model::BoundTable;
+pub(crate) use model::WorkRow;
 pub(crate) use plan::{IndexUse, ScanAccess, TableScanPlan, VectorUse};
 
 impl SQL {
     pub(crate) fn exec_select(&mut self, sel: &Select) -> Result<ResultSet> {
         if let Some(rs) = self.try_exec_select_stream(sel)? {
+            return Ok(rs);
+        }
+        if let Some(rs) = self.try_exec_select_pipeline(sel)? {
             return Ok(rs);
         }
         let mut tables: Vec<BoundTable> = Vec::with_capacity(sel.from.len());
