@@ -17,6 +17,7 @@ mod schema;
 
 pub(crate) use codec::read_uvarint;
 pub use codec::{decode_value, encode_index_cols, encode_ordered, encode_pk, encode_value};
+pub(crate) use keys::prefix_successor;
 pub use keys::{
     build_index_entry, catalog_key, index_col_vals, index_entry_key, index_has_entry, index_prefix,
     index_row_prefix, row_key, row_prefix, BuiltEntry,

@@ -1,12 +1,16 @@
-//! Read path: overlay materialization, point reads and prefix scans.
-
-use std::collections::HashMap;
+//! Read path: overlay materialization, point reads and bounded scans.
+//!
+//! [`scan`] owns the lazy snapshot+mirror merge iterator; this file keeps
+//! point reads, visibility materialization and the `scan_prefix` facade.
 
 use furnacedb_kv as kv;
 
 use crate::error::{Error, Result};
 
 use super::{Kv, MirrorOp, Txn};
+
+mod scan;
+pub use scan::{ScanBounds, TxnScanIter};
 
 impl Txn {
     /// Materialize one mirror entry into its visible value, or `None` when the
@@ -15,7 +19,11 @@ impl Txn {
     /// 对应 Go: `Txn.materialize`. `snap_base` is `None` when the snapshot has
     /// no visible value for the key. `merges` are assembled newest-first; the
     /// default merger renders oldest-first after the base.
-    fn materialize(&self, snap_base: Option<&[u8]>, m: &MirrorOp) -> Result<Option<Vec<u8>>> {
+    pub(super) fn materialize(
+        &self,
+        snap_base: Option<&[u8]>,
+        m: &MirrorOp,
+    ) -> Result<Option<Vec<u8>>> {
         if m.deleted {
             return Ok(None);
         }
@@ -79,52 +87,14 @@ impl Txn {
     ///
     /// 对应 Go: `Txn.ScanPrefix`.
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Kv>> {
-        self.check_active()?;
-        let mut rows: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-        let opts = kv::IterOptions {
+        let bounds = ScanBounds {
             prefix: if prefix.is_empty() {
                 None
             } else {
                 Some(prefix.to_vec())
             },
-            // Some(0) is meaningful: an empty snapshot must see nothing.
-            snapshot: Some(self.begin_seq),
-            ..kv::IterOptions::default()
+            ..ScanBounds::default()
         };
-        let mut it = self.db.new_iter(opts)?;
-        it.seek_to_first()?;
-        while it.valid() {
-            rows.insert(it.key().to_vec(), it.value().to_vec());
-            it.next()?;
-        }
-        if let Some(err) = it.err().cloned() {
-            return Err(Error::from(err));
-        }
-        drop(it);
-
-        for (key, m) in &self.mirror {
-            if !prefix.is_empty() && !key.starts_with(prefix) {
-                continue;
-            }
-            let built = {
-                let snap_base = rows.get(key).map(Vec::as_slice);
-                self.materialize(snap_base, m)?
-            };
-            match built {
-                Some(value) => {
-                    rows.insert(key.clone(), value);
-                }
-                None => {
-                    rows.remove(key);
-                }
-            }
-        }
-
-        let mut out: Vec<Kv> = rows
-            .into_iter()
-            .map(|(key, value)| Kv { key, value })
-            .collect();
-        out.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(out)
+        self.scan_bounds(&bounds)
     }
 }

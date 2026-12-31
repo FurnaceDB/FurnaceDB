@@ -39,7 +39,7 @@ mod project;
 mod views;
 
 use model::BoundTable;
-pub(crate) use plan::{IndexUse, VectorUse};
+pub(crate) use plan::{IndexUse, ScanAccess, TableScanPlan, VectorUse};
 
 impl SQL {
     pub(crate) fn exec_select(&mut self, sel: &Select) -> Result<ResultSet> {
@@ -100,12 +100,18 @@ impl SQL {
             return Ok(());
         }
         let schema = self.load_schema(&tr.table)?;
-        let mut use_idx: Option<IndexUse> = None;
+        let mut scan_plan: Option<TableScanPlan> = None;
         if let Some(wc) = where_clause {
-            use_idx = self.plan_table_use(&schema, &new_alias, Some(wc))?;
+            scan_plan = self.plan_table_scan(&schema, &new_alias, Some(wc))?;
+        }
+        let mut use_idx: Option<IndexUse> = None;
+        if scan_plan.is_none() {
+            if let Some(wc) = where_clause {
+                use_idx = self.plan_table_use(&schema, &new_alias, Some(wc))?;
+            }
         }
         let mut vuse: Option<VectorUse> = None;
-        if use_idx.is_none() {
+        if scan_plan.is_none() && use_idx.is_none() {
             if let Some(vs) = vsel {
                 vuse = self.plan_vector_use(&schema, &new_alias, vs)?;
             }
@@ -117,7 +123,12 @@ impl SQL {
             }
             _ => None,
         };
-        let mut rows = self.scan_table(&schema, use_idx.as_ref(), vuse.as_ref())?;
+        let mut rows = self.scan_table_with_plan(
+            &schema,
+            scan_plan.as_ref(),
+            use_idx.as_ref(),
+            vuse.as_ref(),
+        )?;
         for row in rows.iter_mut() {
             for b in row.bindings.iter_mut() {
                 b.table = new_alias.clone();

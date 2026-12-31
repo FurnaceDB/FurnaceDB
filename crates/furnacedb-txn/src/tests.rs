@@ -133,6 +133,48 @@ fn txn_scan_overlay() {
 }
 
 #[test]
+fn txn_scan_bounds_merge_and_snapshot_pins() {
+    let db = open_test_db();
+    db.set(b"a", b"1").unwrap();
+    db.set(b"b", b"2").unwrap();
+    db.set(b"c", b"3").unwrap();
+    db.set(b"d", b"4").unwrap();
+    let mut tx = Txn::begin(&db).unwrap();
+    tx.set(b"b", b"20").unwrap();
+    tx.delete(b"c").unwrap();
+    tx.set(b"e", b"5").unwrap();
+
+    let bounds = ScanBounds {
+        lower: Some(b"b".to_vec()),
+        upper: Some(b"f".to_vec()),
+        prefix: None,
+    };
+    let rows = tx.scan_bounds(&bounds).unwrap();
+    assert_eq!(
+        rows,
+        vec![row(b"b", b"20"), row(b"d", b"4"), row(b"e", b"5")]
+    );
+    let pref = tx.scan_bounds(&ScanBounds::prefix(b"c")).unwrap();
+    assert!(pref.is_empty(), "deleted key must stay hidden");
+
+    // The owned iterator pins begin_seq independently of the transaction.
+    let mut iter = tx.scan_bounds_iter(&bounds).unwrap();
+    assert_eq!(db.get_metrics().pinned_snapshots, 2);
+    drop(tx);
+    assert_eq!(db.get_metrics().pinned_snapshots, 1);
+    let mut got = Vec::new();
+    for item in iter.by_ref() {
+        got.push(item.unwrap());
+    }
+    assert_eq!(
+        got,
+        vec![row(b"b", b"20"), row(b"d", b"4"), row(b"e", b"5")]
+    );
+    drop(iter);
+    assert_eq!(db.get_metrics().pinned_snapshots, 0);
+}
+
+#[test]
 fn txn_merge_folds_over_snapshot_base() {
     let db = open_test_db();
     db.set(b"k", b"base").unwrap();
