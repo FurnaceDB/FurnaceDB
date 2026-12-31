@@ -6,4 +6,5 @@ mod pipeline;
 mod review;
 mod scan;
 mod security;
+mod skip_index;
 mod support;

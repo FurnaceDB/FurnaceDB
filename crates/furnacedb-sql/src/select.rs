@@ -42,7 +42,7 @@ mod views;
 
 use model::BoundTable;
 pub(crate) use model::WorkRow;
-pub(crate) use plan::{IndexUse, ScanAccess, TableScanPlan, VectorUse};
+pub(crate) use plan::{conjuncts, expr_may_error, IndexUse, ScanAccess, TableScanPlan, VectorUse};
 
 impl SQL {
     pub(crate) fn exec_select(&mut self, sel: &Select) -> Result<ResultSet> {

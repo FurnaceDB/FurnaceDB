@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 
+use crate::colstats::{self, SkipDef};
 use crate::error::{Error, Result};
-use crate::parse::{ColType, CreateIndex, CreateTable, CreateVectorIndex, Literal};
+use crate::parse::{
+    ColType, CreateIndex, CreateSkipIndex, CreateTable, CreateVectorIndex, DropSkipIndex, Literal,
+};
 use crate::value::{
     build_index_entry, catalog_key, encode_schema, index_row_prefix, row_prefix,
     value_from_literal, BuiltEntry, ColSchema, IndexDef, TableSchema, Value, VectorDef, INDEX_PFX,
@@ -108,6 +111,12 @@ impl SQL {
         let mut sk = Sink::new();
         let ck = catalog_key(name);
         sk.delete(&ck);
+        // Skip-index definitions live in their own keyspace; drop them with
+        // the table so no orphan definitions survive a later same-name table.
+        let spfx = colstats::skip_table_prefix(name);
+        for srow in self.s_scan(&spfx)? {
+            sk.delete(&srow.key);
+        }
         let pfx = row_prefix(name);
         let rows = self.s_scan(&pfx)?;
         let mut n: u64 = 0;
@@ -390,6 +399,66 @@ impl SQL {
             let ckc = vec_glue::centroids_key(&tname, name);
             sk.delete(&ckc);
         }
+        sk.apply(self)?;
+        Ok(0)
+    }
+
+    pub(super) fn exec_create_skip_index(&mut self, ci: &CreateSkipIndex) -> Result<u64> {
+        if !colstats::valid_ident(&ci.name) {
+            return Err(Error::BadIndexName);
+        }
+        let schema = self.load_schema(&ci.table)?;
+        let key = colstats::skip_def_key(&ci.table, &ci.name);
+        if self.s_get(&key)?.is_some() {
+            if ci.if_not_exists {
+                return Ok(0);
+            }
+            return Err(Error::IndexExists);
+        }
+        let Some(ti) = schema.col_index(&ci.column) else {
+            return Err(Error::NoSuchColumn);
+        };
+        let col_type = schema.cols[ti].ctype;
+        if !colstats::kind_supports(ci.kind, col_type) {
+            return Err(Error::TypeMismatch);
+        }
+        self.lock_ddl_table(&ci.table)?;
+        self.fence_table_rows(&ci.table)?;
+        if self.s_get(&key)?.is_some() {
+            if ci.if_not_exists {
+                return Ok(0);
+            }
+            return Err(Error::IndexExists);
+        }
+        let def = SkipDef {
+            name: ci.name.clone(),
+            table: ci.table.clone(),
+            column: ci.column.clone(),
+            ordinal: u32::try_from(ti).map_err(|_| Error::InternalError)?,
+            col_type,
+            kind: ci.kind,
+        };
+        let enc = colstats::encode_skip_def(&def)?;
+        let mut sk = Sink::new();
+        sk.set(&key, &enc);
+        sk.apply(self)?;
+        Ok(0)
+    }
+
+    pub(super) fn exec_drop_skip_index(&mut self, di: &DropSkipIndex) -> Result<u64> {
+        let key = colstats::skip_def_key(&di.table, &di.name);
+        if self.s_get(&key)?.is_none() {
+            if di.if_exists {
+                return Ok(0);
+            }
+            return Err(Error::NoSuchIndex);
+        }
+        // Metadata-only change: track the table schema for commit validation,
+        // but do not fence row data (existing sidecars/rows are untouched).
+        self.load_schema(&di.table)?;
+        self.lock_ddl_table(&di.table)?;
+        let mut sk = Sink::new();
+        sk.delete(&key);
         sk.apply(self)?;
         Ok(0)
     }

@@ -26,6 +26,9 @@
 
 #![forbid(unsafe_code)]
 
+// Block-pruning entry points are wired into scan planning in PR-49C.
+#[allow(dead_code)]
+mod colstats;
 mod error;
 mod eval;
 mod exec;
@@ -48,9 +51,10 @@ pub use furnacedb_vec::{Metric, Quant};
 pub use lex::{ascii_equal_fold, decode_blob, lex, unescape_text, Token, TokenKind};
 pub use parse::{
     parse, parse_one, AggExpr, AggFunc, BinOp, ColDef, ColType, ColumnRef, CreateIndex,
-    CreateTable, CreateVectorIndex, Delete, DropIndex, DropTable, Explain, Expr, FuncCall, Insert,
-    Join, Literal, LockTable, OrderItem, Parsed, Reindex, Select, SelectItem, SelectLock,
-    SelectLockStrength, SelectLockWait, SetClause, Stmt, TableLockMode, TableRef, UnOp, Update,
+    CreateSkipIndex, CreateTable, CreateVectorIndex, Delete, DropIndex, DropSkipIndex, DropTable,
+    Explain, Expr, FuncCall, Insert, Join, Literal, LockTable, OrderItem, Parsed, Reindex, Select,
+    SelectItem, SelectLock, SelectLockStrength, SelectLockWait, SetClause, SkipIndexKind, Stmt,
+    TableLockMode, TableRef, UnOp, Update,
 };
 pub use query::{
     CancelToken, OperatorKind, OperatorProfile, QueryLimits, QueryOptions, QueryProfile, Resource,

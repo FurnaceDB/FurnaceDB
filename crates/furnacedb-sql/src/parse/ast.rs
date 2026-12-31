@@ -307,6 +307,31 @@ pub struct DropIndex {
     pub if_exists: bool,
 }
 
+/// Column skip-index kind for `CREATE SKIP INDEX ... TYPE ...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkipIndexKind {
+    MinMax,
+    BloomFilter,
+}
+
+/// `CREATE SKIP INDEX [IF NOT EXISTS] name ON table (column) TYPE kind`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSkipIndex {
+    pub name: String,
+    pub table: String,
+    pub column: String,
+    pub kind: SkipIndexKind,
+    pub if_not_exists: bool,
+}
+
+/// `DROP SKIP INDEX [IF EXISTS] name ON table`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropSkipIndex {
+    pub name: String,
+    pub table: String,
+    pub if_exists: bool,
+}
+
 /// An `EXPLAIN` target: a planned `SELECT` plus whether to execute it
 /// (`ANALYZE`).
 ///
@@ -358,6 +383,8 @@ pub enum Stmt {
     ReleaseSp(String),
     CreateIndex(CreateIndex),
     DropIndex(DropIndex),
+    CreateSkipIndex(CreateSkipIndex),
+    DropSkipIndex(DropSkipIndex),
     CreateVectorIndex(CreateVectorIndex),
     Reindex(Reindex),
     Explain(Explain),
