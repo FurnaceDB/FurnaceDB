@@ -1944,6 +1944,9 @@ fn db_ingest_stats_disk_usage_and_ingest_and_excise() {
     let infos = db.sstables().unwrap();
     assert!(!infos.is_empty());
     let cached = db.get_cached_reader(infos[0].file_num).unwrap();
+    // `sstables()` now reads the sidecar without forcing the file-backed
+    // reader to decode entries; this test explicitly asks for the entry count.
+    cached.ensure_entries().unwrap();
     assert!(cached.num_entries() > 0);
     let disk = db.disk_space_usage().unwrap();
     assert!(disk > 0);

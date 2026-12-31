@@ -5,7 +5,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::fs;
 use std::rc::Rc;
 
 use crate::compaction::{
@@ -21,7 +20,8 @@ use crate::options::CompactionStyle;
 use crate::table_reader::TableReader;
 
 use super::helpers::{
-    build_opts, decode_internal_borrowed, file_in_range, fsync_path, sst_path, write_file,
+    build_opts, decode_internal_borrowed, file_in_range, fsync_path, remove_table_artifacts,
+    sst_path, write_file,
 };
 use super::{DbInner, DB};
 
@@ -217,7 +217,7 @@ impl DbInner {
                 .unwrap_or(0);
             self.version.remove_file(oldest_lv, oldest_num);
             self.evict_caches_locked(oldest_num);
-            let _ = fs::remove_file(sst_path(&self.dirname, oldest_num));
+            remove_table_artifacts(&self.dirname, oldest_num);
             total_files = total_files.saturating_sub(1);
             if sz >= total_bytes {
                 total_bytes = 0;
@@ -280,8 +280,16 @@ impl DbInner {
                 Ok(())
             })();
             if let Err(e) = res {
-                let _ = fs::remove_file(&sp);
+                remove_table_artifacts(&self.dirname, fn_);
                 return Err(e);
+            }
+            if self.opts.persist_sst_metadata {
+                let _ = super::stats::write_summary(
+                    &self.dirname,
+                    fn_,
+                    f.bytes.len() as u64,
+                    &f.summary,
+                );
             }
             let fm = FileMeta::new(
                 fn_,
@@ -292,7 +300,7 @@ impl DbInner {
                 f.lseq,
             );
             if let Err(e) = self.version.add_file(target, fm) {
-                let _ = fs::remove_file(&sp);
+                remove_table_artifacts(&self.dirname, fn_);
                 return Err(e);
             }
             n_out += 1;
@@ -422,8 +430,16 @@ impl DbInner {
                         Ok(())
                     })();
                     if let Err(e) = res {
-                        let _ = fs::remove_file(&sp);
+                        remove_table_artifacts(&dirname_c, fn_);
                         return Err(e);
+                    }
+                    if opts_c.persist_sst_metadata {
+                        let _ = super::stats::write_summary(
+                            &dirname_c,
+                            fn_,
+                            file.bytes.len() as u64,
+                            &file.summary,
+                        );
                     }
                     let fm = FileMeta::new(
                         fn_,
@@ -476,7 +492,7 @@ impl DbInner {
                 let lv = input_levels[i];
                 self.version.remove_file(lv, fn_);
                 self.evict_caches_locked(fn_);
-                let _ = fs::remove_file(sst_path(&self.dirname, fn_));
+                remove_table_artifacts(&self.dirname, fn_);
             }
             self.persist_manifest_locked()?;
             self.metrics.compactions += 1;
@@ -502,7 +518,7 @@ impl DbInner {
             Err(e) => {
                 if !committed {
                     for fm in pending.iter().skip(transferred) {
-                        let _ = fs::remove_file(sst_path(&self.dirname, fm.file_num));
+                        remove_table_artifacts(&self.dirname, fm.file_num);
                     }
                 }
                 Err(e)
@@ -575,7 +591,7 @@ impl DbInner {
             let lv = input_levels[i];
             self.version.remove_file(lv, fn_);
             self.evict_caches_locked(fn_);
-            let _ = fs::remove_file(sst_path(&self.dirname, fn_));
+            remove_table_artifacts(&self.dirname, fn_);
         }
         self.persist_manifest_locked()?;
         self.metrics.compactions += 1;

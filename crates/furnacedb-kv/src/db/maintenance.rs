@@ -21,8 +21,9 @@ use crate::table_reader::TableReader;
 
 use super::helpers::{
     blob_cache_key, blob_path, decode_internal_borrowed, io_error, is_missing_error, join_path,
-    read_all_entries, sst_path, write_file,
+    read_all_entries, remove_table_artifacts, sst_path, sst_stats_path, write_file,
 };
+use super::stats::load_sst_stats;
 use super::txn::TxnTracker;
 use super::{DbInner, TableStats, DB};
 
@@ -101,6 +102,16 @@ impl DbInner {
                 let data = fs::read(&src).map_err(|e| io_error(&e))?;
                 let dst = dst_path.join(format!("{}.sst", fm.file_num));
                 fs::write(&dst, &data).map_err(|e| io_error(&e))?;
+                let side_src = sst_stats_path(&self.dirname, fm.file_num);
+                match fs::read(&side_src) {
+                    Ok(side) => {
+                        let side_dst =
+                            dst_path.join(crate::filenames::format_sst_stats(fm.file_num));
+                        fs::write(&side_dst, &side).map_err(|e| io_error(&e))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&e)),
+                }
             }
         }
         let mut live: HashSet<u64> = HashSet::new();
@@ -248,7 +259,7 @@ impl DbInner {
                     let fn_ = fm.file_num;
                     self.version.remove_file(lvl, fn_);
                     self.evict_caches_locked(fn_);
-                    let _ = fs::remove_file(sst_path(&self.dirname, fn_));
+                    remove_table_artifacts(&self.dirname, fn_);
                     removed += 1;
                     self.metrics.excises += 1;
                 } else {
@@ -340,6 +351,11 @@ impl DbInner {
             for fm in files.iter() {
                 st.num_files += 1;
                 st.total_bytes += fm.size;
+                if let Some(stats) = load_sst_stats(&self.dirname, fm) {
+                    st.num_entries +=
+                        usize::try_from(stats.summary.num_entries).unwrap_or(usize::MAX);
+                    continue;
+                }
                 if let Some(r) = self.file_cache.lookup(fm.file_num) {
                     if r.ensure_entries().is_ok() {
                         st.num_entries += r.num_entries();
@@ -448,6 +464,18 @@ impl DbInner {
         for lvl in 0..NUM_LEVELS {
             let files = self.version.levels[lvl].clone();
             for fm in files.iter() {
+                if let Some(stats) = load_sst_stats(&self.dirname, fm) {
+                    out.push(SstableInfo {
+                        file_num: fm.file_num,
+                        level: lvl,
+                        size_bytes: fm.size,
+                        num_entries: usize::try_from(stats.summary.num_entries)
+                            .unwrap_or(usize::MAX),
+                        smallest_user: stats.summary.smallest_user.unwrap_or_default(),
+                        largest_user: stats.summary.largest_user.unwrap_or_default(),
+                    });
+                    continue;
+                }
                 let r = match self.get_cached_reader_locked(fm.file_num) {
                     Ok(r) => r,
                     Err(_) => continue,

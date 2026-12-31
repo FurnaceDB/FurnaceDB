@@ -297,6 +297,16 @@ impl DbInner {
                 ) {
                     continue;
                 }
+                if let Some(flt) = prop_filter {
+                    if let Some(stats) = super::stats::load_sst_stats(&self.dirname, fm) {
+                        if !flt.intersects(&stats.table_properties()) {
+                            continue;
+                        }
+                        let r = self.open_file_table_for_iter_locked(fm.file_num)?;
+                        lazy.add_table_reader(r);
+                        continue;
+                    }
+                }
                 let r = self.open_file_table_for_iter_locked(fm.file_num)?;
                 if let Some(flt) = prop_filter {
                     let keep = table_passes_filter(&r, flt)?;
