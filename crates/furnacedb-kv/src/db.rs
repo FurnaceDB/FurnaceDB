@@ -44,6 +44,7 @@ mod helpers;
 mod keyspans;
 mod maintenance;
 mod open;
+mod parts;
 mod read;
 mod stats;
 mod store;

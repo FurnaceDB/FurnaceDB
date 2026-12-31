@@ -126,3 +126,51 @@ fn snapshot_hook_runs_once_on_early_release_and_drop() {
     drop(s);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn metrics_snapshot_pairs_is_exhaustive_sorted_and_classified() {
+    let snap = Metrics::default().snapshot_pairs();
+    assert!(snap.len() >= 30);
+    assert!(snap.windows(2).all(|w| w[0].name < w[1].name));
+    assert!(snap.iter().all(|s| s.value == 0));
+    for name in [
+        "memtable_hits",
+        "sst_reads",
+        "flushes",
+        "compactions",
+        "keys_read",
+    ] {
+        let s = snap.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.kind, MetricKind::Counter, "{name}");
+    }
+    for name in [
+        "live_sst_files",
+        "live_memtable_bytes",
+        "pinned_snapshots",
+        "active_locks",
+        "lock_waiters",
+    ] {
+        let s = snap.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(s.kind, MetricKind::Gauge, "{name}");
+    }
+    let m = Metrics {
+        memtable_hits: 7,
+        live_sst_files: 3,
+        ..Metrics::default()
+    };
+    let snap = m.snapshot_pairs();
+    assert_eq!(
+        snap.iter()
+            .find(|s| s.name == "memtable_hits")
+            .unwrap()
+            .value,
+        7
+    );
+    assert_eq!(
+        snap.iter()
+            .find(|s| s.name == "live_sst_files")
+            .unwrap()
+            .value,
+        3
+    );
+}

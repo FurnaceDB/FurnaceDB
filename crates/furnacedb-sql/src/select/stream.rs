@@ -84,7 +84,7 @@ impl SQL {
             return Ok(None);
         }
         let tr = &sel.from[0];
-        if !tr.joins.is_empty() || tr.table == "sql_catalog" || tr.table == "sql_indexes" {
+        if !tr.joins.is_empty() || super::views::is_view(&tr.table) {
             return Ok(None);
         }
         if sel.distinct

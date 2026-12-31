@@ -31,10 +31,8 @@ impl SQL {
         }
         for tr in &sel.from {
             let alias = tr.alias.clone().unwrap_or_else(|| tr.table.clone());
-            let seek_ok = sel.from.len() == 1
-                && tr.joins.is_empty()
-                && tr.table != "sql_catalog"
-                && tr.table != "sql_indexes";
+            let seek_ok =
+                sel.from.len() == 1 && tr.joins.is_empty() && !super::views::is_view(&tr.table);
             if seek_ok {
                 let schema = self.load_schema(&tr.table)?;
                 let access = self.plan_single_table_access(

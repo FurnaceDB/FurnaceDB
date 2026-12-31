@@ -17,7 +17,6 @@ use crate::value::{Column, OutType, ResultSet, Value};
 
 use super::aggregate::{aggregate, expr_eql, expr_has_agg};
 use super::model::{AliasDef, BoundTable, ExpItem, FromCol, OrderKey, WorkOut, WorkRow};
-use super::CATALOG_VIEW_COLS;
 
 /// Metadata for one SELECT projection, independent of the input row source.
 pub(crate) struct ProjectionPlan {

@@ -1,6 +1,7 @@
 //! Pure projection helpers: star expansion, alias substitution, ordering and Top-K.
 
 use super::*;
+use crate::select::views::CATALOG_COLS;
 
 pub(super) fn expand_star(
     exp: &mut Vec<ExpItem>,
@@ -52,7 +53,7 @@ pub(super) fn expand_star(
             }
         } else {
             let cols: Vec<String> = if t.view_cols.is_empty() {
-                CATALOG_VIEW_COLS.iter().map(|s| s.to_string()).collect()
+                CATALOG_COLS.iter().map(|s| s.to_string()).collect()
             } else {
                 t.view_cols.clone()
             };

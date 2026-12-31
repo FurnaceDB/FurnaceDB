@@ -289,7 +289,9 @@ pub struct Metrics {
 mod snapshot;
 mod stats;
 pub use snapshot::Snapshot;
-pub use stats::{CheckLevelsStats, IngestStats, SstableInfo};
+pub use stats::{
+    CheckLevelsStats, IngestStats, LevelInfo, MetricKind, MetricSample, PartInfo, SstableInfo,
+};
 
 #[cfg(test)]
 mod tests;
