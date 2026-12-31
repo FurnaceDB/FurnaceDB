@@ -16,6 +16,8 @@
 //! When any gate fails, `try_exec_select_stream` returns `Ok(None)` and the
 //! existing materialized pipeline handles the query unchanged.
 
+use furnacedb_kv::BlockFilterFn;
+
 use crate::error::Result;
 use crate::eval::eval_where;
 use crate::exec::SQL;
@@ -24,7 +26,7 @@ use crate::value::{ResultSet, TableSchema};
 
 use super::model::BoundTable;
 use super::plan::{expr_may_error, scalar_may_error};
-use super::{ScanAccess, TableScanPlan};
+use super::{ScanAccess, TableScanPlan, VerifyOutcome};
 
 fn pk_order_allowed(sel: &Select, schema: &TableSchema, alias: &str) -> bool {
     if sel.order_by.is_empty() {
@@ -60,6 +62,15 @@ fn pk_order_allowed(sel: &Select, schema: &TableSchema, alias: &str) -> bool {
         return false;
     }
     true
+}
+
+struct StreamRequest<'a> {
+    schema: &'a TableSchema,
+    alias: &'a str,
+    plan: Option<&'a TableScanPlan>,
+    block_filter: Option<BlockFilterFn>,
+    limit: i64,
+    offset: i64,
 }
 
 impl SQL {
@@ -117,38 +128,76 @@ impl SQL {
         if access.index.is_some() || access.vector.is_some() {
             return Ok(None);
         }
-        let Some(plan) = access.scan else {
+        let plan = access.scan;
+        let block_filter = self.plan_block_filter(
+            &schema,
+            &alias,
+            plan.as_ref(),
+            false,
+            sel.where_clause.as_ref(),
+        );
+        let Some(plan) = plan else {
             // Sequential full-table scan is streamable too.
-            return self.run_stream(sel, &schema, &alias, None, limit, offset);
+            return self.run_stream(
+                sel,
+                StreamRequest {
+                    schema: &schema,
+                    alias: &alias,
+                    plan: None,
+                    block_filter,
+                    limit,
+                    offset,
+                },
+            );
         };
         if matches!(plan.access, ScanAccess::IndexRanges { .. }) && !sel.order_by.is_empty() {
             // Index-range traversal order is index order, not PRIMARY KEY order.
             return Ok(None);
         }
-        self.run_stream(sel, &schema, &alias, Some(&plan), limit, offset)
+        self.run_stream(
+            sel,
+            StreamRequest {
+                schema: &schema,
+                alias: &alias,
+                plan: Some(&plan),
+                block_filter,
+                limit,
+                offset,
+            },
+        )
     }
 
-    fn run_stream(
-        &mut self,
-        sel: &Select,
-        schema: &TableSchema,
-        alias: &str,
-        plan: Option<&TableScanPlan>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Option<ResultSet>> {
-        let mut stream = self.open_row_stream(schema, alias, plan)?;
+    fn run_stream(&mut self, sel: &Select, req: StreamRequest<'_>) -> Result<Option<ResultSet>> {
+        let StreamRequest {
+            schema,
+            alias,
+            plan,
+            block_filter,
+            limit,
+            offset,
+        } = req;
+        let mut stream = self.open_row_stream(schema, alias, plan, block_filter)?;
         let capacity = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut window = Vec::new();
         let mut skipped: i64 = 0;
         while window.len() < capacity {
             self.query_checkpoint()?;
-            let Some(scope) = stream.next_row(self)? else {
+            let Some(mut scope) = stream.next_row(self)? else {
                 break;
             };
             if let Some(w) = &sel.where_clause {
                 if !eval_where(w, &scope)? {
                     continue;
+                }
+                match self.verify_active_candidate(&scope)? {
+                    VerifyOutcome::Unchanged => {}
+                    VerifyOutcome::Dropped => continue,
+                    VerifyOutcome::Replaced(verified) => {
+                        if !eval_where(w, &verified)? {
+                            continue;
+                        }
+                        scope = verified;
+                    }
                 }
             }
             if skipped < offset {

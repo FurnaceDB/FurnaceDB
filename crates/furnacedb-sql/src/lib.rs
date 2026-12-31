@@ -26,8 +26,6 @@
 
 #![forbid(unsafe_code)]
 
-// Block-pruning entry points are wired into scan planning in PR-49C.
-#[allow(dead_code)]
 mod colstats;
 mod error;
 mod eval;

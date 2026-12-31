@@ -7,6 +7,8 @@
 
 use std::time::Instant;
 
+use furnacedb_kv::BlockFilterFn;
+
 use crate::error::{Error, Result};
 use crate::exec::batch::{estimate_workrow_bytes, BatchConfig};
 use crate::exec::SQL;
@@ -66,6 +68,7 @@ struct BoundTableRef {
     view: Option<ViewKind>,
     access: Option<SingleTableAccess>,
     joins: Vec<BoundJoin>,
+    block_filter: Option<BlockFilterFn>,
 }
 
 fn retag_rows(rows: &mut [Scope], alias: &str) {
@@ -150,6 +153,7 @@ impl SQL {
                     view: Some(kind),
                     access: None,
                     joins: Vec::new(),
+                    block_filter: None,
                 });
                 top_aliases.push(new_alias);
                 continue;
@@ -164,6 +168,17 @@ impl SQL {
             };
             let vsel = if seek_ok { Some(sel) } else { None };
             let access = self.plan_single_table_access(&schema, &new_alias, where_clause, vsel)?;
+            let block_filter = if seek_ok && access.index.is_none() && access.vector.is_none() {
+                self.plan_block_filter(
+                    &schema,
+                    &new_alias,
+                    access.scan.as_ref(),
+                    false,
+                    where_clause,
+                )
+            } else {
+                None
+            };
             if access.index.is_some() {
                 if let Some(wc) = where_clause {
                     if expr_may_error(&schema, &new_alias, wc) {
@@ -210,6 +225,7 @@ impl SQL {
                 view: None,
                 access: Some(access),
                 joins,
+                block_filter,
             });
             top_aliases.push(new_alias);
         }
@@ -295,7 +311,7 @@ impl SQL {
                 &mut nodes,
             );
             for (join, plan) in bound.joins.into_iter().zip(join_plans) {
-                let right_stream = self.open_row_stream(&join.schema, &join.alias, None)?;
+                let right_stream = self.open_row_stream(&join.schema, &join.alias, None, None)?;
                 let right = wrap_op(
                     Box::new(TableStreamSource::new(right_stream)),
                     OperatorKind::Scan,
@@ -441,7 +457,12 @@ impl SQL {
         } else {
             None
         };
-        let stream = self.open_row_stream(schema, &bound.alias, plan.as_ref())?;
+        let stream = self.open_row_stream(
+            schema,
+            &bound.alias,
+            plan.as_ref(),
+            bound.block_filter.clone(),
+        )?;
         Ok(Box::new(TableStreamSource::new(stream)))
     }
 }

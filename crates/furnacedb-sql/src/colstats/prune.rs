@@ -380,6 +380,14 @@ pub(crate) fn build_block_filter(
         if !kind_supports(def.kind, def.col_type) {
             continue;
         }
+        // Stale definitions from another session / recreated table are
+        // ignored unless they still match the current schema column exactly.
+        let Some(ci) = schema.col_index(&def.column) else {
+            continue;
+        };
+        if ci as u32 != def.ordinal || schema.cols[ci].ctype != def.col_type {
+            continue;
+        }
         let preds = build_predicates(alias, where_clause, def);
         if preds.is_empty() {
             continue;

@@ -6,6 +6,8 @@
 //! source owns its KV iterator / snapshot pin and registers the same
 //! conservative read-prefix dependency as the legacy materialized scan.
 
+use furnacedb_kv::BlockFilterFn;
+
 use crate::error::{Error, Result};
 use crate::scope::Scope;
 use crate::select::{ScanAccess, TableScanPlan};
@@ -32,6 +34,7 @@ enum StreamKind {
         read_prefix: Vec<u8>,
         prefix: Option<Vec<u8>>,
         index_rows: bool,
+        block_filter: Option<BlockFilterFn>,
     },
 }
 
@@ -47,8 +50,12 @@ impl SQL {
         schema: &TableSchema,
         alias: &str,
         plan: Option<&TableScanPlan>,
+        block_filter: Option<BlockFilterFn>,
     ) -> Result<TableRowStream> {
         let read_prefix = row_prefix(&schema.name);
+        if block_filter.is_some() {
+            self.set_active_verifier(schema, alias);
+        }
         let kind = match plan.map(|p| &p.access) {
             None => {
                 self.note_read_prefix(&read_prefix)?;
@@ -62,6 +69,7 @@ impl SQL {
                     read_prefix,
                     prefix: Some(row_prefix(&schema.name)),
                     index_rows: false,
+                    block_filter: block_filter.clone(),
                 }
             }
             Some(ScanAccess::PkPoints(keys)) => {
@@ -86,6 +94,7 @@ impl SQL {
                     read_prefix,
                     prefix: None,
                     index_rows: false,
+                    block_filter: block_filter.clone(),
                 }
             }
             Some(ScanAccess::IndexRanges {
@@ -112,6 +121,7 @@ impl SQL {
                     read_prefix,
                     prefix: None,
                     index_rows: true,
+                    block_filter: None,
                 }
             }
         };
@@ -154,6 +164,7 @@ impl TableRowStream {
                 read_prefix,
                 prefix,
                 index_rows,
+                block_filter,
             } => loop {
                 if current.is_none() {
                     if *next_range >= ranges.len() {
@@ -166,6 +177,7 @@ impl TableRowStream {
                         spec.upper.as_deref(),
                         prefix.as_deref(),
                         read_prefix,
+                        block_filter.clone(),
                     )?;
                     *current = Some(Box::new(iter));
                 }

@@ -5,6 +5,7 @@
 //! row writes are built by DML/Sink, never here.
 
 use furnacedb_kv as kv;
+use furnacedb_kv::BlockFilterFn;
 
 use crate::error::{translate_txn_err, Error, Result};
 use crate::scope::Scope;
@@ -74,7 +75,7 @@ impl SQL {
         use_idx: Option<&crate::select::IndexUse>,
         vuse: Option<&crate::select::VectorUse>,
     ) -> Result<Vec<Scope>> {
-        self.scan_table_with_plan(schema, None, use_idx, vuse)
+        self.scan_table_with_plan(schema, None, use_idx, vuse, None)
     }
 
     pub(crate) fn scan_table_with_plan(
@@ -83,6 +84,7 @@ impl SQL {
         scan_plan: Option<&crate::select::TableScanPlan>,
         use_idx: Option<&crate::select::IndexUse>,
         vuse: Option<&crate::select::VectorUse>,
+        block_filter: Option<BlockFilterFn>,
     ) -> Result<Vec<Scope>> {
         let mut out: Vec<Scope> = Vec::new();
         if let Some(plan) = scan_plan {
@@ -101,12 +103,28 @@ impl SQL {
                     return Ok(out);
                 }
                 crate::select::ScanAccess::PkRanges(ranges) => {
-                    self.note_read_prefix(&row_prefix(&schema.name))?;
-                    for range in ranges {
-                        let kvs =
-                            self.s_scan_range(range.lower.as_deref(), range.upper.as_deref())?;
-                        for entry in &kvs {
-                            out.push(decode_scope(schema, &entry.value)?);
+                    let rpfx = row_prefix(&schema.name);
+                    if let Some(filter) = block_filter.as_ref() {
+                        for range in ranges {
+                            let mut it = self.open_scan_iter(
+                                range.lower.as_deref(),
+                                range.upper.as_deref(),
+                                None,
+                                &rpfx,
+                                Some(filter.clone()),
+                            )?;
+                            while let Some(entry) = it.next()? {
+                                out.push(decode_scope(schema, &entry.value)?);
+                            }
+                        }
+                    } else {
+                        self.note_read_prefix(&rpfx)?;
+                        for range in ranges {
+                            let kvs =
+                                self.s_scan_range(range.lower.as_deref(), range.upper.as_deref())?;
+                            for entry in &kvs {
+                                out.push(decode_scope(schema, &entry.value)?);
+                            }
                         }
                     }
                     return Ok(out);
@@ -189,9 +207,16 @@ impl SQL {
             return Ok(out);
         }
         let pfx = row_prefix(&schema.name);
-        let kvs = self.s_scan(&pfx)?;
-        for entry in &kvs {
-            out.push(decode_scope(schema, &entry.value)?);
+        if let Some(filter) = block_filter.as_ref() {
+            let mut it = self.open_scan_iter(None, None, Some(&pfx), &pfx, Some(filter.clone()))?;
+            while let Some(entry) = it.next()? {
+                out.push(decode_scope(schema, &entry.value)?);
+            }
+        } else {
+            let kvs = self.s_scan(&pfx)?;
+            for entry in &kvs {
+                out.push(decode_scope(schema, &entry.value)?);
+            }
         }
         Ok(out)
     }

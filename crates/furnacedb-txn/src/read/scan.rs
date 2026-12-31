@@ -166,6 +166,19 @@ impl Txn {
     /// `bounds` are half-open `[lower, upper)` and optional prefix. The
     /// snapshot is pinned independently for the iterator's lifetime.
     pub fn scan_bounds_iter(&self, bounds: &ScanBounds) -> Result<TxnScanIter> {
+        self.scan_bounds_iter_with_filter(bounds, None)
+    }
+
+    /// Like [`Txn::scan_bounds_iter`], optionally skipping snapshot data blocks
+    /// via `block_filter` (overlay/mirror entries are never filtered).
+    ///
+    /// The filter is a pure metadata predicate owned by the KV iterator; it
+    /// cannot observe or mutate transaction state.
+    pub fn scan_bounds_iter_with_filter(
+        &self,
+        bounds: &ScanBounds,
+        block_filter: Option<kv::BlockFilterFn>,
+    ) -> Result<TxnScanIter> {
         self.check_active()?;
 
         // Collect the visible mirror result for keys in bounds first.
@@ -196,6 +209,7 @@ impl Txn {
             lower: bounds.lower.clone(),
             upper: bounds.upper.clone(),
             prefix: bounds.prefix.clone().filter(|prefix| !prefix.is_empty()),
+            block_filter,
             // Some(0) is meaningful: an empty snapshot must see nothing.
             snapshot: Some(self.begin_seq),
             ..kv::IterOptions::default()
