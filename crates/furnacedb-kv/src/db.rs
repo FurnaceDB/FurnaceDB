@@ -44,6 +44,7 @@ mod keyspans;
 mod maintenance;
 mod open;
 mod read;
+mod stats;
 mod store;
 mod txn;
 mod write;

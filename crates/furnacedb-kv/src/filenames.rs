@@ -9,6 +9,7 @@ pub enum FileType {
     Current,
     WalLog,
     Sstable,
+    SstableStats,
     Options,
     #[default]
     Unknown,
@@ -45,7 +46,11 @@ pub fn parse_filename(basename: &str) -> ParsedFile {
         }
         _ => {}
     }
-    for (suffix, kind) in [(".log", FileType::WalLog), (".sst", FileType::Sstable)] {
+    for (suffix, kind) in [
+        (".sst.stats", FileType::SstableStats),
+        (".log", FileType::WalLog),
+        (".sst", FileType::Sstable),
+    ] {
         if let Some(stem) = basename.strip_suffix(suffix) {
             if basename.len() > suffix.len()
                 && !stem.is_empty()
@@ -78,6 +83,11 @@ pub fn format_sst(file_num: u64) -> String {
 /// Format `"<num>.log"`.
 pub fn format_log(file_num: u64) -> String {
     format!("{file_num}.log")
+}
+
+/// Format `"<num>.sst.stats"`.
+pub fn format_sst_stats(file_num: u64) -> String {
+    format!("{file_num}.sst.stats")
 }
 
 #[cfg(test)]

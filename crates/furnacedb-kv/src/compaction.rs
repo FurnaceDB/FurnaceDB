@@ -5,6 +5,7 @@
 use crate::compression::Compression;
 use crate::errors::{Error, Result};
 use crate::keys::{compare_user, decode_internal_parts, Kind, SequenceNum, MAX_SEQUENCE_NUM};
+use crate::sst_stats::SstTableSummary;
 use crate::sstable::TableBuilder;
 
 /// One compaction entry (internal key + value).
@@ -25,6 +26,7 @@ pub struct BuiltFile {
     pub largest: Vec<u8>,
     pub sseq: SequenceNum,
     pub lseq: SequenceNum,
+    pub summary: SstTableSummary,
 }
 
 /// Table-building roll parameters.
@@ -99,14 +101,15 @@ impl FileRoller {
         let Some(builder) = self.builder.as_mut() else {
             return Ok(());
         };
-        let fb = builder.finish()?;
+        let fb = builder.finish_with_meta()?;
         self.builder = None;
         let built = BuiltFile {
-            bytes: fb,
+            bytes: fb.bytes,
             smallest: std::mem::take(&mut self.file_small),
             largest: std::mem::take(&mut self.file_large),
             sseq: self.file_sseq,
             lseq: self.file_lseq,
+            summary: fb.summary,
         };
         self.cur_size = 0;
         self.first_in_file = true;
