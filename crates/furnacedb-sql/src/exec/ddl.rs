@@ -26,7 +26,7 @@ impl SQL {
         if ct.name.is_empty() || ct.name.contains('/') {
             return Err(Error::BadTableName);
         }
-        if ct.name == "sql_catalog" {
+        if crate::select::is_reserved_view(&ct.name) {
             return Err(Error::ReservedName);
         }
         let k = catalog_key(&ct.name);

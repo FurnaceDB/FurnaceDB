@@ -25,6 +25,7 @@ use super::plan::{
 };
 use super::project::helpers::resolve_order_keys;
 use super::project::{build_projection_plan, build_result_rows, ProjectionPlan};
+use super::views::{self, ViewDef};
 
 mod context;
 mod distinct;
@@ -50,12 +51,6 @@ use order::OrderOperator;
 use project::ProjectOperator;
 use source::{SingleEmptySource, TableStreamSource, VecSource};
 
-#[derive(Clone, Copy)]
-enum ViewKind {
-    Catalog,
-    Indexes,
-}
-
 struct BoundJoin {
     alias: String,
     schema: TableSchema,
@@ -65,7 +60,7 @@ struct BoundJoin {
 struct BoundTableRef {
     alias: String,
     schema: Option<TableSchema>,
-    view: Option<ViewKind>,
+    view: Option<&'static ViewDef>,
     access: Option<SingleTableAccess>,
     joins: Vec<BoundJoin>,
     block_filter: Option<BlockFilterFn>,
@@ -125,32 +120,22 @@ impl SQL {
             if top_aliases.iter().any(|a| a == &new_alias) {
                 return Err(Error::DuplicateAlias);
             }
-            let view = if tr.table == "sql_catalog" {
-                Some(ViewKind::Catalog)
-            } else if tr.table == "sql_indexes" {
-                Some(ViewKind::Indexes)
-            } else {
-                None
-            };
-            if let Some(kind) = view {
+            let view = views::find_view(&tr.table);
+            if let Some(v) = view {
                 if !tr.joins.is_empty() {
                     return Err(Error::UnsupportedJoin);
                 }
-                let cols: &[&str] = match kind {
-                    ViewKind::Catalog => super::CATALOG_VIEW_COLS,
-                    ViewKind::Indexes => super::INDEXES_VIEW_COLS,
-                };
                 descriptors.push(BoundTable {
                     alias: new_alias.clone(),
                     schema: None,
-                    view_cols: cols.iter().map(|s| s.to_string()).collect(),
+                    view_cols: v.cols.iter().map(|s| (*s).to_string()).collect(),
                     rows: Vec::new(),
                     lock_range: None,
                 });
                 refs.push(BoundTableRef {
                     alias: new_alias.clone(),
                     schema: None,
-                    view: Some(kind),
+                    view: Some(v),
                     access: None,
                     joins: Vec::new(),
                     block_filter: None,
@@ -202,7 +187,7 @@ impl SQL {
                 if jalias == new_alias || top_aliases.iter().any(|a| a == &jalias) {
                     return Err(Error::DuplicateAlias);
                 }
-                if j.table == "sql_catalog" || j.table == "sql_indexes" {
+                if views::is_view(&j.table) {
                     return Err(Error::UnsupportedJoin);
                 }
                 let jschema = self.load_schema(&j.table)?;
@@ -436,11 +421,8 @@ impl SQL {
         bound: &BoundTableRef,
         cfg: &BatchConfig,
     ) -> Result<Box<dyn Operator>> {
-        if let Some(kind) = bound.view {
-            let rows = match kind {
-                ViewKind::Catalog => self.catalog_rows(&bound.alias)?,
-                ViewKind::Indexes => self.index_view_rows(&bound.alias)?,
-            };
+        if let Some(view) = bound.view {
+            let rows = (view.rows)(self, &bound.alias)?;
             return Ok(Box::new(VecSource::from_scopes(rows, cfg)));
         }
         let schema = bound.schema.as_ref().ok_or(Error::InternalError)?;

@@ -46,7 +46,7 @@ impl SQL {
     }
 
     pub(crate) fn load_schema(&mut self, table: &str) -> Result<TableSchema> {
-        if table == "sql_catalog" || table == "sql_indexes" {
+        if crate::select::is_reserved_view(table) {
             return Err(Error::TableNotFound);
         }
         let k = catalog_key(table);

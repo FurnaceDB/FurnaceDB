@@ -17,19 +17,6 @@ use crate::parse::{Expr, Select, TableRef};
 use crate::scope::{merge_scopes, Scope};
 use crate::value::{index_prefix, ResultSet};
 
-const CATALOG_VIEW_COLS: &[&str] = &["name", "sql"];
-const INDEXES_VIEW_COLS: &[&str] = &[
-    "name",
-    "tbl",
-    "is_unique",
-    "cols",
-    "kind",
-    "vmetric",
-    "vlists",
-    "vnprobe",
-    "vquant",
-];
-
 mod aggregate;
 mod explain;
 mod lock;
@@ -46,6 +33,11 @@ pub(crate) use plan::{
     conjuncts, expr_may_error, BlockPruneStats, IndexUse, RowVerifier, ScanAccess, TableScanPlan,
     VectorUse, VerifyOutcome,
 };
+
+/// Whether `name` is a reserved system-view identifier.
+pub(crate) fn is_reserved_view(name: &str) -> bool {
+    views::is_view(name)
+}
 
 impl SQL {
     pub(crate) fn exec_select(&mut self, sel: &Select) -> Result<ResultSet> {
@@ -90,29 +82,15 @@ impl SQL {
                 return Err(Error::DuplicateAlias);
             }
         }
-        if tr.table == "sql_catalog" {
+        if let Some(view) = views::find_view(&tr.table) {
             if !tr.joins.is_empty() {
                 return Err(Error::UnsupportedJoin);
             }
-            let rows = self.catalog_rows(&new_alias)?;
+            let rows = (view.rows)(self, &new_alias)?;
             tables.push(BoundTable {
                 alias: new_alias,
                 schema: None,
-                view_cols: CATALOG_VIEW_COLS.iter().map(|s| s.to_string()).collect(),
-                rows,
-                lock_range: None,
-            });
-            return Ok(());
-        }
-        if tr.table == "sql_indexes" {
-            if !tr.joins.is_empty() {
-                return Err(Error::UnsupportedJoin);
-            }
-            let rows = self.index_view_rows(&new_alias)?;
-            tables.push(BoundTable {
-                alias: new_alias,
-                schema: None,
-                view_cols: INDEXES_VIEW_COLS.iter().map(|s| s.to_string()).collect(),
+                view_cols: view.cols.iter().map(|s| (*s).to_string()).collect(),
                 rows,
                 lock_range: None,
             });
@@ -180,7 +158,7 @@ impl SQL {
                     return Err(Error::DuplicateAlias);
                 }
             }
-            if j.table == "sql_catalog" || j.table == "sql_indexes" {
+            if views::is_view(&j.table) {
                 return Err(Error::UnsupportedJoin);
             }
             let jschema = self.load_schema(&j.table)?;
