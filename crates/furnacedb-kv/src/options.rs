@@ -111,6 +111,8 @@ pub struct Options {
     pub blob_threshold_bytes: usize,
     pub blob_compression: Compression,
     pub zstd_level: i32,
+    /// Persist optional `<file_num>.sst.stats` sidecar metadata for new SSTs.
+    pub persist_sst_metadata: bool,
 }
 
 impl Default for Options {
@@ -142,6 +144,7 @@ impl Default for Options {
             blob_threshold_bytes: 0,
             blob_compression: Compression::None,
             zstd_level: 3,
+            persist_sst_metadata: true,
         }
     }
 }

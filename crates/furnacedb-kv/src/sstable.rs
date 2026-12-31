@@ -8,6 +8,7 @@
 use crate::compression::{compress_level, decompress, Compression};
 use crate::errors::{Error, Result};
 use crate::keys::{compare_encoded_strict, decode_internal_parts};
+use crate::sst_stats::SstTableSummary;
 use crate::util::{append_uvarint, crc32c, decode_uvarint, get_u32_le, mask_crc, wyhash_with_seed};
 
 /// Default target block size.
@@ -73,7 +74,17 @@ pub struct TableBuilder {
     smallest: Option<Vec<u8>>,
     largest: Option<Vec<u8>>,
     last_added: Option<Vec<u8>>,
+    data_bytes: u64,
+    block_bytes: u64,
+    block_entries_meta: Vec<u32>,
+    block_data_bytes_meta: Vec<u64>,
     finished: bool,
+}
+
+/// Complete built table image plus its cheap sidecar summary.
+pub struct BuiltTable {
+    pub bytes: Vec<u8>,
+    pub summary: SstTableSummary,
 }
 
 impl TableBuilder {
@@ -111,6 +122,10 @@ impl TableBuilder {
             smallest: None,
             largest: None,
             last_added: None,
+            data_bytes: 0,
+            block_bytes: 0,
+            block_entries_meta: Vec::new(),
+            block_data_bytes_meta: Vec::new(),
             finished: false,
         }
     }
@@ -165,9 +180,12 @@ impl TableBuilder {
         self.largest = Some(enc_key.to_vec());
         self.last_added = Some(enc_key.to_vec());
         self.block_last = Some(enc_key.to_vec());
+        let entry_bytes = (enc_key.len() + value.len()) as u64;
         self.encode_entry(enc_key, value);
         self.filter_add(user_key);
         self.num_entries += 1;
+        self.data_bytes = self.data_bytes.saturating_add(entry_bytes);
+        self.block_bytes = self.block_bytes.saturating_add(entry_bytes);
         if self.block_buf.len() >= self.block_size {
             self.flush_block()?;
         }
@@ -178,6 +196,9 @@ impl TableBuilder {
         if self.block_entries == 0 {
             return Ok(());
         }
+        self.block_entries_meta.push(self.block_entries as u32);
+        self.block_data_bytes_meta.push(self.block_bytes);
+        self.block_bytes = 0;
         for r in &self.restarts {
             self.block_buf.extend_from_slice(&r.to_le_bytes());
         }
@@ -200,8 +221,8 @@ impl TableBuilder {
         Ok(())
     }
 
-    /// Finish the table and return the complete file image.
-    pub fn finish(&mut self) -> Result<Vec<u8>> {
+    /// Finish the table and return image plus cheap metadata summary.
+    pub fn finish_with_meta(&mut self) -> Result<BuiltTable> {
         if self.finished {
             return Err(Error::Corruption);
         }
@@ -257,7 +278,37 @@ impl TableBuilder {
         footer[32..40].copy_from_slice(&SST_MAGIC.to_le_bytes());
         self.file.extend_from_slice(&footer);
         self.finished = true;
-        Ok(std::mem::take(&mut self.file))
+
+        let smallest_user = match &self.smallest {
+            Some(k) => Some(decode_internal_parts(k)?.0.to_vec()),
+            None => None,
+        };
+        let largest_user = match &self.largest {
+            Some(k) => Some(decode_internal_parts(k)?.0.to_vec()),
+            None => None,
+        };
+        // Keep block metadata aligned with the SST index.
+        if self.block_entries_meta.len() != self.index_keys.len() {
+            return Err(Error::Corruption);
+        }
+        let summary = SstTableSummary {
+            num_entries: self.num_entries as u64,
+            data_bytes: self.data_bytes,
+            num_blocks: self.index_keys.len() as u32,
+            smallest_user,
+            largest_user,
+            block_entries: std::mem::take(&mut self.block_entries_meta),
+            block_data_bytes: std::mem::take(&mut self.block_data_bytes_meta),
+        };
+        Ok(BuiltTable {
+            bytes: std::mem::take(&mut self.file),
+            summary,
+        })
+    }
+
+    /// Finish the table and return the complete file image.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        Ok(self.finish_with_meta()?.bytes)
     }
 
     /// First encoded key added (if any).
