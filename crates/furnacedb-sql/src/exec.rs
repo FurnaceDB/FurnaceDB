@@ -19,11 +19,13 @@ use crate::error::{translate_txn_err, Error, Result};
 use crate::lex::lex;
 use crate::parse::{parse, parse_one, Stmt};
 
+pub(crate) mod batch;
+pub(crate) use batch::BatchConfig;
 mod ddl;
 mod dml;
 mod lock;
 mod row;
-mod scan;
+pub(crate) mod scan;
 mod session;
 mod table;
 
@@ -39,6 +41,7 @@ use session::TxnSession;
 pub struct SQL {
     pub(crate) db: kv::DB,
     session: TxnSession,
+    pub(crate) batch_cfg: BatchConfig,
 }
 
 /// Lazy KV scan iterator over either an autocommit DB iterator or an owned
@@ -99,6 +102,7 @@ impl SQL {
         SQL {
             db,
             session: TxnSession::new(),
+            batch_cfg: BatchConfig::default(),
         }
     }
 
@@ -107,6 +111,12 @@ impl SQL {
     /// 对应 Go: `NewSQL`.
     pub fn new_sql(db: kv::DB) -> SQL {
         Self::new(db)
+    }
+
+    /// Sets the internal row-batch size (used by tests and later query options).
+    #[allow(dead_code)]
+    pub(crate) fn set_batch_config(&mut self, cfg: BatchConfig) {
+        self.batch_cfg = cfg;
     }
 
     /// Rolls back and releases any active transaction and clears state.

@@ -191,7 +191,7 @@ fn subst_inner(
     }
 }
 
-pub(super) fn resolve_order_keys(
+pub(crate) fn resolve_order_keys(
     ob_exprs: &[Expr],
     ob_descs: &[bool],
     names: &[String],
@@ -268,7 +268,7 @@ pub(super) fn out_type_of(v: &Value) -> OutType {
     }
 }
 
-pub(super) fn order_compare(a: &WorkRow, b: &WorkRow, descs: &[bool]) -> Ordering {
+pub(crate) fn order_compare(a: &WorkRow, b: &WorkRow, descs: &[bool]) -> Ordering {
     for ((ao, bo), &desc) in a.order.iter().zip(&b.order).zip(descs) {
         let c = compare_values(ao, bo);
         if c == Ordering::Equal {

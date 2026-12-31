@@ -1,4 +1,9 @@
 //! SELECT projection, aliases, ORDER BY, DISTINCT and LIMIT handling.
+//!
+//! Metadata planning (`build_projection_plan`), per-row projection
+//! (`eval_project_vals`) and final `ResultSet` materialization are shared with
+//! the pull pipeline so legacy and pipelined execution agree exactly on names,
+//! alias substitution, ordering keys and column type inference.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -14,6 +19,183 @@ use super::aggregate::{aggregate, expr_eql, expr_has_agg};
 use super::model::{AliasDef, BoundTable, ExpItem, FromCol, OrderKey, WorkOut, WorkRow};
 use super::CATALOG_VIEW_COLS;
 
+/// Metadata for one SELECT projection, independent of the input row source.
+pub(crate) struct ProjectionPlan {
+    pub(crate) exp: Vec<ExpItem>,
+    pub(crate) names: Vec<String>,
+    pub(crate) gkeys: Vec<Expr>,
+    pub(crate) having: Option<Expr>,
+    pub(crate) ob_exprs: Vec<Expr>,
+    pub(crate) ob_descs: Vec<bool>,
+    pub(crate) need_agg: bool,
+}
+
+/// Builds projection names, alias substitutions and ORDER/GROUP metadata.
+///
+/// `sample` preserves the legacy row-based `*` expansion when a first row is
+/// available; the pipeline calls it with `None`, expanding from table schemas
+/// / view columns in `tables`.
+pub(crate) fn build_projection_plan(
+    sel: &Select,
+    tables: &[BoundTable],
+    sample: Option<&Scope>,
+) -> Result<ProjectionPlan> {
+    let mut exp: Vec<ExpItem> = Vec::with_capacity(sel.items.len());
+    for item in &sel.items {
+        match item {
+            SelectItem::Star => expand_star(&mut exp, tables, sample, None)?,
+            SelectItem::TableStar(t) => expand_star(&mut exp, tables, sample, Some(t))?,
+            SelectItem::Expr { expr, alias } => exp.push(ExpItem {
+                expr: Some(expr.clone()),
+                alias: alias.clone(),
+                from_col: None,
+            }),
+        }
+    }
+    let mut out_names: Vec<String> = Vec::with_capacity(exp.len());
+    for e in &exp {
+        let name = if let Some(a) = &e.alias {
+            a.clone()
+        } else if let Some(fc) = &e.from_col {
+            fc.name.clone()
+        } else if let Some(Expr::Column(c)) = &e.expr {
+            c.name.clone()
+        } else {
+            "?column?".to_string()
+        };
+        out_names.push(name);
+    }
+    let mut aliases: Vec<AliasDef> = Vec::new();
+    for (i, e) in exp.iter().enumerate() {
+        if e.alias.is_none() {
+            continue;
+        }
+        if let Some(fc) = &e.from_col {
+            aliases.push(AliasDef {
+                name: out_names[i].clone(),
+                passthrough: Some(fc.clone()),
+                expr: None,
+            });
+        } else {
+            aliases.push(AliasDef {
+                name: out_names[i].clone(),
+                passthrough: None,
+                expr: e.expr.clone(),
+            });
+        }
+    }
+    let mut gkeys: Vec<Expr> = Vec::with_capacity(sel.group_by.len());
+    for gk in &sel.group_by {
+        gkeys.push(subst_expr(gk, &aliases)?);
+    }
+    let having = match &sel.having {
+        Some(h) => Some(subst_expr(h, &aliases)?),
+        None => None,
+    };
+    let mut ob_exprs: Vec<Expr> = Vec::with_capacity(sel.order_by.len());
+    let mut ob_descs: Vec<bool> = Vec::with_capacity(sel.order_by.len());
+    for ob in &sel.order_by {
+        ob_exprs.push(subst_expr(&ob.expr, &aliases)?);
+        ob_descs.push(ob.desc);
+    }
+    // GROUP BY and HAVING enter the grouping pipeline even without a
+    // select-list aggregate: a grouped query without aggregates yields one
+    // row per group (and HAVING filters groups).
+    let mut need_agg = !sel.group_by.is_empty() || having.is_some();
+    if !need_agg {
+        for e in &exp {
+            if let Some(expr) = &e.expr {
+                if expr_has_agg(expr) {
+                    need_agg = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(ProjectionPlan {
+        exp,
+        names: out_names,
+        gkeys,
+        having,
+        ob_exprs,
+        ob_descs,
+        need_agg,
+    })
+}
+
+/// Evaluates one row's SELECT list in projection order.
+pub(crate) fn eval_project_vals(exp: &[ExpItem], scope: &Scope) -> Result<Vec<Value>> {
+    let mut vals: Vec<Value> = Vec::with_capacity(exp.len());
+    for e in exp {
+        if let Some(fc) = &e.from_col {
+            vals.push(resolve_col(scope, Some(&fc.table), &fc.name)?);
+        } else {
+            let expr = e.expr.as_ref().ok_or(Error::InternalError)?;
+            vals.push(eval_expr(expr, scope)?);
+        }
+    }
+    Ok(vals)
+}
+
+/// Builds the final ResultSet from already ordered/sliced rows.
+///
+/// Column display type is inferred from the final result rows exactly like
+/// the legacy `finish` path (including `OutType::Null` for zero rows).
+pub(crate) fn build_result_rows(
+    names: Vec<String>,
+    rows: &mut [WorkRow],
+    start: usize,
+    end: usize,
+) -> Result<ResultSet> {
+    if start > end || end > rows.len() {
+        return Err(Error::InternalError);
+    }
+    let mut cols: Vec<Column> = Vec::with_capacity(names.len());
+    for name in names {
+        cols.push(Column {
+            name,
+            otype: OutType::Null,
+        });
+    }
+    let mut frows: Vec<Vec<Value>> = Vec::with_capacity(end - start);
+    for row in rows
+        .get_mut(start..end)
+        .ok_or(Error::InternalError)?
+        .iter_mut()
+    {
+        frows.push(std::mem::take(&mut row.vals));
+    }
+    if !frows.is_empty() {
+        for (ci, col) in cols.iter_mut().enumerate() {
+            let mut ot = OutType::Null;
+            let mut has_ot = false;
+            let mut mixed = false;
+            for row in &frows {
+                let v = row.get(ci).ok_or(Error::InternalError)?;
+                let t = out_type_of(v);
+                if !has_ot {
+                    ot = t;
+                    has_ot = true;
+                } else if t != OutType::Null && ot != t {
+                    if ot == OutType::Null {
+                        ot = t;
+                    } else {
+                        mixed = true;
+                    }
+                }
+            }
+            col.otype = if mixed {
+                OutType::Mixed
+            } else if has_ot {
+                ot
+            } else {
+                OutType::Null
+            };
+        }
+    }
+    Ok(ResultSet { cols, rows: frows })
+}
+
 impl SQL {
     pub(super) fn project(
         &mut self,
@@ -21,81 +203,15 @@ impl SQL {
         tables: &[BoundTable],
         rows: Vec<Scope>,
     ) -> Result<WorkOut> {
-        let mut exp: Vec<ExpItem> = Vec::with_capacity(sel.items.len());
-        {
-            let sample = rows.first();
-            for item in &sel.items {
-                match item {
-                    SelectItem::Star => expand_star(&mut exp, tables, sample, None)?,
-                    SelectItem::TableStar(t) => expand_star(&mut exp, tables, sample, Some(t))?,
-                    SelectItem::Expr { expr, alias } => exp.push(ExpItem {
-                        expr: Some(expr.clone()),
-                        alias: alias.clone(),
-                        from_col: None,
-                    }),
-                }
-            }
-        }
-        let mut out_names: Vec<String> = Vec::with_capacity(exp.len());
-        for e in &exp {
-            let name = if let Some(a) = &e.alias {
-                a.clone()
-            } else if let Some(fc) = &e.from_col {
-                fc.name.clone()
-            } else if let Some(Expr::Column(c)) = &e.expr {
-                c.name.clone()
-            } else {
-                "?column?".to_string()
-            };
-            out_names.push(name);
-        }
-        let mut aliases: Vec<AliasDef> = Vec::new();
-        for (i, e) in exp.iter().enumerate() {
-            if e.alias.is_none() {
-                continue;
-            }
-            if let Some(fc) = &e.from_col {
-                aliases.push(AliasDef {
-                    name: out_names[i].clone(),
-                    passthrough: Some(fc.clone()),
-                    expr: None,
-                });
-            } else {
-                aliases.push(AliasDef {
-                    name: out_names[i].clone(),
-                    passthrough: None,
-                    expr: e.expr.clone(),
-                });
-            }
-        }
-        let mut gkeys: Vec<Expr> = Vec::with_capacity(sel.group_by.len());
-        for gk in &sel.group_by {
-            gkeys.push(subst_expr(gk, &aliases)?);
-        }
-        let having = match &sel.having {
-            Some(h) => Some(subst_expr(h, &aliases)?),
-            None => None,
-        };
-        let mut ob_exprs: Vec<Expr> = Vec::with_capacity(sel.order_by.len());
-        let mut ob_descs: Vec<bool> = Vec::with_capacity(sel.order_by.len());
-        for ob in &sel.order_by {
-            ob_exprs.push(subst_expr(&ob.expr, &aliases)?);
-            ob_descs.push(ob.desc);
-        }
-        // GROUP BY and HAVING enter the grouping pipeline even without a
-        // select-list aggregate: a grouped query without aggregates yields one
-        // row per group (and HAVING filters groups).
-        let mut need_agg = !sel.group_by.is_empty() || having.is_some();
-        if !need_agg {
-            for e in &exp {
-                if let Some(expr) = &e.expr {
-                    if expr_has_agg(expr) {
-                        need_agg = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let ProjectionPlan {
+            exp,
+            names: out_names,
+            gkeys,
+            having,
+            ob_exprs,
+            ob_descs,
+            need_agg,
+        } = build_projection_plan(sel, tables, rows.first())?;
         let lock = self.resolve_select_lock(sel, tables, need_agg)?;
         if !need_agg {
             let skip_range = self.acquire_range_lock(lock.as_ref())?;
@@ -109,16 +225,7 @@ impl SQL {
                         continue;
                     }
                 }
-                let mut vals: Vec<Value> = Vec::with_capacity(exp.len());
-                for e in &exp {
-                    if let Some(fc) = &e.from_col {
-                        let v = resolve_col(scope, Some(&fc.table), &fc.name)?;
-                        vals.push(v);
-                    } else {
-                        let expr = e.expr.as_ref().ok_or(Error::InternalError)?;
-                        vals.push(eval_expr(expr, scope)?);
-                    }
-                }
+                let vals = eval_project_vals(&exp, scope)?;
                 wrows.push(WorkRow {
                     scope: scope.clone(),
                     vals,
@@ -232,50 +339,11 @@ impl SQL {
                 end = start + limit as usize;
             }
         }
-        let mut cols: Vec<Column> = Vec::with_capacity(names.len());
-        for name in names {
-            cols.push(Column {
-                name,
-                otype: OutType::Null,
-            });
-        }
-        let mut frows: Vec<Vec<Value>> = Vec::with_capacity(end - start);
-        for row in rows.iter_mut().take(end).skip(start) {
-            frows.push(std::mem::take(&mut row.vals));
-        }
-        if !frows.is_empty() {
-            for (ci, col) in cols.iter_mut().enumerate() {
-                let mut ot = OutType::Null;
-                let mut has_ot = false;
-                let mut mixed = false;
-                for row in &frows {
-                    let v = row.get(ci).ok_or(Error::InternalError)?;
-                    let t = out_type_of(v);
-                    if !has_ot {
-                        ot = t;
-                        has_ot = true;
-                    } else if t != OutType::Null && ot != t {
-                        if ot == OutType::Null {
-                            ot = t;
-                        } else {
-                            mixed = true;
-                        }
-                    }
-                }
-                col.otype = if mixed {
-                    OutType::Mixed
-                } else if has_ot {
-                    ot
-                } else {
-                    OutType::Null
-                };
-            }
-        }
-        Ok(ResultSet { cols, rows: frows })
+        build_result_rows(names, &mut rows, start, end)
     }
 }
 
-mod helpers;
+pub(crate) mod helpers;
 use helpers::{
     expand_star, order_compare, out_type_of, resolve_order_keys, subst_expr, top_k_select,
 };

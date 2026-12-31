@@ -26,13 +26,23 @@ pub(super) struct ExpItem {
     pub(super) from_col: Option<FromCol>,
 }
 
-pub(super) struct WorkRow {
-    pub(super) scope: Scope,
-    pub(super) vals: Vec<Value>,
-    pub(super) order: Vec<Value>,
+pub(crate) struct WorkRow {
+    pub(crate) scope: Scope,
+    pub(crate) vals: Vec<Value>,
+    pub(crate) order: Vec<Value>,
 }
 
-pub(super) enum OrderKey {
+impl WorkRow {
+    pub(crate) fn from_scope(scope: Scope) -> WorkRow {
+        WorkRow {
+            scope,
+            vals: Vec::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
+pub(crate) enum OrderKey {
     Output(usize),
     ScopeExpr(Expr),
 }
