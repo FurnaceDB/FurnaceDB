@@ -15,7 +15,7 @@ use crate::scope::Scope;
 use crate::value::{TableSchema, Value};
 
 /// Splits top-level `AND` conjuncts; OR and other nodes stay whole.
-pub(super) fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+pub(crate) fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     if let Expr::Binary {
         op: BinOp::And,
         left,

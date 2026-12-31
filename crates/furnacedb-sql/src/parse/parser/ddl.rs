@@ -235,6 +235,86 @@ impl Parser<'_> {
             if_exists: ie,
         })
     }
+    pub(super) fn parse_create_skip_index(&mut self) -> Result<CreateSkipIndex> {
+        // CREATE SKIP INDEX [IF NOT EXISTS] name ON table (col) TYPE kind
+        // (Dispatcher already consumed CREATE; SKIP is contextual.)
+        let peek = self.peek();
+        if peek.kind != TokenKind::Ident || peek.quoted || !ascii_equal_fold(&peek.span, "skip") {
+            return Err(Error::UnexpectedToken);
+        }
+        self.pos += 1;
+        self.expect(TokenKind::KwIndex)?;
+        let mut ine = false;
+        if self.eat_word("if") {
+            self.expect(TokenKind::KwNot)?;
+            let ex = self.expect(TokenKind::Ident)?;
+            if !ascii_equal_fold(&ex.span, "exists") {
+                return Err(Error::UnexpectedToken);
+            }
+            ine = true;
+        }
+        let name = self.parse_ident()?;
+        if !self.eat(TokenKind::KwOn) {
+            let on = self.expect(TokenKind::Ident)?;
+            if !ascii_equal_fold(&on.span, "on") {
+                return Err(Error::UnexpectedToken);
+            }
+        }
+        let table = self.parse_ident()?;
+        self.expect(TokenKind::LParen)?;
+        let column = self.parse_ident()?;
+        self.expect(TokenKind::RParen)?;
+        if !self.eat_word("type") {
+            return Err(Error::UnexpectedToken);
+        }
+        let k = self.expect(TokenKind::Ident)?;
+        let kind = if ascii_equal_fold(&k.span, "minmax") {
+            SkipIndexKind::MinMax
+        } else if ascii_equal_fold(&k.span, "bloom_filter")
+            || ascii_equal_fold(&k.span, "bloomfilter")
+        {
+            SkipIndexKind::BloomFilter
+        } else {
+            return Err(Error::UnexpectedToken);
+        };
+        Ok(CreateSkipIndex {
+            name,
+            table,
+            column,
+            kind,
+            if_not_exists: ine,
+        })
+    }
+
+    pub(super) fn parse_drop_skip_index(&mut self) -> Result<DropSkipIndex> {
+        self.expect(TokenKind::KwDrop)?;
+        if !self.eat_word("skip") {
+            return Err(Error::UnexpectedToken);
+        }
+        self.expect(TokenKind::KwIndex)?;
+        let mut ie = false;
+        if self.eat_word("if") {
+            let ex = self.expect(TokenKind::Ident)?;
+            if !ascii_equal_fold(&ex.span, "exists") {
+                return Err(Error::UnexpectedToken);
+            }
+            ie = true;
+        }
+        let name = self.parse_ident()?;
+        if !self.eat(TokenKind::KwOn) {
+            let on = self.expect(TokenKind::Ident)?;
+            if !ascii_equal_fold(&on.span, "on") {
+                return Err(Error::UnexpectedToken);
+            }
+        }
+        let table = self.parse_ident()?;
+        Ok(DropSkipIndex {
+            name,
+            table,
+            if_exists: ie,
+        })
+    }
+
     pub(super) fn parse_create_table(&mut self) -> Result<CreateTable> {
         self.expect(TokenKind::KwCreate)?;
         self.expect(TokenKind::KwTable)?;

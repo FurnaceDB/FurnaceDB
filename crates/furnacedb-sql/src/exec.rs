@@ -14,9 +14,12 @@
 
 use std::time::Instant;
 
+use std::sync::{Arc, RwLock};
+
 use furnacedb_kv as kv;
 use furnacedb_txn as txn;
 
+use crate::colstats;
 use crate::error::{translate_txn_err, Error, Result};
 use crate::lex::lex;
 use crate::parse::{parse, parse_one, Stmt};
@@ -50,6 +53,7 @@ pub struct SQL {
     active_cancel: CancelToken,
     active_deadline: Option<Instant>,
     last_profile: Option<QueryProfile>,
+    skip_config: Arc<RwLock<colstats::SkipConfig>>,
 }
 
 /// Lazy KV scan iterator over either an autocommit DB iterator or an owned
@@ -107,6 +111,8 @@ impl SQL {
     ///
     /// 对应 Go: `New`.
     pub fn new(db: kv::DB) -> SQL {
+        let skip_config = Arc::new(RwLock::new(colstats::load_skip_config(&db)));
+        colstats::register_factory(&db, &skip_config);
         SQL {
             db,
             session: TxnSession::new(),
@@ -116,6 +122,7 @@ impl SQL {
             active_cancel: CancelToken::new(),
             active_deadline: None,
             last_profile: None,
+            skip_config,
         }
     }
 
@@ -215,7 +222,33 @@ impl SQL {
     }
 
     fn commit_txn(&mut self) -> Result<()> {
-        self.session.commit()
+        let res = self.session.commit();
+        if res.is_ok() {
+            // Refresh the collector-factory config from committed definitions
+            // (fail-open; never lets metadata refresh break commit).
+            self.refresh_skip_config();
+        }
+        res
+    }
+
+    /// Reloads committed skip-index definitions and reinstalls this session's
+    /// block-property factory. Read/write failures fail open.
+    pub(crate) fn refresh_skip_config(&self) {
+        let cfg = colstats::load_skip_config(&self.db);
+        match self.skip_config.write() {
+            Ok(mut guard) => *guard = cfg,
+            Err(poisoned) => *poisoned.into_inner() = cfg,
+        }
+        colstats::register_factory(&self.db, &self.skip_config);
+    }
+
+    /// Read-only view of this session's collector config (used by tests).
+    #[cfg(test)]
+    pub(crate) fn skip_config_snapshot(&self) -> colstats::SkipConfig {
+        match self.skip_config.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     fn rollback_txn(&mut self) -> Result<()> {
@@ -596,8 +629,10 @@ impl SQL {
             }
             Stmt::CreateIndex(ci) => self.exec_create_index(ci),
             Stmt::CreateVectorIndex(ci) => self.exec_create_vector_index(ci),
+            Stmt::CreateSkipIndex(ci) => self.exec_create_skip_index(ci),
             Stmt::Reindex(r) => self.exec_reindex(&r.name),
             Stmt::DropIndex(di) => self.exec_drop_index(&di.name, di.if_exists),
+            Stmt::DropSkipIndex(di) => self.exec_drop_skip_index(di),
             Stmt::Select(_) | Stmt::Explain(_) => Err(Error::IsQuery),
         }
     }
@@ -620,8 +655,10 @@ fn needs_implicit_txn(stmt: &Stmt) -> bool {
             | Stmt::Delete(_)
             | Stmt::CreateIndex(_)
             | Stmt::CreateVectorIndex(_)
+            | Stmt::CreateSkipIndex(_)
             | Stmt::Reindex(_)
             | Stmt::DropIndex(_)
+            | Stmt::DropSkipIndex(_)
     )
 }
 

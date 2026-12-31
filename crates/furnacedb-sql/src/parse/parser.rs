@@ -137,6 +137,17 @@ impl<'a> Parser<'a> {
                     let cvi = self.parse_create_vector_index()?;
                     return Ok(Stmt::CreateVectorIndex(cvi));
                 }
+                // CREATE SKIP INDEX ... (SKIP is contextual).
+                if self.pos + 2 < self.toks.len()
+                    && self.toks[self.pos + 1].kind == TokenKind::Ident
+                    && !self.toks[self.pos + 1].quoted
+                    && ascii_equal_fold(&self.toks[self.pos + 1].span, "skip")
+                    && self.toks[self.pos + 2].kind == TokenKind::KwIndex
+                {
+                    self.next();
+                    let si = self.parse_create_skip_index()?;
+                    return Ok(Stmt::CreateSkipIndex(si));
+                }
                 let ct = self.parse_create_table()?;
                 Ok(Stmt::CreateTable(ct))
             }
@@ -146,6 +157,15 @@ impl<'a> Parser<'a> {
                 {
                     let di = self.parse_drop_index()?;
                     return Ok(Stmt::DropIndex(di));
+                }
+                if self.pos + 2 < self.toks.len()
+                    && self.toks[self.pos + 1].kind == TokenKind::Ident
+                    && !self.toks[self.pos + 1].quoted
+                    && ascii_equal_fold(&self.toks[self.pos + 1].span, "skip")
+                    && self.toks[self.pos + 2].kind == TokenKind::KwIndex
+                {
+                    let di = self.parse_drop_skip_index()?;
+                    return Ok(Stmt::DropSkipIndex(di));
                 }
                 let dt = self.parse_drop_table()?;
                 Ok(Stmt::DropTable(dt))
