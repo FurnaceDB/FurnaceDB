@@ -214,3 +214,129 @@ fn pipeline_empty_from_and_star_join() {
     );
     assert!(rs.rows.is_empty());
 }
+
+#[test]
+fn pipeline_aggregate_semantics_batch_invariant() {
+    let setup = [
+        "CREATE TABLE e (id INTEGER PRIMARY KEY, v INTEGER);",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL);",
+        "INSERT INTO t VALUES (1, 10, 'alpha', 1.5), (2, 10, 'beta', 2.5), (3, 20, 'alpha', 3.5), (4, 20, 'gamma', 4.5), (5, NULL, 'beta', 5.5), (6, 30, 'delta', 6.5), (7, 30, 'alpha', 7.5), (8, 40, 'omega', 8.5);",
+        "INSERT INTO t (id, a, b, c) VALUES (9, 10, 'alpha', NULL);",
+    ];
+    let queries = [
+        "SELECT COUNT(*), COUNT(a), COUNT(c), SUM(a), AVG(a), MIN(a), MAX(a) FROM t",
+        "SELECT COUNT(*), SUM(a), AVG(a), MIN(a), MAX(a) FROM t WHERE id < 0",
+        "SELECT a, COUNT(*), SUM(c), MIN(c), MAX(c) FROM t GROUP BY a ORDER BY a",
+        "SELECT b AS label, COUNT(*) FROM t GROUP BY label ORDER BY label",
+        "SELECT a, COUNT(*) FROM t GROUP BY a",
+        "SELECT a, COUNT(*) AS n FROM t GROUP BY a HAVING COUNT(*) > 2 ORDER BY a",
+        "SELECT a, COUNT(*) AS n FROM t GROUP BY a HAVING n > 2 ORDER BY a",
+        "SELECT a, COUNT(*) AS n FROM t GROUP BY 1 ORDER BY 1 LIMIT 3 OFFSET 1",
+        "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY COUNT(*) DESC, a LIMIT 3",
+    ];
+    let run = |batch_rows: usize| -> Vec<String> {
+        let t = open_test_sql_db();
+        let mut s = SQL::new(t.db.clone());
+        s.set_batch_config(BatchConfig {
+            max_rows: batch_rows,
+            max_bytes: 1 << 20,
+        });
+        for stmt in setup {
+            // setup statements include CREATE with 0 affected; just exec.
+            s.exec(stmt).unwrap_or_else(|e| panic!("setup {stmt}: {e}"));
+        }
+        let mut out = Vec::new();
+        for q in &queries {
+            let rs = s.query(q).unwrap_or_else(|e| panic!("query {q}: {e}"));
+            out.push(format!(
+                "{q} => {}",
+                rs.rows
+                    .iter()
+                    .map(|r| r
+                        .iter()
+                        .map(|v| v.render().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            ));
+        }
+        out
+    };
+    let base = run(1024);
+    for batch in [1usize, 2, 3, 7] {
+        assert_eq!(run(batch), base, "aggregate batch {batch} diverged");
+    }
+}
+
+#[test]
+fn pipeline_aggregate_empty_and_grouped_empty() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    s.set_batch_config(BatchConfig {
+        max_rows: 1,
+        max_bytes: 1 << 20,
+    });
+    expect_exec(
+        &mut s,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);",
+        0,
+    );
+    expect_query(
+        &mut s,
+        "SELECT COUNT(*), COUNT(a), SUM(a), AVG(a), MIN(a), MAX(a) FROM t;",
+        &["0|0|NULL|NULL|NULL|NULL"],
+    );
+    expect_query(&mut s, "SELECT a, COUNT(*) FROM t GROUP BY a;", &[]);
+    expect_query(&mut s, "SELECT DISTINCT COUNT(*) FROM t;", &["0"]);
+    expect_query(
+        &mut s,
+        "SELECT COUNT(*) AS n FROM t HAVING COUNT(*) = 0;",
+        &["0"],
+    );
+    expect_query(
+        &mut s,
+        "SELECT COUNT(*) AS n FROM t HAVING COUNT(*) > 0;",
+        &[],
+    );
+}
+
+#[test]
+fn pipeline_aggregate_errors_are_not_hidden_by_limit() {
+    let t = open_test_sql_db();
+    let mut s = SQL::new(t.db.clone());
+    s.set_batch_config(BatchConfig {
+        max_rows: 1,
+        max_bytes: 1 << 20,
+    });
+    expect_exec(
+        &mut s,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT);",
+        0,
+    );
+    expect_exec(
+        &mut s,
+        "INSERT INTO t VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'z');",
+        3,
+    );
+    expect_query_err(
+        &mut s,
+        "SELECT a, SUM(b) FROM t GROUP BY a LIMIT 1;",
+        Error::TypeMismatch,
+    );
+    expect_query_err(
+        &mut s,
+        "SELECT id, COUNT(*) FROM t LIMIT 1;",
+        Error::NotGrouped,
+    );
+    expect_query_err(
+        &mut s,
+        "SELECT a, COUNT(*) FROM t GROUP BY 2;",
+        Error::BadGroupBy,
+    );
+    expect_query_err(
+        &mut s,
+        "SELECT COUNT(*) FROM t GROUP BY COUNT(*);",
+        Error::NestedAggregate,
+    );
+}
