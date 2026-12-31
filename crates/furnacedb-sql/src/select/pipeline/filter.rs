@@ -28,6 +28,7 @@ impl FilterOperator {
 
 impl Operator for FilterOperator {
     fn next_batch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        ctx.checkpoint()?;
         let cfg = ctx.cfg;
         let mut builder = BatchBuilder::new(&cfg);
         loop {

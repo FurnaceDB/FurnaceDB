@@ -12,12 +12,15 @@
 //! 对应 Go: `sql/sql_exec.go`
 //! 对应 Zig: `src/sql/sql_exec.zig`
 
+use std::time::Instant;
+
 use furnacedb_kv as kv;
 use furnacedb_txn as txn;
 
 use crate::error::{translate_txn_err, Error, Result};
 use crate::lex::lex;
 use crate::parse::{parse, parse_one, Stmt};
+use crate::query::{CancelToken, QueryLimits, QueryOptions, QueryProfile, Resource};
 
 pub(crate) mod batch;
 pub(crate) use batch::BatchConfig;
@@ -42,6 +45,11 @@ pub struct SQL {
     pub(crate) db: kv::DB,
     session: TxnSession,
     pub(crate) batch_cfg: BatchConfig,
+    limits: QueryLimits,
+    active_limits: QueryLimits,
+    active_cancel: CancelToken,
+    active_deadline: Option<Instant>,
+    last_profile: Option<QueryProfile>,
 }
 
 /// Lazy KV scan iterator over either an autocommit DB iterator or an owned
@@ -103,6 +111,11 @@ impl SQL {
             db,
             session: TxnSession::new(),
             batch_cfg: BatchConfig::default(),
+            limits: QueryLimits::default(),
+            active_limits: QueryLimits::default(),
+            active_cancel: CancelToken::new(),
+            active_deadline: None,
+            last_profile: None,
         }
     }
 
@@ -117,6 +130,67 @@ impl SQL {
     #[allow(dead_code)]
     pub(crate) fn set_batch_config(&mut self, cfg: BatchConfig) {
         self.batch_cfg = cfg;
+    }
+
+    /// Sets the session default query limits (used by `SQL::query`).
+    pub fn set_limits(&mut self, limits: QueryLimits) {
+        self.limits = limits;
+    }
+
+    /// Returns the session default query limits.
+    pub fn limits(&self) -> &QueryLimits {
+        &self.limits
+    }
+
+    /// Returns the profile of the last successful `query` /
+    /// `query_with_options` call, if any.
+    pub fn last_profile(&self) -> Option<&QueryProfile> {
+        self.last_profile.as_ref()
+    }
+
+    /// Snapshot of active limits for the current query execution.
+    pub(crate) fn active_limits(&self) -> QueryLimits {
+        self.active_limits.clone()
+    }
+
+    /// Snapshot of the active cancellation token for the current query.
+    pub(crate) fn active_cancel(&self) -> CancelToken {
+        self.active_cancel.clone()
+    }
+
+    /// Active query deadline (if `max_execution_time` was configured).
+    pub(crate) fn active_deadline(&self) -> Option<Instant> {
+        self.active_deadline
+    }
+
+    /// True when no query guard is active; the fast stream path may be used.
+    pub(crate) fn guards_unlimited(&self) -> bool {
+        self.active_limits.is_unlimited()
+            && self.active_deadline.is_none()
+            && !self.active_cancel.is_cancelled()
+    }
+
+    /// Cooperative cancel/deadline check for non-pipeline query paths.
+    pub(crate) fn query_checkpoint(&self) -> Result<()> {
+        if self.active_cancel.is_cancelled() {
+            return Err(Error::QueryCancelled);
+        }
+        if let Some(deadline) = self.active_deadline {
+            if Instant::now() >= deadline {
+                let limit_ms = self
+                    .active_limits
+                    .max_execution_time
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                return Err(Error::QueryTimeout { limit_ms });
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores a profile produced by the pipeline.
+    pub(crate) fn set_last_profile(&mut self, profile: QueryProfile) {
+        self.last_profile = Some(profile);
     }
 
     /// Rolls back and releases any active transaction and clears state.
@@ -316,10 +390,75 @@ impl SQL {
     }
 
     /// Parses and executes a `SELECT` or `EXPLAIN` / `EXPLAIN ANALYZE`
-    /// statement.
+    /// statement using the session limits and a fresh cancellation token.
     ///
     /// 对应 Go: `Query`.
     pub fn query(&mut self, query: &str) -> Result<crate::value::ResultSet> {
+        let opts = QueryOptions {
+            limits: self.limits.clone(),
+            cancel: CancelToken::new(),
+        };
+        self.query_with_options(query, opts)
+    }
+
+    /// Executes a query with explicit limits and cancellation token.
+    ///
+    /// Limits apply to `SELECT` / `EXPLAIN` (`EXPLAIN ANALYZE` executes the
+    /// pipeline under the same budget). Pre-cancelled tokens or zero-duration
+    /// timeouts fail before reading any row.
+    pub fn query_with_options(
+        &mut self,
+        query: &str,
+        opts: QueryOptions,
+    ) -> Result<crate::value::ResultSet> {
+        let prev_limits = std::mem::replace(&mut self.active_limits, opts.limits);
+        let prev_cancel = std::mem::replace(&mut self.active_cancel, opts.cancel);
+        let prev_deadline = self.active_deadline;
+        self.active_deadline = self
+            .active_limits
+            .max_execution_time
+            .and_then(|d| Instant::now().checked_add(d));
+        self.last_profile = None;
+        let start = Instant::now();
+        let result = (|| -> Result<crate::value::ResultSet> {
+            self.query_checkpoint()?;
+            let rs = self.query_inner(query)?;
+            if let Some(limit) = self.active_limits.max_result_rows {
+                let observed = rs.rows.len() as u64;
+                if observed > limit {
+                    return Err(Error::ResourceExhausted {
+                        resource: Resource::ResultRows,
+                        limit,
+                        observed,
+                    });
+                }
+            }
+            Ok(rs)
+        })();
+        self.active_limits = prev_limits;
+        self.active_cancel = prev_cancel;
+        self.active_deadline = prev_deadline;
+        match result {
+            Ok(rs) => {
+                if self.last_profile.is_none() {
+                    self.last_profile = Some(QueryProfile {
+                        elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+                        rows_read: 0,
+                        result_rows: rs.rows.len() as u64,
+                        peak_memory_bytes: 0,
+                        operators: Vec::new(),
+                    });
+                }
+                Ok(rs)
+            }
+            Err(err) => {
+                self.last_profile = None;
+                Err(err)
+            }
+        }
+    }
+
+    fn query_inner(&mut self, query: &str) -> Result<crate::value::ResultSet> {
         let parsed = parse(query)?;
         let stmt = &parsed.stmt;
         // Poisoned transactions replay the root error; EXPLAIN stays available.

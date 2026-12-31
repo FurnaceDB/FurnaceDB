@@ -5,10 +5,13 @@
 //! reference and fallback. Locking queries and (for now) aggregate queries
 //! stay on the legacy materialized path until their dedicated follow-ups.
 
+use std::time::Instant;
+
 use crate::error::{Error, Result};
-use crate::exec::batch::BatchConfig;
+use crate::exec::batch::{estimate_workrow_bytes, BatchConfig};
 use crate::exec::SQL;
 use crate::parse::{Expr, Select, SelectItem};
+use crate::query::OperatorKind;
 use crate::scope::Scope;
 use crate::value::{index_prefix, prefix_successor, ResultSet, TableSchema};
 
@@ -32,11 +35,13 @@ mod project;
 mod source;
 
 pub(crate) use context::ExecCtx;
+use context::OpDescriptor;
 use distinct::DistinctOperator;
 use filter::FilterOperator;
 use join::NestedLoopJoinOperator;
 use limit::LimitOperator;
 pub(crate) use operator::Operator;
+use operator::ProfiledOperator;
 use order::OrderOperator;
 use project::ProjectOperator;
 use source::{SingleEmptySource, TableStreamSource, VecSource};
@@ -67,6 +72,20 @@ fn retag_rows(rows: &mut [Scope], alias: &str) {
             binding.table = alias.to_string();
         }
     }
+}
+
+fn wrap_op(
+    inner: Box<dyn Operator>,
+    kind: OperatorKind,
+    name: impl Into<String>,
+    nodes: &mut Vec<OpDescriptor>,
+) -> Box<dyn Operator> {
+    let node_id = nodes.len();
+    nodes.push(OpDescriptor {
+        kind,
+        name: name.into(),
+    });
+    Box::new(ProfiledOperator::new(inner, node_id))
 }
 
 impl SQL {
@@ -246,49 +265,121 @@ impl SQL {
             });
 
         let cfg = self.batch_cfg;
+        let mut nodes: Vec<OpDescriptor> = Vec::new();
         let mut chain: Option<Box<dyn Operator>> = None;
         for bound in refs {
-            let mut current = self.build_table_source(&bound, &cfg)?;
+            let source = self.build_table_source(&bound, &cfg)?;
+            let mut current = wrap_op(
+                source,
+                OperatorKind::Scan,
+                format!("Scan {}", bound.alias),
+                &mut nodes,
+            );
             for join in bound.joins {
                 let right_stream = self.open_row_stream(&join.schema, &join.alias, None)?;
-                let right: Box<dyn Operator> = Box::new(TableStreamSource::new(right_stream));
-                current = Box::new(NestedLoopJoinOperator::new(current, right, Some(join.on)));
+                let right = wrap_op(
+                    Box::new(TableStreamSource::new(right_stream)),
+                    OperatorKind::Scan,
+                    format!("Scan {}", join.alias),
+                    &mut nodes,
+                );
+                let join_name = format!("Nested Loop Join {}", join.alias);
+                current = wrap_op(
+                    Box::new(NestedLoopJoinOperator::new(current, right, Some(join.on))),
+                    OperatorKind::Join,
+                    join_name,
+                    &mut nodes,
+                );
             }
             chain = Some(match chain {
                 None => current,
-                Some(left) => Box::new(NestedLoopJoinOperator::new(left, current, None)),
+                Some(left) => wrap_op(
+                    Box::new(NestedLoopJoinOperator::new(left, current, None)),
+                    OperatorKind::Join,
+                    "Nested Loop Join (cross)".to_string(),
+                    &mut nodes,
+                ),
             });
         }
         let mut op: Box<dyn Operator> = match chain {
             Some(op) => op,
-            None => Box::new(SingleEmptySource::new()),
+            None => wrap_op(
+                Box::new(SingleEmptySource::new()),
+                OperatorKind::Scan,
+                "Scan (empty)".to_string(),
+                &mut nodes,
+            ),
         };
         if let Some(w) = &sel.where_clause {
-            op = Box::new(FilterOperator::new(op, w.clone()));
+            op = wrap_op(
+                Box::new(FilterOperator::new(op, w.clone())),
+                OperatorKind::Filter,
+                "Filter".to_string(),
+                &mut nodes,
+            );
         }
         let ProjectionPlan {
             exp, names, having, ..
         } = project_plan;
         if let Some(agg_plan) = aggregate_plan {
-            op = Box::new(AggregateOperator::new(op, exp, agg_plan, having));
+            op = wrap_op(
+                Box::new(AggregateOperator::new(op, exp, agg_plan, having)),
+                OperatorKind::Aggregate,
+                "Aggregate".to_string(),
+                &mut nodes,
+            );
         } else {
-            op = Box::new(ProjectOperator::new(op, exp));
+            op = wrap_op(
+                Box::new(ProjectOperator::new(op, exp)),
+                OperatorKind::Project,
+                "Project".to_string(),
+                &mut nodes,
+            );
         }
         if sel.distinct {
-            op = Box::new(DistinctOperator::new(op));
+            op = wrap_op(
+                Box::new(DistinctOperator::new(op)),
+                OperatorKind::Distinct,
+                "Distinct".to_string(),
+                &mut nodes,
+            );
         }
         if !order_keys.is_empty() {
-            op = Box::new(OrderOperator::new(op, order_keys, order_descs));
+            op = wrap_op(
+                Box::new(OrderOperator::new(op, order_keys, order_descs)),
+                OperatorKind::Sort,
+                "Sort".to_string(),
+                &mut nodes,
+            );
         }
         if offset != 0 || limit.is_some() {
-            op = Box::new(LimitOperator::new(op, offset, limit, early_stop));
+            op = wrap_op(
+                Box::new(LimitOperator::new(op, offset, limit, early_stop)),
+                OperatorKind::Limit,
+                "Limit".to_string(),
+                &mut nodes,
+            );
         }
 
+        let limits = self.active_limits();
+        let cancel = self.active_cancel();
+        let deadline = self.active_deadline();
+        let start = Instant::now();
         let mut rows: Vec<WorkRow> = Vec::new();
-        let mut ctx = ExecCtx { sql: self, cfg };
-        while let Some(batch) = op.next_batch(&mut ctx)? {
-            rows.extend(batch.into_rows());
-        }
+        let mut result_bytes: usize = 0;
+        let profile = {
+            let mut ctx = ExecCtx::new(self, cfg, limits, cancel, deadline, nodes);
+            while let Some(batch) = op.next_batch(&mut ctx)? {
+                for row in batch.into_rows() {
+                    ctx.note_result_row()?;
+                    result_bytes = result_bytes.saturating_add(estimate_workrow_bytes(&row));
+                    ctx.report_memory(result_bytes)?;
+                    rows.push(row);
+                }
+            }
+            ctx.build_profile(start.elapsed())
+        };
+        self.set_last_profile(profile);
         let n_rows = rows.len();
         let rs = build_result_rows(names, &mut rows, 0, n_rows)?;
         Ok(Some(rs))

@@ -15,6 +15,8 @@ use furnacedb_kv as kv;
 use furnacedb_txn as txn;
 use furnacedb_vec as vec;
 
+use crate::query::Resource;
+
 /// Errors produced by the FurnaceDB SQL crate.
 ///
 /// 对应 Go: 所有 `sql.Err*` 哨兵错误。
@@ -164,6 +166,16 @@ pub enum Error {
     UnexpectedEof,
     /// Out-of-range or malformed literal in a grammatically valid position.
     BadLiteral,
+    /// A configured query resource limit was exceeded.
+    ResourceExhausted {
+        resource: Resource,
+        limit: u64,
+        observed: u64,
+    },
+    /// Query wall-clock execution budget expired.
+    QueryTimeout { limit_ms: u64 },
+    /// Query was cancelled via a `CancelToken`.
+    QueryCancelled,
     /// Underlying storage engine error.
     Kv(kv::Error),
     /// Underlying transaction error.
@@ -285,6 +297,18 @@ impl fmt::Display for Error {
             Error::UnexpectedToken => f.write_str("sql: parse error: unexpected token"),
             Error::UnexpectedEof => f.write_str("sql: parse error: unexpected eof"),
             Error::BadLiteral => f.write_str("sql: parse error: bad literal"),
+            Error::ResourceExhausted {
+                resource,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "sql: resource limit exceeded ({resource}): limit {limit}, observed {observed}"
+            ),
+            Error::QueryTimeout { limit_ms } => {
+                write!(f, "sql: query timeout after {limit_ms}ms")
+            }
+            Error::QueryCancelled => f.write_str("sql: query cancelled"),
             Error::Kv(err) => write!(f, "{err}"),
             Error::Txn(err) => write!(f, "{err}"),
         }

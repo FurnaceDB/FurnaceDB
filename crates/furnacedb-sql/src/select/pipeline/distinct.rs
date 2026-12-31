@@ -13,6 +13,7 @@ pub(crate) struct DistinctOperator {
     input: Box<dyn Operator>,
     seen: HashSet<Vec<u8>>,
     pending: VecDeque<WorkRow>,
+    mem_bytes: usize,
 }
 
 impl DistinctOperator {
@@ -21,12 +22,14 @@ impl DistinctOperator {
             input,
             seen: HashSet::new(),
             pending: VecDeque::new(),
+            mem_bytes: 0,
         }
     }
 }
 
 impl Operator for DistinctOperator {
     fn next_batch(&mut self, ctx: &mut ExecCtx<'_>) -> Result<Option<RowBatch>> {
+        ctx.checkpoint()?;
         let cfg = ctx.cfg;
         let mut builder = BatchBuilder::new(&cfg);
         loop {
@@ -50,7 +53,10 @@ impl Operator for DistinctOperator {
             for v in &row.vals {
                 v.hash_into(&mut enc);
             }
+            let enc_len = enc.len();
             if self.seen.insert(enc) {
+                self.mem_bytes = self.mem_bytes.saturating_add(enc_len + 64);
+                ctx.report_memory(self.mem_bytes)?;
                 builder.push(row);
                 if builder.is_full() {
                     return Ok(builder.take());
