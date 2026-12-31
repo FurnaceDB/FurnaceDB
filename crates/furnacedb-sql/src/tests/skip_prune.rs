@@ -163,13 +163,20 @@ fn skip_index_prunes_seq_and_pk_ranges_and_matches_baseline() {
     // EXPLAIN shows the skip-index hook; EXPLAIN ANALYZE shows live counters.
     let ex = s.query("EXPLAIN SELECT id FROM t WHERE v = 500").unwrap();
     let text = rows(&ex).join("\n");
-    assert!(text.contains("SkipIndex ON t"), "{text}");
+    assert!(text.contains("SkipIndex ix_v [v = 500]"), "{text}");
     let ex_on = s
         .query("EXPLAIN ANALYZE SELECT id FROM t WHERE v = 500")
         .unwrap();
     let text = rows(&ex_on).join("\n");
-    assert!(text.contains("SkipIndex ON t"), "{text}");
-    assert!(text.contains("SkipIndex: blocks_checked="), "{text}");
+    assert!(text.contains("SkipIndex ix_v [v = 500]"), "{text}");
+    assert!(text.contains("Scan: rows_read="), "{text}");
+    let profile = s.last_profile().expect("analyze profile").clone();
+    assert!(profile.blocks_pruned > 0, "{profile:?}");
+    assert!(
+        text.contains(&format!("blocks_pruned={}", profile.blocks_pruned)),
+        "{text}"
+    );
+    assert!(text.contains("Operator Project:"), "{text}");
     s.set_skip_index_enabled(false);
     let ex_off = s.query("EXPLAIN SELECT id FROM t WHERE v = 500").unwrap();
     assert!(!rows(&ex_off).join("\n").contains("SkipIndex"));

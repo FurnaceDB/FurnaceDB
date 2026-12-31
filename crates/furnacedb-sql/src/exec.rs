@@ -25,7 +25,7 @@ use crate::lex::lex;
 use crate::parse::{parse, parse_one, Stmt};
 use crate::query::{CancelToken, QueryLimits, QueryOptions, QueryProfile, Resource};
 use crate::scope::Scope;
-use crate::select::{BlockPruneStats, RowVerifier, VerifyOutcome};
+use crate::select::{BlockPruneStats, QueryPlan, RowVerifier, VerifyOutcome};
 use crate::value::row_key;
 
 pub(crate) mod batch;
@@ -64,6 +64,8 @@ pub struct SQL {
     /// Candidate verification context for the active pruned scan.
     active_verifier: Option<RowVerifier>,
     select_depth: usize,
+    last_query_plan: Option<QueryPlan>,
+    force_pipeline: bool,
 }
 
 /// Lazy KV scan iterator over either an autocommit DB iterator or an owned
@@ -138,6 +140,8 @@ impl SQL {
             active_snapshot: None,
             active_verifier: None,
             select_depth: 0,
+            last_query_plan: None,
+            force_pipeline: false,
         }
     }
 
@@ -287,6 +291,22 @@ impl SQL {
         self.block_stats.snapshot()
     }
 
+    pub(crate) fn set_last_query_plan(&mut self, plan: QueryPlan) {
+        self.last_query_plan = Some(plan);
+    }
+
+    pub(crate) fn take_last_query_plan(&mut self) -> Option<QueryPlan> {
+        self.last_query_plan.take()
+    }
+
+    pub(crate) fn set_force_pipeline(&mut self, force: bool) {
+        self.force_pipeline = force;
+    }
+
+    pub(crate) fn force_pipeline(&self) -> bool {
+        self.force_pipeline
+    }
+
     /// Enters a SELECT execution scope, resetting per-query scan state on the
     /// outermost call. Returns whether this is the outer scope.
     pub(crate) fn enter_select_scope(&mut self) -> bool {
@@ -294,6 +314,7 @@ impl SQL {
         if outer {
             self.active_snapshot = None;
             self.active_verifier = None;
+            self.last_query_plan = None;
             self.block_stats.reset();
         }
         self.select_depth += 1;
@@ -595,6 +616,7 @@ impl SQL {
             .max_execution_time
             .and_then(|d| Instant::now().checked_add(d));
         self.last_profile = None;
+        self.last_query_plan = None;
         self.block_stats.reset();
         let start = Instant::now();
         let result = (|| -> Result<crate::value::ResultSet> {

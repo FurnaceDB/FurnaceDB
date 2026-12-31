@@ -1,4 +1,5 @@
 mod exec;
+mod explain;
 mod frontend;
 mod hash_join;
 mod limits;

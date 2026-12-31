@@ -1,9 +1,9 @@
 //! Pull-based batch pipeline for non-lock SELECT execution.
 //!
-//! PR-45A wires non-aggregate, non-locking SELECT through `RowBatch`-based
-//! operators while keeping legacy `project`/`finish` semantics as the
-//! reference and fallback. Locking queries and (for now) aggregate queries
-//! stay on the legacy materialized path until their dedicated follow-ups.
+//! Planning is factored into [`SQL::build_pipeline_plan`] so `EXPLAIN`,
+//! `EXPLAIN ANALYZE` and actual execution share one logical [`QueryPlan`].
+//! Locking queries and error-sensitive legacy fallbacks return `Ok(None)` and
+//! continue through the materialized path.
 
 use std::time::Instant;
 
@@ -17,11 +17,12 @@ use crate::query::OperatorKind;
 use crate::scope::Scope;
 use crate::value::{index_prefix, prefix_successor, ResultSet, TableSchema};
 
-use super::aggregate::{build_aggregate_plan, AggregateOperator};
-use super::model::{BoundTable, WorkRow};
+use super::aggregate::{build_aggregate_plan, AggregateOperator, AggregatePlan};
+use super::model::{BoundTable, OrderKey, WorkRow};
 use super::plan::{
-    expr_may_error, plan_join, scalar_may_error, IndexUse, JoinPlan, KeyRange, ScanAccess,
-    SingleTableAccess, TableScanPlan,
+    expr_may_error, plan_join, render_column, render_expr, scalar_may_error, scan_access_line,
+    IndexUse, JoinPlan, KeyRange, PlanNode, QueryPlan, ScanAccess, ScanNode, SingleTableAccess,
+    TableScanPlan,
 };
 use super::project::helpers::resolve_order_keys;
 use super::project::{build_projection_plan, build_result_rows, ProjectionPlan};
@@ -63,7 +64,22 @@ struct BoundTableRef {
     view: Option<&'static ViewDef>,
     access: Option<SingleTableAccess>,
     joins: Vec<BoundJoin>,
+    join_plans: Vec<JoinPlan>,
     block_filter: Option<BlockFilterFn>,
+    skip_line: Option<String>,
+}
+
+/// Complete planning result shared by execution and EXPLAIN.
+pub(crate) struct QueryExecutionPlan {
+    refs: Vec<BoundTableRef>,
+    project_plan: ProjectionPlan,
+    aggregate_plan: Option<AggregatePlan>,
+    order_keys: Vec<OrderKey>,
+    order_descs: Vec<bool>,
+    offset: u64,
+    limit: Option<u64>,
+    early_stop: bool,
+    pub(crate) plan: QueryPlan,
 }
 
 fn retag_rows(rows: &mut [Scope], alias: &str) {
@@ -89,12 +105,14 @@ fn wrap_op(
 }
 
 impl SQL {
-    /// Attempts to execute `sel` through the batch pipeline.
-    ///
-    /// Returns `Ok(None)` when the query shape must stay on the legacy path
-    /// (locks, aggregates in PR-45A, error-sensitive secondary equality seek,
-    /// invalid limits, or planning errors whose legacy ordering matters).
-    pub(super) fn try_exec_select_pipeline(&mut self, sel: &Select) -> Result<Option<ResultSet>> {
+    /// Builds the logical pipeline plan, returning `Ok(None)` when this query
+    /// must stay on the legacy path (locking, invalid/overflowing limits,
+    /// error-sensitive index fallback, or planning errors whose legacy
+    /// ordering matters).
+    pub(crate) fn build_pipeline_plan(
+        &mut self,
+        sel: &Select,
+    ) -> Result<Option<QueryExecutionPlan>> {
         if sel.for_update || sel.lock.is_some() {
             return Ok(None);
         }
@@ -138,7 +156,9 @@ impl SQL {
                     view: Some(v),
                     access: None,
                     joins: Vec::new(),
+                    join_plans: Vec::new(),
                     block_filter: None,
+                    skip_line: None,
                 });
                 top_aliases.push(new_alias);
                 continue;
@@ -159,6 +179,17 @@ impl SQL {
                     &new_alias,
                     access.scan.as_ref(),
                     false,
+                    where_clause,
+                )
+            } else {
+                None
+            };
+            let skip_line = if block_filter.is_some() {
+                self.skip_index_plan_line(
+                    &schema,
+                    &new_alias,
+                    access.scan.as_ref(),
+                    access.index.is_some() || access.vector.is_some(),
                     where_clause,
                 )
             } else {
@@ -204,21 +235,27 @@ impl SQL {
                     on: j.on.clone(),
                 });
             }
+            let mut join_plans = Vec::with_capacity(joins.len());
+            {
+                let mut left_schemas: Vec<(&str, &TableSchema)> = vec![(&new_alias, &schema)];
+                for j in &joins {
+                    join_plans.push(plan_join(&left_schemas, &j.alias, &j.schema, &j.on));
+                    left_schemas.push((&j.alias, &j.schema));
+                }
+            }
             refs.push(BoundTableRef {
                 alias: new_alias.clone(),
                 schema: Some(schema),
                 view: None,
                 access: Some(access),
                 joins,
+                join_plans,
                 block_filter,
+                skip_line,
             });
             top_aliases.push(new_alias);
         }
 
-        // Build projection metadata with schema/view descriptors so `*`
-        // expansion does not require a sample row. Projection planning errors
-        // fall back to legacy so their error ordering vs. row evaluation is
-        // preserved.
         let project_plan = match build_projection_plan(sel, &descriptors, None) {
             Ok(plan) => plan,
             Err(_) => return Ok(None),
@@ -231,7 +268,6 @@ impl SQL {
                 project_plan.having.as_ref(),
             ) {
                 Ok(plan) => Some(plan),
-                // Preserve legacy error ordering relative to row evaluation.
                 Err(_) => return Ok(None),
             }
         } else {
@@ -267,27 +303,170 @@ impl SQL {
                 select_safe && where_safe
             });
 
+        // Build the shared logical plan tree. Scan details include the
+        // predicate boundaries used by the access planner.
+        let mut chain: Option<PlanNode> = None;
+        for bound in &refs {
+            let access_where = if refs.len() == 1 && bound.joins.is_empty() {
+                sel.where_clause.as_ref()
+            } else {
+                None
+            };
+            let scan_node = if let Some(view) = bound.view {
+                let _ = view;
+                PlanNode::Scan(ScanNode {
+                    line: format!("Seq Scan on {}", bound.alias),
+                    skip_index: None,
+                })
+            } else {
+                let schema = bound.schema.as_ref().ok_or(Error::InternalError)?;
+                let access = bound.access.as_ref().ok_or(Error::InternalError)?;
+                let line = if matches!(
+                    access.scan.as_ref().map(|p| &p.access),
+                    Some(ScanAccess::PkRanges(_)) | Some(ScanAccess::IndexRanges { .. })
+                ) {
+                    scan_access_line(schema, &bound.alias, access, access_where)?
+                } else {
+                    scan_access_line(schema, &bound.alias, access, None)?
+                };
+                PlanNode::Scan(ScanNode {
+                    line,
+                    skip_index: bound.skip_line.clone(),
+                })
+            };
+            let mut current = scan_node;
+            for (join, plan) in bound.joins.iter().zip(bound.join_plans.iter()) {
+                let right = PlanNode::Scan(ScanNode {
+                    line: format!("Seq Scan on {}", join.alias),
+                    skip_index: None,
+                });
+                let label = match plan {
+                    JoinPlan::HashEqui(hp) => {
+                        let keys = hp
+                            .keys
+                            .iter()
+                            .map(|k| {
+                                format!("{} = {}", render_column(&k.left), render_column(&k.right))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("Hash Join {} [keys={keys}]", join.alias)
+                    }
+                    JoinPlan::NestedLoop => format!("Nested Loop Join {}", join.alias),
+                };
+                current = PlanNode::Join {
+                    label,
+                    left: Box::new(current),
+                    right: Box::new(right),
+                };
+            }
+            chain = Some(match chain {
+                None => current,
+                Some(left) => PlanNode::Join {
+                    label: "Nested Loop Join (cross)".to_string(),
+                    left: Box::new(left),
+                    right: Box::new(current),
+                },
+            });
+        }
+        let mut root = chain.unwrap_or_else(|| {
+            PlanNode::Scan(ScanNode {
+                line: "Result".to_string(),
+                skip_index: None,
+            })
+        });
+        if let Some(w) = &sel.where_clause {
+            root = PlanNode::Filter {
+                predicate: render_expr(w),
+                input: Box::new(root),
+            };
+        }
+        if let Some(agg) = aggregate_plan.as_ref() {
+            let groups = agg
+                .keys
+                .iter()
+                .map(render_expr)
+                .collect::<Vec<_>>()
+                .join(", ");
+            root = PlanNode::Aggregate {
+                groups,
+                input: Box::new(root),
+            };
+        } else {
+            root = PlanNode::Project {
+                cols: project_plan.names.join(", "),
+                input: Box::new(root),
+            };
+        }
+        if sel.distinct {
+            root = PlanNode::Distinct {
+                input: Box::new(root),
+            };
+        }
+        if !order_keys.is_empty() {
+            let keys = project_plan
+                .ob_exprs
+                .iter()
+                .zip(project_plan.ob_descs.iter())
+                .map(|(e, desc)| {
+                    if *desc {
+                        format!("{} DESC", render_expr(e))
+                    } else {
+                        render_expr(e)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            root = PlanNode::Sort {
+                keys,
+                input: Box::new(root),
+            };
+        }
+        if offset != 0 || limit.is_some() {
+            root = PlanNode::Limit {
+                limit,
+                offset,
+                input: Box::new(root),
+            };
+        }
+
+        Ok(Some(QueryExecutionPlan {
+            refs,
+            project_plan,
+            aggregate_plan,
+            order_keys,
+            order_descs,
+            offset,
+            limit,
+            early_stop,
+            plan: QueryPlan { root },
+        }))
+    }
+
+    /// Attempts to execute `sel` through the batch pipeline.
+    ///
+    /// Returns `Ok(None)` when the query shape must stay on the legacy path.
+    pub(super) fn try_exec_select_pipeline(&mut self, sel: &Select) -> Result<Option<ResultSet>> {
+        let Some(planned) = self.build_pipeline_plan(sel)? else {
+            return Ok(None);
+        };
+        self.set_last_query_plan(planned.plan.clone());
+        let QueryExecutionPlan {
+            refs,
+            project_plan,
+            aggregate_plan,
+            order_keys,
+            order_descs,
+            offset,
+            limit,
+            early_stop,
+            plan: _,
+        } = planned;
+
         let cfg = self.batch_cfg;
         let mut nodes: Vec<OpDescriptor> = Vec::new();
         let mut chain: Option<Box<dyn Operator>> = None;
         for bound in refs {
-            let join_plans: Vec<JoinPlan> = {
-                let mut left_schemas: Vec<(&str, &TableSchema)> = Vec::new();
-                if let Some(schema) = bound.schema.as_ref() {
-                    left_schemas.push((bound.alias.as_str(), schema));
-                }
-                let mut plans = Vec::with_capacity(bound.joins.len());
-                for join in &bound.joins {
-                    plans.push(plan_join(
-                        &left_schemas,
-                        &join.alias,
-                        &join.schema,
-                        &join.on,
-                    ));
-                    left_schemas.push((join.alias.as_str(), &join.schema));
-                }
-                plans
-            };
             let source = self.build_table_source(&bound, &cfg)?;
             let mut current = wrap_op(
                 source,
@@ -295,7 +474,7 @@ impl SQL {
                 format!("Scan {}", bound.alias),
                 &mut nodes,
             );
-            for (join, plan) in bound.joins.into_iter().zip(join_plans) {
+            for (join, plan) in bound.joins.into_iter().zip(bound.join_plans) {
                 let right_stream = self.open_row_stream(&join.schema, &join.alias, None, None)?;
                 let right = wrap_op(
                     Box::new(TableStreamSource::new(right_stream)),
