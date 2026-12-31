@@ -18,5 +18,10 @@ fn filename_parse_and_format() {
         FileType::Unknown
     );
     assert_eq!(format_sst(7), "7.sst");
+    let p = parse_filename("42.sst.stats");
+    assert_eq!(p.file_type, FileType::SstableStats);
+    assert_eq!(p.file_num, 42);
+    assert_eq!(format_sst_stats(42), "42.sst.stats");
+    assert_eq!(parse_filename("x.sst.stats").file_type, FileType::Unknown);
     assert_eq!(format_log(9), "9.log");
 }

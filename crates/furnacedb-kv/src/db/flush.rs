@@ -109,7 +109,9 @@ impl DbInner {
             if !self.opts.compression.is_supported() {
                 return Err(Error::UnsupportedCompression);
             }
-            let file_bytes = builder.finish()?;
+            let built = builder.finish_with_meta()?;
+            let file_bytes = built.bytes;
+            let summary = built.summary;
             let num_entries = m.count();
             let info_begin = FlushInfo {
                 file_num,
@@ -121,6 +123,14 @@ impl DbInner {
             write_file(&sp, &file_bytes)?;
             fsync_path(&sp)?;
             self.paranoid_verify_table_locked(file_num)?;
+            if self.opts.persist_sst_metadata {
+                let _ = super::stats::write_summary(
+                    &self.dirname,
+                    file_num,
+                    file_bytes.len() as u64,
+                    &summary,
+                );
+            }
             let fm = FileMeta::new(
                 file_num,
                 file_bytes.len() as u64,

@@ -67,7 +67,6 @@ pub(super) fn sst_stats_path(dir: &str, file_num: u64) -> String {
 }
 
 /// Removes both the SST and its optional sidecar (missing files ignored).
-#[allow(dead_code)]
 pub(super) fn remove_table_artifacts(dir: &str, file_num: u64) {
     let _ = fs::remove_file(sst_path(dir, file_num));
     let _ = fs::remove_file(sst_stats_path(dir, file_num));
