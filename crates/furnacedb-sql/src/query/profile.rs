@@ -54,4 +54,8 @@ pub struct QueryProfile {
     pub peak_memory_bytes: usize,
     /// Operators in deterministic construction (tree) order.
     pub operators: Vec<OperatorProfile>,
+    /// Candidate data blocks evaluated by skip-index block filters.
+    pub blocks_checked: u64,
+    /// Candidate data blocks skipped before decoding by block filters.
+    pub blocks_pruned: u64,
 }

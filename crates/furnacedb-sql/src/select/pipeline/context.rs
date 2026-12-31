@@ -223,12 +223,15 @@ impl<'a> ExecCtx<'a> {
                 peak_memory_bytes: n.peak_memory_bytes,
             })
             .collect();
+        let (blocks_checked, blocks_pruned) = self.sql.block_stats_snapshot();
         QueryProfile {
             elapsed_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
             rows_read: self.rows_read,
             result_rows: self.result_rows,
             peak_memory_bytes: self.peak_memory,
             operators,
+            blocks_checked,
+            blocks_pruned,
         }
     }
 }

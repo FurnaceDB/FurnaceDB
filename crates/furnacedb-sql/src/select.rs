@@ -42,10 +42,20 @@ mod views;
 
 use model::BoundTable;
 pub(crate) use model::WorkRow;
-pub(crate) use plan::{conjuncts, expr_may_error, IndexUse, ScanAccess, TableScanPlan, VectorUse};
+pub(crate) use plan::{
+    conjuncts, expr_may_error, BlockPruneStats, IndexUse, RowVerifier, ScanAccess, TableScanPlan,
+    VectorUse, VerifyOutcome,
+};
 
 impl SQL {
     pub(crate) fn exec_select(&mut self, sel: &Select) -> Result<ResultSet> {
+        let outer = self.enter_select_scope();
+        let res = self.exec_select_inner(sel);
+        self.leave_select_scope(outer);
+        res
+    }
+
+    fn exec_select_inner(&mut self, sel: &Select) -> Result<ResultSet> {
         if let Some(rs) = self.try_exec_select_stream(sel)? {
             return Ok(rs);
         }
@@ -113,6 +123,15 @@ impl SQL {
         let scan_plan = access.scan;
         let use_idx = access.index;
         let vuse = access.vector;
+        let locking = vsel.is_some_and(|s| s.for_update || s.lock.is_some());
+        let block_filter = if locking || use_idx.is_some() || vuse.is_some() {
+            None
+        } else {
+            self.plan_block_filter(&schema, &new_alias, scan_plan.as_ref(), false, where_clause)
+        };
+        if block_filter.is_some() {
+            self.set_active_verifier(&schema, &new_alias);
+        }
         let lock_range = match (vsel, use_idx.as_ref(), scan_plan.as_ref()) {
             (Some(sel), _, _) if sel.lock.is_some() || sel.for_update => {
                 if let Some(u) = use_idx.as_ref() {
@@ -144,6 +163,7 @@ impl SQL {
             scan_plan.as_ref(),
             use_idx.as_ref(),
             vuse.as_ref(),
+            block_filter,
         )?;
         for row in rows.iter_mut() {
             for b in row.bindings.iter_mut() {
@@ -191,7 +211,7 @@ impl SQL {
         Ok(())
     }
 
-    fn build_rows(&self, sel: &Select, tables: &[BoundTable]) -> Result<Vec<Scope>> {
+    fn build_rows(&mut self, sel: &Select, tables: &[BoundTable]) -> Result<Vec<Scope>> {
         let mut out: Vec<Scope> = vec![Scope::new()];
         for t in tables {
             let mut next: Vec<Scope> = Vec::new();
@@ -206,7 +226,15 @@ impl SQL {
             let mut kept: Vec<Scope> = Vec::with_capacity(out.len());
             for row in &out {
                 if eval_where(w, row)? {
-                    kept.push(row.clone());
+                    match self.verify_active_candidate(row)? {
+                        VerifyOutcome::Unchanged => kept.push(row.clone()),
+                        VerifyOutcome::Dropped => {}
+                        VerifyOutcome::Replaced(scope) => {
+                            if eval_where(w, &scope)? {
+                                kept.push(scope);
+                            }
+                        }
+                    }
                 }
             }
             out = kept;

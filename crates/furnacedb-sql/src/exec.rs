@@ -24,6 +24,9 @@ use crate::error::{translate_txn_err, Error, Result};
 use crate::lex::lex;
 use crate::parse::{parse, parse_one, Stmt};
 use crate::query::{CancelToken, QueryLimits, QueryOptions, QueryProfile, Resource};
+use crate::scope::Scope;
+use crate::select::{BlockPruneStats, RowVerifier, VerifyOutcome};
+use crate::value::row_key;
 
 pub(crate) mod batch;
 pub(crate) use batch::BatchConfig;
@@ -54,6 +57,13 @@ pub struct SQL {
     active_deadline: Option<Instant>,
     last_profile: Option<QueryProfile>,
     skip_config: Arc<RwLock<colstats::SkipConfig>>,
+    skip_index_enabled: bool,
+    block_stats: Arc<BlockPruneStats>,
+    /// Autocommit read snapshot pinned while a pruned scan is active.
+    active_snapshot: Option<kv::Snapshot>,
+    /// Candidate verification context for the active pruned scan.
+    active_verifier: Option<RowVerifier>,
+    select_depth: usize,
 }
 
 /// Lazy KV scan iterator over either an autocommit DB iterator or an owned
@@ -123,6 +133,11 @@ impl SQL {
             active_deadline: None,
             last_profile: None,
             skip_config,
+            skip_index_enabled: true,
+            block_stats: Arc::new(BlockPruneStats::new()),
+            active_snapshot: None,
+            active_verifier: None,
+            select_depth: 0,
         }
     }
 
@@ -242,13 +257,131 @@ impl SQL {
         colstats::register_factory(&self.db, &self.skip_config);
     }
 
-    /// Read-only view of this session's collector config (used by tests).
-    #[cfg(test)]
+    /// Read-only snapshot of this session's skip-index collector config.
     pub(crate) fn skip_config_snapshot(&self) -> colstats::SkipConfig {
         match self.skip_config.read() {
             Ok(g) => g.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Enables or disables skip-index block pruning for subsequent queries.
+    ///
+    /// Intended for differential testing and diagnostics: disabling pruning
+    /// keeps collection/metadata intact but forces every scan to read all
+    /// candidate blocks.
+    pub fn set_skip_index_enabled(&mut self, enabled: bool) {
+        self.skip_index_enabled = enabled;
+    }
+
+    /// Reports whether skip-index block pruning is enabled for this session.
+    pub fn skip_index_enabled(&self) -> bool {
+        self.skip_index_enabled
+    }
+
+    pub(crate) fn block_stats_handle(&self) -> Arc<BlockPruneStats> {
+        self.block_stats.clone()
+    }
+
+    pub(crate) fn block_stats_snapshot(&self) -> (u64, u64) {
+        self.block_stats.snapshot()
+    }
+
+    /// Enters a SELECT execution scope, resetting per-query scan state on the
+    /// outermost call. Returns whether this is the outer scope.
+    pub(crate) fn enter_select_scope(&mut self) -> bool {
+        let outer = self.select_depth == 0;
+        if outer {
+            self.active_snapshot = None;
+            self.active_verifier = None;
+            self.block_stats.reset();
+        }
+        self.select_depth += 1;
+        outer
+    }
+
+    /// Leaves a SELECT execution scope, dropping the pinned read snapshot and
+    /// verifier on the outermost exit (success or error).
+    pub(crate) fn leave_select_scope(&mut self, outer: bool) {
+        self.select_depth = self.select_depth.saturating_sub(1);
+        if outer {
+            self.active_snapshot = None;
+            self.active_verifier = None;
+        }
+    }
+
+    /// Registers the schema/alias used to verify rows after block pruning.
+    pub(crate) fn set_active_verifier(&mut self, schema: &crate::value::TableSchema, alias: &str) {
+        self.active_verifier = Some(RowVerifier {
+            schema: schema.clone(),
+            alias: alias.to_string(),
+        });
+    }
+
+    /// Pins (once per SELECT) the autocommit read snapshot used by pruned
+    /// scans and their verification lookups. Transactions already pin their
+    /// snapshot through `Txn`, so this returns `None` inside a transaction.
+    fn ensure_query_snapshot(&mut self) -> Result<Option<u64>> {
+        if self.session.is_active() {
+            return Ok(None);
+        }
+        if self.active_snapshot.is_none() {
+            let snap = self.db.new_snapshot().map_err(Error::Kv)?;
+            self.active_snapshot = Some(snap);
+        }
+        Ok(self.active_snapshot.as_ref().map(|s| s.seq()))
+    }
+
+    /// Fetches the latest visible row for the scanned row's primary key at the
+    /// query snapshot after a block was pruned.
+    ///
+    /// The caller re-evaluates `WHERE` on a replacement row. When no block has
+    /// been pruned this is a cheap no-op check; when audit is unnecessary the
+    /// original scanned scope is kept without a point lookup.
+    pub(crate) fn verify_active_candidate(&mut self, scope: &Scope) -> Result<VerifyOutcome> {
+        let (_, pruned) = self.block_stats_snapshot();
+        if pruned == 0 {
+            return Ok(VerifyOutcome::Unchanged);
+        }
+        let Some(verifier) = self.active_verifier.clone() else {
+            return Ok(VerifyOutcome::Unchanged);
+        };
+        if verifier.schema.pk_index < 0
+            || verifier.schema.pk_index as usize >= verifier.schema.cols.len()
+        {
+            return Err(Error::Corruption);
+        }
+        let Some(binding) = scope.bindings.get(verifier.schema.pk_index as usize) else {
+            return Err(Error::Corruption);
+        };
+        let key = row_key(&verifier.schema.name, &binding.val)?;
+        let raw = if let Some(t) = self.session.txn() {
+            match t.get(&key) {
+                Ok(v) => Some(v),
+                Err(txn::Error::Kv(kv::Error::NotFound)) => None,
+                Err(e) => return Err(translate_txn_err(e)),
+            }
+        } else if let Some(seq) = self.active_snapshot.as_ref().map(|s| s.seq()) {
+            match self.db.get_at(&key, seq) {
+                Ok(v) => Some(v),
+                Err(kv::Error::NotFound) => None,
+                Err(e) => return Err(Error::Kv(e)),
+            }
+        } else {
+            match self.db.get(&key) {
+                Ok(v) => Some(v),
+                Err(kv::Error::NotFound) => None,
+                Err(e) => return Err(Error::Kv(e)),
+            }
+        };
+        let Some(raw) = raw else {
+            return Ok(VerifyOutcome::Dropped);
+        };
+        let mut verified = row::decode_scope(&verifier.schema, &raw)?;
+        for b in &mut verified.bindings {
+            b.table = verifier.alias.clone();
+        }
+        Ok(VerifyOutcome::Replaced(verified))
     }
 
     fn rollback_txn(&mut self) -> Result<()> {
@@ -326,6 +459,7 @@ impl SQL {
         upper: Option<&[u8]>,
         prefix: Option<&[u8]>,
         read_prefix: &[u8],
+        block_filter: Option<kv::BlockFilterFn>,
     ) -> Result<KvScanIter> {
         self.session.note_read_prefix(read_prefix)?;
         if let Some(t) = self.session.txn() {
@@ -334,13 +468,22 @@ impl SQL {
                 upper: upper.map(|b| b.to_vec()),
                 prefix: prefix.map(|p| p.to_vec()),
             };
-            let iter = t.scan_bounds_iter(&bounds).map_err(translate_txn_err)?;
+            let iter = t
+                .scan_bounds_iter_with_filter(&bounds, block_filter)
+                .map_err(translate_txn_err)?;
             return Ok(KvScanIter::Txn(iter));
         }
+        let snapshot = if block_filter.is_some() {
+            self.ensure_query_snapshot()?
+        } else {
+            None
+        };
         let opts = kv::IterOptions {
             lower: lower.map(|b| b.to_vec()),
             upper: upper.map(|b| b.to_vec()),
             prefix: prefix.map(|p| p.to_vec()),
+            block_filter,
+            snapshot,
             ..Default::default()
         };
         let mut it = self.db.new_iter(opts)?;
@@ -452,6 +595,7 @@ impl SQL {
             .max_execution_time
             .and_then(|d| Instant::now().checked_add(d));
         self.last_profile = None;
+        self.block_stats.reset();
         let start = Instant::now();
         let result = (|| -> Result<crate::value::ResultSet> {
             self.query_checkpoint()?;
@@ -474,12 +618,15 @@ impl SQL {
         match result {
             Ok(rs) => {
                 if self.last_profile.is_none() {
+                    let (blocks_checked, blocks_pruned) = self.block_stats_snapshot();
                     self.last_profile = Some(QueryProfile {
                         elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
                         rows_read: 0,
                         result_rows: rs.rows.len() as u64,
                         peak_memory_bytes: 0,
                         operators: Vec::new(),
+                        blocks_checked,
+                        blocks_pruned,
                     });
                 }
                 Ok(rs)

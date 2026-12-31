@@ -98,6 +98,18 @@ impl SQL {
                 } else {
                     lines.push(format!("Seq Scan on {alias}"));
                 }
+                if self
+                    .plan_block_filter(
+                        &schema,
+                        &alias,
+                        access.scan.as_ref(),
+                        access.index.is_some() || access.vector.is_some(),
+                        sel.where_clause.as_ref(),
+                    )
+                    .is_some()
+                {
+                    lines.push(format!("SkipIndex ON {alias}"));
+                }
             } else {
                 lines.push(format!("Seq Scan on {alias}"));
             }
@@ -117,6 +129,12 @@ impl SQL {
                     "Vector: {} candidates in {} scans",
                     m1.vec_candidates.wrapping_sub(vec_cand0),
                     m1.vec_index_scans.wrapping_sub(vec_scans0)
+                ));
+            }
+            let (blocks_checked, blocks_pruned) = self.block_stats_snapshot();
+            if blocks_checked > 0 {
+                lines.push(format!(
+                    "SkipIndex: blocks_checked={blocks_checked} blocks_pruned={blocks_pruned}"
                 ));
             }
         }

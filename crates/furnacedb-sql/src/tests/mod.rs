@@ -7,4 +7,5 @@ mod review;
 mod scan;
 mod security;
 mod skip_index;
+mod skip_prune;
 mod support;

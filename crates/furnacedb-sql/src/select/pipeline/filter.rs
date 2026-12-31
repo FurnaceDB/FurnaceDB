@@ -7,6 +7,8 @@ use crate::eval::eval_where;
 use crate::exec::batch::{BatchBuilder, RowBatch};
 use crate::parse::Expr;
 
+use crate::select::VerifyOutcome;
+
 use super::context::ExecCtx;
 use super::operator::Operator;
 
@@ -32,7 +34,7 @@ impl Operator for FilterOperator {
         let cfg = ctx.cfg;
         let mut builder = BatchBuilder::new(&cfg);
         loop {
-            let row = match self.pending.pop_front() {
+            let mut row = match self.pending.pop_front() {
                 Some(row) => row,
                 None => match self.input.next_batch(ctx)? {
                     None => return Ok(builder.take()),
@@ -49,6 +51,16 @@ impl Operator for FilterOperator {
                 },
             };
             if eval_where(&self.predicate, &row.scope)? {
+                match ctx.sql.verify_active_candidate(&row.scope)? {
+                    VerifyOutcome::Unchanged => {}
+                    VerifyOutcome::Dropped => continue,
+                    VerifyOutcome::Replaced(scope) => {
+                        if !eval_where(&self.predicate, &scope)? {
+                            continue;
+                        }
+                        row.scope = scope;
+                    }
+                }
                 builder.push(row);
                 if builder.is_full() {
                     return Ok(builder.take());
